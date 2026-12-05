@@ -4,6 +4,7 @@ use crate::sync::diff::resolve_safe_path;
 use rusqlite::params;
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
 
 /// Move an existing local file into `$APPDATA/sync_trash/<folder_id>/<YYYY-MM-DD>/` before delete/overwrite.

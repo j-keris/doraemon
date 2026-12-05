@@ -10,6 +10,76 @@ use tauri::{
 
 pub const TRAY_ID: &str = "doraemon-tray";
 
+#[cfg(target_os = "macos")]
+mod hidden_bar {
+    use crate::db::AppState;
+    use std::sync::OnceLock;
+    use tauri::{AppHandle, Emitter, Manager};
+
+    static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+    extern "C" {
+        fn doraemon_hidden_bar_set_callback(cb: extern "C" fn(bool));
+        fn doraemon_hidden_bar_apply(enabled: bool, collapsed: bool);
+        fn doraemon_hidden_bar_toggle();
+    }
+
+    extern "C" fn on_native_toggle(collapsed: bool) {
+        if let Some(app) = APP_HANDLE.get().cloned() {
+            std::thread::spawn(move || {
+                let state = app.state::<AppState>();
+                let mut settings = state.db.load_settings();
+                if settings.menubar.hidden_bar_collapsed != collapsed {
+                    settings.menubar.hidden_bar_collapsed = collapsed;
+                    let _ = state.db.save_settings(&settings);
+                }
+                let _ = app.emit("doraemon://settings-changed", &settings);
+            });
+        }
+    }
+
+    pub fn init(app: &AppHandle, enabled: bool, collapsed: bool) {
+        let _ = APP_HANDLE.set(app.clone());
+        unsafe {
+            doraemon_hidden_bar_set_callback(on_native_toggle);
+            doraemon_hidden_bar_apply(enabled, collapsed);
+        }
+    }
+
+    pub fn apply(enabled: bool, collapsed: bool) {
+        unsafe { doraemon_hidden_bar_apply(enabled, collapsed) };
+    }
+
+    pub fn toggle() {
+        unsafe { doraemon_hidden_bar_toggle() };
+    }
+}
+
+pub fn toggle_hidden_bar(app: &AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let state = app.state::<AppState>();
+        let mut settings = state.db.load_settings();
+        if !settings.menubar.hidden_bar_enabled {
+            // Enable in expanded state first so the user can Cmd-drag icons left of `|`.
+            settings.menubar.hidden_bar_enabled = true;
+            settings.menubar.hidden_bar_collapsed = false;
+            state.db.save_settings(&settings)?;
+            hidden_bar::apply(true, false);
+            let _ = app.emit("doraemon://settings-changed", &settings);
+            return Ok(false);
+        }
+        let next = !settings.menubar.hidden_bar_collapsed;
+        hidden_bar::toggle();
+        Ok(next)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("菜单栏图标收纳仅支持 macOS".to_string())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TrayStatusState {
     pub pomodoro: Option<String>,
@@ -137,6 +207,15 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let popover = MenuItem::with_id(app, "popover", "打开菜单栏快捷面板", true, None::<&str>)
         .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    let toggle_hidden_icons = MenuItem::with_id(
+        app,
+        "toggle_hidden_icons",
+        "展开 / 收起其他菜单栏图标",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let sep1 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
     let sync_now = MenuItem::with_id(app, "sync_now", "立即同步全部文件夹", true, None::<&str>)
         .map_err(|e| e.to_string())?;
@@ -174,6 +253,8 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
         &[
             &show,
             &popover,
+            #[cfg(target_os = "macos")]
+            &toggle_hidden_icons,
             &sep1,
             &sync_now,
             &open_sync,
@@ -230,6 +311,9 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
                     tauri::async_runtime::spawn(async move {
                         let _ = commands::system::toggle_menubar_window_internal(&handle, rect);
                     });
+                }
+                "toggle_hidden_icons" => {
+                    let _ = toggle_hidden_bar(app);
                 }
                 "sync_now" => {
                     commands::sync::trigger_sync_all_background(app.clone());
@@ -348,36 +432,47 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     let _ = tray.set_visible(cfg.enabled);
+    #[cfg(target_os = "macos")]
+    hidden_bar::init(app, cfg.hidden_bar_enabled, cfg.hidden_bar_collapsed);
     sync_macos_activation_policy(app, cfg);
     Ok(())
 }
 
 pub fn apply_menubar_config(app: &AppHandle, cfg: &MenubarConfig) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_visible(cfg.enabled);
-        let _ = tray.set_show_menu_on_left_click(cfg.left_click_action == "menu");
-        if let Ok((img, is_template)) = load_tray_image(&cfg.icon_style) {
+        if !cfg.enabled {
             #[cfg(target_os = "macos")]
-            {
-                if is_template {
-                    let _ = tray.set_icon_templated(Some(img));
-                } else {
+            let _ = tray.set_title(None::<&str>);
+            let _ = tray.set_visible(false);
+        } else {
+            let _ = tray.set_show_menu_on_left_click(cfg.left_click_action == "menu");
+            if let Ok((img, is_template)) = load_tray_image(&cfg.icon_style) {
+                #[cfg(target_os = "macos")]
+                {
+                    if is_template {
+                        let _ = tray.set_icon_templated(Some(img));
+                    } else {
+                        let _ = tray.set_icon(Some(img));
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = is_template;
                     let _ = tray.set_icon(Some(img));
                 }
             }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = is_template;
-                let _ = tray.set_icon(Some(img));
-            }
+            let _ = tray.set_visible(true);
         }
     }
     if !cfg.enabled {
         if let Some(win) = app.get_webview_window("menubar") {
             let _ = win.hide();
         }
+    } else {
+        refresh_tray_title_with_cfg(app, cfg);
     }
-    refresh_tray_title_with_cfg(app, cfg);
+    #[cfg(target_os = "macos")]
+    hidden_bar::apply(cfg.hidden_bar_enabled, cfg.hidden_bar_collapsed);
     sync_macos_activation_policy(app, cfg);
 }
 
@@ -411,6 +506,9 @@ pub fn refresh_tray_title(app: &AppHandle) {
 }
 
 fn refresh_tray_title_with_cfg(app: &AppHandle, cfg: &MenubarConfig) {
+    if !cfg.enabled {
+        return;
+    }
     let snapshot = app
         .state::<AppState>()
         .tray_status

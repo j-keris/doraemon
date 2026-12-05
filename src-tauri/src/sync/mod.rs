@@ -765,8 +765,12 @@ pub fn upsert_folder(db: &Database, input: SyncFolderInput) -> Result<SyncFolder
 }
 
 fn expand_tilde(raw: &str) -> String {
-    if raw == "~" || raw.starts_with("~/") {
-        if let Ok(home) = std::env::var("HOME") {
+    if raw == "~" || raw.starts_with("~/") || raw.starts_with(r"~\") {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok()
+            .filter(|s| !s.is_empty());
+        if let Some(home) = home {
             return if raw == "~" {
                 home
             } else {
@@ -775,6 +779,35 @@ fn expand_tilde(raw: &str) -> String {
         }
     }
     raw.to_string()
+}
+
+fn strip_path_prefix_cross_platform(path: &Path, root: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return Some(rel.to_path_buf());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let p_str = path.to_string_lossy();
+        let r_str = root.to_string_lossy();
+        let p_clean = p_str.strip_prefix(r"\\?\").unwrap_or(&p_str).replace('/', "\\");
+        let r_clean = r_str
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&r_str)
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_string();
+        let p_low = p_clean.to_ascii_lowercase();
+        let r_low = r_clean.to_ascii_lowercase();
+        if let Some(rest_low) = p_low.strip_prefix(&r_low) {
+            if rest_low.is_empty() {
+                return Some(PathBuf::new());
+            }
+            if rest_low.starts_with('\\') {
+                return Some(PathBuf::from(&p_clean[r_clean.len() + 1..]));
+            }
+        }
+    }
+    None
 }
 
 pub fn list_conflicts(db: &Database, folder_id: Option<&str>) -> Result<Vec<SyncConflictItem>, String> {
@@ -3073,10 +3106,8 @@ pub fn rebuild_watchers(app: &AppHandle) {
                 }
                 let mut should_trigger = false;
                 for p in &evt.paths {
-                    let rel_opt = p
-                        .strip_prefix(&root_cb)
-                        .ok()
-                        .or_else(|| p.strip_prefix(&f.local_path).ok());
+                    let rel_opt = strip_path_prefix_cross_platform(p, &root_cb)
+                        .or_else(|| strip_path_prefix_cross_platform(p, Path::new(&f.local_path)));
                     let Some(rel) = rel_opt else {
                         continue;
                     };

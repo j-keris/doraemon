@@ -600,7 +600,7 @@ export default function NetworkHostsTool() {
                   {(
                     [
                       ["profile", "编辑方案"],
-                      ["system", `系统 ${hostsPath.split("/").pop() || "hosts"}`],
+                      ["system", `系统 ${hostsPath.split(/[/\\]/).pop() || "hosts"}`],
                       ["merged", "合并预览"],
                     ] as const
                   ).map(([v, label]) => (

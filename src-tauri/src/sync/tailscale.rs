@@ -2,7 +2,7 @@ use crate::models::TailscalePeerCandidate;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
-use std::process::Command;
+use crate::db::hidden_command;
 
 #[derive(Debug, Clone, Default)]
 pub struct TailscaleCliSnapshot {
@@ -72,11 +72,11 @@ pub fn find_tailscale_cli() -> Option<String> {
     if let Ok(out) = {
         #[cfg(target_os = "windows")]
         {
-            Command::new("where").arg("tailscale").output()
+            hidden_command("where").arg("tailscale").output()
         }
         #[cfg(not(target_os = "windows"))]
         {
-            Command::new("which").arg("tailscale").output()
+            hidden_command("which").arg("tailscale").output()
         }
     } {
         if out.status.success() {
@@ -113,7 +113,7 @@ pub fn query_tailscale_status(
         };
     };
 
-    let output = match Command::new(&cli_path)
+    let output = match hidden_command(&cli_path)
         .args(["status", "--json"])
         .output()
     {
@@ -303,7 +303,7 @@ fn extract_string_array(v: &serde_json::Value) -> Vec<String> {
 /// Optional defense-in-depth identity check via `tailscale whois --json`.
 pub fn whois_peer_node_id(remote: SocketAddr) -> Option<String> {
     let cli = find_tailscale_cli()?;
-    let out = Command::new(cli)
+    let out = hidden_command(cli)
         .args(["whois", "--json", &remote.to_string()])
         .output()
         .ok()?;

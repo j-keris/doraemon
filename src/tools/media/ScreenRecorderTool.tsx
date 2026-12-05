@@ -793,10 +793,14 @@ export default function ScreenRecorderTool() {
               )}
             </div>
 
-            {!hasFfmpeg && format === "mp4" && platformInfo?.os !== "macos" && (
+            {!hasFfmpeg && platformInfo?.os !== "macos" && (
               <p className="mt-4 flex items-start gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/5 p-2.5 text-left text-[11px] text-amber-700 dark:text-amber-300">
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                <span>非 macOS 平台导出 MP4 通常需要系统安装 FFmpeg；GIF 可免依赖直接使用。</span>
+                <span>
+                  {platformInfo?.os === "windows"
+                    ? "Windows 平台录制 MP4 与 GIF 需要先安装 FFmpeg（winget install Gyan.FFmpeg）。"
+                    : "Linux 平台录制 MP4 / GIF 需要系统安装 FFmpeg。"}
+                </span>
               </p>
             )}
 

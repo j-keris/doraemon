@@ -39,7 +39,9 @@ function backendLabel(backend: string): string {
 
 export default function KeepAwakeTool() {
   const toast = useAppStore((s) => s.toast);
-  const platformOs = useAppStore((s) => s.platformInfo?.os ?? "macos");
+  const platformOs = useAppStore(
+    (s) => s.platformInfo?.os ?? (/Win/i.test(navigator.platform) ? "windows" : "macos"),
+  );
 
   const [status, setStatus] = useState<KeepAwakeStatus>({
     active: false,

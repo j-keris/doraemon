@@ -10,7 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::process::{Command, Stdio};
+#[cfg(not(target_os = "windows"))]
+use std::process::Command;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
@@ -808,7 +810,7 @@ fn spawn_keep_awake_process(
         let script = format!(
             "Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class K {{ [DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint esFlags); }}'; {loop_body}"
         );
-        let child = Command::new("powershell")
+        let child = crate::db::hidden_command("powershell")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -1100,6 +1102,7 @@ fn finalize_ports(ports: Vec<PortInfo>) -> Vec<PortInfo> {
 }
 
 /// Parses `lsof -nP -F pcLPun` field-oriented output into deduplicated listening `PortInfo` entries.
+#[cfg(any(unix, test))]
 pub(crate) fn parse_lsof_field_output(output: &str, default_protocol: &str) -> Vec<PortInfo> {
     let mut results = Vec::new();
     let mut cur_pid: u32 = 0;
@@ -1301,7 +1304,10 @@ fn list_listening_ports_blocking() -> Result<Vec<PortInfo>, String> {
     #[cfg(target_os = "windows")]
     {
         let mut pid_names = HashMap::new();
-        if let Ok(tl) = Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output() {
+        if let Ok(tl) = crate::db::hidden_command("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .output()
+        {
             for line in String::from_utf8_lossy(&tl.stdout).lines() {
                 let mut parts = line.split("\",\"");
                 if let (Some(name), Some(pid_raw)) = (parts.next(), parts.next()) {
@@ -1312,7 +1318,7 @@ fn list_listening_ports_blocking() -> Result<Vec<PortInfo>, String> {
                 }
             }
         }
-        let out = Command::new("netstat")
+        let out = crate::db::hidden_command("netstat")
             .args(["-ano"])
             .output()
             .map_err(|e| format!("无法执行 netstat: {e}"))?;
@@ -1325,7 +1331,7 @@ fn list_listening_ports_blocking() -> Result<Vec<PortInfo>, String> {
 
 #[tauri::command]
 pub fn kill_process_by_pid(pid: u32, force: Option<bool>) -> Result<(), String> {
-    if pid == 0 || pid == 1 {
+    if pid == 0 || pid == 1 || (cfg!(target_os = "windows") && pid == 4) {
         return Err(format!("出于安全限制，禁止终止系统核心进程 PID {pid}"));
     }
     if pid == std::process::id() {
@@ -1355,7 +1361,7 @@ pub fn kill_process_by_pid(pid: u32, force: Option<bool>) -> Result<(), String> 
 
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("taskkill");
+        let mut cmd = crate::db::hidden_command("taskkill");
         if force_kill {
             cmd.arg("/F");
         }
@@ -1371,20 +1377,26 @@ pub fn kill_process_by_pid(pid: u32, force: Option<bool>) -> Result<(), String> 
     }
 }
 
-fn system_hosts_path() -> &'static str {
+fn system_hosts_path() -> String {
     #[cfg(target_os = "windows")]
     {
-        r"C:\Windows\System32\drivers\etc\hosts"
+        let root = std::env::var("SystemRoot")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('\\').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| r"C:\Windows".to_string());
+        format!(r"{root}\System32\drivers\etc\hosts")
     }
     #[cfg(not(target_os = "windows"))]
     {
-        "/etc/hosts"
+        "/etc/hosts".to_string()
     }
 }
 
 #[tauri::command]
 pub fn read_system_hosts(state: State<'_, AppState>) -> Result<HostsPayload, String> {
-    let hosts_path = system_hosts_path();
+    let hosts_path_owned = system_hosts_path();
+    let hosts_path = hosts_path_owned.as_str();
     let system_content =
         fs::read_to_string(hosts_path).map_err(|e| format!("读取 {hosts_path} 失败: {e}"))?;
 
@@ -1501,7 +1513,8 @@ fn apply_system_hosts_blocking(content: &str) -> Result<String, String> {
         return Err("Hosts 内容超过 2MB 安全上限".into());
     }
 
-    let hosts_path = system_hosts_path();
+    let hosts_path_owned = system_hosts_path();
+    let hosts_path = hosts_path_owned.as_str();
     let ts = Local::now().format("%Y%m%d_%H%M%S_%3f");
     let backup_path = format!("{hosts_path}.doraemon.bak.{ts}");
     let tmp_path =
@@ -1530,6 +1543,14 @@ fn apply_system_hosts_blocking(content: &str) -> Result<String, String> {
             {
                 let _ = Command::new("/usr/bin/dscacheutil")
                     .arg("-flushcache")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let _ = crate::db::hidden_command("ipconfig")
+                    .arg("/flushdns")
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
@@ -1676,7 +1697,7 @@ pub(crate) fn parse_ifconfig_output(output: &str) -> Vec<NetworkInterfaceInfo> {
 }
 
 fn collect_local_network_info() -> NetworkInfo {
-    let hostname = Command::new("hostname")
+    let hostname = crate::db::hidden_command("hostname")
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -1751,7 +1772,7 @@ fn collect_interfaces() -> Vec<NetworkInterfaceInfo> {
 
     #[cfg(target_os = "windows")]
     {
-        let Ok(o) = Command::new("ipconfig").output() else {
+        let Ok(o) = crate::db::hidden_command("ipconfig").output() else {
             return Vec::new();
         };
         let text = String::from_utf8_lossy(&o.stdout);
@@ -1834,16 +1855,26 @@ fn collect_dns_servers() -> Vec<String> {
 
     #[cfg(target_os = "windows")]
     {
-        if let Ok(out) = Command::new("ipconfig").arg("/all").output() {
+        if let Ok(out) = crate::db::hidden_command("ipconfig").arg("/all").output() {
             let mut in_dns = false;
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 if let Some((k, v)) = line.split_once(':') {
-                    in_dns = k.to_ascii_lowercase().contains("dns servers");
+                    let k_low = k.to_ascii_lowercase();
+                    // Matches both English ("DNS Servers") and localized Windows labels (e.g. "DNS 服务器").
+                    in_dns = k_low.contains("dns servers")
+                        || (k_low.contains("dns")
+                            && v.trim()
+                                .split('%')
+                                .next()
+                                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                                .is_some());
                     if in_dns {
-                        push_unique_dns(&mut servers, v);
+                        if let Some(ip) = v.trim().split('%').next() {
+                            push_unique_dns(&mut servers, ip);
+                        }
                     }
                 } else if in_dns && line.starts_with("   ") {
-                    let cand = line.trim();
+                    let cand = line.trim().split('%').next().unwrap_or("");
                     if cand.parse::<std::net::IpAddr>().is_ok() {
                         push_unique_dns(&mut servers, cand);
                     } else {

@@ -8,6 +8,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::ImageEncoder;
 use rusqlite::params;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use uuid::Uuid;
@@ -1080,30 +1081,39 @@ fn run_platform_screencapture(
     if mode == "interactive" || mode == "window" {
         return Err("Windows 请使用全屏遮罩选区截图模式".to_string());
     }
+    // Opt into Per-Monitor V2 DPI awareness (fallback to system DPI aware) so CopyFromScreen captures native pixels instead of blurred virtualized frames.
+    let dpi_prelude = r#"
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class DoraDpi { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value); }' -ErrorAction SilentlyContinue
+try { [void][DoraDpi]::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch { try { [void][DoraDpi]::SetProcessDPIAware() } catch {} }
+"#;
     let script = if let Some(r) = region.filter(|_| mode == "region") {
         format!(
-            "Add-Type -AssemblyName System.Drawing; \
-             $bmp = New-Object System.Drawing.Bitmap({}, {}); \
-             $g = [System.Drawing.Graphics]::FromImage($bmp); \
-             $g.CopyFromScreen({}, {}, 0, 0, $bmp.Size); \
-             $bmp.Save($env:DORAEMON_CAPTURE_OUT, [System.Drawing.Imaging.ImageFormat]::Png); \
+            "{dpi_prelude}
+             Add-Type -AssemblyName System.Drawing;
+             $bmp = New-Object System.Drawing.Bitmap({}, {});
+             $g = [System.Drawing.Graphics]::FromImage($bmp);
+             $g.CopyFromScreen({}, {}, 0, 0, $bmp.Size);
+             $bmp.Save($env:DORAEMON_CAPTURE_OUT, [System.Drawing.Imaging.ImageFormat]::Png);
              $g.Dispose(); $bmp.Dispose()",
             r.width, r.height, r.x, r.y
         )
     } else {
-        "Add-Type -AssemblyName System.Windows.Forms; \
-         Add-Type -AssemblyName System.Drawing; \
-         $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; \
-         $bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height); \
-         $g = [System.Drawing.Graphics]::FromImage($bmp); \
-         $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); \
-         $bmp.Save($env:DORAEMON_CAPTURE_OUT, [System.Drawing.Imaging.ImageFormat]::Png); \
-         $g.Dispose(); $bmp.Dispose()"
-            .to_string()
+        // Capture PrimaryScreen to match the single-display overlay bounds on Windows without squeezing multi-monitor desktops.
+        format!(
+            "{dpi_prelude}
+             Add-Type -AssemblyName System.Windows.Forms;
+             Add-Type -AssemblyName System.Drawing;
+             $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds;
+             $bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height);
+             $g = [System.Drawing.Graphics]::FromImage($bmp);
+             $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size);
+             $bmp.Save($env:DORAEMON_CAPTURE_OUT, [System.Drawing.Imaging.ImageFormat]::Png);
+             $g.Dispose(); $bmp.Dispose()"
+        )
     };
 
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+    let output = crate::db::hidden_command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
         .env("DORAEMON_CAPTURE_OUT", out_path)
         .output()
         .map_err(|e| format!("调用 PowerShell 截图失败: {e}"))?;

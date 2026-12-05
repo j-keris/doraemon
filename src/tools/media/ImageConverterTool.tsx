@@ -63,7 +63,9 @@ function basename(filePath: string): string {
 function dirname(filePath: string): string {
   const idx = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
   if (idx < 0) return "";
-  return idx === 0 ? "/" : filePath.slice(0, idx);
+  if (idx === 0) return "/";
+  if (idx === 2 && filePath[1] === ":") return filePath.slice(0, 3);
+  return filePath.slice(0, idx);
 }
 
 function stripExt(name: string): string {
@@ -248,7 +250,8 @@ export default function ImageConverterTool() {
       const parent = dirname(picked[0]);
       if (parent) {
         const sep = parent.includes("\\") ? "\\" : "/";
-        setOutputDir(`${parent === "/" ? "" : parent}${sep}converted`);
+        const base = parent.endsWith(sep) ? parent : `${parent}${sep}`;
+        setOutputDir(`${base}converted`);
       }
     }
   };

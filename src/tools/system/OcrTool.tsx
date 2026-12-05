@@ -75,6 +75,9 @@ export default function OcrTool() {
   const consumeHandoff = useAppStore((s) => s.consumeHandoff);
   const pendingAction = useAppStore((s) => s.pendingAction);
   const consumeAction = useAppStore((s) => s.consumeAction);
+  const platformOs = useAppStore((s) => s.platformInfo?.os ?? "");
+  const isMac = platformOs ? platformOs === "macos" : /Mac|iPhone|iPad/i.test(navigator.platform);
+  const pasteShortcut = isMac ? "⌘V" : "Ctrl+V";
   const toast = useAppStore((s) => s.toast);
 
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
@@ -102,7 +105,7 @@ export default function OcrTool() {
         setMeta({ engine: "Preview Stub", durationMs: 0 });
         setRawText("");
         setEditedText("");
-        setErrorMsg("离线 OCR 引擎（macOS Apple Vision / Tesseract）需在 Tauri 桌面端运行。");
+        setErrorMsg("离线 OCR 引擎（Apple Vision / Windows.Media.Ocr / Tesseract）需在 Tauri 桌面端运行。");
         return;
       }
       setRunning(true);
@@ -244,7 +247,7 @@ export default function OcrTool() {
   return (
     <ToolShell
       title="OCR 文字识别"
-      description="离线提取截图或图片中的多语言文字（macOS 原生 Apple Vision / Tesseract 回退）"
+      description="离线提取截图或图片中的多语言文字（macOS Apple Vision / Windows.Media.Ocr / Tesseract）"
       fullHeight
       actions={
         <>
@@ -252,7 +255,7 @@ export default function OcrTool() {
             <Scissors className="h-3.5 w-3.5" />
             截图并识别
           </Button>
-          {isTauri() && (
+          {isTauri() && isMac && (
             <Button variant="secondary" size="sm" onClick={() => void handleInteractiveOcr()}>
               交互截图 OCR
             </Button>
@@ -280,7 +283,7 @@ export default function OcrTool() {
       }
     >
       <div className="flex h-full min-h-0 flex-col gap-3">
-        <NativeOnlyNotice message="浏览器预览模式不支持调用本地 Apple Vision / Tesseract OCR 引擎；通过 pnpm tauri dev 启动桌面端即可完全离线高精度识别。" />
+        <NativeOnlyNotice message="浏览器预览模式不支持调用本地 OCR 引擎；通过 pnpm tauri dev 启动桌面端即可完全离线高精度识别。" />
 
         {/* Language multi-select bar */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2 [box-shadow:var(--card-shadow)]">
@@ -382,7 +385,7 @@ export default function OcrTool() {
                 <div className="flex flex-col items-center px-6 text-center">
                   <ScanText className="mb-3 h-10 w-10 text-[var(--text-muted)] opacity-55" />
                   <p className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                    拖放图片到此处，或按 ⌘V 粘贴截图
+                    拖放图片到此处，或按 {pasteShortcut} 粘贴截图
                   </p>
                   <p className="mt-1 text-[12px] text-[var(--text-muted)]">
                     点击右上角「截图并识别」可直接框选屏幕任意区域自动提取文字

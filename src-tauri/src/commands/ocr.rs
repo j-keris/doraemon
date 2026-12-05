@@ -1,250 +1,51 @@
 use crate::commands::capture::decode_data_url;
-use crate::db::{command_exists, AppState};
+use crate::db::{command_exists, hidden_command, AppState};
 use crate::models::OcrResult;
-#[cfg(any(target_os = "macos", test))]
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
 use std::time::Instant;
 use tauri::State;
 use uuid::Uuid;
 
-#[cfg(target_os = "macos")]
-use std::sync::Mutex;
-
 const DEFAULT_OCR_LANGUAGES: &[&str] = &["zh-Hans", "zh-Hant", "en-US"];
 
-#[cfg(any(target_os = "macos", test))]
-fn short_sha256_prefix(input: &str) -> String {
-    let digest = Sha256::digest(input.as_bytes());
-    hex::encode(&digest[..6])
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn doraemon_macos_vision_ocr(
+        image_path_utf8: *const std::ffi::c_char,
+        languages_csv_utf8: *const std::ffi::c_char,
+    ) -> *mut std::ffi::c_char;
+    fn doraemon_free_c_str(ptr: *mut std::ffi::c_char);
 }
 
 #[cfg(target_os = "macos")]
-fn resolved_macos_swiftc() -> Option<&'static PathBuf> {
-    static SWIFTC_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    SWIFTC_PATH
-        .get_or_init(|| {
-            let out = Command::new("/usr/bin/xcrun")
-                .args(["--find", "swiftc"])
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if raw.is_empty() {
-                return None;
-            }
-            let p = PathBuf::from(raw);
-            p.is_file().then_some(p)
-        })
-        .as_ref()
+struct OwnedCStr(*mut std::ffi::c_char);
+
+#[cfg(target_os = "macos")]
+impl Drop for OwnedCStr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // Safety: pointer returned by `doraemon_macos_vision_ocr` allocated via malloc/strdup.
+            unsafe { doraemon_free_c_str(self.0) };
+        }
+    }
 }
 
-/// Check whether a real Swift toolchain is installed (avoids macOS `/usr/bin/swiftc` xcrun shim false positives).
+/// Reports whether the built-in OS OCR engine is available (macOS links Vision.framework directly;
+/// Windows uses PowerShell 5.1 WinRT Windows.Media.Ocr). Function name preserved for PlatformInfo callers.
 pub(crate) fn has_real_swift_toolchain() -> bool {
     #[cfg(target_os = "macos")]
     {
-        resolved_macos_swiftc().is_some()
+        true
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
-        static HAS_SWIFT: OnceLock<bool> = OnceLock::new();
-        *HAS_SWIFT.get_or_init(|| command_exists("swiftc") || command_exists("swift"))
+        command_exists("powershell")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
     }
 }
-
-/// Offline Apple Vision OCR helper inspired by devoo/public/services/region-screenshot/macos-snapshot.swift.
-/// Includes EXIF orientation detection, VNRecognizeTextRequestRevision3 (macOS 13+), and reading-order line grouping.
-#[cfg(target_os = "macos")]
-const SWIFT_OCR_SOURCE: &str = r#"
-import Foundation
-import ImageIO
-import Vision
-
-struct OcrBlock {
-  let text: String
-  let x: Double
-  let y: Double
-  let width: Double
-  let height: Double
-  var bottom: Double { y + height }
-  var centerY: Double { y + height * 0.5 }
-}
-
-final class OcrLineGroup {
-  var blocks: [OcrBlock]
-  var top: Double
-  var bottom: Double
-  var centerYSum: Double
-  var heightSum: Double
-
-  init(_ first: OcrBlock) {
-    self.blocks = [first]
-    self.top = first.y
-    self.bottom = first.bottom
-    self.centerYSum = first.centerY
-    self.heightSum = first.height
-  }
-
-  var avgCenterY: Double { centerYSum / Double(blocks.count) }
-  var avgHeight: Double { heightSum / Double(blocks.count) }
-  var minX: Double { blocks.map(\.x).min() ?? 0 }
-
-  func add(_ block: OcrBlock) {
-    blocks.append(block)
-    top = min(top, block.y)
-    bottom = max(bottom, block.bottom)
-    centerYSum += block.centerY
-    heightSum += block.height
-  }
-}
-
-func layoutReadingOrder(_ rawBlocks: [OcrBlock]) -> [String] {
-  if rawBlocks.isEmpty { return [] }
-  let byVertical = rawBlocks.sorted { a, b in
-    if abs(a.centerY - b.centerY) > 1e-6 { return a.centerY < b.centerY }
-    if abs(a.y - b.y) > 1e-6 { return a.y < b.y }
-    return a.x < b.x
-  }
-
-  var lines: [OcrLineGroup] = []
-  for block in byVertical {
-    var bestIndex: Int?
-    var bestDist = Double.greatestFiniteMagnitude
-    for (idx, line) in lines.enumerated() {
-      let overlap = min(line.bottom, block.bottom) - max(line.top, block.y)
-      let minH = max(1e-6, min(line.avgHeight, block.height))
-      let maxH = max(1e-6, max(line.avgHeight, block.height))
-      let dist = abs(line.avgCenterY - block.centerY)
-      if overlap >= 0.45 * minH && dist <= 0.65 * maxH && dist < bestDist {
-        bestDist = dist
-        bestIndex = idx
-      }
-    }
-    if let idx = bestIndex {
-      lines[idx].add(block)
-    } else {
-      lines.append(OcrLineGroup(block))
-    }
-  }
-
-  lines.sort { a, b in
-    if abs(a.avgCenterY - b.avgCenterY) > 1e-6 { return a.avgCenterY < b.avgCenterY }
-    if abs(a.top - b.top) > 1e-6 { return a.top < b.top }
-    return a.minX < b.minX
-  }
-
-  return lines.map { line in
-    line.blocks
-      .sorted { a, b in
-        if abs(a.x - b.x) > 1e-6 { return a.x < b.x }
-        return a.y < b.y
-      }
-      .map(\.text)
-      .joined(separator: " ")
-  }
-}
-
-func emit(_ obj: [String: Any]) {
-  if let data = try? JSONSerialization.data(withJSONObject: obj),
-     let text = String(data: data, encoding: .utf8) {
-    FileHandle.standardOutput.write((text + "\n").data(using: .utf8)!)
-  }
-}
-
-var imagePath: String?
-var languages = ["zh-Hans", "zh-Hant", "en-US"]
-let args = Array(CommandLine.arguments.dropFirst())
-var i = 0
-while i < args.count {
-  if args[i] == "--languages", i + 1 < args.count {
-    let parsed = args[i + 1]
-      .split(separator: ",")
-      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-      .filter { !$0.isEmpty }
-    if !parsed.isEmpty { languages = parsed }
-    i += 2
-  } else if imagePath == nil {
-    imagePath = args[i]
-    i += 1
-  } else {
-    i += 1
-  }
-}
-
-guard let path = imagePath, !path.isEmpty else {
-  emit(["ok": false, "error": "missing-image-path", "lines": []])
-  exit(1)
-}
-
-let url = URL(fileURLWithPath: path)
-guard FileManager.default.isReadableFile(atPath: url.path),
-      let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-      let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
-      cgImage.width > 0, cgImage.height > 0
-else {
-  emit(["ok": false, "error": "failed-to-decode-image", "lines": []])
-  exit(1)
-}
-
-var orientation: CGImagePropertyOrientation = .up
-if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-   let rawOrient = props[kCGImagePropertyOrientation] as? UInt32,
-   let parsedOrient = CGImagePropertyOrientation(rawValue: rawOrient) {
-  orientation = parsedOrient
-}
-
-var captured: [OcrBlock] = []
-var recError: Error?
-let request = VNRecognizeTextRequest { req, err in
-  if let err = err {
-    recError = err
-    return
-  }
-  guard let obs = req.results as? [VNRecognizedTextObservation] else { return }
-  for item in obs {
-    guard let top = item.topCandidates(1).first else { continue }
-    let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-    if text.isEmpty { continue }
-    let bb = item.boundingBox
-    let x = max(0.0, min(1.0, Double(bb.origin.x)))
-    let y = max(0.0, min(1.0, Double(1.0 - bb.origin.y - bb.size.height)))
-    let w = max(0.0, min(1.0 - x, Double(bb.size.width)))
-    let h = max(0.0, min(1.0 - y, Double(bb.size.height)))
-    captured.append(OcrBlock(text: text, x: x, y: y, width: w, height: h))
-  }
-}
-
-request.recognitionLevel = .accurate
-request.usesLanguageCorrection = true
-if #available(macOS 13.0, *) {
-  request.revision = VNRecognizeTextRequestRevision3
-}
-request.recognitionLanguages = languages
-
-let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
-do {
-  try handler.perform([request])
-} catch {
-  emit(["ok": false, "error": error.localizedDescription, "lines": []])
-  exit(1)
-}
-
-if let err = recError {
-  emit(["ok": false, "error": err.localizedDescription, "lines": []])
-  exit(1)
-}
-
-let orderedLines = layoutReadingOrder(captured)
-emit([
-  "ok": true,
-  "text": orderedLines.joined(separator: "\n"),
-  "lines": orderedLines,
-])
-"#;
 
 struct TempFileGuard(Option<PathBuf>);
 
@@ -254,6 +55,56 @@ impl Drop for TempFileGuard {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+fn data_url_extension(data_url: &str) -> &'static str {
+    let header = data_url.split(',').next().unwrap_or("").to_ascii_lowercase();
+    if header.contains("image/jpeg") || header.contains("image/jpg") {
+        "jpg"
+    } else if header.contains("image/webp") {
+        "webp"
+    } else if header.contains("image/bmp") {
+        "bmp"
+    } else if header.contains("image/gif") {
+        "gif"
+    } else if header.contains("image/tiff") {
+        "tiff"
+    } else {
+        "png"
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+    )
+}
+
+/// Windows.Media.Ocr inserts spaces between every CJK character; collapse single spaces joining CJK glyphs.
+#[cfg(any(target_os = "windows", test))]
+fn compact_cjk_spaces(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if ch == ' '
+            && i > 0
+            && i + 1 < chars.len()
+            && is_cjk_char(chars[i - 1])
+            && is_cjk_char(chars[i + 1])
+        {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 pub fn sanitize_languages(languages: Option<Vec<String>>) -> Vec<String> {
@@ -299,79 +150,7 @@ pub fn map_tesseract_languages(languages: &[String]) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn ensure_swift_ocr_files(
-    data_dir: &Path,
-    swiftc_path: &Path,
-) -> Result<(PathBuf, Option<PathBuf>), String> {
-    static COMPILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = COMPILE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .map_err(|e| e.to_string())?;
-
-    let bin_dir = data_dir.join("bin");
-    std::fs::create_dir_all(&bin_dir).map_err(|e| format!("创建 OCR 缓存目录失败: {e}"))?;
-
-    let src_hash = short_sha256_prefix(SWIFT_OCR_SOURCE);
-    let src_path = bin_dir.join(format!("doraemon-ocr-{src_hash}.swift"));
-    let bin_path = bin_dir.join(format!("doraemon-ocr-{src_hash}"));
-
-    if !src_path.exists() {
-        std::fs::write(&src_path, SWIFT_OCR_SOURCE)
-            .map_err(|e| format!("写入 Swift OCR 脚本失败: {e}"))?;
-    }
-
-    if bin_path.is_file() {
-        return Ok((src_path, Some(bin_path)));
-    }
-
-    // Remove outdated cached helper binaries/sources when SWIFT_OCR_SOURCE changes.
-    if let Ok(entries) = std::fs::read_dir(&bin_dir) {
-        let keep_src = src_path.file_name();
-        let keep_bin = bin_path.file_name();
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let text = name.to_string_lossy();
-            if text.starts_with("doraemon-ocr")
-                && Some(name.as_os_str()) != keep_src
-                && Some(name.as_os_str()) != keep_bin
-            {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-
-    let tmp_bin = bin_dir.join(format!(
-        "doraemon-ocr-{src_hash}.tmp.{}",
-        std::process::id()
-    ));
-    let compile = Command::new(swiftc_path)
-        .args([
-            "-O",
-            "-framework",
-            "Foundation",
-            "-framework",
-            "ImageIO",
-            "-framework",
-            "Vision",
-        ])
-        .arg(&src_path)
-        .arg("-o")
-        .arg(&tmp_bin)
-        .output();
-    if let Ok(out) = compile {
-        if out.status.success() && tmp_bin.is_file() && std::fs::rename(&tmp_bin, &bin_path).is_ok()
-        {
-            return Ok((src_path, Some(bin_path)));
-        }
-    }
-    let _ = std::fs::remove_file(&tmp_bin);
-
-    Ok((src_path, None))
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn parse_vision_json(stdout: &[u8]) -> Result<(String, Vec<String>), String> {
     let raw = String::from_utf8_lossy(stdout);
     let line = raw
@@ -403,75 +182,45 @@ fn parse_vision_json(stdout: &[u8]) -> Result<(String, Vec<String>), String> {
 
 #[cfg(target_os = "macos")]
 fn run_macos_vision_ocr(
-    data_dir: &Path,
     img_path: &Path,
     languages: &[String],
 ) -> Result<(String, Vec<String>, String), String> {
-    let Some(swiftc_path) = resolved_macos_swiftc() else {
-        return Err(
-            "未检测到 macOS Swift 工具链（请安装 Command Line Tools: xcode-select --install）"
-                .to_string(),
-        );
-    };
+    use std::ffi::{CStr, CString};
 
-    let (src_path, compiled_bin) = ensure_swift_ocr_files(data_dir, swiftc_path)?;
-    let lang_csv = languages.join(",");
+    let path_str = img_path
+        .to_str()
+        .ok_or_else(|| "图片路径包含无效 UTF-8 字符".to_string())?;
+    let c_path = CString::new(path_str).map_err(|_| "图片路径包含空字符".to_string())?;
+    let c_langs = CString::new(languages.join(",")).map_err(|_| "语言参数无效".to_string())?;
 
-    if let Some(bin) = compiled_bin {
-        let out = Command::new(&bin)
-            .arg(img_path)
-            .args(["--languages", &lang_csv])
-            .output()
-            .map_err(|e| format!("执行 Apple Vision helper 失败: {e}"))?;
-        if out.status.success() {
-            let (text, lines) = parse_vision_json(&out.stdout)?;
-            return Ok((text, lines, "Apple Vision".to_string()));
-        }
+    // Safety: valid NUL-terminated UTF-8 pointers; returned buffer freed by OwnedCStr.
+    let raw_ptr = unsafe { doraemon_macos_vision_ocr(c_path.as_ptr(), c_langs.as_ptr()) };
+    if raw_ptr.is_null() {
+        return Err("Apple Vision OCR 内存分配失败".to_string());
     }
-
-    let swift_bin = swiftc_path
-        .parent()
-        .map(|d| d.join("swift"))
-        .filter(|p| p.is_file());
-    if let Some(swift_path) = swift_bin {
-        let out = Command::new(&swift_path)
-            .arg(&src_path)
-            .arg(img_path)
-            .args(["--languages", &lang_csv])
-            .output()
-            .map_err(|e| format!("调用 swift 运行 OCR 失败: {e}"))?;
-        if out.status.success() {
-            let (text, lines) = parse_vision_json(&out.stdout)?;
-            return Ok((text, lines, "Apple Vision (swift)".to_string()));
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            "Apple Vision OCR 执行失败".to_string()
-        } else {
-            format!("Apple Vision OCR 执行失败: {stderr}")
-        });
-    }
-
-    Err("未找到 macOS Swift 工具链（请安装 Command Line Tools: xcode-select --install）".to_string())
+    let guard = OwnedCStr(raw_ptr);
+    let bytes = unsafe { CStr::from_ptr(guard.0) }.to_bytes();
+    let (text, lines) = parse_vision_json(bytes)?;
+    Ok((text, lines, "Apple Vision".to_string()))
 }
 
 fn run_tesseract_ocr(
     img_path: &Path,
     languages: &[String],
+    allow_eng_fallback: bool,
 ) -> Result<(String, Vec<String>, String), String> {
     if !command_exists("tesseract") {
         return Err("未安装 tesseract".to_string());
     }
     let tess_langs = map_tesseract_languages(languages);
-    let mut out = Command::new("tesseract")
+    let mut out = hidden_command("tesseract")
         .arg(img_path)
         .args(["stdout", "-l", &tess_langs])
         .output()
         .map_err(|e| format!("调用 tesseract 失败: {e}"))?;
 
-    // Retry with English-only pack if requested language data (e.g. chi_sim) is missing.
-    if !out.status.success() && tess_langs != "eng" {
-        out = Command::new("tesseract")
+    if !out.status.success() && allow_eng_fallback && tess_langs != "eng" {
+        out = hidden_command("tesseract")
             .arg(img_path)
             .args(["stdout", "-l", "eng"])
             .output()
@@ -496,43 +245,106 @@ fn run_tesseract_ocr(
 }
 
 #[cfg(target_os = "windows")]
-fn run_windows_media_ocr(img_path: &Path) -> Result<(String, Vec<String>, String), String> {
-    // shortcut: uses PowerShell WinRT Windows.Media.Ocr with system user profile languages when tesseract is absent
+fn winrt_friendly_path(path: &Path) -> String {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy().to_string();
+    // WinRT StorageFile::GetFileFromPathAsync rejects extended-length `\\?\` paths.
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_media_ocr(
+    img_path: &Path,
+    languages: &[String],
+) -> Result<(String, Vec<String>, String), String> {
+    // shortcut: uses Windows PowerShell 5.1 WinRT Windows.Media.Ocr to avoid pulling the full `windows` crate
     let script = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Storage.FileAccessMode, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
 $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
-$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapPixelFormat, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrResult, Windows.Media.Ocr, ContentType = WindowsRuntime]
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
 function Await($WinRtTask, $ResultType) {
   $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
   $netTask = $asTask.Invoke($null, @($WinRtTask))
   $netTask.Wait(-1) | Out-Null
   $netTask.Result
 }
-$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:DORAEMON_OCR_IMG)) ([Windows.Storage.StorageFile])
-$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-if (-not $engine) { throw 'Windows.Media.Ocr engine unavailable' }
-$res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-$res.Lines | ForEach-Object { $_.Text }
+$engine = $null
+$avail = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+$reqLangs = @()
+if ($env:DORAEMON_OCR_LANGS) {
+  $reqLangs = $env:DORAEMON_OCR_LANGS.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+}
+foreach ($req in $reqLangs) {
+  $reqLow = $req.ToLowerInvariant()
+  $match = $avail | Where-Object {
+    $t = $_.LanguageTag.ToLowerInvariant()
+    $t -eq $reqLow -or $t.StartsWith($reqLow + '-') -or ($reqLow -eq 'zh-hans' -and ($t -like 'zh-cn*' -or $t -like 'zh-hans*')) -or ($reqLow -eq 'zh-hant' -and ($t -like 'zh-tw*' -or $t -like 'zh-hk*' -or $t -like 'zh-hant*'))
+  } | Select-Object -First 1
+  if ($match) {
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($match)
+    if ($engine) { break }
+  }
+}
+if (-not $engine) {
+  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+}
+if (-not $engine -and $avail.Count -gt 0) {
+  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($avail[0])
+}
+if (-not $engine) {
+  throw 'Windows.Media.Ocr 未找到可用语言包（请在 Windows 设置 -> 时间和语言 -> 语言 中安装对应 OCR 语言）'
+}
+$stream = $null
+$bitmap = $null
+try {
+  $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:DORAEMON_OCR_IMG)) ([Windows.Storage.StorageFile])
+  $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+  $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+  $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+  if ($bitmap.BitmapPixelFormat -ne [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8 -and $bitmap.BitmapPixelFormat -ne [Windows.Graphics.Imaging.BitmapPixelFormat]::Gray8) {
+    $conv = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($bitmap, [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8)
+    $bitmap.Dispose()
+    $bitmap = $conv
+  }
+  $res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+  $res.Lines | ForEach-Object { $_.Text }
+} finally {
+  if ($bitmap) { $bitmap.Dispose() }
+  if ($stream) { $stream.Dispose() }
+}
 "#;
-    let out = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("DORAEMON_OCR_IMG", img_path)
+    let out = hidden_command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .env("DORAEMON_OCR_IMG", winrt_friendly_path(img_path))
+        .env("DORAEMON_OCR_LANGS", languages.join(","))
         .output()
         .map_err(|e| format!("调用 Windows.Media.Ocr 失败: {e}"))?;
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "Windows.Media.Ocr 执行失败".to_string()
+        } else {
+            stderr
+        });
     }
     let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .replace("\r\n", "\n")
         .lines()
-        .map(str::trim)
+        .map(|l| compact_cjk_spaces(l.trim()))
         .filter(|l| !l.is_empty())
-        .map(ToString::to_string)
         .collect();
     Ok((lines.join("\n"), lines, "Windows.Media.Ocr".to_string()))
 }
@@ -552,9 +364,10 @@ fn run_ocr_sync(
         .filter(|s| !s.is_empty())
     {
         let bytes = decode_data_url(url)?;
+        let ext = data_url_extension(url);
         let tmp_dir = data_dir.join("tmp");
         std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时 OCR 目录失败: {e}"))?;
-        let tmp_path = tmp_dir.join(format!("ocr-{}.png", Uuid::new_v4()));
+        let tmp_path = tmp_dir.join(format!("ocr-{}.{ext}", Uuid::new_v4()));
         std::fs::write(&tmp_path, &bytes).map_err(|e| format!("写入临时 OCR 图片失败: {e}"))?;
         _temp_guard = TempFileGuard(Some(tmp_path.clone()));
         tmp_path
@@ -576,11 +389,11 @@ fn run_ocr_sync(
     };
 
     #[cfg(target_os = "macos")]
-    let outcome = match run_macos_vision_ocr(data_dir, &resolved_path, &languages) {
+    let outcome = match run_macos_vision_ocr(&resolved_path, &languages) {
         Ok(res) => Ok(res),
         Err(vision_err) => {
             if command_exists("tesseract") {
-                run_tesseract_ocr(&resolved_path, &languages)
+                run_tesseract_ocr(&resolved_path, &languages, true)
             } else {
                 Err(format!(
                     "{vision_err}；也可通过 `brew install tesseract tesseract-lang` 安装 Tesseract 作为备用引擎"
@@ -591,15 +404,24 @@ fn run_ocr_sync(
 
     #[cfg(target_os = "windows")]
     let outcome = if command_exists("tesseract") {
-        run_tesseract_ocr(&resolved_path, &languages)
+        // Try exact requested Tesseract languages first; before falling back to English-only,
+        // prefer built-in Windows.Media.Ocr so CJK images don't degrade into garbled Latin.
+        match run_tesseract_ocr(&resolved_path, &languages, false) {
+            Ok(res) => Ok(res),
+            Err(tess_err) => match run_windows_media_ocr(&resolved_path, &languages) {
+                Ok(res) => Ok(res),
+                Err(_) => run_tesseract_ocr(&resolved_path, &languages, true)
+                    .map_err(|_| tess_err),
+            },
+        }
     } else {
-        run_windows_media_ocr(&resolved_path).map_err(|e| {
-            format!("OCR 不可用（{e}），请安装 Tesseract: winget install UB-Mannheim.TesseractOCR")
+        run_windows_media_ocr(&resolved_path, &languages).map_err(|e| {
+            format!("OCR 不可用（{e}），也可安装 Tesseract: winget install UB-Mannheim.TesseractOCR")
         })
     };
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let outcome = run_tesseract_ocr(&resolved_path, &languages).map_err(|e| {
+    let outcome = run_tesseract_ocr(&resolved_path, &languages, true).map_err(|e| {
         format!("{e}。请安装 Tesseract（例如 `sudo apt install tesseract-ocr tesseract-ocr-chi-sim`）")
     });
 
@@ -647,13 +469,21 @@ mod tests {
     }
 
     #[test]
-    fn short_sha256_prefix_is_stable_and_12_hex_chars() {
-        let h1 = short_sha256_prefix("swift-source-a");
-        let h2 = short_sha256_prefix("swift-source-a");
-        let h3 = short_sha256_prefix("swift-source-b");
-        assert_eq!(h1.len(), 12);
-        assert!(h1.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_eq!(h1, h2);
-        assert_ne!(h1, h3);
+    fn extracts_data_url_extension_and_compacts_cjk_spaces() {
+        assert_eq!(data_url_extension("data:image/jpeg;base64,abc"), "jpg");
+        assert_eq!(data_url_extension("data:image/webp;base64,abc"), "webp");
+        assert_eq!(data_url_extension("data:image/png;base64,abc"), "png");
+        assert_eq!(compact_cjk_spaces("你 好 世 界 Hello World 测 试"), "你好世界 Hello World 测试");
+    }
+
+    #[test]
+    fn parses_vision_json_payload() {
+        let ok = br#"{"ok":true,"text":"Hello\nWorld","lines":["Hello","World"]}"#;
+        let (text, lines) = parse_vision_json(ok).unwrap();
+        assert_eq!(text, "Hello\nWorld");
+        assert_eq!(lines, vec!["Hello", "World"]);
+
+        let err = br#"{"ok":false,"error":"failed-to-decode-image","lines":[]}"#;
+        assert!(parse_vision_json(err).unwrap_err().contains("failed-to-decode-image"));
     }
 }

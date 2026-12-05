@@ -3,12 +3,18 @@ use std::collections::{HashMap, HashSet};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
+#[cfg(any(target_os = "macos", test))]
 const DOUBLE_TAP_MAX_HOLD_MS: u64 = 500;
+#[cfg(any(target_os = "macos", test))]
 const DOUBLE_TAP_MAX_GAP_MS: u64 = 450;
 
+#[cfg(any(target_os = "macos", test))]
 const MOD_BIT_SHIFT: u8 = 1 << 0;
+#[cfg(any(target_os = "macos", test))]
 const MOD_BIT_CTRL: u8 = 1 << 1;
+#[cfg(any(target_os = "macos", test))]
 const MOD_BIT_ALT: u8 = 1 << 2;
+#[cfg(any(target_os = "macos", test))]
 const MOD_BIT_CMD: u8 = 1 << 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,6 +55,7 @@ impl DoubleTapMod {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
     fn from_single_bit(bits: u8) -> Option<Self> {
         match bits {
             MOD_BIT_SHIFT => Some(Self::Shift),
@@ -70,6 +77,7 @@ fn parse_double_tap_modifier(accel: &str) -> Option<DoubleTapMod> {
     Some(first)
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum TapStage {
     #[default]
@@ -88,6 +96,7 @@ enum TapStage {
     },
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Default)]
 struct DoubleTapDetector {
     stage: TapStage,
@@ -95,6 +104,7 @@ struct DoubleTapDetector {
     prev_fn: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl DoubleTapDetector {
     fn on_interrupt(&mut self) {
         self.stage = TapStage::Idle;
@@ -548,6 +558,14 @@ pub fn apply_shortcuts(app: &AppHandle, shortcuts: &HashMap<String, String>) -> 
     for (action, accel) in entries {
         let trimmed = accel.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        // Window preset manipulation is currently unimplemented on Windows; skip registering so we don't hijack system/GPU hotkeys (e.g. Alt+Ctrl+Arrows).
+        #[cfg(target_os = "windows")]
+        if matches!(
+            action.as_str(),
+            "win_left" | "win_right" | "win_max" | "win_center"
+        ) {
             continue;
         }
         let display = trimmed.replace("CmdOrCtrl", "cmd/ctrl");

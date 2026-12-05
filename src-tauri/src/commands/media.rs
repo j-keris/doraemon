@@ -17,7 +17,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(not(target_os = "windows"))]
+use std::process::Command;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -934,16 +936,19 @@ fn spawn_mp4_recorder(
             return Err(missing_ffmpeg_message());
         }
         let fps = req.fps.clamp(1, 60);
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = crate::db::hidden_command("ffmpeg");
         cmd.args(["-y", "-f", "gdigrab", "-framerate", &fps.to_string()]);
         if let Some(r) = &req.region {
+            // libx264 + yuv420p requires even dimensions; round down to >= 2.
+            let w = (r.width & !1).max(2);
+            let h = (r.height & !1).max(2);
             cmd.args([
                 "-offset_x",
                 &r.x.to_string(),
                 "-offset_y",
                 &r.y.to_string(),
                 "-video_size",
-                &format!("{}x{}", r.width, r.height),
+                &format!("{w}x{h}"),
             ]);
         }
         cmd.args(["-i", "desktop"]);
@@ -1039,7 +1044,6 @@ pub(crate) fn stop_child_gracefully(child: &mut Child) {
 
     #[cfg(windows)]
     {
-        use std::io::Write as _;
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(b"q\n");
             let _ = stdin.flush();
@@ -1089,7 +1093,7 @@ fn capture_single_png_frame(tmp_path: &Path, region: Option<&ScreenRegion>) -> R
 
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = crate::db::hidden_command("ffmpeg");
         cmd.args(["-y", "-f", "gdigrab"]);
         if let Some(r) = region {
             cmd.args([

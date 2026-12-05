@@ -295,23 +295,27 @@ export default function ScreenshotTool() {
           </Button>
           {isTauri() && (
             <>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={capturing}
-                onClick={() => void handleNativeCapture("interactive")}
-              >
-                系统交互
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={capturing}
-                onClick={() => void handleNativeCapture("window")}
-              >
-                <AppWindow className="h-3.5 w-3.5" />
-                窗口
-              </Button>
+              {/Mac/i.test(navigator.platform) && (
+                <>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={capturing}
+                    onClick={() => void handleNativeCapture("interactive")}
+                  >
+                    系统交互
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={capturing}
+                    onClick={() => void handleNativeCapture("window")}
+                  >
+                    <AppWindow className="h-3.5 w-3.5" />
+                    窗口
+                  </Button>
+                </>
+              )}
               <Button
                 variant="secondary"
                 size="sm"
