@@ -657,7 +657,7 @@ pub(crate) fn build_icns_bytes(chunks: &[([u8; 4], Vec<u8>)]) -> Result<Vec<u8>,
 // ── Screen Recorder (#13) ───────────────────────────────────────────────────
 
 #[tauri::command]
-pub fn get_recorder_status(state: State<'_, AppState>) -> RecorderStatus {
+pub fn get_recorder_status(app: tauri::AppHandle, state: State<'_, AppState>) -> RecorderStatus {
     let has_ffmpeg = cached_has_ffmpeg();
     let Ok(mut rec) = state.recorder.lock() else {
         return RecorderStatus {
@@ -681,6 +681,7 @@ pub fn get_recorder_status(state: State<'_, AppState>) -> RecorderStatus {
         let worker_exited = rec.worker.as_ref().is_some_and(|w| w.is_finished());
         if child_exited || worker_exited {
             rec.recording = false;
+            crate::tray::set_recording_badge(&app, false);
         }
     }
 
@@ -698,6 +699,7 @@ pub fn get_recorder_status(state: State<'_, AppState>) -> RecorderStatus {
 
 #[tauri::command]
 pub fn start_screen_recording(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     req: StartRecordingRequest,
 ) -> Result<RecorderStatus, String> {
@@ -806,6 +808,7 @@ pub fn start_screen_recording(
         rec.engine = engine.to_string();
     }
 
+    crate::tray::set_recording_badge(&app, true);
     Ok(RecorderStatus {
         recording: rec.recording,
         format: rec.format.clone(),
@@ -818,7 +821,10 @@ pub fn start_screen_recording(
 }
 
 #[tauri::command]
-pub async fn stop_screen_recording(state: State<'_, AppState>) -> Result<RecordingResult, String> {
+pub async fn stop_screen_recording(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RecordingResult, String> {
     let (format, output_path, started_at, stop_flag, frame_count, child, worker) = {
         let mut rec = state
             .recorder
@@ -845,6 +851,7 @@ pub async fn stop_screen_recording(state: State<'_, AppState>) -> Result<Recordi
         let worker = rec.worker.take();
         rec.recording = false;
         rec.engine = "idle".to_string();
+        crate::tray::set_recording_badge(&app, false);
 
         (
             format,

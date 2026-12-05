@@ -38,12 +38,12 @@ const DEMO_ITEMS: ClipboardItem[] = [
   {
     id: "demo-1",
     kind: "code",
-    content: '{"name":"doraemon","version":"0.1.0","shortcut":"CmdOrCtrl+Shift+V"}',
-    preview: '{"name":"doraemon","version":"0.1.0","shortcut":"CmdOrCtrl+Shift+V"}',
+    content: '{"name":"doraemon","version":"0.1.0","shortcut":"cmd/ctrl+Shift+V"}',
+    preview: '{"name":"doraemon","version":"0.1.0","shortcut":"cmd/ctrl+Shift+V"}',
     sourceApp: "VS Code",
     hash: "demo-1",
     pinned: true,
-    charCount: 68,
+    charCount: 67,
     createdAt: Date.now() - 45_000,
     updatedAt: Date.now() - 45_000,
   },
@@ -373,10 +373,12 @@ export default function ClipboardWindow() {
   }, [query, visibleItems, selectedIndex, hideWindow, handleCopyItem, handleTogglePin]);
 
   const displayShortcut = shortcutHint
-    .replaceAll("CmdOrCtrl+", "⌘")
-    .replaceAll("Shift+", "⇧")
-    .replaceAll("Alt+", "⌥")
-    .replaceAll("Ctrl+", "⌃");
+    .replaceAll("CmdOrCtrl", "⌘")
+    .replaceAll("Cmd", "⌘")
+    .replaceAll("Shift", "⇧")
+    .replaceAll("Alt", "⌥")
+    .replaceAll("Ctrl", "⌃")
+    .replaceAll("+", "");
 
   return (
     <div className="flex h-screen w-screen flex-col bg-transparent p-2.5 select-none">

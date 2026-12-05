@@ -4,8 +4,8 @@ use crate::commands::capture::{
 };
 use crate::db::{command_exists, AppState};
 use crate::models::{
-    AppSettings, CaptureRect, CaptureSnapshot, ColorHistoryItem, HostsProfile, PermissionStatus,
-    PlatformInfo, SnippetItem, StickyNote,
+    AppSettings, CaptureRect, CaptureSnapshot, ColorHistoryItem, HostsProfile,
+    MenubarStatusSnapshot, PermissionStatus, PlatformInfo, SnippetItem, StickyNote,
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,12 @@ use tauri_plugin_autostart::ManagerExt;
 
 static LAST_PALETTE_SHOW_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_CLIPBOARD_SHOW_MS: AtomicI64 = AtomicI64::new(0);
+static LAST_MENUBAR_SHOW_MS: AtomicI64 = AtomicI64::new(0);
+static LAST_MENUBAR_HIDE_MS: AtomicI64 = AtomicI64::new(0);
+const MENUBAR_WIDTH: f64 = 356.0;
+const MENUBAR_HEIGHT: f64 = 500.0;
+const MENUBAR_BLUR_DEBOUNCE_MS: i64 = 240;
+const MENUBAR_REOPEN_GUARD_MS: i64 = 180;
 static CAPTURE_HID_MAIN: AtomicBool = AtomicBool::new(false);
 static CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_DESTROYING: AtomicBool = AtomicBool::new(false);
@@ -105,6 +111,41 @@ fn elevate_mac_capture_window(win: &tauri::WebviewWindow) {
 
 #[cfg(not(target_os = "macos"))]
 fn elevate_mac_capture_window(_win: &tauri::WebviewWindow) {}
+
+/// Keep the macOS menu bar popover floating above normal and fullscreen Spaces without switching desktops.
+#[cfg(target_os = "macos")]
+fn configure_mac_menubar_window(win: &tauri::WebviewWindow) {
+    use std::ffi::c_void;
+    const NS_STATUS_WINDOW_LEVEL: isize = 25;
+    // CanJoinAllSpaces (1<<0) | Transient (1<<3) | Stationary (1<<4) | FullScreenAuxiliary (1<<8)
+    const COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 3) | (1 << 4) | (1 << 8);
+
+    let win_main = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        let Ok(ns_win) = win_main.ns_window() else {
+            return;
+        };
+        if ns_win.is_null() {
+            return;
+        }
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let sel_level = sel_registerName(c"setLevel:".as_ptr());
+            let send_level: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            send_level(ns_win, sel_level, NS_STATUS_WINDOW_LEVEL);
+
+            let sel_behavior = sel_registerName(c"setCollectionBehavior:".as_ptr());
+            let send_behavior: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            send_behavior(ns_win, sel_behavior, COLLECTION_BEHAVIOR);
+            objc_autoreleasePoolPop(pool);
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn configure_mac_menubar_window(_win: &tauri::WebviewWindow) {}
 
 /// Hide all pooled capture overlays, drop cached base64 snapshots from Rust/WebView memory,
 /// optionally restore `main`, and schedule automatic destruction after 5 minutes of inactivity.
@@ -204,6 +245,33 @@ fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    if !matches!(settings.menubar.icon_style.as_str(), "template" | "color") {
+        settings.menubar.icon_style = "template".to_string();
+    }
+    if !matches!(
+        settings.menubar.left_click_action.as_str(),
+        "popover" | "menu" | "main"
+    ) {
+        settings.menubar.left_click_action = "popover".to_string();
+    }
+    if !matches!(settings.menubar.title_mode.as_str(), "compact" | "icon_only") {
+        settings.menubar.title_mode = "compact".to_string();
+    }
+    if !settings.menubar.enabled {
+        // Guard against hiding both menu bar icon and Dock icon simultaneously.
+        settings.menubar.hide_dock_icon = false;
+    }
+    if settings.sync.listen_port < 1024 {
+        settings.sync.listen_port = 39421;
+    }
+    settings.sync.device_name = settings.sync.device_name.trim().to_string();
+    settings.sync.trash_retention_days = settings.sync.trash_retention_days.clamp(1, 365);
+    settings.sync.trash_max_mb = settings.sync.trash_max_mb.clamp(64, 51_200);
+    settings.sync.mass_delete_guard_count = settings.sync.mass_delete_guard_count.clamp(1, 100_000);
+    if !settings.sync.mass_delete_guard_ratio.is_finite() {
+        settings.sync.mass_delete_guard_ratio = 0.5;
+    }
+    settings.sync.mass_delete_guard_ratio = settings.sync.mass_delete_guard_ratio.clamp(0.05, 1.0);
     settings
 }
 
@@ -223,6 +291,8 @@ pub fn show_main_window_internal(app: &AppHandle, tool_id: Option<String>) -> Re
         .ok_or_else(|| "主窗口不存在".to_string())?;
     let _ = win.unminimize();
     win.show().map_err(|e| format!("显示主窗口失败: {e}"))?;
+    let cfg = app.state::<AppState>().db.load_settings().menubar;
+    crate::tray::sync_macos_activation_policy(app, &cfg);
     win.set_focus()
         .map_err(|e| format!("聚焦主窗口失败: {e}"))?;
 
@@ -341,6 +411,140 @@ pub fn toggle_clipboard_window_internal(app: &AppHandle) -> Result<(), String> {
 
     let _ = win.set_focus();
     let _ = app.emit("doraemon://clipboard-window-opened", now_ms);
+    Ok(())
+}
+
+fn position_menubar_window(app: &AppHandle, win: &tauri::WebviewWindow, anchor: Option<tauri::Rect>) {
+    let rect = anchor.or_else(|| {
+        app.tray_by_id(crate::tray::TRAY_ID)
+            .and_then(|t| t.rect().ok().flatten())
+    });
+
+    let monitors = app.available_monitors().unwrap_or_default();
+    let primary = app.primary_monitor().ok().flatten();
+
+    if let Some(r) = rect {
+        // Match monitor containing the tray icon rect; fall back to primary monitor.
+        let picked = monitors
+            .iter()
+            .find(|m| {
+                let sf = m.scale_factor();
+                let pos = r.position.to_logical::<f64>(sf);
+                let mp = m.position().to_logical::<f64>(sf);
+                let ms = m.size().to_logical::<f64>(sf);
+                pos.x >= mp.x - 4.0
+                    && pos.x <= mp.x + ms.width + 4.0
+                    && pos.y >= mp.y - 4.0
+                    && pos.y <= mp.y + ms.height + 4.0
+            })
+            .cloned()
+            .or_else(|| primary.clone());
+
+        if let Some(m) = picked {
+            let sf = m.scale_factor();
+            let mp = m.position().to_logical::<f64>(sf);
+            let ms = m.size().to_logical::<f64>(sf);
+            let icon_pos = r.position.to_logical::<f64>(sf);
+            let icon_size = r.size.to_logical::<f64>(sf);
+            let (x, y) = crate::tray::compute_menubar_popover_position(
+                icon_pos.x,
+                icon_pos.y,
+                icon_size.width,
+                icon_size.height,
+                MENUBAR_WIDTH,
+                MENUBAR_HEIGHT,
+                mp.x,
+                mp.y,
+                ms.width,
+                ms.height,
+            );
+            let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
+            return;
+        }
+    }
+
+    if let Some(m) = primary {
+        let sf = m.scale_factor();
+        let mp = m.position().to_logical::<f64>(sf);
+        let ms = m.size().to_logical::<f64>(sf);
+        let x = (mp.x + ms.width - MENUBAR_WIDTH - 12.0).max(mp.x + 8.0);
+        let y = mp.y + 32.0;
+        let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
+    }
+}
+
+pub fn hide_menubar_window_internal(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("menubar") {
+        if win.is_visible().unwrap_or(false) {
+            LAST_MENUBAR_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
+            let _ = win.hide();
+        }
+    }
+}
+
+pub fn toggle_menubar_window_internal(
+    app: &AppHandle,
+    anchor: Option<tauri::Rect>,
+) -> Result<(), String> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    if let Some(win) = app.get_webview_window("menubar") {
+        if win.is_visible().unwrap_or(false) {
+            LAST_MENUBAR_HIDE_MS.store(now_ms, Ordering::SeqCst);
+            win.hide().map_err(|e| format!("隐藏菜单栏面板失败: {e}"))?;
+            return Ok(());
+        }
+        // Prevent reopen flicker when macOS blurs & hides the popover right before delivering the tray click.
+        if now_ms - LAST_MENUBAR_HIDE_MS.load(Ordering::SeqCst) < MENUBAR_REOPEN_GUARD_MS {
+            return Ok(());
+        }
+        LAST_MENUBAR_SHOW_MS.store(now_ms, Ordering::SeqCst);
+        position_menubar_window(app, &win, anchor);
+        let _ = win.set_visible_on_all_workspaces(true);
+        configure_mac_menubar_window(&win);
+        win.show().map_err(|e| format!("显示菜单栏面板失败: {e}"))?;
+        let _ = win.set_focus();
+        let _ = app.emit("doraemon://menubar-opened", now_ms);
+        return Ok(());
+    }
+
+    LAST_MENUBAR_SHOW_MS.store(now_ms, Ordering::SeqCst);
+    let win = WebviewWindowBuilder::new(
+        app,
+        "menubar",
+        WebviewUrl::App("index.html?window=menubar".into()),
+    )
+    .title("Doraemon 菜单栏")
+    .inner_size(MENUBAR_WIDTH, MENUBAR_HEIGHT)
+    .visible(false)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .focused(true)
+    .build()
+    .map_err(|e| format!("创建菜单栏面板失败: {e}"))?;
+
+    let _ = win.set_visible_on_all_workspaces(true);
+    configure_mac_menubar_window(&win);
+    position_menubar_window(app, &win, anchor);
+
+    let win_for_blur = win.clone();
+    win.on_window_event(move |event| {
+        if let WindowEvent::Focused(false) = event {
+            let now = chrono::Utc::now().timestamp_millis();
+            if now - LAST_MENUBAR_SHOW_MS.load(Ordering::SeqCst) > MENUBAR_BLUR_DEBOUNCE_MS {
+                LAST_MENUBAR_HIDE_MS.store(now, Ordering::SeqCst);
+                let _ = win_for_blur.hide();
+            }
+        }
+    });
+
+    win.show().map_err(|e| format!("显示菜单栏面板失败: {e}"))?;
+    let _ = win.set_focus();
+    let _ = app.emit("doraemon://menubar-opened", now_ms);
     Ok(())
 }
 
@@ -610,10 +814,28 @@ pub fn save_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let cleaned = sanitize_settings(settings);
+    let prev = state.db.load_settings();
+    let mut cleaned = sanitize_settings(settings);
+    // Keep immutable/auto-generated device identity if omitted by frontend.
+    if cleaned.sync.device_id.trim().is_empty() {
+        cleaned.sync.device_id = if prev.sync.device_id.trim().is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            prev.sync.device_id.clone()
+        };
+    }
+    if cleaned.sync.device_name.trim().is_empty() {
+        cleaned.sync.device_name = crate::db::default_device_name();
+    }
     state.db.save_settings(&cleaned)?;
     let warnings = crate::shortcuts::apply_shortcuts(&app, &cleaned.shortcuts);
     sync_autostart_best_effort(&app, cleaned.launch_at_login);
+    crate::tray::apply_menubar_config(&app, &cleaned.menubar);
+    if prev.sync.enabled != cleaned.sync.enabled
+        || prev.sync.listen_port != cleaned.sync.listen_port
+    {
+        crate::commands::sync::reconfigure_sync_service_background(app.clone());
+    }
     let _ = app.emit("doraemon://settings-changed", &cleaned);
     let _ = app.emit("doraemon://shortcut-warnings", &warnings);
     Ok(cleaned)
@@ -710,6 +932,29 @@ pub async fn toggle_clipboard_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn toggle_menubar_window(app: AppHandle) -> Result<(), String> {
+    toggle_menubar_window_internal(&app, None)
+}
+
+#[tauri::command]
+pub fn get_menubar_status(app: AppHandle, state: State<'_, AppState>) -> MenubarStatusSnapshot {
+    let keep_awake = crate::commands::daily::get_keep_awake_status(state.clone());
+    let recorder = crate::commands::media::get_recorder_status(app.clone(), state.clone());
+    let pomodoro_title = state
+        .tray_status
+        .lock()
+        .ok()
+        .and_then(|s| s.pomodoro.clone());
+    let sync = crate::sync::build_overview_status(&state);
+    MenubarStatusSnapshot {
+        keep_awake,
+        recorder,
+        pomodoro_title,
+        sync,
+    }
+}
+
+#[tauri::command]
 pub async fn open_capture_window(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -771,6 +1016,19 @@ pub async fn open_capture_window(
         })
         .unwrap_or(false);
 
+    let menubar_was_visible = app
+        .get_webview_window("menubar")
+        .map(|w| {
+            let visible = w.is_visible().unwrap_or(false);
+            if visible {
+                LAST_MENUBAR_HIDE_MS
+                    .store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
+                let _ = w.hide();
+            }
+            visible
+        })
+        .unwrap_or(false);
+
     let hid_main = prev_hid_main || main_was_visible;
 
     // Wait longer when hiding app windows so macOS fade/compositor settles before snapshotting.
@@ -778,6 +1036,7 @@ pub async fn open_capture_window(
         || main_was_visible
         || palette_was_visible
         || clipboard_was_visible
+        || menubar_was_visible
     {
         220
     } else {
@@ -1025,7 +1284,10 @@ pub fn close_window_by_label(app: AppHandle, label: String) -> Result<(), String
     let Some(win) = app.get_webview_window(trimmed) else {
         return Ok(());
     };
-    if trimmed == "palette" || trimmed == "clipboard" {
+    if trimmed == "palette" || trimmed == "clipboard" || trimmed == "menubar" {
+        if trimmed == "menubar" {
+            LAST_MENUBAR_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
+        }
         win.hide().map_err(|e| format!("隐藏浮窗失败: {e}"))
     } else {
         win.close().map_err(|e| format!("关闭窗口失败: {e}"))

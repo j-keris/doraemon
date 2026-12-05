@@ -11,23 +11,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
-
-static POMODORO_TRAY_TITLE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-
-fn pomodoro_tray_slot() -> &'static Mutex<Option<String>> {
-    POMODORO_TRAY_TITLE.get_or_init(|| Mutex::new(None))
-}
-
-fn has_pomodoro_tray_title() -> bool {
-    pomodoro_tray_slot()
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .is_some_and(|s| !s.trim().is_empty())
-}
 
 // ── Sticky Notes (#23) ──────────────────────────────────────────────────────
 
@@ -911,17 +896,13 @@ pub fn set_keep_awake_internal(
     let (status, watcher_args) = match outcome {
         Ok(pair) => pair,
         Err((inactive_status, err)) => {
-            if !has_pomodoro_tray_title() {
-                crate::tray::set_tray_title(app, None);
-            }
+            crate::tray::set_keep_awake_badge(app, false);
             let _ = app.emit("doraemon://keep-awake-changed", &inactive_status);
             return Err(err);
         }
     };
 
-    if !has_pomodoro_tray_title() {
-        crate::tray::set_tray_title(app, if status.active { Some("☕") } else { None });
-    }
+    crate::tray::set_keep_awake_badge(app, status.active);
     let _ = app.emit("doraemon://keep-awake-changed", &status);
 
     if let Some((session_started_at, secs)) = watcher_args {
@@ -943,9 +924,7 @@ pub fn set_keep_awake_internal(
                     }
                 };
                 if let Some(st) = expired_status {
-                    if !has_pomodoro_tray_title() {
-                        crate::tray::set_tray_title(&app_handle, None);
-                    }
+                    crate::tray::set_keep_awake_badge(&app_handle, false);
                     let _ = app_handle.emit("doraemon://keep-awake-changed", &st);
                 }
             });
@@ -1082,24 +1061,7 @@ pub fn record_pomodoro_session(
 #[tauri::command]
 pub fn update_tray_status(app: AppHandle, title: Option<String>) {
     let cleaned = title.filter(|t| !t.trim().is_empty());
-    if let Ok(mut slot) = pomodoro_tray_slot().lock() {
-        *slot = cleaned.clone();
-    }
-    match cleaned {
-        Some(t) => crate::tray::set_tray_title(&app, Some(&t)),
-        None => {
-            let keep_awake_active = app
-                .state::<AppState>()
-                .keep_awake
-                .lock()
-                .map(|mut ka| {
-                    refresh_keep_awake_if_expired(&mut ka);
-                    ka.active
-                })
-                .unwrap_or(false);
-            crate::tray::set_tray_title(&app, if keep_awake_active { Some("☕") } else { None });
-        }
-    }
+    crate::tray::set_pomodoro_title(&app, cleaned);
 }
 
 // ── Ports / Hosts / Network (#27) ───────────────────────────────────────────

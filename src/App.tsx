@@ -6,6 +6,7 @@ import { isTauri } from "@/lib/tauri";
 import { applyThemeClass, useAppStore } from "@/store/useAppStore";
 import type { AppSettings, ToolId } from "@/types/tools";
 
+const MenubarWindow = lazy(() => import("@/windows/MenubarWindow"));
 const PaletteWindow = lazy(() => import("@/windows/PaletteWindow"));
 const ClipboardWindow = lazy(() => import("@/windows/ClipboardWindow"));
 const CaptureOverlayWindow = lazy(() => import("@/windows/CaptureOverlayWindow"));
@@ -27,6 +28,7 @@ const TOOL_COMPONENTS: Record<ToolId, React.LazyExoticComponent<React.ComponentT
   "icon-generator": lazy(() => import("@/tools/media/IconGeneratorTool")),
   "batch-rename": lazy(() => import("@/tools/media/BatchRenameTool")),
   "file-hash": lazy(() => import("@/tools/media/FileHashTool")),
+  "file-sync": lazy(() => import("@/tools/media/FileSyncTool")),
   "screen-recorder": lazy(() => import("@/tools/media/ScreenRecorderTool")),
   // Dev & Text (14-22)
   "json-tool": lazy(() => import("@/tools/dev/JsonTool")),
@@ -89,6 +91,7 @@ export default function App() {
 
   useEffect(() => {
     if (
+      windowKind === "menubar" ||
       windowKind === "palette" ||
       windowKind === "clipboard" ||
       windowKind === "capture" ||
@@ -191,6 +194,13 @@ export default function App() {
     toast,
   ]);
 
+  if (windowKind === "menubar") {
+    return (
+      <Suspense fallback={null}>
+        <MenubarWindow />
+      </Suspense>
+    );
+  }
   if (windowKind === "palette") {
     return (
       <Suspense fallback={null}>
@@ -236,7 +246,7 @@ export default function App() {
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-sidebar)] text-[var(--text-primary)]">
       <Sidebar />
       <div className="flex min-w-0 flex-1 overflow-hidden p-2 pl-0">
-        <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-app)] [box-shadow:var(--panel-shadow)]">
+        <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-[14px] border border-[var(--border-color)] bg-[var(--bg-app)] [box-shadow:var(--panel-shadow)]">
           {pomodoroMounted && (
             <div
               className={

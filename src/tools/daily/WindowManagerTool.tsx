@@ -169,6 +169,7 @@ const BOUND_SHORTCUTS = [
 function formatShortcutLabel(raw: string): string {
   return raw
     .replaceAll("CmdOrCtrl", "⌘")
+    .replaceAll("Cmd", "⌘")
     .replaceAll("Alt", "⌥")
     .replaceAll("Ctrl", "⌃")
     .replaceAll("Shift", "⇧")

@@ -146,6 +146,17 @@ export const TOOL_REGISTRY: ToolMeta[] = [
     keywords: ["md5", "sha256", "sha1", "crc32", "checksum", "哈希", "校验", "摘要"],
   },
   {
+    id: "file-sync",
+    number: 30,
+    name: "Tailscale 文件同步",
+    enName: "Tailscale File Sync",
+    description: "基于 Tailscale 的双机文件夹双向同步，支持实时监听、冲突对比与安全回收站",
+    category: "media",
+    icon: "FolderSync",
+    keywords: ["sync", "tailscale", "p2p", "mirror", "backup", "folder", "同步", "双机", "文件", "文件夹"],
+    nativeEnhanced: true,
+  },
+  {
     id: "screen-recorder",
     number: 13,
     name: "区域录屏 / GIF",

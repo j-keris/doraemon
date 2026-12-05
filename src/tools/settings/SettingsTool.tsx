@@ -23,7 +23,14 @@ import { CATEGORY_LABELS, CATEGORY_ORDER, TOOL_REGISTRY } from "@/lib/toolRegist
 import { useAppStore } from "@/store/useAppStore";
 import { DEFAULT_SETTINGS, type AppSettings, type ToolCategory } from "@/types/tools";
 
-type SettingsTab = "general" | "shortcuts" | "clipboard" | "modules" | "permissions" | "backup";
+type SettingsTab =
+  | "general"
+  | "menubar"
+  | "shortcuts"
+  | "clipboard"
+  | "modules"
+  | "permissions"
+  | "backup";
 
 const SHORTCUT_ITEMS: Array<{ key: string; label: string; desc: string }> = [
   { key: "palette", label: "全局命令面板", desc: "呼出 / 隐藏悬浮 Spotlight 搜索框" },
@@ -64,6 +71,31 @@ const CODE_KEY_MAP: Record<string, string> = {
   Delete: "Delete",
   Insert: "Insert",
 };
+
+const DOUBLE_TAP_HOLD_MS = 500;
+const DOUBLE_TAP_GAP_MS = 450;
+
+type TapRecordState =
+  | { stage: "down1"; mod: string; downAt: number }
+  | { stage: "up1"; mod: string; upAt: number }
+  | { stage: "down2"; mod: string; downAt: number };
+
+function soloModifierFromEvent(e: React.KeyboardEvent, isMac: boolean): string | null {
+  if (e.code === "ControlLeft" || e.code === "ControlRight" || e.key === "Control") return "Ctrl";
+  if (e.code === "ShiftLeft" || e.code === "ShiftRight" || e.key === "Shift") return "Shift";
+  if (e.code === "AltLeft" || e.code === "AltRight" || e.key === "Alt") return "Alt";
+  if (e.code === "MetaLeft" || e.code === "MetaRight" || e.key === "Meta") {
+    return isMac ? "Cmd" : "Super";
+  }
+  return null;
+}
+
+function hasOtherModifier(e: React.KeyboardEvent, mod: string): boolean {
+  if (mod === "Ctrl") return e.metaKey || e.altKey || e.shiftKey;
+  if (mod === "Shift") return e.metaKey || e.ctrlKey || e.altKey;
+  if (mod === "Alt") return e.metaKey || e.ctrlKey || e.shiftKey;
+  return e.ctrlKey || e.altKey || e.shiftKey;
+}
 
 function eventToAccelerator(e: React.KeyboardEvent, isMac: boolean): string | null {
   if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return null;
@@ -118,19 +150,19 @@ interface MiniWindowProps {
 }
 
 const CINDY_LIGHT_MINI: MiniWindowProps = {
-  bg: "#F2F2ED",
-  sidebar: "#EAEAE4",
-  bar: "#C9C9C2",
-  card: "#FDFDF8",
-  dot: "#B5B5AE",
+  bg: "#F7F8FA",
+  sidebar: "#EEF1F5",
+  bar: "#CBD5E1",
+  card: "#FFFFFF",
+  dot: "#94A3B8",
 };
 
 const CINDY_DARK_MINI: MiniWindowProps = {
-  bg: "#181818",
-  sidebar: "#141414",
-  bar: "#3A3A3A",
-  card: "#1F1F1F",
-  dot: "#4E4E4E",
+  bg: "#181A1F",
+  sidebar: "#131519",
+  bar: "#3B4252",
+  card: "#20232A",
+  dot: "#525B6E",
 };
 
 function MiniWindow({ bg, sidebar, bar, card, dot }: MiniWindowProps) {
@@ -267,6 +299,20 @@ export default function SettingsTool() {
 
   const [tab, setTab] = useState<SettingsTab>("general");
   const [recordingKey, setRecordingKey] = useState<string | null>(null);
+  const [pendingTapMod, setPendingTapMod] = useState<string | null>(null);
+  const tapStateRef = useRef<TapRecordState | null>(null);
+  const tapTimerRef = useRef<number | null>(null);
+
+  const clearPendingTap = useCallback(() => {
+    tapStateRef.current = null;
+    setPendingTapMod(null);
+    if (tapTimerRef.current !== null) {
+      window.clearTimeout(tapTimerRef.current);
+      tapTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearPendingTap, [clearPendingTap]);
   const [newAppTag, setNewAppTag] = useState("");
   const [maxItemsDraft, setMaxItemsDraft] = useState(String(settings.clipboardMaxItems));
   const [pollMsDraft, setPollMsDraft] = useState(String(settings.clipboardPollMs));
@@ -466,6 +512,7 @@ export default function SettingsTool() {
 
   const TABS: Array<{ id: SettingsTab; label: string; warn?: boolean }> = [
     { id: "general", label: "外观与常规" },
+    { id: "menubar", label: "菜单栏" },
     { id: "shortcuts", label: "全局快捷键", warn: shortcutWarnings.length > 0 },
     { id: "clipboard", label: "剪贴板" },
     { id: "modules", label: `模块管理 (${enabledCount}/${TOOL_REGISTRY.length})` },
@@ -478,9 +525,9 @@ export default function SettingsTool() {
     label: string;
     desc: string;
   }> = [
-    { value: "light", label: "浅色 · 暖象牙", desc: "柔和纸感日间配色" },
-    { value: "dark", label: "深色 · 暖炭黑", desc: "低眩光中性夜间配色" },
-    { value: "system", label: "跟随系统", desc: "自动同步系统外观" },
+    { value: "light", label: "浅色 · 通透冷白", desc: "纯净明亮的 macOS 日间外观" },
+    { value: "dark", label: "深色 · 深空灰", desc: "低眩光细腻层次夜间外观" },
+    { value: "system", label: "跟随系统", desc: "自动同步 macOS 系统外观" },
   ];
 
   return (
@@ -489,8 +536,8 @@ export default function SettingsTool() {
       description="主题外观、开机自启、全局快捷键、工具模块开关、macOS 权限与数据备份"
     >
       <div className="mx-auto flex max-w-4xl flex-col gap-4">
-        {/* Segmented pill nav */}
-        <div className="flex w-fit max-w-full flex-wrap items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] p-1 [box-shadow:var(--card-shadow)]">
+        {/* Segmented nav */}
+        <div className="flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-[11px] border border-[var(--border-subtle)] bg-[var(--cindy-surface-chip)] p-1">
           {TABS.map((item) => (
             <button
               key={item.id}
@@ -499,10 +546,10 @@ export default function SettingsTool() {
                 setTab(item.id);
                 setRecordingKey(null);
               }}
-              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition-colors ${
+              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-[12px] font-medium transition-all ${
                 tab === item.id
-                  ? "bg-[var(--cindy-surface-selected)] text-[var(--text-primary)]"
-                  : "text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover-soft)] hover:text-[var(--text-primary)]"
+                  ? "bg-[var(--nav-active-bg)] text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
               <span>{item.label}</span>
@@ -630,6 +677,276 @@ export default function SettingsTool() {
           </div>
         )}
 
+        {/* Menu Bar */}
+        {tab === "menubar" && (
+          <div className="space-y-4">
+            <SectionCard
+              title="macOS 菜单栏与 Dock 显示"
+              extra={
+                isTauri() ? (
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    disabled={!settings.menubar.enabled}
+                    onClick={() => void api.toggleMenubarWindow().catch(() => {})}
+                  >
+                    预览快捷面板
+                  </Button>
+                ) : null
+              }
+            >
+              <div className="divide-y divide-[var(--border-subtle)]">
+                <div className="flex items-center justify-between gap-4 py-3 first:pt-0">
+                  <div>
+                    <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                      在顶部菜单栏显示图标
+                    </div>
+                    <div className="text-[11.5px] text-[var(--text-muted)]">
+                      关闭后会自动恢复 Dock 图标，避免应用无法唤起
+                    </div>
+                  </div>
+                  <Toggle
+                    label="在顶部菜单栏显示图标"
+                    checked={settings.menubar.enabled}
+                    onChange={(v) =>
+                      void updateSettings({
+                        menubar: {
+                          ...settings.menubar,
+                          enabled: v,
+                          hideDockIcon: v ? settings.menubar.hideDockIcon : false,
+                        },
+                      })
+                    }
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-4 py-3">
+                  <div>
+                    <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                      图标样式
+                    </div>
+                    <div className="text-[11.5px] text-[var(--text-muted)]">
+                      单色模板图标会自动适配 macOS 浅色 / 深色菜单栏与壁纸
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
+                    {(
+                      [
+                        { value: "template", label: "单色模板（推荐）" },
+                        { value: "color", label: "彩色图标" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() =>
+                          void updateSettings({
+                            menubar: { ...settings.menubar, iconStyle: opt.value },
+                          })
+                        }
+                        className={`cursor-pointer rounded-full px-3 py-1 text-[11.5px] font-medium transition ${
+                          settings.menubar.iconStyle === opt.value
+                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                            : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-4 py-3">
+                  <div>
+                    <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                      左键点击菜单栏图标
+                    </div>
+                    <div className="text-[11.5px] text-[var(--text-muted)]">
+                      右键始终可展开原生快捷菜单
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
+                    {(
+                      [
+                        { value: "popover", label: "快捷面板" },
+                        { value: "menu", label: "原生菜单" },
+                        { value: "main", label: "主窗口" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() =>
+                          void updateSettings({
+                            menubar: { ...settings.menubar, leftClickAction: opt.value },
+                          })
+                        }
+                        className={`cursor-pointer rounded-full px-3 py-1 text-[11.5px] font-medium transition ${
+                          settings.menubar.leftClickAction === opt.value
+                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                            : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {isMac && (
+                  <>
+                    <div className="flex items-center justify-between gap-4 py-3">
+                      <div>
+                        <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                          隐藏 Dock 图标（纯菜单栏模式）
+                        </div>
+                        <div className="text-[11.5px] text-[var(--text-muted)]">
+                          主窗口隐藏后仅驻留顶部菜单栏，不占用程序坞位置
+                        </div>
+                      </div>
+                      <Toggle
+                        label="隐藏 Dock 图标"
+                        checked={settings.menubar.hideDockIcon}
+                        onChange={(v) => {
+                          if (v && !settings.menubar.enabled) {
+                            toast("请先开启菜单栏图标", "info");
+                            return;
+                          }
+                          void updateSettings({
+                            menubar: { ...settings.menubar, hideDockIcon: v },
+                          });
+                        }}
+                      />
+                    </div>
+                    {settings.menubar.hideDockIcon && (
+                      <div className="flex items-center justify-between gap-4 py-3 last:pb-0">
+                        <div>
+                          <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                            打开主窗口时临时显示 Dock 图标
+                          </div>
+                          <div className="text-[11.5px] text-[var(--text-muted)]">
+                            方便使用 ⌘Tab 切换主窗口，关闭主窗口后自动隐藏
+                          </div>
+                        </div>
+                        <Toggle
+                          label="打开主窗口时临时显示 Dock 图标"
+                          checked={settings.menubar.showDockWhenMainOpen}
+                          onChange={(v) =>
+                            void updateSettings({
+                              menubar: { ...settings.menubar, showDockWhenMainOpen: v },
+                            })
+                          }
+                        />
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </SectionCard>
+
+            <SectionCard title="菜单栏实时状态文字">
+              <div className="divide-y divide-[var(--border-subtle)]">
+                <div className="flex flex-wrap items-center justify-between gap-4 py-3 first:pt-0">
+                  <div>
+                    <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                      文字展示模式
+                    </div>
+                    <div className="text-[11.5px] text-[var(--text-muted)]">
+                      在菜单栏图标右侧紧凑显示运行中的状态（空闲时自动隐藏）
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
+                    {(
+                      [
+                        { value: "compact", label: "紧凑状态" },
+                        { value: "icon_only", label: "仅显示图标" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() =>
+                          void updateSettings({
+                            menubar: { ...settings.menubar, titleMode: opt.value },
+                          })
+                        }
+                        className={`cursor-pointer rounded-full px-3 py-1 text-[11.5px] font-medium transition ${
+                          settings.menubar.titleMode === opt.value
+                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                            : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {settings.menubar.titleMode === "compact" && (
+                  <>
+                    <div className="flex items-center justify-between gap-4 py-2.5">
+                      <span className="text-[12.5px] text-[var(--text-primary)]">
+                        录屏进行中提示（REC）
+                      </span>
+                      <Toggle
+                        label="显示录屏提示"
+                        checked={settings.menubar.titleShowRecorder}
+                        onChange={(v) =>
+                          void updateSettings({
+                            menubar: { ...settings.menubar, titleShowRecorder: v },
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-4 py-2.5">
+                      <span className="text-[12.5px] text-[var(--text-primary)]">
+                        番茄钟实时倒计时（如 24:10）
+                      </span>
+                      <Toggle
+                        label="显示番茄钟倒计时"
+                        checked={settings.menubar.titleShowPomodoro}
+                        onChange={(v) =>
+                          void updateSettings({
+                            menubar: { ...settings.menubar, titleShowPomodoro: v },
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-4 py-2.5">
+                      <span className="text-[12.5px] text-[var(--text-primary)]">
+                        文件同步徽章（↻ 同步中 / ! 冲突 / ⚠ 异常）
+                      </span>
+                      <Toggle
+                        label="显示文件同步徽章"
+                        checked={settings.menubar.titleShowSync}
+                        onChange={(v) =>
+                          void updateSettings({
+                            menubar: { ...settings.menubar, titleShowSync: v },
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-4 py-2.5 last:pb-0">
+                      <span className="text-[12.5px] text-[var(--text-primary)]">
+                        防休眠常亮图标（☕）
+                      </span>
+                      <Toggle
+                        label="显示防休眠图标"
+                        checked={settings.menubar.titleShowKeepAwake}
+                        onChange={(v) =>
+                          void updateSettings({
+                            menubar: { ...settings.menubar, titleShowKeepAwake: v },
+                          })
+                        }
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+            </SectionCard>
+          </div>
+        )}
+
         {/* Global Shortcuts */}
         {tab === "shortcuts" && (
           <SectionCard
@@ -639,6 +956,7 @@ export default function SettingsTool() {
                 size="xs"
                 variant="secondary"
                 onClick={() => {
+                  clearPendingTap();
                   setRecordingKey(null);
                   void updateSettings({ shortcuts: { ...DEFAULT_SETTINGS.shortcuts } });
                   toast("已恢复全部默认快捷键", "success");
@@ -667,12 +985,14 @@ export default function SettingsTool() {
             )}
 
             <p className="mb-3 text-[12px] text-[var(--text-muted)]">
-              点击右侧快捷键框后按下组合键（需包含 ⌘ / Ctrl / Alt / Shift 之一）即可录制；按 Backspace 清空，按 Esc 取消录制。
+              点击右侧快捷键框后按下组合键（需包含 ⌘ / Ctrl / Alt / Shift 之一）或双击单个修饰键（如 Ctrl+Ctrl）即可录制；按 Backspace 清空，按 Esc 取消录制。
             </p>
             <div className="divide-y divide-[var(--border-subtle)]">
               {SHORTCUT_ITEMS.map((item) => {
                 const value = settings.shortcuts[item.key] ?? "";
                 const defaultVal = DEFAULT_SETTINGS.shortcuts[item.key] ?? "";
+                const displayValue = value.replaceAll("CmdOrCtrl", "cmd/ctrl");
+                const displayDefault = defaultVal.replaceAll("CmdOrCtrl", "cmd/ctrl");
                 const recording = recordingKey === item.key;
                 return (
                   <div
@@ -688,9 +1008,15 @@ export default function SettingsTool() {
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setRecordingKey(recording ? null : item.key)}
+                        onClick={() => {
+                          clearPendingTap();
+                          setRecordingKey(recording ? null : item.key);
+                        }}
                         onBlur={() => {
-                          if (recording) setRecordingKey(null);
+                          if (recording) {
+                            clearPendingTap();
+                            setRecordingKey(null);
+                          }
                         }}
                         onKeyDown={(e) => {
                           if (!recording) return;
@@ -698,21 +1024,87 @@ export default function SettingsTool() {
                           e.preventDefault();
                           e.stopPropagation();
                           if (e.key === "Escape") {
+                            clearPendingTap();
                             setRecordingKey(null);
                             return;
                           }
                           if (e.key === "Backspace") {
+                            clearPendingTap();
                             const next = { ...settings.shortcuts, [item.key]: "" };
                             void updateSettings({ shortcuts: next });
                             setRecordingKey(null);
                             return;
                           }
+                          const solo = soloModifierFromEvent(e, isMac);
+                          if (solo) {
+                            if (e.repeat) return;
+                            if (hasOtherModifier(e, solo)) {
+                              clearPendingTap();
+                              return;
+                            }
+                            const now = Date.now();
+                            const cur = tapStateRef.current;
+                            if (tapTimerRef.current !== null) {
+                              window.clearTimeout(tapTimerRef.current);
+                              tapTimerRef.current = null;
+                            }
+                            if (
+                              cur?.stage === "up1" &&
+                              cur.mod === solo &&
+                              now - cur.upAt <= DOUBLE_TAP_GAP_MS
+                            ) {
+                              tapStateRef.current = { stage: "down2", mod: solo, downAt: now };
+                            } else {
+                              tapStateRef.current = { stage: "down1", mod: solo, downAt: now };
+                              setPendingTapMod(null);
+                            }
+                            return;
+                          }
+                          clearPendingTap();
                           const combo = eventToAccelerator(e, isMac);
                           if (!combo) return;
                           const next = { ...settings.shortcuts, [item.key]: combo };
                           void updateSettings({ shortcuts: next });
                           setRecordingKey(null);
                           toast(`已更新「${item.label}」为 ${combo}`, "success");
+                        }}
+                        onKeyUp={(e) => {
+                          if (!recording) return;
+                          const solo = soloModifierFromEvent(e, isMac);
+                          if (!solo) return;
+                          const cur = tapStateRef.current;
+                          if (!cur || cur.mod !== solo) {
+                            clearPendingTap();
+                            return;
+                          }
+                          const now = Date.now();
+                          if (cur.stage === "down1") {
+                            if (
+                              now - cur.downAt <= DOUBLE_TAP_HOLD_MS &&
+                              !hasOtherModifier(e, solo)
+                            ) {
+                              tapStateRef.current = { stage: "up1", mod: solo, upAt: now };
+                              setPendingTapMod(solo);
+                              tapTimerRef.current = window.setTimeout(
+                                clearPendingTap,
+                                DOUBLE_TAP_GAP_MS,
+                              );
+                            } else {
+                              clearPendingTap();
+                            }
+                          } else if (cur.stage === "down2") {
+                            clearPendingTap();
+                            if (
+                              now - cur.downAt <= DOUBLE_TAP_HOLD_MS &&
+                              !hasOtherModifier(e, solo)
+                            ) {
+                              const combo = `${solo}+${solo}`;
+                              const next = { ...settings.shortcuts, [item.key]: combo };
+                              void updateSettings({ shortcuts: next });
+                              setRecordingKey(null);
+                              toast(`已更新「${item.label}」为 ${combo}`, "success");
+                            }
+                          }
                         }}
                         className={`inline-flex min-w-[196px] cursor-pointer items-center justify-center gap-1.5 rounded-full border px-3.5 py-1.5 font-mono text-[11.5px] transition focus:outline-none ${
                           recording
@@ -721,12 +1113,18 @@ export default function SettingsTool() {
                         }`}
                       >
                         <Keyboard className="h-3.5 w-3.5 opacity-60" />
-                        <span>{recording ? "请按下组合键…" : value || "未绑定"}</span>
+                        <span>
+                          {recording
+                            ? pendingTapMod
+                              ? `再按一次 ${pendingTapMod}…`
+                              : "请按下组合键…"
+                            : displayValue || "未绑定"}
+                        </span>
                       </button>
                       {value !== defaultVal && (
                         <button
                           type="button"
-                          title={`重置为 ${defaultVal}`}
+                          title={`重置为 ${displayDefault}`}
                           onClick={() =>
                             void updateSettings({
                               shortcuts: { ...settings.shortcuts, [item.key]: defaultVal },

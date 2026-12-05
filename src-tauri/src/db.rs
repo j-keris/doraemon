@@ -10,13 +10,49 @@ pub struct Database {
     pub conn: Mutex<Connection>,
     pub data_dir: PathBuf,
     pub images_dir: PathBuf,
+    pub sync_trash_dir: PathBuf,
+    pub sync_partial_dir: PathBuf,
+}
+
+pub fn default_device_name() -> String {
+    if let Ok(out) = std::process::Command::new("scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+    {
+        if out.status.success() {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("hostname").arg("-s").output() {
+        if out.status.success() {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Doraemon-{}", std::env::consts::OS))
 }
 
 impl Database {
     pub fn open(data_dir: PathBuf) -> Result<Self, String> {
         let images_dir = data_dir.join("clipboard_images");
+        let sync_trash_dir = data_dir.join("sync_trash");
+        let sync_partial_dir = data_dir.join("sync_partial");
         std::fs::create_dir_all(&images_dir)
             .map_err(|e| format!("Failed to create app data dir: {e}"))?;
+        std::fs::create_dir_all(&sync_trash_dir)
+            .map_err(|e| format!("Failed to create sync trash dir: {e}"))?;
+        std::fs::create_dir_all(&sync_partial_dir)
+            .map_err(|e| format!("Failed to create sync partial dir: {e}"))?;
 
         let db_path = data_dir.join("doraemon.db");
         let conn = Connection::open(&db_path)
@@ -103,6 +139,79 @@ impl Database {
                 enabled INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS sync_peers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                tailscale_node_id TEXT,
+                address TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 39421,
+                shared_token TEXT NOT NULL,
+                last_seen_at INTEGER,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_folders (
+                id TEXT PRIMARY KEY,
+                peer_id TEXT NOT NULL REFERENCES sync_peers(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                local_path TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'bidirectional',
+                conflict_policy TEXT NOT NULL DEFAULT 'keep_both',
+                ignore_patterns TEXT NOT NULL DEFAULT '[]',
+                watch_enabled INTEGER NOT NULL DEFAULT 1,
+                interval_secs INTEGER NOT NULL DEFAULT 300,
+                paused INTEGER NOT NULL DEFAULT 0,
+                last_sync_at INTEGER,
+                last_status TEXT NOT NULL DEFAULT 'idle',
+                last_error TEXT,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_manifest (
+                folder_id TEXT NOT NULL REFERENCES sync_folders(id) ON DELETE CASCADE,
+                rel_path TEXT NOT NULL,
+                entry_type TEXT NOT NULL DEFAULT 'file',
+                size INTEGER NOT NULL DEFAULT 0,
+                mtime_ms INTEGER NOT NULL DEFAULT 0,
+                sha256 TEXT NOT NULL DEFAULT '',
+                executable INTEGER NOT NULL DEFAULT 0,
+                synced_at INTEGER NOT NULL,
+                PRIMARY KEY (folder_id, rel_path)
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_conflicts (
+                id TEXT PRIMARY KEY,
+                folder_id TEXT NOT NULL REFERENCES sync_folders(id) ON DELETE CASCADE,
+                rel_path TEXT NOT NULL,
+                conflict_path TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE(folder_id, conflict_path)
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_trash (
+                id TEXT PRIMARY KEY,
+                folder_id TEXT NOT NULL,
+                folder_name TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                trash_path TEXT NOT NULL,
+                size INTEGER NOT NULL DEFAULT 0,
+                deleted_at INTEGER NOT NULL,
+                reason TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sync_trash_time ON sync_trash(deleted_at DESC);
+
+            CREATE TABLE IF NOT EXISTS sync_logs (
+                id TEXT PRIMARY KEY,
+                folder_id TEXT NOT NULL,
+                level TEXT NOT NULL,
+                action TEXT NOT NULL,
+                rel_path TEXT,
+                bytes INTEGER NOT NULL DEFAULT 0,
+                detail TEXT,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sync_logs_folder_time ON sync_logs(folder_id, created_at DESC);
             ",
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
@@ -111,9 +220,28 @@ impl Database {
             conn: Mutex::new(conn),
             data_dir,
             images_dir,
+            sync_trash_dir,
+            sync_partial_dir,
         };
         db.seed_defaults()?;
+        db.ensure_device_identity();
         Ok(db)
+    }
+
+    fn ensure_device_identity(&self) {
+        let mut settings = self.load_settings();
+        let mut changed = false;
+        if settings.sync.device_id.trim().is_empty() {
+            settings.sync.device_id = uuid::Uuid::new_v4().to_string();
+            changed = true;
+        }
+        if settings.sync.device_name.trim().is_empty() {
+            settings.sync.device_name = default_device_name();
+            changed = true;
+        }
+        if changed {
+            let _ = self.save_settings(&settings);
+        }
     }
 
     fn seed_defaults(&self) -> Result<(), String> {
@@ -304,6 +432,8 @@ pub struct AppState {
     pub last_rename_undo: Mutex<Vec<RenamePair>>,
     pub keep_awake: Mutex<KeepAwakeHandle>,
     pub recorder: Mutex<RecorderHandle>,
+    pub tray_status: Mutex<crate::tray::TrayStatusState>,
+    pub sync_runtime: Arc<crate::sync::SyncRuntime>,
 }
 
 impl AppState {
@@ -317,10 +447,13 @@ impl AppState {
             last_rename_undo: Mutex::new(Vec::new()),
             keep_awake: Mutex::new(KeepAwakeHandle::default()),
             recorder: Mutex::new(RecorderHandle::default()),
+            tray_status: Mutex::new(crate::tray::TrayStatusState::default()),
+            sync_runtime: Arc::new(crate::sync::SyncRuntime::new()),
         }
     }
 
     pub fn shutdown(&self) {
+        self.sync_runtime.shutdown();
         if let Ok(mut ka) = self.keep_awake.lock() {
             if let Some(mut c) = ka.child.take() {
                 let _ = c.kill();

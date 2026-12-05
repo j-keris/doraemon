@@ -242,7 +242,7 @@ export default function TimestampTool() {
               <select
                 value={unixUnit}
                 onChange={(e) => setUnixUnit(e.target.value as UnixUnit)}
-                className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-2 text-[12px] text-[var(--text-primary)] outline-none"
+                className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-2 text-[12px] text-[var(--text-primary)] outline-none"
               >
                 <option value="auto">自动识别</option>
                 <option value="s">秒 (s)</option>

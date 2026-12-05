@@ -5,4 +5,5 @@ pub mod files;
 pub mod media;
 pub mod ocr;
 pub mod snippets;
+pub mod sync;
 pub mod system;

@@ -1,23 +1,153 @@
 use crate::commands;
 use crate::db::AppState;
+use crate::models::MenubarConfig;
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager,
+    AppHandle, Emitter, Manager, Rect,
 };
 
 pub const TRAY_ID: &str = "doraemon-tray";
 
-pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
+#[derive(Debug, Clone, Default)]
+pub struct TrayStatusState {
+    pub pomodoro: Option<String>,
+    pub keep_awake: bool,
+    pub recording: bool,
+    pub sync_badge: String, // "idle" | "syncing" | "conflict" | "error" | "offline"
+    pub sync_detail: Option<String>,
+}
+
+/// Pure coordinator combining active status signals into a concise menu bar title.
+pub fn format_tray_title(state: &TrayStatusState, cfg: &MenubarConfig) -> Option<String> {
+    if cfg.title_mode == "icon_only" {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
+    if state.recording && cfg.title_show_recorder {
+        parts.push("REC");
+    }
+    if cfg.title_show_pomodoro {
+        if let Some(p) = state.pomodoro.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(p);
+        }
+    }
+    if cfg.title_show_sync {
+        match state.sync_badge.as_str() {
+            "syncing" => parts.push("↻"),
+            "conflict" => parts.push("!"),
+            "error" => parts.push("⚠"),
+            _ => {}
+        }
+    }
+    if state.keep_awake && cfg.title_show_keep_awake {
+        parts.push("☕");
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+pub fn format_tray_tooltip(state: &TrayStatusState) -> String {
+    let mut notes: Vec<String> = Vec::new();
+    if state.recording {
+        notes.push("录屏中".to_string());
+    }
+    if let Some(p) = state.pomodoro.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        notes.push(format!("番茄钟 {p}"));
+    }
+    if let Some(detail) = state.sync_detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        notes.push(detail.to_string());
+    } else {
+        match state.sync_badge.as_str() {
+            "syncing" => notes.push("文件同步中".to_string()),
+            "conflict" => notes.push("文件同步存在冲突".to_string()),
+            "error" => notes.push("文件同步异常".to_string()),
+            _ => {}
+        }
+    }
+    if state.keep_awake {
+        notes.push("防休眠已开启".to_string());
+    }
+    if notes.is_empty() {
+        "Doraemon 工具箱".to_string()
+    } else {
+        format!("Doraemon — {}", notes.join(" · "))
+    }
+}
+
+/// Anchor popover horizontally centered under the tray icon and clamped to the monitor bounds.
+/// On bottom-taskbar desktops (Windows/Linux), flips above the icon when space below is insufficient.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_menubar_popover_position(
+    icon_x: f64,
+    icon_y: f64,
+    icon_w: f64,
+    icon_h: f64,
+    win_w: f64,
+    win_h: f64,
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+) -> (f64, f64) {
+    const MARGIN: f64 = 8.0;
+    const GAP: f64 = 6.0;
+    let max_x = (mon_x + mon_w - win_w - MARGIN).max(mon_x + MARGIN);
+    let x = (icon_x + icon_w / 2.0 - win_w / 2.0).clamp(mon_x + MARGIN, max_x);
+
+    let below_y = icon_y + icon_h + GAP;
+    let mon_bottom = mon_y + mon_h;
+    let y = if below_y + win_h + MARGIN <= mon_bottom {
+        below_y
+    } else {
+        let above_y = icon_y - win_h - GAP;
+        if above_y >= mon_y + MARGIN {
+            above_y
+        } else {
+            (mon_bottom - win_h - MARGIN).max(mon_y + MARGIN)
+        }
+    };
+    (x.round(), y.round())
+}
+
+fn load_tray_image(icon_style: &str) -> Result<(Image<'static>, bool), String> {
+    #[cfg(target_os = "macos")]
+    let use_template = icon_style != "color";
+    #[cfg(not(target_os = "macos"))]
+    let use_template = {
+        let _ = icon_style;
+        false
+    };
+
+    let bytes: &[u8] = if use_template {
+        include_bytes!("../icons/tray-template.png")
+    } else {
+        include_bytes!("../icons/tray.png")
+    };
+    let img = Image::from_bytes(bytes).map_err(|e| format!("Failed to load tray icon: {e}"))?;
+    Ok((img, use_template))
+}
+
+pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
     let show = MenuItem::with_id(app, "show", "打开 Doraemon 主窗口", true, None::<&str>)
         .map_err(|e| e.to_string())?;
+    let popover = MenuItem::with_id(app, "popover", "打开菜单栏快捷面板", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let sep1 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let sync_now = MenuItem::with_id(app, "sync_now", "立即同步全部文件夹", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let open_sync = MenuItem::with_id(app, "open_sync", "Tailscale 文件同步", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let sep2 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
     let palette = MenuItem::with_id(app, "palette", "命令面板", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let clipboard_popup =
         MenuItem::with_id(app, "clipboard_popup", "剪贴板浮窗", true, None::<&str>)
             .map_err(|e| e.to_string())?;
-    let sep1 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
     let screenshot = MenuItem::with_id(app, "screenshot", "快捷截图与标注", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let color = MenuItem::with_id(app, "color", "屏幕取色器", true, None::<&str>)
@@ -26,14 +156,14 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let pin = MenuItem::with_id(app, "pin", "贴图当前剪贴板图片", true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let sep2 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let sep3 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
     let clipboard = MenuItem::with_id(app, "clipboard", "剪贴板历史", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let note = MenuItem::with_id(app, "note", "悬浮便签", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let keep_awake = MenuItem::with_id(app, "keep_awake", "切换防休眠", true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let sep3 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
+    let sep4 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
     let settings = MenuItem::with_id(app, "settings", "偏好设置", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let quit = MenuItem::with_id(app, "quit", "退出 Doraemon", true, None::<&str>)
@@ -43,37 +173,72 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
         app,
         &[
             &show,
+            &popover,
+            &sep1,
+            &sync_now,
+            &open_sync,
+            &sep2,
             &palette,
             &clipboard_popup,
-            &sep1,
             &screenshot,
             &color,
             &ocr,
             &pin,
-            &sep2,
+            &sep3,
             &clipboard,
             &note,
             &keep_awake,
-            &sep3,
+            &sep4,
             &settings,
             &quit,
         ],
     )
     .map_err(|e| e.to_string())?;
 
-    let icon = Image::from_bytes(include_bytes!("../icons/tray.png"))
-        .map_err(|e| format!("Failed to load tray icon: {e}"))?;
+    let (icon, is_template) = load_tray_image(&cfg.icon_style)?;
+    let show_menu_on_left = cfg.left_click_action == "menu";
 
-    TrayIconBuilder::with_id(TRAY_ID)
-        .icon(icon)
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("Doraemon 工具箱")
         .menu(&menu)
-        .show_menu_on_left_click(false)
+        .show_menu_on_left_click(show_menu_on_left);
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = if is_template {
+            builder.icon_templated(icon)
+        } else {
+            builder.icon(icon)
+        };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = is_template;
+        builder = builder.icon(icon);
+    }
+
+    let tray = builder
         .on_menu_event(|app, event| {
             let id = event.id.as_ref();
             match id {
                 "show" => {
                     let _ = commands::system::show_main_window_internal(app, None);
+                }
+                "popover" => {
+                    let handle = app.clone();
+                    let rect = app.tray_by_id(TRAY_ID).and_then(|t| t.rect().ok().flatten());
+                    tauri::async_runtime::spawn(async move {
+                        let _ = commands::system::toggle_menubar_window_internal(&handle, rect);
+                    });
+                }
+                "sync_now" => {
+                    commands::sync::trigger_sync_all_background(app.clone());
+                }
+                "open_sync" => {
+                    let _ = commands::system::show_main_window_internal(
+                        app,
+                        Some("file-sync".to_string()),
+                    );
                 }
                 "palette" => {
                     let handle = app.clone();
@@ -152,16 +317,148 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
+                rect,
                 ..
             } = event
             {
-                let _ = commands::system::show_main_window_internal(tray.app_handle(), None);
+                let app = tray.app_handle();
+                let action = app
+                    .state::<AppState>()
+                    .db
+                    .load_settings()
+                    .menubar
+                    .left_click_action;
+                match action.as_str() {
+                    "menu" => {} // Handled natively by show_menu_on_left_click(true)
+                    "main" => {
+                        let _ = commands::system::show_main_window_internal(app, None);
+                    }
+                    _ => {
+                        let handle = app.clone();
+                        let anchor: Option<Rect> = Some(rect);
+                        tauri::async_runtime::spawn(async move {
+                            let _ =
+                                commands::system::toggle_menubar_window_internal(&handle, anchor);
+                        });
+                    }
+                }
             }
         })
         .build(app)
         .map_err(|e| e.to_string())?;
 
+    let _ = tray.set_visible(cfg.enabled);
+    sync_macos_activation_policy(app, cfg);
     Ok(())
+}
+
+pub fn apply_menubar_config(app: &AppHandle, cfg: &MenubarConfig) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_visible(cfg.enabled);
+        let _ = tray.set_show_menu_on_left_click(cfg.left_click_action == "menu");
+        if let Ok((img, is_template)) = load_tray_image(&cfg.icon_style) {
+            #[cfg(target_os = "macos")]
+            {
+                if is_template {
+                    let _ = tray.set_icon_templated(Some(img));
+                } else {
+                    let _ = tray.set_icon(Some(img));
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = is_template;
+                let _ = tray.set_icon(Some(img));
+            }
+        }
+    }
+    if !cfg.enabled {
+        if let Some(win) = app.get_webview_window("menubar") {
+            let _ = win.hide();
+        }
+    }
+    refresh_tray_title_with_cfg(app, cfg);
+    sync_macos_activation_policy(app, cfg);
+}
+
+pub fn sync_macos_activation_policy(app: &AppHandle, cfg: &MenubarConfig) {
+    #[cfg(target_os = "macos")]
+    {
+        let main_visible = app
+            .get_webview_window("main")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+        // Never hide both the menu bar icon and the Dock icon at the same time.
+        let policy = if !cfg.enabled || !cfg.hide_dock_icon || (main_visible && cfg.show_dock_when_main_open) {
+            tauri::ActivationPolicy::Regular
+        } else {
+            tauri::ActivationPolicy::Accessory
+        };
+        let app_clone = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let _ = app_clone.set_activation_policy(policy);
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, cfg);
+    }
+}
+
+pub fn refresh_tray_title(app: &AppHandle) {
+    let cfg = app.state::<AppState>().db.load_settings().menubar;
+    refresh_tray_title_with_cfg(app, &cfg);
+}
+
+fn refresh_tray_title_with_cfg(app: &AppHandle, cfg: &MenubarConfig) {
+    let snapshot = app
+        .state::<AppState>()
+        .tray_status
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let title = format_tray_title(&snapshot, cfg);
+    let tooltip = format_tray_tooltip(&snapshot);
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = tray.set_title(title.as_deref());
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = title;
+        let _ = tray.set_tooltip(Some(&tooltip));
+    }
+}
+
+pub fn set_pomodoro_title(app: &AppHandle, title: Option<String>) {
+    let cleaned = title.filter(|t| !t.trim().is_empty());
+    if let Ok(mut s) = app.state::<AppState>().tray_status.lock() {
+        s.pomodoro = cleaned.clone();
+    }
+    refresh_tray_title(app);
+    let _ = app.emit("doraemon://pomodoro-tray-changed", cleaned);
+}
+
+pub fn set_keep_awake_badge(app: &AppHandle, active: bool) {
+    if let Ok(mut s) = app.state::<AppState>().tray_status.lock() {
+        s.keep_awake = active;
+    }
+    refresh_tray_title(app);
+}
+
+pub fn set_recording_badge(app: &AppHandle, active: bool) {
+    if let Ok(mut s) = app.state::<AppState>().tray_status.lock() {
+        s.recording = active;
+    }
+    refresh_tray_title(app);
+}
+
+pub fn set_sync_badge(app: &AppHandle, badge: &str, detail: Option<String>) {
+    if let Ok(mut s) = app.state::<AppState>().tray_status.lock() {
+        s.sync_badge = badge.to_string();
+        s.sync_detail = detail;
+    }
+    refresh_tray_title(app);
 }
 
 pub fn set_tray_title(app: &AppHandle, title: Option<&str>) {
@@ -175,5 +472,67 @@ pub fn set_tray_title(app: &AppHandle, title: Option<&str>) {
             _ => "Doraemon 工具箱".to_string(),
         };
         let _ = tray.set_tooltip(Some(&tip));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_tray_title_respects_priority_and_toggles() {
+        let cfg = MenubarConfig::default();
+        let state = TrayStatusState {
+            pomodoro: Some("24:10".to_string()),
+            keep_awake: true,
+            recording: true,
+            sync_badge: "syncing".to_string(),
+            sync_detail: None,
+        };
+        assert_eq!(
+            format_tray_title(&state, &cfg).as_deref(),
+            Some("REC 24:10 ↻ ☕")
+        );
+
+        let mut icon_only = cfg.clone();
+        icon_only.title_mode = "icon_only".to_string();
+        assert_eq!(format_tray_title(&state, &icon_only), None);
+
+        let idle = TrayStatusState {
+            sync_badge: "idle".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(format_tray_title(&idle, &cfg), None);
+
+        let mut no_awake = cfg;
+        no_awake.title_show_keep_awake = false;
+        no_awake.title_show_recorder = false;
+        assert_eq!(
+            format_tray_title(&state, &no_awake).as_deref(),
+            Some("24:10 ↻")
+        );
+    }
+
+    #[test]
+    fn popover_position_clamps_right_edge_and_negative_monitor() {
+        // Right edge overflow on primary 1440x900 macOS screen
+        let (x, y) = compute_menubar_popover_position(
+            1400.0, 0.0, 28.0, 24.0, 348.0, 480.0, 0.0, 0.0, 1440.0, 900.0,
+        );
+        assert_eq!(x, 1440.0 - 348.0 - 8.0);
+        assert_eq!(y, 30.0);
+
+        // Secondary monitor to the left (-1920..0)
+        let (x2, y2) = compute_menubar_popover_position(
+            -1910.0, 0.0, 24.0, 24.0, 348.0, 480.0, -1920.0, 0.0, 1920.0, 1080.0,
+        );
+        assert_eq!(x2, -1912.0);
+        assert_eq!(y2, 30.0);
+
+        // Bottom taskbar flips upward
+        let (_, y3) = compute_menubar_popover_position(
+            1200.0, 860.0, 24.0, 40.0, 348.0, 480.0, 0.0, 0.0, 1440.0, 900.0,
+        );
+        assert_eq!(y3, 860.0 - 480.0 - 6.0);
     }
 }

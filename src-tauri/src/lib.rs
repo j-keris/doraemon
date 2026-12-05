@@ -2,6 +2,7 @@ pub mod commands;
 pub mod db;
 pub mod models;
 pub mod shortcuts;
+pub mod sync;
 pub mod tray;
 
 use db::{AppState, Database};
@@ -29,7 +30,7 @@ pub fn run() {
             let state = AppState::new(database);
             app.manage(state);
 
-            if let Err(e) = tray::setup_tray(app.handle()) {
+            if let Err(e) = tray::setup_tray(app.handle(), &settings.menubar) {
                 eprintln!("[doraemon] tray setup warning: {e}");
             }
 
@@ -38,10 +39,12 @@ pub fn run() {
                 eprintln!("[doraemon] shortcut warnings: {}", shortcut_warnings.join("; "));
             }
             commands::clipboard::spawn_clipboard_watcher(app.handle().clone());
+            commands::sync::init_sync_background(app.handle().clone());
 
             if settings.start_minimized || std::env::args().any(|a| a == "--minimized") {
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.hide();
+                    tray::sync_macos_activation_policy(app.handle(), &settings.menubar);
                 }
             }
             Ok(())
@@ -54,11 +57,15 @@ pub fn run() {
                     if settings.minimize_to_tray {
                         api.prevent_close();
                         let _ = window.hide();
+                        tray::sync_macos_activation_policy(window.app_handle(), &settings.menubar);
                     } else {
                         state.shutdown();
                         window.app_handle().exit(0);
                     }
-                } else if window.label() == "palette" || window.label() == "clipboard" {
+                } else if window.label() == "palette"
+                    || window.label() == "clipboard"
+                    || window.label() == "menubar"
+                {
                     api.prevent_close();
                     let _ = window.hide();
                 } else if (window.label() == "capture" || window.label().starts_with("capture-"))
@@ -79,6 +86,8 @@ pub fn run() {
             commands::system::show_main_window,
             commands::system::toggle_palette_window,
             commands::system::toggle_clipboard_window,
+            commands::system::toggle_menubar_window,
+            commands::system::get_menubar_status,
             commands::system::open_capture_window,
             commands::system::get_last_capture,
             commands::system::get_capture_snapshot,
@@ -152,13 +161,46 @@ pub fn run() {
             commands::daily::delete_hosts_profile,
             commands::daily::apply_system_hosts,
             commands::daily::get_network_info,
+            // tailscale file sync (#30)
+            commands::sync::get_tailscale_status,
+            commands::sync::get_sync_overview,
+            commands::sync::restart_sync_server,
+            commands::sync::start_sync_pairing,
+            commands::sync::pair_with_peer,
+            commands::sync::list_sync_peers,
+            commands::sync::remove_sync_peer,
+            commands::sync::ping_sync_peer,
+            commands::sync::list_remote_folders,
+            commands::sync::list_sync_folders,
+            commands::sync::upsert_sync_folder,
+            commands::sync::delete_sync_folder,
+            commands::sync::set_sync_folder_paused,
+            commands::sync::preview_sync_folder,
+            commands::sync::run_sync_folder,
+            commands::sync::run_sync_all,
+            commands::sync::cancel_sync_folder,
+            commands::sync::list_sync_conflicts,
+            commands::sync::get_sync_conflict_diff,
+            commands::sync::resolve_sync_conflict,
+            commands::sync::list_sync_trash,
+            commands::sync::restore_sync_trash_item,
+            commands::sync::purge_sync_trash,
+            commands::sync::list_sync_logs,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Doraemon application")
-        .run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
+        .run(|app, event| match event {
+            tauri::RunEvent::Exit => {
                 let state = app.state::<AppState>();
                 state.shutdown();
             }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } => {
+                let _ = commands::system::show_main_window_internal(app, None);
+            }
+            _ => {}
         });
 }

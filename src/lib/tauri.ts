@@ -16,6 +16,7 @@ import type {
   ImageConvertRequest,
   ImageConvertResult,
   KeepAwakeStatus,
+  MenubarStatusSnapshot,
   NetworkInfo,
   OcrResult,
   PinItem,
@@ -24,6 +25,7 @@ import type {
   PortInfo,
   RecorderStatus,
   RecordingResult,
+  RemoteFolderOffer,
   RenamePair,
   ScreenRegion,
   SnippetInput,
@@ -31,6 +33,19 @@ import type {
   StartRecordingRequest,
   StickyNote,
   StickyNoteInput,
+  SyncConflictDiffPayload,
+  SyncConflictItem,
+  SyncFolder,
+  SyncFolderInput,
+  SyncLogItem,
+  SyncOverviewStatus,
+  SyncPairingCode,
+  SyncPeer,
+  SyncPeerPingResult,
+  SyncPlanPreview,
+  SyncRunResult,
+  SyncTrashItem,
+  TailscaleStatus,
   TranslateRequest,
   TranslateResult,
   TranslationHistoryItem,
@@ -134,6 +149,8 @@ export const api = {
   showMainWindow: (toolId?: string | null) => invoke<void>("show_main_window", { toolId: toolId ?? null }),
   togglePaletteWindow: () => invoke<void>("toggle_palette_window"),
   toggleClipboardWindow: () => invoke<void>("toggle_clipboard_window"),
+  toggleMenubarWindow: () => invoke<void>("toggle_menubar_window"),
+  getMenubarStatus: () => invoke<MenubarStatusSnapshot>("get_menubar_status"),
   openCaptureWindow: (mode: "screenshot" | "color" | "ocr" | "qr") =>
     invoke<CaptureSnapshot>("open_capture_window", { mode }),
   getLastCapture: () => invoke<CaptureSnapshot | null>("get_last_capture"),
@@ -284,4 +301,61 @@ export const api = {
   applySystemHosts: (content: string) => invoke<string>("apply_system_hosts", { content }),
   getNetworkInfo: (fetchPublicIp = false) =>
     invoke<NetworkInfo>("get_network_info", { fetchPublicIp }),
+
+  // Tailscale File Sync (#30)
+  getTailscaleStatus: () => invoke<TailscaleStatus>("get_tailscale_status"),
+  getSyncOverview: () => invoke<SyncOverviewStatus>("get_sync_overview"),
+  restartSyncServer: () => invoke<string | null>("restart_sync_server"),
+  startSyncPairing: () => invoke<SyncPairingCode>("start_sync_pairing"),
+  pairWithPeer: (params: {
+    address: string;
+    port: number;
+    code: string;
+    tailscaleNodeId?: string | null;
+  }) =>
+    invoke<SyncPeer>("pair_with_peer", {
+      address: params.address,
+      port: params.port,
+      code: params.code,
+      tailscaleNodeId: params.tailscaleNodeId ?? null,
+    }),
+  listSyncPeers: () => invoke<SyncPeer[]>("list_sync_peers"),
+  removeSyncPeer: (peerId: string) => invoke<void>("remove_sync_peer", { peerId }),
+  pingSyncPeer: (peerId: string) => invoke<SyncPeerPingResult>("ping_sync_peer", { peerId }),
+  listRemoteFolders: (peerId: string) =>
+    invoke<RemoteFolderOffer[]>("list_remote_folders", { peerId }),
+  listSyncFolders: () => invoke<SyncFolder[]>("list_sync_folders"),
+  upsertSyncFolder: (input: SyncFolderInput) => invoke<SyncFolder>("upsert_sync_folder", { input }),
+  deleteSyncFolder: (folderId: string) => invoke<void>("delete_sync_folder", { folderId }),
+  setSyncFolderPaused: (folderId: string, paused: boolean) =>
+    invoke<void>("set_sync_folder_paused", { folderId, paused }),
+  previewSyncFolder: (folderId: string) =>
+    invoke<SyncPlanPreview>("preview_sync_folder", { folderId }),
+  runSyncFolder: (
+    folderId: string,
+    options?: { allowMassDelete?: boolean; conflictOverride?: string | null },
+  ) =>
+    invoke<SyncRunResult>("run_sync_folder", {
+      folderId,
+      allowMassDelete: options?.allowMassDelete ?? false,
+      conflictOverride: options?.conflictOverride ?? null,
+    }),
+  runSyncAll: () => invoke<SyncRunResult[]>("run_sync_all"),
+  cancelSyncFolder: (folderId: string) => invoke<boolean>("cancel_sync_folder", { folderId }),
+  listSyncConflicts: (folderId?: string | null) =>
+    invoke<SyncConflictItem[]>("list_sync_conflicts", { folderId: folderId ?? null }),
+  getSyncConflictDiff: (conflictId: string) =>
+    invoke<SyncConflictDiffPayload>("get_sync_conflict_diff", { conflictId }),
+  resolveSyncConflict: (
+    conflictId: string,
+    choice: "keep_local" | "keep_conflict" | "keep_both",
+  ) => invoke<string>("resolve_sync_conflict", { conflictId, choice }),
+  listSyncTrash: (folderId?: string | null, limit = 100) =>
+    invoke<SyncTrashItem[]>("list_sync_trash", { folderId: folderId ?? null, limit }),
+  restoreSyncTrashItem: (trashId: string) =>
+    invoke<string>("restore_sync_trash_item", { trashId }),
+  purgeSyncTrash: (folderId?: string | null) =>
+    invoke<number>("purge_sync_trash", { folderId: folderId ?? null }),
+  listSyncLogs: (folderId?: string | null, limit = 150) =>
+    invoke<SyncLogItem[]>("list_sync_logs", { folderId: folderId ?? null, limit }),
 };

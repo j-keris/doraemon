@@ -196,7 +196,7 @@ export default function BaseUnitTool() {
               <select
                 value={fromBase}
                 onChange={(e) => setFromBase(Number(e.target.value))}
-                className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2 text-[12.5px] font-medium text-[var(--text-primary)] outline-none"
+                className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 text-[12.5px] font-medium text-[var(--text-primary)] outline-none"
               >
                 <option value={2}>2 进制 (BIN)</option>
                 <option value={8}>8 进制 (OCT)</option>
@@ -347,7 +347,7 @@ export default function BaseUnitTool() {
               <select
                 value={storageUnit}
                 onChange={(e) => setStorageUnit(e.target.value)}
-                className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-[13px] text-[var(--text-primary)] outline-none"
+                className="self-stretch rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[13px] text-[var(--text-primary)] outline-none"
               >
                 {ALL_STORAGE_UNITS.map((u) => (
                   <option key={u.id} value={u.id}>

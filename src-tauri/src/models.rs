@@ -14,6 +14,68 @@ pub struct AppSettings {
     pub disabled_tools: Vec<String>,
     pub shortcuts: HashMap<String, String>,
     pub translator: TranslatorConfig,
+    pub menubar: MenubarConfig,
+    pub sync: SyncGlobalConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MenubarConfig {
+    pub enabled: bool,
+    pub icon_style: String,        // "template" | "color"
+    pub left_click_action: String, // "popover" | "menu" | "main"
+    pub hide_dock_icon: bool,
+    pub show_dock_when_main_open: bool,
+    pub title_mode: String,        // "compact" | "icon_only"
+    pub title_show_pomodoro: bool,
+    pub title_show_keep_awake: bool,
+    pub title_show_sync: bool,
+    pub title_show_recorder: bool,
+}
+
+impl Default for MenubarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            icon_style: "template".to_string(),
+            left_click_action: "popover".to_string(),
+            hide_dock_icon: false,
+            show_dock_when_main_open: true,
+            title_mode: "compact".to_string(),
+            title_show_pomodoro: true,
+            title_show_keep_awake: true,
+            title_show_sync: true,
+            title_show_recorder: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SyncGlobalConfig {
+    pub enabled: bool,
+    pub listen_port: u16,
+    pub device_id: String,
+    pub device_name: String,
+    pub trash_retention_days: u32,
+    pub trash_max_mb: u32,
+    pub mass_delete_guard_count: u32,
+    pub mass_delete_guard_ratio: f32,
+}
+
+impl Default for SyncGlobalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_port: 39421,
+            device_id: String::new(),
+            device_name: String::new(),
+            trash_retention_days: 14,
+            trash_max_mb: 1024,
+            mass_delete_guard_count: 20,
+            mass_delete_guard_ratio: 0.5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +129,8 @@ impl Default for AppSettings {
             disabled_tools: Vec::new(),
             shortcuts,
             translator: TranslatorConfig::default(),
+            menubar: MenubarConfig::default(),
+            sync: SyncGlobalConfig::default(),
         }
     }
 }
@@ -490,4 +554,257 @@ pub struct NetworkInfo {
     pub interfaces: Vec<NetworkInterfaceInfo>,
     pub dns_servers: Vec<String>,
     pub public_ip: Option<String>,
+}
+
+// ── Tailscale File Sync (#30) & Menu Bar Status ─────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscalePeerCandidate {
+    pub node_id: String,
+    pub host_name: String,
+    pub dns_name: String,
+    pub os: String,
+    pub ips: Vec<String>,
+    pub online: bool,
+    pub direct: bool,
+    pub relay: Option<String>,
+    pub cur_addr: Option<String>,
+    pub already_paired: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleStatus {
+    pub installed: bool,
+    pub cli_path: Option<String>,
+    pub running: bool,
+    pub backend_state: String,
+    pub self_node_id: Option<String>,
+    pub self_host_name: Option<String>,
+    pub self_dns_name: Option<String>,
+    pub self_ips: Vec<String>,
+    pub server_listening: bool,
+    pub server_bind_addr: Option<String>,
+    pub server_error: Option<String>,
+    pub peers: Vec<TailscalePeerCandidate>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPairingCode {
+    pub code: String,
+    pub expires_at: i64,
+    pub address: String,
+    pub port: u16,
+    pub device_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPeer {
+    pub id: String,
+    pub name: String,
+    pub tailscale_node_id: Option<String>,
+    pub address: String,
+    pub port: u16,
+    pub last_seen_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPeerPingResult {
+    pub peer_id: String,
+    pub reachable: bool,
+    pub latency_ms: Option<u64>,
+    pub remote_name: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFolderOffer {
+    pub id: String,
+    pub name: String,
+    pub mode: String,
+    pub ignore_patterns: Vec<String>,
+    pub already_bound: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncFolder {
+    pub id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub name: String,
+    pub local_path: String,
+    pub mode: String,            // "bidirectional" | "send_only" | "receive_only"
+    pub conflict_policy: String, // "keep_both" | "newer_wins" | "manual"
+    pub ignore_patterns: Vec<String>,
+    pub watch_enabled: bool,
+    pub interval_secs: u64,
+    pub paused: bool,
+    pub last_sync_at: Option<i64>,
+    pub last_status: String, // "idle" | "syncing" | "ok" | "conflict" | "guard_blocked" | "paused" | "error"
+    pub last_error: Option<String>,
+    pub file_count: u64,
+    pub total_bytes: u64,
+    pub conflict_count: u32,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncFolderInput {
+    pub id: Option<String>,
+    pub peer_id: String,
+    pub name: String,
+    pub local_path: String,
+    pub mode: String,
+    pub conflict_policy: String,
+    pub ignore_patterns: Vec<String>,
+    pub watch_enabled: bool,
+    pub interval_secs: u64,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncActionItem {
+    pub action: String,
+    pub rel_path: String,
+    pub from_path: Option<String>,
+    pub bytes: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPlanPreview {
+    pub folder_id: String,
+    pub folder_name: String,
+    pub is_initial_sync: bool,
+    pub uploads: u32,
+    pub downloads: u32,
+    pub deletes_remote: u32,
+    pub deletes_local: u32,
+    pub moves: u32,
+    pub conflicts: u32,
+    pub converged: u32,
+    pub transfer_bytes: u64,
+    pub mass_delete_triggered: bool,
+    pub mass_delete_reason: Option<String>,
+    pub actions: Vec<SyncActionItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRunResult {
+    pub folder_id: String,
+    pub status: String,
+    pub uploaded: u32,
+    pub downloaded: u32,
+    pub deleted_remote: u32,
+    pub deleted_local: u32,
+    pub moved: u32,
+    pub conflicts: u32,
+    pub transferred_bytes: u64,
+    pub duration_ms: u64,
+    pub message: String,
+    pub plan: Option<SyncPlanPreview>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncProgressEvent {
+    pub folder_id: String,
+    pub folder_name: String,
+    pub phase: String,
+    pub current_file: Option<String>,
+    pub done_files: u32,
+    pub total_files: u32,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflictItem {
+    pub id: String,
+    pub folder_id: String,
+    pub folder_name: String,
+    pub rel_path: String,
+    pub conflict_path: String,
+    pub local_size: u64,
+    pub local_mtime_ms: i64,
+    pub conflict_size: u64,
+    pub conflict_mtime_ms: i64,
+    pub is_text: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflictDiffPayload {
+    pub rel_path: String,
+    pub conflict_path: String,
+    pub local_text: String,
+    pub conflict_text: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncTrashItem {
+    pub id: String,
+    pub folder_id: String,
+    pub folder_name: String,
+    pub rel_path: String,
+    pub trash_path: String,
+    pub size: u64,
+    pub deleted_at: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncLogItem {
+    pub id: String,
+    pub folder_id: String,
+    pub level: String,
+    pub action: String,
+    pub rel_path: Option<String>,
+    pub bytes: u64,
+    pub detail: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncOverviewStatus {
+    pub enabled: bool,
+    pub server_listening: bool,
+    pub tailscale_running: bool,
+    pub self_ip: Option<String>,
+    pub peer_count: u32,
+    pub online_peer_count: u32,
+    pub folder_count: u32,
+    pub active_sync_count: u32,
+    pub conflict_count: u32,
+    pub error_count: u32,
+    pub last_sync_at: Option<i64>,
+    pub badge: String, // "idle" | "syncing" | "conflict" | "error" | "offline"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenubarStatusSnapshot {
+    pub keep_awake: KeepAwakeStatus,
+    pub recorder: RecorderStatus,
+    pub pomodoro_title: Option<String>,
+    pub sync: SyncOverviewStatus,
 }

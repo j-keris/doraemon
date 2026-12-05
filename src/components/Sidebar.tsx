@@ -8,7 +8,6 @@ import {
   PanelLeftOpen,
   Search,
   Settings,
-  Sparkles,
   Sun,
 } from "lucide-react";
 import { ToolIcon } from "@/components/ToolIcon";
@@ -67,59 +66,16 @@ export function Sidebar() {
   return (
     <aside
       aria-label="工具导航"
-      className={`flex h-full shrink-0 flex-col bg-[var(--bg-sidebar)] select-none transition-[width] duration-200 ease-out ${
-        collapsed ? "w-[64px]" : "w-[232px]"
+      style={{ background: "var(--bg-sidebar-gradient)" }}
+      className={`flex h-full shrink-0 flex-col select-none transition-[width] duration-200 ease-out ${
+        collapsed ? "w-[64px]" : "w-[234px]"
       }`}
     >
-      {/* Top drag region with macOS Overlay traffic-light inset */}
+      {/* Top drag region / macOS Overlay traffic-light inset */}
       <div
         data-tauri-drag-region
-        className={`flex shrink-0 items-center ${
-          isMacTauri
-            ? collapsed
-              ? "h-[38px] justify-center"
-              : "h-[42px] justify-between pr-2.5 pl-[78px]"
-            : collapsed
-              ? "h-[44px] justify-center"
-              : "h-[44px] justify-between px-3.5"
-        }`}
-      >
-        {!collapsed && (
-          <div
-            data-tauri-drag-region
-            className="flex min-w-0 items-center gap-2 text-[var(--text-primary)]"
-          >
-            <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-[var(--cta-bg)] text-[var(--cta-fg)]">
-              <Sparkles className="h-2.5 w-2.5" strokeWidth={2.2} />
-            </span>
-            <span
-              data-tauri-drag-region
-              className="truncate text-[13px] font-semibold tracking-[-0.015em]"
-            >
-              Doraemon
-            </span>
-          </div>
-        )}
-        {!collapsed && (
-          <button
-            type="button"
-            onClick={toggleSidebar}
-            title="折叠侧边栏"
-            aria-label="折叠侧边栏"
-            className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
-          >
-            <PanelLeftClose className="h-3.5 w-3.5" />
-          </button>
-        )}
-        {collapsed && !isMacTauri && (
-          <span
-            title="Doraemon"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--cta-bg)] text-[var(--cta-fg)]"
-          >
-            <Sparkles className="h-3.5 w-3.5" strokeWidth={2.2} />
-          </span>
-        )}
-      </div>
+        className={`shrink-0 ${isMacTauri ? "h-[38px]" : "h-3"}`}
+      />
 
       {/* Quick command palette pill trigger */}
       <div className={`shrink-0 pb-2.5 ${collapsed ? "px-2" : "px-3"}`}>
@@ -129,7 +85,7 @@ export function Sidebar() {
             onClick={() => setPaletteOpen(true)}
             title={`快速搜索 (${modSymbol}K)`}
             aria-label="快速搜索"
-            className="mx-auto flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--cindy-surface-chip)] text-[var(--text-secondary)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
+            className="mx-auto flex h-8 w-8 cursor-pointer items-center justify-center rounded-[9px] border border-[var(--border-color)] bg-[var(--bg-surface)]/85 text-[var(--text-secondary)] shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] dark:bg-white/[0.06] dark:hover:bg-white/[0.1]"
           >
             <Search className="h-3.5 w-3.5" />
           </button>
@@ -137,13 +93,13 @@ export function Sidebar() {
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
-            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--cindy-surface-chip)] px-3 py-1.5 text-[12px] text-[var(--text-muted)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-secondary)]"
+            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border border-[var(--border-color)] bg-[var(--bg-surface)]/85 px-2.5 py-1.5 text-[12px] text-[var(--text-muted)] shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-secondary)] dark:bg-white/[0.06] dark:hover:bg-white/[0.09]"
           >
             <span className="flex items-center gap-2 truncate">
               <Search className="h-3.5 w-3.5 shrink-0 opacity-75" />
               <span className="truncate">搜索工具、剪贴板…</span>
             </span>
-            <kbd className="shrink-0 rounded-full bg-[var(--bg-surface)]/80 px-1.5 py-0.5 font-mono text-[10px] leading-none text-[var(--text-muted)]">
+            <kbd className="shrink-0 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] leading-none text-[var(--text-muted)]">
               {modSymbol}K
             </kbd>
           </button>
@@ -169,7 +125,7 @@ export function Sidebar() {
                       type="button"
                       onClick={() => toggleCategory(group.category)}
                       aria-expanded={!isGroupCollapsed}
-                      className="mb-1 flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1 text-[11px] font-medium tracking-wide text-[var(--text-muted)] transition hover:text-[var(--text-secondary)]"
+                      className="mb-1 flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1 text-[10.5px] font-semibold tracking-[0.02em] text-[var(--text-muted)] transition hover:text-[var(--text-secondary)]"
                     >
                       <span className="flex items-center gap-1">
                         {isGroupCollapsed ? (
@@ -198,13 +154,13 @@ export function Sidebar() {
                               onClick={() => setActiveTool(tool.id)}
                               title={collapsed ? `${tool.name} — ${tool.description}` : tool.description}
                               aria-current={active ? "page" : undefined}
-                              className={`group flex w-full cursor-pointer items-center rounded-xl transition-colors ${
+                              className={`group flex w-full cursor-pointer items-center rounded-[9px] transition-all duration-150 ${
                                 collapsed
                                   ? "mx-auto h-8 w-8 justify-center"
                                   : "gap-2.5 px-2.5 py-[6.5px] text-left"
                               } ${
                                 active
-                                  ? "bg-[var(--cindy-surface-selected)] font-medium text-[var(--text-primary)]"
+                                  ? "bg-[var(--nav-active-bg)] font-medium text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
                                   : "text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
                               }`}
                             >
@@ -246,11 +202,11 @@ export function Sidebar() {
           title={`偏好设置 (${modSymbol},)`}
           aria-label="偏好设置"
           aria-current={activeTool === "settings" ? "page" : undefined}
-          className={`flex cursor-pointer items-center rounded-xl text-[12px] transition-colors ${
+          className={`flex cursor-pointer items-center rounded-[9px] text-[12px] transition-all duration-150 ${
             collapsed ? "h-8 w-8 justify-center" : "min-w-0 flex-1 gap-2 px-2.5 py-1.5"
           } ${
             activeTool === "settings"
-              ? "bg-[var(--cindy-surface-selected)] font-medium text-[var(--text-primary)]"
+              ? "bg-[var(--nav-active-bg)] font-medium text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
               : "text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
           }`}
         >
@@ -277,17 +233,19 @@ export function Sidebar() {
           <ThemeIcon className="h-[15px] w-[15px]" />
         </button>
 
-        {collapsed && (
-          <button
-            type="button"
-            onClick={toggleSidebar}
-            title="展开侧边栏"
-            aria-label="展开侧边栏"
-            className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
-          >
+        <button
+          type="button"
+          onClick={toggleSidebar}
+          title={collapsed ? "展开侧边栏" : "折叠侧边栏"}
+          aria-label={collapsed ? "展开侧边栏" : "折叠侧边栏"}
+          className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
+        >
+          {collapsed ? (
             <PanelLeftOpen className="h-[15px] w-[15px]" />
-          </button>
-        )}
+          ) : (
+            <PanelLeftClose className="h-[15px] w-[15px]" />
+          )}
+        </button>
       </div>
     </aside>
   );

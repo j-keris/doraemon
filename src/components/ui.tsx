@@ -20,12 +20,12 @@ export function ToolShell({
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-app)]">
       <div
         data-tauri-drag-region
-        className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] bg-[var(--bg-app)] px-6 py-4"
+        className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] bg-[var(--bg-header-glass)] px-6 py-4 backdrop-blur-md"
       >
         <div className="min-w-0 select-none" data-tauri-drag-region>
           <h1
             data-tauri-drag-region
-            className="truncate text-[16px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]"
+            className="truncate text-[17px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]"
           >
             {title}
           </h1>
@@ -66,12 +66,12 @@ export function SectionCard({
 }) {
   return (
     <div
-      className={`rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] ${className}`}
+      className={`rounded-[14px] border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] ${className}`}
     >
       {(title || extra) && (
-        <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-2.5">
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
           {title && (
-            <h2 className="text-[12.5px] font-medium tracking-[-0.01em] text-[var(--text-primary)]">
+            <h2 className="text-[13px] font-semibold tracking-[-0.012em] text-[var(--text-primary)]">
               {title}
             </h2>
           )}
@@ -118,7 +118,7 @@ export function CopyButton({
       type="button"
       onClick={handleCopy}
       disabled={disabled || !text}
-      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] font-medium text-[var(--text-secondary)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-38 ${pad} ${className}`}
+      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[9px] border border-[var(--border-color)] bg-[var(--bg-surface)] font-medium text-[var(--text-secondary)] shadow-[0_1px_1px_rgba(15,23,42,0.03)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-38 ${pad} ${className}`}
     >
       {copied ? (
         <Check className="h-3.5 w-3.5 text-emerald-500" />
@@ -142,25 +142,25 @@ export function Button({
 }) {
   const styles = {
     primary:
-      "bg-[var(--cta-bg)] text-[var(--cta-fg)] border-transparent hover:bg-[var(--cta-bg-hover)] shadow-xs",
+      "bg-[var(--cta-bg)] text-[var(--cta-fg)] border-transparent hover:bg-[var(--cta-bg-hover)] [box-shadow:var(--cta-shadow)]",
     secondary:
-      "bg-[var(--cindy-surface-chip)] text-[var(--text-primary)] border-[var(--border-color)] hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-selected)]",
+      "bg-[var(--bg-surface)] text-[var(--text-primary)] border-[var(--border-color)] shadow-[0_1px_1.5px_rgba(15,23,42,0.04)] hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover)] dark:bg-white/[0.06] dark:hover:bg-white/[0.1]",
     danger:
-      "bg-rose-600 text-white border-transparent hover:bg-rose-700 dark:bg-rose-500/90 dark:hover:bg-rose-500",
+      "bg-rose-500 text-white border-transparent shadow-[0_1px_2px_rgba(244,63,94,0.28),inset_0_1px_0_rgba(255,255,255,0.2)] hover:bg-rose-600 dark:bg-rose-500/90 dark:hover:bg-rose-500",
     ghost:
       "bg-transparent text-[var(--text-secondary)] border-transparent hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]",
   }[variant];
   const sizes = {
-    xs: "px-2.5 py-1 text-[11px] gap-1",
-    sm: "px-3.5 py-1.5 text-[12px] gap-1.5",
-    md: "px-4 py-2 text-[13px] gap-2",
+    xs: "px-2.5 py-1 text-[11px] gap-1 rounded-[8px]",
+    sm: "px-3.5 py-1.5 text-[12px] gap-1.5 rounded-[9px]",
+    md: "px-4 py-2 text-[13px] gap-2 rounded-[10px]",
   }[size];
 
   return (
     <button
       type="button"
       {...rest}
-      className={`inline-flex cursor-pointer items-center justify-center rounded-full border font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${styles} ${sizes} ${className}`}
+      className={`inline-flex cursor-pointer items-center justify-center border font-medium transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100 ${styles} ${sizes} ${className}`}
     >
       {children}
     </button>
@@ -178,14 +178,14 @@ export function Badge({
 }) {
   const tones = {
     neutral: "bg-[var(--cindy-surface-chip)] text-[var(--text-secondary)]",
-    blue: "bg-[#417CDD]/12 text-[#2F64BD] dark:text-[#78A6F2]",
+    blue: "bg-[var(--accent-soft)] text-[#0066D6] dark:text-[#64B5FF]",
     green: "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
     amber: "bg-amber-500/12 text-amber-700 dark:text-amber-300",
     red: "bg-rose-500/12 text-rose-700 dark:text-rose-300",
   }[tone];
   return (
     <span
-      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-medium ${tones} ${className}`}
+      className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10.5px] font-medium ${tones} ${className}`}
     >
       {children}
     </span>
@@ -218,7 +218,7 @@ export function EmptyState({
 export function NativeOnlyNotice({ message }: { message?: string }) {
   if (isTauri()) return null;
   return (
-    <div className="mb-4 flex items-center gap-2.5 rounded-2xl border border-[#417CDD]/20 bg-[#417CDD]/6 px-4 py-2.5 text-[12px] text-[#2F64BD] dark:text-[#8CB4F5]">
+    <div className="mb-4 flex items-center gap-2.5 rounded-[12px] border border-[var(--accent)]/20 bg-[var(--accent-soft)] px-4 py-2.5 text-[12px] text-[#0066D6] dark:text-[#64B5FF]">
       <Info className="h-4 w-4 shrink-0" />
       <span>
         {message ??
@@ -237,14 +237,14 @@ export function ToastHost() {
       {toasts.map((t) => {
         const ring =
           t.tone === "error"
-            ? "border-rose-500/35 bg-[#2A171A]/95 text-rose-100"
+            ? "border-rose-500/30 bg-rose-950/90 text-rose-100"
             : t.tone === "success"
-              ? "border-emerald-500/35 bg-[#14261E]/95 text-emerald-100"
-              : "border-[var(--border-color)] bg-[#1F1F1F]/95 text-[#EEEEEE] dark:bg-[#2A2A2A]/95";
+              ? "border-emerald-500/30 bg-slate-900/88 text-emerald-200 dark:bg-emerald-950/90"
+              : "border-white/12 bg-slate-900/88 text-slate-100 dark:bg-[#252932]/92";
         return (
           <div
             key={t.id}
-            className={`pointer-events-auto flex items-center gap-2 rounded-full border px-4 py-2 text-[12px] font-medium shadow-lg backdrop-blur-md ${ring}`}
+            className={`pointer-events-auto flex items-center gap-2 rounded-xl border px-3.5 py-2 text-[12px] font-medium shadow-[0_8px_24px_rgba(15,23,42,0.22)] backdrop-blur-xl ${ring}`}
           >
             <span>{t.message}</span>
             <button

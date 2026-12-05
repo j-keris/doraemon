@@ -54,17 +54,23 @@ interface AppStore {
 const LOCAL_SETTINGS_KEY = "doraemon.settings.v1";
 const LOCAL_PERF_MODE_KEY = "doraemon.perfMode.v1";
 
+function normalizeSettings(parsed?: Partial<AppSettings> | null): AppSettings {
+  if (!parsed) return DEFAULT_SETTINGS;
+  return {
+    ...DEFAULT_SETTINGS,
+    ...parsed,
+    shortcuts: { ...DEFAULT_SETTINGS.shortcuts, ...(parsed.shortcuts ?? {}) },
+    translator: { ...DEFAULT_SETTINGS.translator, ...(parsed.translator ?? {}) },
+    menubar: { ...DEFAULT_SETTINGS.menubar, ...(parsed.menubar ?? {}) },
+    sync: { ...DEFAULT_SETTINGS.sync, ...(parsed.sync ?? {}) },
+  };
+}
+
 function loadLocalSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(LOCAL_SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<AppSettings>;
-    return {
-      ...DEFAULT_SETTINGS,
-      ...parsed,
-      shortcuts: { ...DEFAULT_SETTINGS.shortcuts, ...(parsed.shortcuts ?? {}) },
-      translator: { ...DEFAULT_SETTINGS.translator, ...(parsed.translator ?? {}) },
-    };
+    return normalizeSettings(JSON.parse(raw) as Partial<AppSettings>);
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -127,7 +133,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   setShortcutWarnings: (warnings) => set({ shortcutWarnings: warnings }),
 
-  syncSettingsFromEvent: (settings) => {
+  syncSettingsFromEvent: (rawSettings) => {
+    const settings = normalizeSettings(rawSettings);
     const resolvedTheme = applyThemeClass(settings.theme);
     set({ settings, resolvedTheme });
     try {
@@ -145,7 +152,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     let platformInfo: PlatformInfo | null = get().platformInfo;
     if (isTauri()) {
       try {
-        settings = await api.getSettings();
+        settings = normalizeSettings(await api.getSettings());
       } catch (e) {
         console.warn("Failed to load settings from backend:", e);
       }
@@ -187,6 +194,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
       ...partial,
       shortcuts: partial.shortcuts ?? get().settings.shortcuts,
       translator: partial.translator ?? get().settings.translator,
+      menubar: partial.menubar
+        ? { ...get().settings.menubar, ...partial.menubar }
+        : get().settings.menubar,
+      sync: partial.sync
+        ? { ...get().settings.sync, ...partial.sync }
+        : get().settings.sync,
     };
     const resolvedTheme = applyThemeClass(next.theme);
     set({ settings: next, resolvedTheme });
@@ -197,7 +210,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
     if (isTauri()) {
       try {
-        const saved = await api.saveSettings(next);
+        const saved = normalizeSettings(await api.saveSettings(next));
         // Guard against out-of-order/stale responses overwriting newer rapid toggles.
         if (get().settings === next) {
           const syncedTheme = applyThemeClass(saved.theme);

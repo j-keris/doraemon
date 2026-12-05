@@ -15,6 +15,7 @@ export type ToolId =
   | "icon-generator"
   | "batch-rename"
   | "file-hash"
+  | "file-sync"
   | "screen-recorder"
   // Dev & Text (14-22)
   | "json-tool"
@@ -57,6 +58,30 @@ export interface TranslatorConfig {
   model: string;
 }
 
+export interface MenubarConfig {
+  enabled: boolean;
+  iconStyle: "template" | "color" | string;
+  leftClickAction: "popover" | "menu" | "main" | string;
+  hideDockIcon: boolean;
+  showDockWhenMainOpen: boolean;
+  titleMode: "compact" | "icon_only" | string;
+  titleShowPomodoro: boolean;
+  titleShowKeepAwake: boolean;
+  titleShowSync: boolean;
+  titleShowRecorder: boolean;
+}
+
+export interface SyncGlobalConfig {
+  enabled: boolean;
+  listenPort: number;
+  deviceId: string;
+  deviceName: string;
+  trashRetentionDays: number;
+  trashMaxMb: number;
+  massDeleteGuardCount: number;
+  massDeleteGuardRatio: number;
+}
+
 export interface AppSettings {
   theme: "system" | "light" | "dark";
   launchAtLogin: boolean;
@@ -68,6 +93,8 @@ export interface AppSettings {
   disabledTools: string[];
   shortcuts: Record<string, string>;
   translator: TranslatorConfig;
+  menubar: MenubarConfig;
+  sync: SyncGlobalConfig;
 }
 
 export interface PermissionStatus {
@@ -392,6 +419,221 @@ export interface NetworkInfo {
   publicIp?: string | null;
 }
 
+export interface TailscalePeerCandidate {
+  nodeId: string;
+  hostName: string;
+  dnsName: string;
+  os: string;
+  ips: string[];
+  online: boolean;
+  direct: boolean;
+  relay?: string | null;
+  curAddr?: string | null;
+  alreadyPaired: boolean;
+}
+
+export interface TailscaleStatus {
+  installed: boolean;
+  cliPath?: string | null;
+  running: boolean;
+  backendState: string;
+  selfNodeId?: string | null;
+  selfHostName?: string | null;
+  selfDnsName?: string | null;
+  selfIps: string[];
+  serverListening: boolean;
+  serverBindAddr?: string | null;
+  serverError?: string | null;
+  peers: TailscalePeerCandidate[];
+  error?: string | null;
+}
+
+export interface SyncPairingCode {
+  code: string;
+  expiresAt: number;
+  address: string;
+  port: number;
+  deviceName: string;
+}
+
+export interface SyncPeer {
+  id: string;
+  name: string;
+  tailscaleNodeId?: string | null;
+  address: string;
+  port: number;
+  lastSeenAt?: number | null;
+  createdAt: number;
+}
+
+export interface SyncPeerPingResult {
+  peerId: string;
+  reachable: boolean;
+  latencyMs?: number | null;
+  remoteName?: string | null;
+  error?: string | null;
+}
+
+export interface RemoteFolderOffer {
+  id: string;
+  name: string;
+  mode: string;
+  ignorePatterns: string[];
+  alreadyBound: boolean;
+}
+
+export interface SyncFolder {
+  id: string;
+  peerId: string;
+  peerName: string;
+  name: string;
+  localPath: string;
+  mode: "bidirectional" | "send_only" | "receive_only" | string;
+  conflictPolicy: "keep_both" | "newer_wins" | "manual" | string;
+  ignorePatterns: string[];
+  watchEnabled: boolean;
+  intervalSecs: number;
+  paused: boolean;
+  lastSyncAt?: number | null;
+  lastStatus: "idle" | "syncing" | "ok" | "conflict" | "guard_blocked" | "paused" | "error" | string;
+  lastError?: string | null;
+  fileCount: number;
+  totalBytes: number;
+  conflictCount: number;
+  createdAt: number;
+}
+
+export interface SyncFolderInput {
+  id?: string | null;
+  peerId: string;
+  name: string;
+  localPath: string;
+  mode: string;
+  conflictPolicy: string;
+  ignorePatterns: string[];
+  watchEnabled: boolean;
+  intervalSecs: number;
+  paused: boolean;
+}
+
+export interface SyncActionItem {
+  action: string;
+  relPath: string;
+  fromPath?: string | null;
+  bytes: number;
+  reason: string;
+}
+
+export interface SyncPlanPreview {
+  folderId: string;
+  folderName: string;
+  isInitialSync: boolean;
+  uploads: number;
+  downloads: number;
+  deletesRemote: number;
+  deletesLocal: number;
+  moves: number;
+  conflicts: number;
+  converged: number;
+  transferBytes: number;
+  massDeleteTriggered: boolean;
+  massDeleteReason?: string | null;
+  actions: SyncActionItem[];
+}
+
+export interface SyncRunResult {
+  folderId: string;
+  status: string;
+  uploaded: number;
+  downloaded: number;
+  deletedRemote: number;
+  deletedLocal: number;
+  moved: number;
+  conflicts: number;
+  transferredBytes: number;
+  durationMs: number;
+  message: string;
+  plan?: SyncPlanPreview | null;
+}
+
+export interface SyncProgressEvent {
+  folderId: string;
+  folderName: string;
+  phase: string;
+  currentFile?: string | null;
+  doneFiles: number;
+  totalFiles: number;
+  doneBytes: number;
+  totalBytes: number;
+  message?: string | null;
+}
+
+export interface SyncConflictItem {
+  id: string;
+  folderId: string;
+  folderName: string;
+  relPath: string;
+  conflictPath: string;
+  localSize: number;
+  localMtimeMs: number;
+  conflictSize: number;
+  conflictMtimeMs: number;
+  isText: boolean;
+  createdAt: number;
+}
+
+export interface SyncConflictDiffPayload {
+  relPath: string;
+  conflictPath: string;
+  localText: string;
+  conflictText: string;
+  truncated: boolean;
+}
+
+export interface SyncTrashItem {
+  id: string;
+  folderId: string;
+  folderName: string;
+  relPath: string;
+  trashPath: string;
+  size: number;
+  deletedAt: number;
+  reason: string;
+}
+
+export interface SyncLogItem {
+  id: string;
+  folderId: string;
+  level: string;
+  action: string;
+  relPath?: string | null;
+  bytes: number;
+  detail?: string | null;
+  createdAt: number;
+}
+
+export interface SyncOverviewStatus {
+  enabled: boolean;
+  serverListening: boolean;
+  tailscaleRunning: boolean;
+  selfIp?: string | null;
+  peerCount: number;
+  onlinePeerCount: number;
+  folderCount: number;
+  activeSyncCount: number;
+  conflictCount: number;
+  errorCount: number;
+  lastSyncAt?: number | null;
+  badge: "idle" | "syncing" | "conflict" | "error" | "offline" | string;
+}
+
+export interface MenubarStatusSnapshot {
+  keepAwake: KeepAwakeStatus;
+  recorder: RecorderStatus;
+  pomodoroTitle?: string | null;
+  sync: SyncOverviewStatus;
+}
+
 export interface ToolHandoff {
   target: ToolId;
   imageDataUrl?: string;
@@ -432,5 +674,27 @@ export const DEFAULT_SETTINGS: AppSettings = {
     apiUrl: "https://api.openai.com/v1/chat/completions",
     apiKey: "",
     model: "gpt-4o-mini",
+  },
+  menubar: {
+    enabled: true,
+    iconStyle: "template",
+    leftClickAction: "popover",
+    hideDockIcon: false,
+    showDockWhenMainOpen: true,
+    titleMode: "compact",
+    titleShowPomodoro: true,
+    titleShowKeepAwake: true,
+    titleShowSync: true,
+    titleShowRecorder: true,
+  },
+  sync: {
+    enabled: false,
+    listenPort: 39421,
+    deviceId: "",
+    deviceName: "",
+    trashRetentionDays: 14,
+    trashMaxMb: 1024,
+    massDeleteGuardCount: 20,
+    massDeleteGuardRatio: 0.5,
   },
 };

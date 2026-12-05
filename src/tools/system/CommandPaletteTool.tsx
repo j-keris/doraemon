@@ -53,7 +53,10 @@ export default function CommandPaletteTool() {
   const setPaletteOpen = useAppStore((s) => s.setPaletteOpen);
   const toast = useAppStore((s) => s.toast);
 
-  const globalShortcut = settings.shortcuts.palette || "未绑定";
+  const globalShortcut = (settings.shortcuts.palette || "未绑定").replaceAll(
+    "CmdOrCtrl",
+    "cmd/ctrl",
+  );
 
   const handleLaunchFloating = async () => {
     if (isTauri()) {
