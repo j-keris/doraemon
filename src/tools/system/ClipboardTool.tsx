@@ -257,6 +257,7 @@ export default function ClipboardTool() {
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const pendingImagesRef = useRef<Set<string>>(new Set());
+  const fetchItemsRef = useRef<() => Promise<void>>(async () => {});
   const demoMode = !isTauri();
 
   const fetchItems = useCallback(async () => {
@@ -283,6 +284,8 @@ export default function ClipboardTool() {
     }
   }, [demoMode, filter, query, toast]);
 
+  fetchItemsRef.current = fetchItems;
+
   useEffect(() => {
     const timer = setTimeout(() => {
       void fetchItems();
@@ -290,18 +293,27 @@ export default function ClipboardTool() {
     return () => clearTimeout(timer);
   }, [fetchItems]);
 
-  // Listen to backend clipboard watcher updates
+  // Listen to backend clipboard watcher updates ONCE (StrictMode / unmount-safe)
   useEffect(() => {
     if (demoMode) return;
+    let disposed = false;
     let unlisten: (() => void) | undefined;
-    void (async () => {
-      const { listen } = await import("@tauri-apps/api/event");
-      unlisten = await listen("doraemon://clipboard-updated", () => {
-        void fetchItems();
-      });
-    })();
-    return () => unlisten?.();
-  }, [demoMode, fetchItems]);
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen("doraemon://clipboard-updated", () => {
+          if (!disposed) void fetchItemsRef.current();
+        }),
+      )
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [demoMode]);
 
   const visibleItems = useMemo(() => {
     if (!demoMode) return items;
@@ -458,9 +470,10 @@ export default function ClipboardTool() {
     }
   };
 
-  // Keyboard navigation
+  // Keyboard navigation (with IME guard)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       const target = e.target as HTMLElement | null;
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === "f") {
@@ -533,36 +546,36 @@ export default function ClipboardTool() {
         {/* Search & Filter Row */}
         <div className="mb-3 flex shrink-0 flex-wrap items-center gap-2.5">
           <div className="relative min-w-[220px] flex-1">
-            <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+            <Search className="pointer-events-none absolute top-1/2 left-3.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
             <input
               ref={searchRef}
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="搜索内容或来源应用 (⌘F)…"
-              className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] py-1.5 pr-8 pl-9 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+              className="w-full rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] py-1.5 pr-8 pl-9 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
             />
             {query && (
               <button
                 type="button"
                 onClick={() => setQuery("")}
-                className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded-full p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                className="absolute top-1/2 right-2.5 -translate-y-1/2 cursor-pointer rounded-full p-0.5 text-[var(--text-muted)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
             )}
           </div>
 
-          <div className="flex items-center gap-0.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-1">
+          <div className="flex items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] p-1">
             {FILTER_TABS.map((t) => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setFilter(t.id)}
-                className={`rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                className={`cursor-pointer rounded-full px-3 py-1 text-[11.5px] font-medium transition-colors ${
                   filter === t.id
-                    ? "bg-[var(--accent)] text-white shadow-xs"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:var(--card-shadow)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover-soft)] hover:text-[var(--text-primary)]"
                 }`}
               >
                 {t.label}
@@ -603,18 +616,19 @@ export default function ClipboardTool() {
                     onClick={() => setSelectedId(item.id)}
                     onDoubleClick={() => void handleCopyItem(item)}
                     onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                       if (e.key === "Enter") void handleCopyItem(item, e.shiftKey);
                     }}
-                    className={`group flex cursor-pointer items-start gap-2.5 rounded-xl border px-3 py-2.5 transition-all select-none ${
+                    className={`group flex cursor-pointer items-start gap-2.5 rounded-2xl border px-3 py-2.5 transition-all select-none ${
                       selected
-                        ? "border-[var(--accent)]/60 bg-[var(--bg-surface)] shadow-xs ring-1 ring-[var(--accent)]/20"
-                        : "border-[var(--border-color)] bg-[var(--bg-surface)]/75 hover:border-[var(--border-color)] hover:bg-[var(--bg-surface)]"
+                        ? "border-[var(--cindy-border-strong)] bg-[var(--cindy-surface-selected)]"
+                        : "border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover-soft)]"
                     }`}
                   >
                     {/* Shortcut slot indicator inspired by Devoo */}
                     <div className="flex w-5 shrink-0 justify-center pt-0.5">
                       {idx < 9 ? (
-                        <span className="font-mono text-[11.5px] font-bold text-[var(--accent)]/80 tabular-nums">
+                        <span className="font-mono text-[11.5px] font-bold text-[#4DAAA0] tabular-nums dark:text-[#56B3A8]">
                           {idx + 1}
                         </span>
                       ) : (
@@ -734,7 +748,7 @@ export default function ClipboardTool() {
           </div>
 
           {/* Right: Detail Inspector */}
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] lg:col-span-7">
+          <div className="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] lg:col-span-7">
             {!selectedItem ? (
               <div className="flex h-full items-center justify-center p-8 text-[13px] text-[var(--text-muted)]">
                 选择左侧任意一条剪贴板记录查看详情
@@ -742,7 +756,7 @@ export default function ClipboardTool() {
             ) : (
               <>
                 {/* Inspector Header */}
-                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-color)] px-4 py-2.5">
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-2.5">
                   <div className="flex min-w-0 items-center gap-2">
                     <Badge tone={kindMeta(selectedItem.kind).tone}>
                       {kindMeta(selectedItem.kind).label}
@@ -957,9 +971,9 @@ export default function ClipboardTool() {
 
                 {/* Footer: Devoo-style Quick Transforms & Cross-tool Handoffs */}
                 {selectedItem.kind !== "image" && (
-                  <div className="shrink-0 space-y-2 border-t border-[var(--border-color)] bg-[var(--bg-subtle)]/40 px-4 py-2.5">
-                    <div className="flex flex-wrap items-center gap-1">
-                      <span className="mr-1 text-[11px] font-medium text-[var(--text-muted)]">
+                  <div className="shrink-0 space-y-2 border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 px-4 py-2.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="mr-0.5 text-[11px] font-medium text-[var(--text-muted)]">
                         快捷转换:
                       </span>
                       {QUICK_TRANSFORMS.map((tf) => (
@@ -967,7 +981,7 @@ export default function ClipboardTool() {
                           key={tf.id}
                           type="button"
                           onClick={() => void handleTransform(tf.id, tf.label)}
-                          className="rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--accent)]/50 hover:text-[var(--text-primary)]"
+                          className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] px-2.5 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-selected)] hover:text-[var(--text-primary)]"
                         >
                           {tf.label}
                         </button>

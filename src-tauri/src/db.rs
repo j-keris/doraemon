@@ -118,6 +118,17 @@ impl Database {
 
     fn seed_defaults(&self) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let already_seeded: bool = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'snippets_seeded'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        if already_seeded {
+            return Ok(());
+        }
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM snippets", [], |r| r.get(0))
             .unwrap_or(0);
@@ -154,6 +165,10 @@ impl Database {
                 );
             }
         }
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('snippets_seeded', '1')",
+            [],
+        );
         Ok(())
     }
 
@@ -304,14 +319,25 @@ impl AppState {
             }
             ka.active = false;
         }
-        if let Ok(mut rec) = self.recorder.lock() {
+        let (child, worker) = if let Ok(mut rec) = self.recorder.lock() {
             rec.stop_flag
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(mut c) = rec.child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
             rec.recording = false;
+            (rec.child.take(), rec.worker.take())
+        } else {
+            (None, None)
+        };
+        if let Some(mut c) = child {
+            crate::commands::media::stop_child_gracefully(&mut c);
+        }
+        if let Some(handle) = worker {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !handle.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
 }

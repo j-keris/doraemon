@@ -194,6 +194,37 @@ describe("computeRenamePreview", () => {
     expect(emptyStemRes.rows[0].error).toContain("不能为空");
   });
 
+  it("flags target filenames exceeding 255 UTF-8 bytes", () => {
+    // 85 CJK chars = 255 UTF-8 bytes (exact limit, extensionless)
+    const okCjk = computeRenamePreview(
+      [makeEntry("a")],
+      withRule({ find: "a", replace: "测".repeat(85) }),
+    );
+    expect(okCjk.errorCount).toBe(0);
+
+    // 86 CJK chars = 258 UTF-8 bytes (> 255)
+    const overCjk = computeRenamePreview(
+      [makeEntry("a")],
+      withRule({ find: "a", replace: "测".repeat(86) }),
+    );
+    expect(overCjk.errorCount).toBe(1);
+    expect(overCjk.rows[0].error).toBe("文件名超过 255 字节上限");
+
+    // 251 ASCII stem + ".txt" (4 bytes) = 255 OK; 252 + ".txt" = 256 rejected
+    const okAscii = computeRenamePreview(
+      [makeEntry("x.txt")],
+      withRule({ find: "x", replace: "a".repeat(251) }),
+    );
+    expect(okAscii.errorCount).toBe(0);
+
+    const overAscii = computeRenamePreview(
+      [makeEntry("x.txt")],
+      withRule({ find: "x", replace: "a".repeat(252) }),
+    );
+    expect(overAscii.errorCount).toBe(1);
+    expect(overAscii.rows[0].error).toBe("文件名超过 255 字节上限");
+  });
+
   it("handles invalid regex syntax gracefully without throwing", () => {
     const entries = [makeEntry("a.txt"), makeEntry("b.txt")];
     const result = computeRenamePreview(

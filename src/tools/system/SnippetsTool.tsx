@@ -370,7 +370,7 @@ export default function SnippetsTool() {
     a.href = url;
     a.download = `doraemon-snippets-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     toast(`已导出 ${snippets.length} 条片段`, "success");
   };
 
@@ -463,27 +463,27 @@ export default function SnippetsTool() {
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="搜索标题、触发词或内容…"
-              className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] py-1.5 pr-8 pl-9 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+              className="w-full rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] py-1.5 pr-8 pl-9 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
             />
             {query && (
               <button
                 type="button"
                 onClick={() => setQuery("")}
-                className="absolute top-1/2 right-2.5 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                className="absolute top-1/2 right-2.5 -translate-y-1/2 cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-1">
+          <div className="flex flex-wrap items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] p-1">
             <button
               type="button"
               onClick={() => setCategoryFilter("all")}
-              className={`rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+              className={`cursor-pointer rounded-full px-3 py-1 text-[11.5px] font-medium transition-colors ${
                 categoryFilter === "all"
-                  ? "bg-[var(--accent)] text-white"
-                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:var(--card-shadow)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover-soft)]"
               }`}
             >
               全部 ({snippets.length})
@@ -493,10 +493,10 @@ export default function SnippetsTool() {
                 key={cat}
                 type="button"
                 onClick={() => setCategoryFilter(cat)}
-                className={`rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                className={`cursor-pointer rounded-full px-3 py-1 text-[11.5px] font-medium transition-colors ${
                   categoryFilter === cat
-                    ? "bg-[var(--accent)] text-white"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:var(--card-shadow)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover-soft)]"
                 }`}
               >
                 {cat}
@@ -533,10 +533,10 @@ export default function SnippetsTool() {
                     onKeyDown={(e) => {
                       if (e.key === "Enter") selectSnippet(item);
                     }}
-                    className={`group flex cursor-pointer items-start justify-between gap-2.5 rounded-xl border px-3 py-2.5 transition-all select-none ${
+                    className={`group flex cursor-pointer items-start justify-between gap-2.5 rounded-2xl border px-3 py-2.5 transition-all select-none ${
                       active
-                        ? "border-[var(--accent)]/60 bg-[var(--bg-surface)] shadow-xs ring-1 ring-[var(--accent)]/20"
-                        : "border-[var(--border-color)] bg-[var(--bg-surface)]/75 hover:bg-[var(--bg-surface)]"
+                        ? "border-[var(--cindy-border-strong)] bg-[var(--cindy-surface-selected)]"
+                        : "border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover-soft)]"
                     }`}
                   >
                     <div className="min-w-0 flex-1">
@@ -583,7 +583,7 @@ export default function SnippetsTool() {
           </div>
 
           {/* Right: Editor & live preview */}
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] lg:col-span-7">
+          <div className="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] lg:col-span-7">
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-color)] px-4 py-2.5">
               <div className="flex items-center gap-2">
                 <span className="text-[13px] font-medium text-[var(--text-primary)]">

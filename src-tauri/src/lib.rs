@@ -33,7 +33,10 @@ pub fn run() {
                 eprintln!("[doraemon] tray setup warning: {e}");
             }
 
-            shortcuts::apply_shortcuts(app.handle(), &settings.shortcuts);
+            let shortcut_warnings = shortcuts::apply_shortcuts(app.handle(), &settings.shortcuts);
+            if !shortcut_warnings.is_empty() {
+                eprintln!("[doraemon] shortcut warnings: {}", shortcut_warnings.join("; "));
+            }
             commands::clipboard::spawn_clipboard_watcher(app.handle().clone());
 
             if settings.start_minimized || std::env::args().any(|a| a == "--minimized") {
@@ -51,6 +54,9 @@ pub fn run() {
                     if settings.minimize_to_tray {
                         api.prevent_close();
                         let _ = window.hide();
+                    } else {
+                        state.shutdown();
+                        window.app_handle().exit(0);
                     }
                 } else if window.label() == "palette" {
                     api.prevent_close();
@@ -85,7 +91,6 @@ pub fn run() {
             // capture / pin / color picker (#2, #3, #4)
             commands::capture::capture_screen,
             commands::capture::save_data_url_image,
-            commands::capture::save_temp_image,
             commands::capture::create_pin_window,
             commands::capture::list_pins,
             commands::capture::get_pin_item,

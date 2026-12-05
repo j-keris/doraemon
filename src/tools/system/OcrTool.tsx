@@ -88,14 +88,17 @@ export default function OcrTool() {
   const [dragOver, setDragOver] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const reqIdRef = useRef(0);
   const languagesRef = useRef(languages);
   languagesRef.current = languages;
 
   const executeOcr = useCallback(
     async (dataUrl: string, langs?: string[]) => {
+      const reqId = ++reqIdRef.current;
       setImageDataUrl(dataUrl);
       setErrorMsg(null);
       if (!isTauri()) {
+        setRunning(false);
         setMeta({ engine: "Preview Stub", durationMs: 0 });
         setRawText("");
         setEditedText("");
@@ -108,6 +111,7 @@ export default function OcrTool() {
           imageDataUrl: dataUrl,
           languages: langs ?? languagesRef.current,
         });
+        if (reqId !== reqIdRef.current) return;
         setRawText(res.text);
         setEditedText(mergeLines ? mergeBrokenLines(res.text) : res.text);
         setMeta({ engine: res.engine, durationMs: res.durationMs });
@@ -117,11 +121,14 @@ export default function OcrTool() {
           toast(`识别完成 (${res.durationMs} ms)`, "success");
         }
       } catch (e) {
+        if (reqId !== reqIdRef.current) return;
         const msg = String(e);
         setErrorMsg(msg);
         toast(`OCR 识别失败: ${msg}`, "error");
       } finally {
-        setRunning(false);
+        if (reqId === reqIdRef.current) {
+          setRunning(false);
+        }
       }
     },
     [mergeLines, toast],
@@ -276,7 +283,7 @@ export default function OcrTool() {
         <NativeOnlyNotice message="浏览器预览模式不支持调用本地 Apple Vision / Tesseract OCR 引擎；通过 pnpm tauri dev 启动桌面端即可完全离线高精度识别。" />
 
         {/* Language multi-select bar */}
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2 [box-shadow:var(--card-shadow)]">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="mr-1 text-[11.5px] font-medium text-[var(--text-muted)]">
               识别语言:
@@ -288,10 +295,10 @@ export default function OcrTool() {
                   key={lang.code}
                   type="button"
                   onClick={() => toggleLanguage(lang.code)}
-                  className={`rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                  className={`cursor-pointer rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
                     active
-                      ? "border-[var(--accent)]/40 bg-[var(--accent)]/12 text-[var(--accent)]"
-                      : "border-[var(--border-color)] bg-[var(--bg-subtle)]/50 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      ? "border-[var(--cindy-border-strong)] bg-[var(--cindy-surface-selected)] text-[var(--text-primary)]"
+                      : "border-[var(--border-color)] bg-[var(--cindy-surface-chip)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                   }`}
                 >
                   {lang.label}
@@ -349,6 +356,8 @@ export default function OcrTool() {
                     size="xs"
                     variant="ghost"
                     onClick={() => {
+                      reqIdRef.current += 1;
+                      setRunning(false);
                       setImageDataUrl(null);
                       setRawText("");
                       setEditedText("");

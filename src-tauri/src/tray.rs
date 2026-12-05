@@ -72,26 +72,22 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
                     let _ = commands::system::show_main_window_internal(app, None);
                 }
                 "palette" => {
-                    let _ = commands::system::toggle_palette_window_internal(app);
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = commands::system::toggle_palette_window_internal(&handle);
+                    });
                 }
                 "screenshot" => {
+                    let _ = app.emit("doraemon://navigate", "screenshot");
                     let _ = app.emit("doraemon://trigger-action", "screenshot");
-                    let _ = commands::system::show_main_window_internal(
-                        app,
-                        Some("screenshot".to_string()),
-                    );
                 }
                 "color" => {
+                    let _ = app.emit("doraemon://navigate", "color-picker");
                     let _ = app.emit("doraemon://trigger-action", "color-picker");
-                    let _ = commands::system::show_main_window_internal(
-                        app,
-                        Some("color-picker".to_string()),
-                    );
                 }
                 "ocr" => {
+                    let _ = app.emit("doraemon://navigate", "ocr");
                     let _ = app.emit("doraemon://trigger-action", "ocr");
-                    let _ =
-                        commands::system::show_main_window_internal(app, Some("ocr".to_string()));
                 }
                 "pin" => {
                     let _ = app.emit("doraemon://trigger-action", "pin-clipboard");
@@ -115,7 +111,10 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
                     let currently_active = state
                         .keep_awake
                         .lock()
-                        .map(|k| k.active)
+                        .map(|mut k| {
+                            commands::daily::refresh_keep_awake_if_expired(&mut k);
+                            k.active
+                        })
                         .unwrap_or(false);
                     let _ = commands::daily::set_keep_awake_internal(
                         app,

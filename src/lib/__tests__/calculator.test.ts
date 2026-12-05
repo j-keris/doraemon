@@ -40,6 +40,8 @@ describe("evaluateExpression", () => {
     expect(evaluateExpression("100 + 20%")).toMatchObject({ ok: true, value: 120, formatted: "120" });
     expect(evaluateExpression("100 - 20%")).toMatchObject({ ok: true, value: 80, formatted: "80" });
     expect(evaluateExpression("100 + 20% - 10%")).toMatchObject({ ok: true, value: 108, formatted: "108" });
+    expect(evaluateExpression("100 + -10%")).toMatchObject({ ok: true, value: 90, formatted: "90" });
+    expect(evaluateExpression("100 - (10%)")).toMatchObject({ ok: true, value: 90, formatted: "90" });
     expect(evaluateExpression("50% * 200")).toMatchObject({ ok: true, value: 100, formatted: "100" });
     expect(evaluateExpression("10% - 3")).toMatchObject({ ok: true, formatted: "-2.9" });
   });
@@ -99,6 +101,8 @@ describe("evaluateExpression", () => {
     expect(evaluateExpression("ln(e)")).toMatchObject({ ok: true, formatted: "1" });
     expect(evaluateExpression("exp(0)")).toMatchObject({ ok: true, value: 1 });
     expect(evaluateExpression("round(3.14159, 2)")).toMatchObject({ ok: true, formatted: "3.14" });
+    expect(evaluateExpression("round(-1.005, 2)")).toMatchObject({ ok: true, value: -1.01, formatted: "-1.01" });
+    expect(evaluateExpression("round(-0.001, 2)")).toMatchObject({ ok: true, value: 0, formatted: "0" });
     expect(evaluateExpression("floor(3.9)")).toMatchObject({ ok: true, value: 3 });
     expect(evaluateExpression("ceil(3.1)")).toMatchObject({ ok: true, value: 4 });
     expect(evaluateExpression("trunc(-3.9)")).toMatchObject({ ok: true, value: -3 });

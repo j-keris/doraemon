@@ -7,14 +7,25 @@ use crate::models::{
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::process::Command;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 
 static LAST_PALETTE_SHOW_MS: AtomicI64 = AtomicI64::new(0);
+static CAPTURE_HID_MAIN: AtomicBool = AtomicBool::new(false);
+static CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
 const PALETTE_BLUR_DEBOUNCE_MS: i64 = 300;
 const MAX_IMPORT_JSON_BYTES: usize = 10 * 1024 * 1024;
+
+fn restore_main_window_if_hidden(app: &AppHandle) {
+    if let Some(main) = app.get_webview_window("main") {
+        if !main.is_visible().unwrap_or(false) {
+            let _ = main.unminimize();
+            let _ = main.show();
+        }
+    }
+}
 
 #[cfg(target_os = "macos")]
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -82,6 +93,7 @@ fn sync_autostart_best_effort(app: &AppHandle, enabled: bool) {
 }
 
 pub fn show_main_window_internal(app: &AppHandle, tool_id: Option<String>) -> Result<(), String> {
+    CAPTURE_HID_MAIN.store(false, Ordering::SeqCst);
     let win = app
         .get_webview_window("main")
         .ok_or_else(|| "主窗口不存在".to_string())?;
@@ -419,8 +431,10 @@ pub fn save_settings(
 ) -> Result<AppSettings, String> {
     let cleaned = sanitize_settings(settings);
     state.db.save_settings(&cleaned)?;
-    crate::shortcuts::apply_shortcuts(&app, &cleaned.shortcuts);
+    let warnings = crate::shortcuts::apply_shortcuts(&app, &cleaned.shortcuts);
     sync_autostart_best_effort(&app, cleaned.launch_at_login);
+    let _ = app.emit("doraemon://settings-changed", &cleaned);
+    let _ = app.emit("doraemon://shortcut-warnings", &warnings);
     Ok(cleaned)
 }
 
@@ -446,9 +460,7 @@ pub fn get_platform_info(state: State<'_, AppState>) -> PlatformInfo {
         accessibility: "not_required".to_string(),
     };
 
-    let has_swift = std::path::Path::new("/usr/bin/swiftc").exists()
-        || command_exists("swiftc")
-        || command_exists("swift");
+    let has_swift = crate::commands::ocr::has_real_swift_toolchain();
 
     PlatformInfo {
         os: std::env::consts::OS.to_string(),
@@ -495,8 +507,10 @@ pub fn open_permission_settings(kind: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn apply_window_preset(preset: String) -> Result<String, String> {
-    apply_window_preset_internal(&preset)
+pub async fn apply_window_preset(preset: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || apply_window_preset_internal(&preset))
+        .await
+        .map_err(|e| format!("窗口调整任务异常中断: {e}"))?
 }
 
 #[tauri::command]
@@ -505,7 +519,7 @@ pub fn show_main_window(app: AppHandle, tool_id: Option<String>) -> Result<(), S
 }
 
 #[tauri::command]
-pub fn toggle_palette_window(app: AppHandle) -> Result<(), String> {
+pub async fn toggle_palette_window(app: AppHandle) -> Result<(), String> {
     toggle_palette_window_internal(&app)
 }
 
@@ -523,19 +537,62 @@ pub async fn open_capture_window(
         other => return Err(format!("不支持的遮罩采集模式: {other}")),
     };
 
+    let gen = CAPTURE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let prev_hid_main = CAPTURE_HID_MAIN.swap(false, Ordering::SeqCst);
+
     if let Some(existing) = app.get_webview_window("capture") {
         let _ = existing.hide();
         let _ = existing.close();
     }
 
-    // Brief pause so menus/popovers or any prior capture overlay finish dismissing before snapshotting.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let main_was_visible = app
+        .get_webview_window("main")
+        .map(|w| {
+            let visible = w.is_visible().unwrap_or(false);
+            if visible {
+                let _ = w.hide();
+            }
+            visible
+        })
+        .unwrap_or(false);
+
+    let palette_was_visible = app
+        .get_webview_window("palette")
+        .map(|w| {
+            let visible = w.is_visible().unwrap_or(false);
+            if visible {
+                let _ = w.hide();
+            }
+            visible
+        })
+        .unwrap_or(false);
+
+    let hid_main = prev_hid_main || main_was_visible;
+
+    // Wait longer when hiding app windows so macOS fade/compositor settles before snapshotting.
+    let delay_ms = if main_was_visible || palette_was_visible {
+        220
+    } else {
+        120
+    };
+    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
 
     let data_dir = state.db.data_dir.clone();
-    let mut snapshot =
+    let snapshot_res =
         tokio::task::spawn_blocking(move || capture_screen_sync(&data_dir, "fullscreen", None))
             .await
-            .map_err(|e| format!("全屏采样任务异常: {e}"))??;
+            .map_err(|e| format!("全屏采样任务异常: {e}"))
+            .and_then(|r| r);
+
+    let mut snapshot = match snapshot_res {
+        Ok(s) => s,
+        Err(e) => {
+            if hid_main && CAPTURE_GEN.load(Ordering::SeqCst) == gen {
+                restore_main_window_if_hidden(&app);
+            }
+            return Err(e);
+        }
+    };
     snapshot.mode = valid_mode.to_string();
 
     if let Ok(mut guard) = state.last_capture.lock() {
@@ -565,9 +622,29 @@ pub async fn open_capture_window(
         builder = builder.fullscreen(true);
     }
 
-    let win = builder
-        .build()
-        .map_err(|e| format!("创建全屏选区窗口失败: {e}"))?;
+    let win = match builder.build() {
+        Ok(w) => w,
+        Err(e) => {
+            if hid_main && CAPTURE_GEN.load(Ordering::SeqCst) == gen {
+                restore_main_window_if_hidden(&app);
+            }
+            return Err(format!("创建全屏选区窗口失败: {e}"));
+        }
+    };
+
+    CAPTURE_HID_MAIN.store(hid_main, Ordering::SeqCst);
+    let app_for_close = app.clone();
+    win.on_window_event(move |event| {
+        if matches!(
+            event,
+            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+        ) && CAPTURE_GEN.load(Ordering::SeqCst) == gen
+            && CAPTURE_HID_MAIN.swap(false, Ordering::SeqCst)
+        {
+            restore_main_window_if_hidden(&app_for_close);
+        }
+    });
+
     let _ = win.set_visible_on_all_workspaces(true);
     let _ = win.set_focus();
     let _ = app.emit("doraemon://capture-ready", &snapshot);
@@ -907,8 +984,10 @@ pub fn import_app_data(
     }
 
     if let Some(settings) = backup.settings {
-        crate::shortcuts::apply_shortcuts(&app, &settings.shortcuts);
+        let warnings = crate::shortcuts::apply_shortcuts(&app, &settings.shortcuts);
         sync_autostart_best_effort(&app, settings.launch_at_login);
+        let _ = app.emit("doraemon://settings-changed", &settings);
+        let _ = app.emit("doraemon://shortcut-warnings", &warnings);
     }
 
     Ok(())

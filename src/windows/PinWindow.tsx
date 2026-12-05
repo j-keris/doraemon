@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Check,
   Copy,
@@ -165,10 +166,16 @@ export default function PinWindow({ pinId }: { pinId: string }) {
     void applyZoom(zoom * factor);
   };
 
+  const handleStartDrag = (e: React.MouseEvent) => {
+    if (!isTauri() || clickThrough || e.button !== 0 || e.detail !== 1) return;
+    if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
+    void getCurrentWindow().startDragging().catch(() => {});
+  };
+
   if (!pin) {
     return (
       <div
-        data-tauri-drag-region
+        onMouseDown={handleStartDrag}
         className="flex h-screen w-screen items-center justify-center rounded-xl border border-white/15 bg-zinc-900/80 text-[12px] text-white/70"
       >
         加载贴图中…
@@ -178,7 +185,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
 
   return (
     <div
-      data-tauri-drag-region
+      onMouseDown={handleStartDrag}
       onDoubleClick={() => {
         if (!clickThrough) void closePin();
       }}
@@ -189,7 +196,6 @@ export default function PinWindow({ pinId }: { pinId: string }) {
       }`}
     >
       <img
-        data-tauri-drag-region
         src={pin.dataUrl}
         alt={pin.title}
         draggable={false}

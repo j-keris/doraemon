@@ -348,15 +348,41 @@ where
     "text"
 }
 
-/// Strip simple HTML tags and collapse whitespace when copying as plain text.
+fn looks_like_html(raw: &str) -> bool {
+    if !raw.contains('<') || !raw.contains('>') {
+        return false;
+    }
+    static HTML_PAIR_CLOSE: OnceLock<Regex> = OnceLock::new();
+    static HTML_VOID_TAG: OnceLock<Regex> = OnceLock::new();
+
+    let re = code_regexes();
+    if re.html_open.is_match(raw) {
+        return true;
+    }
+    let close_re =
+        HTML_PAIR_CLOSE.get_or_init(|| Regex::new(r"</[a-zA-Z][a-zA-Z0-9-]*\s*>").unwrap());
+    if close_re.is_match(raw) && re.html_tag.is_match(raw) {
+        return true;
+    }
+    let void_re = HTML_VOID_TAG.get_or_init(|| {
+        Regex::new(r"(?i)<(?:br|hr|img|input|meta|link)\b[^<>]*/?>").unwrap()
+    });
+    void_re.is_match(raw)
+}
+
+/// Strip HTML tags and normalize whitespace only when input looks like HTML;
+/// plain text and code snippets (e.g. `a < b && c > d`) are preserved verbatim (normalizing `\r\n`).
 pub fn strip_to_plain_text(raw: &str) -> String {
+    if !looks_like_html(raw) {
+        return if raw.contains("\r\n") {
+            raw.replace("\r\n", "\n")
+        } else {
+            raw.to_string()
+        };
+    }
     static TAG_RE: OnceLock<Regex> = OnceLock::new();
     let tag_re = TAG_RE.get_or_init(|| Regex::new(r"(?s)<[^>]+>").unwrap());
-    let without_tags = if raw.contains('<') && raw.contains('>') {
-        tag_re.replace_all(raw, " ")
-    } else {
-        Cow::Borrowed(raw)
-    };
+    let without_tags = tag_re.replace_all(raw, " ");
     let unescaped = without_tags
         .replace("&nbsp;", " ")
         .replace("&amp;", "&")
@@ -400,6 +426,47 @@ struct PasteboardMeta {
     app_name: String,
     bundle_id: String,
     types: Vec<String>,
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "objc", kind = "dylib")]
+extern "C" {
+    fn objc_getClass(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn sel_registerName(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn objc_msgSend();
+    fn objc_autoreleasePoolPush() -> *mut std::ffi::c_void;
+    fn objc_autoreleasePoolPop(pool: *mut std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {}
+
+#[cfg(target_os = "macos")]
+fn macos_pasteboard_change_count() -> Option<isize> {
+    use std::ffi::c_void;
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let result = (|| {
+            let cls = objc_getClass(c"NSPasteboard".as_ptr());
+            if cls.is_null() {
+                return None;
+            }
+            let sel_general = sel_registerName(c"generalPasteboard".as_ptr());
+            let send_pb: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let pb = send_pb(cls, sel_general);
+            if pb.is_null() {
+                return None;
+            }
+            let sel_count = sel_registerName(c"changeCount".as_ptr());
+            let send_count: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
+                std::mem::transmute(objc_msgSend as *const ());
+            Some(send_count(pb, sel_count))
+        })();
+        objc_autoreleasePoolPop(pool);
+        result
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -654,27 +721,57 @@ pub fn write_text_to_clipboard(state: &AppState, text: &str) -> Result<(), Strin
     res
 }
 
-fn write_rgba_to_clipboard(
-    state: &AppState,
-    width: usize,
-    height: usize,
-    rgba: Vec<u8>,
-) -> Result<(), String> {
-    let new_hash = hash_image_rgba(width, height, &rgba);
+async fn write_text_to_clipboard_async(state: &AppState, text: String) -> Result<(), String> {
+    let new_hash = hash_text(&text);
     let prev_hash = {
         let mut guard = state.last_clipboard_hash.lock().map_err(|e| e.to_string())?;
         std::mem::replace(&mut *guard, new_hash)
     };
-    let res = arboard::Clipboard::new()
-        .map_err(|e| format!("无法访问系统剪贴板: {e}"))
-        .and_then(|mut cb| {
-            cb.set_image(arboard::ImageData {
-                width,
-                height,
-                bytes: Cow::Owned(rgba),
+    let res = tokio::task::spawn_blocking(move || {
+        arboard::Clipboard::new()
+            .map_err(|e| format!("无法访问系统剪贴板: {e}"))
+            .and_then(|mut cb| {
+                cb.set_text(text)
+                    .map_err(|e| format!("写入剪贴板文本失败: {e}"))
             })
-            .map_err(|e| format!("写入剪贴板图片失败: {e}"))
-        });
+    })
+    .await
+    .map_err(|e| format!("写入剪贴板任务异常中断: {e}"))
+    .and_then(|r| r);
+    if res.is_err() {
+        if let Ok(mut guard) = state.last_clipboard_hash.lock() {
+            *guard = prev_hash;
+        }
+    }
+    res
+}
+
+async fn write_rgba_to_clipboard_async(
+    state: &AppState,
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+    new_hash: String,
+) -> Result<(), String> {
+    let prev_hash = {
+        let mut guard = state.last_clipboard_hash.lock().map_err(|e| e.to_string())?;
+        std::mem::replace(&mut *guard, new_hash)
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        arboard::Clipboard::new()
+            .map_err(|e| format!("无法访问系统剪贴板: {e}"))
+            .and_then(|mut cb| {
+                cb.set_image(arboard::ImageData {
+                    width,
+                    height,
+                    bytes: Cow::Owned(rgba),
+                })
+                .map_err(|e| format!("写入剪贴板图片失败: {e}"))
+            })
+    })
+    .await
+    .map_err(|e| format!("写入剪贴板图片任务异常中断: {e}"))
+    .and_then(|r| r);
     if res.is_err() {
         if let Ok(mut guard) = state.last_clipboard_hash.lock() {
             *guard = prev_hash;
@@ -684,11 +781,13 @@ fn write_rgba_to_clipboard(
 }
 
 pub fn spawn_clipboard_watcher(app: AppHandle) {
-    // shortcut: polls arboard on a background thread (with JXA NSPasteboard privacy check on hash change), upgrade to a persistent NSPasteboard changeCount helper (like devoo/macos-clipboard.m) when adding auto-paste or Finder file URL tracking
+    // shortcut: background poll gated on NSPasteboard.changeCount on macOS (JXA privacy check only on change); upgrade to persistent native helper (like devoo/macos-clipboard.m) when adding auto-paste or Finder file URL tracking
     let _ = std::thread::Builder::new()
         .name("doraemon-clipboard-watcher".to_string())
         .spawn(move || {
             let mut clipboard = arboard::Clipboard::new().ok();
+            #[cfg(target_os = "macos")]
+            let mut last_change_count: Option<isize> = None;
 
             loop {
                 let state = app.state::<AppState>();
@@ -702,6 +801,14 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                 let Some(cb) = clipboard.as_mut() else {
                     continue;
                 };
+
+                #[cfg(target_os = "macos")]
+                if let Some(count) = macos_pasteboard_change_count() {
+                    if last_change_count == Some(count) {
+                        continue;
+                    }
+                    last_change_count = Some(count);
+                }
 
                 // Prefer non-empty text over preview bitmap (Excel/Word/Keynote copy both, per devoo classifier.js).
                 if let Ok(text) = cb.get_text() {
@@ -963,21 +1070,29 @@ pub fn copy_text_to_clipboard(state: State<'_, AppState>, text: String) -> Resul
 }
 
 #[tauri::command]
-pub fn copy_image_base64_to_clipboard(
+pub async fn copy_image_base64_to_clipboard(
     state: State<'_, AppState>,
     data_url: String,
 ) -> Result<(), String> {
-    let bytes = decode_data_url(&data_url)?;
-    let rgba = image::load_from_memory(&bytes)
-        .map_err(|e| format!("解析图片失败: {e}"))?
-        .to_rgba8();
-    let width = rgba.width() as usize;
-    let height = rgba.height() as usize;
-    write_rgba_to_clipboard(&state, width, height, rgba.into_raw())
+    let (width, height, raw, new_hash) = tokio::task::spawn_blocking(move || {
+        let bytes = decode_data_url(&data_url)?;
+        let rgba = image::load_from_memory(&bytes)
+            .map_err(|e| format!("解析图片失败: {e}"))?
+            .to_rgba8();
+        let width = rgba.width() as usize;
+        let height = rgba.height() as usize;
+        let raw = rgba.into_raw();
+        let hash = hash_image_rgba(width, height, &raw);
+        Ok::<(usize, usize, Vec<u8>, String), String>((width, height, raw, hash))
+    })
+    .await
+    .map_err(|e| format!("解码剪贴板图片任务异常中断: {e}"))??;
+
+    write_rgba_to_clipboard_async(&state, width, height, raw, new_hash).await
 }
 
 #[tauri::command]
-pub fn copy_clipboard_item(
+pub async fn copy_clipboard_item(
     state: State<'_, AppState>,
     id: String,
     plain_text: Option<bool>,
@@ -1000,22 +1115,33 @@ pub fn copy_clipboard_item(
         let img_path = item
             .image_path
             .ok_or_else(|| "图片记录缺少文件路径".to_string())?;
-        let file_bytes = std::fs::read(&img_path)
-            .map_err(|_| "原图文件已被清理或不存在".to_string())?;
-        let rgba = image::load_from_memory(&file_bytes)
-            .map_err(|e| format!("解析剪贴板图片失败: {e}"))?
-            .to_rgba8();
-        let width = rgba.width() as usize;
-        let height = rgba.height() as usize;
-        return write_rgba_to_clipboard(&state, width, height, rgba.into_raw());
+        let (width, height, raw, new_hash) = tokio::task::spawn_blocking(move || {
+            let file_bytes = std::fs::read(&img_path)
+                .map_err(|_| "原图文件已被清理或不存在".to_string())?;
+            let rgba = image::load_from_memory(&file_bytes)
+                .map_err(|e| format!("解析剪贴板图片失败: {e}"))?
+                .to_rgba8();
+            let width = rgba.width() as usize;
+            let height = rgba.height() as usize;
+            let raw = rgba.into_raw();
+            let hash = hash_image_rgba(width, height, &raw);
+            Ok::<(usize, usize, Vec<u8>, String), String>((width, height, raw, hash))
+        })
+        .await
+        .map_err(|e| format!("读取剪贴板图片任务异常中断: {e}"))??;
+
+        return write_rgba_to_clipboard_async(&state, width, height, raw, new_hash).await;
     }
 
     let text = if want_plain {
-        strip_to_plain_text(&item.content)
+        let content = item.content;
+        tokio::task::spawn_blocking(move || strip_to_plain_text(&content))
+            .await
+            .map_err(|e| format!("纯文本转换任务异常中断: {e}"))?
     } else {
         item.content
     };
-    write_text_to_clipboard(&state, &text)
+    write_text_to_clipboard_async(&state, text).await
 }
 
 #[tauri::command]
@@ -1041,20 +1167,24 @@ pub fn get_clipboard_image_data_url(
 }
 
 #[tauri::command]
-pub fn get_current_clipboard_image() -> Result<Option<String>, String> {
-    let mut cb = arboard::Clipboard::new().map_err(|e| format!("无法访问系统剪贴板: {e}"))?;
-    let img = match cb.get_image() {
-        Ok(img) => img,
-        Err(_) => return Ok(None),
-    };
-    if img.width == 0 || img.height == 0 {
-        return Ok(None);
-    }
-    let png = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes)?;
-    Ok(Some(format!(
-        "data:image/png;base64,{}",
-        BASE64_STANDARD.encode(&png)
-    )))
+pub async fn get_current_clipboard_image() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(|| {
+        let mut cb = arboard::Clipboard::new().map_err(|e| format!("无法访问系统剪贴板: {e}"))?;
+        let img = match cb.get_image() {
+            Ok(img) => img,
+            Err(_) => return Ok(None),
+        };
+        if img.width == 0 || img.height == 0 {
+            return Ok(None);
+        }
+        let png = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes)?;
+        Ok(Some(format!(
+            "data:image/png;base64,{}",
+            BASE64_STANDARD.encode(&png)
+        )))
+    })
+    .await
+    .map_err(|e| format!("读取剪贴板图片任务异常中断: {e}"))?
 }
 
 #[cfg(test)]
@@ -1108,11 +1238,28 @@ mod tests {
     }
 
     #[test]
-    fn strip_to_plain_text_removes_html_and_normalizes_whitespace() {
+    fn strip_to_plain_text_removes_html_and_preserves_code() {
+        assert_eq!(
+            strip_to_plain_text("<p>Hello &amp; <b>world</b></p>"),
+            "Hello & world"
+        );
         assert_eq!(
             strip_to_plain_text("<p>Hello&nbsp; <b>world</b></p>\r\n<div>  foo &amp; bar  </div>"),
             "Hello world\nfoo & bar"
         );
+        let code = "if (a < b && c > d) {\n  return 1;\n}";
+        assert_eq!(strip_to_plain_text(code), code);
+        let generic = "const m: Record<string, number> = {};\r\n  return m;";
+        assert_eq!(
+            strip_to_plain_text(generic),
+            "const m: Record<string, number> = {};\n  return m;"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_change_count_is_readable() {
+        assert!(macos_pasteboard_change_count().is_some());
     }
 
     #[test]

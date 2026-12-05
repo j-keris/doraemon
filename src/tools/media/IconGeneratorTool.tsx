@@ -406,7 +406,11 @@ export default function IconGeneratorTool() {
                 <Button
                   size="xs"
                   variant="secondary"
-                  onClick={() => void revealInFileManager(result.outputDir)}
+                  onClick={() =>
+                    void revealInFileManager(result.outputDir).catch((e) =>
+                      toast(`无法打开文件位置: ${String(e)}`, "error"),
+                    )
+                  }
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
                   打开输出目录
@@ -425,7 +429,11 @@ export default function IconGeneratorTool() {
                     <Button
                       size="xs"
                       variant="ghost"
-                      onClick={() => void revealInFileManager(filePath)}
+                      onClick={() =>
+                        void revealInFileManager(filePath).catch((e) =>
+                          toast(`无法打开文件位置: ${String(e)}`, "error"),
+                        )
+                      }
                     >
                       定位
                     </Button>

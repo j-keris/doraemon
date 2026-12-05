@@ -44,22 +44,15 @@ pub fn decode_data_url(data_url: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn extension_from_data_url(data_url: &str) -> &'static str {
-    let header = data_url
-        .trim()
-        .split_once(',')
-        .map(|(h, _)| h.to_ascii_lowercase())
+fn validate_save_image_extension(path: &Path) -> Result<String, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    if header.contains("image/jpeg") || header.contains("image/jpg") {
-        "jpg"
-    } else if header.contains("image/webp") {
-        "webp"
-    } else if header.contains("image/gif") {
-        "gif"
-    } else if header.contains("image/bmp") {
-        "bmp"
-    } else {
-        "png"
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => Ok(ext),
+        _ => Err("仅支持保存为 png / jpg / webp / bmp / gif 图片格式".to_string()),
     }
 }
 
@@ -448,23 +441,17 @@ pub async fn capture_screen(
     Ok(snapshot)
 }
 
-#[tauri::command]
-pub fn save_data_url_image(data_url: String, path: String) -> Result<String, String> {
+fn save_data_url_image_sync(data_url: &str, path: &str) -> Result<String, String> {
     let trimmed_path = path.trim();
     if trimmed_path.is_empty() || trimmed_path.contains('\0') {
         return Err("保存路径无效".to_string());
     }
-    let bytes = decode_data_url(&data_url)?;
     let target = PathBuf::from(trimmed_path);
+    let ext = validate_save_image_extension(&target)?;
+    let bytes = decode_data_url(data_url)?;
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
     }
-
-    let ext = target
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
 
     // Preserve already-encoded PNG bytes directly (inspired by devoo/capture.js) to avoid unnecessary re-encoding.
     let output_bytes = match ext.as_str() {
@@ -496,14 +483,14 @@ pub fn save_data_url_image(data_url: String, path: String) -> Result<String, Str
                 "webp" => image::ImageFormat::WebP,
                 "bmp" => image::ImageFormat::Bmp,
                 "gif" => image::ImageFormat::Gif,
-                _ => image::ImageFormat::Png,
+                _ => unreachable!(),
             };
             let mut cursor = std::io::Cursor::new(Vec::new());
             img.write_to(&mut cursor, fmt)
                 .map_err(|e| format!("编码 {ext} 图像失败: {e}"))?;
             cursor.into_inner()
         }
-        _ => bytes,
+        _ => unreachable!(),
     };
 
     std::fs::write(&target, &output_bytes).map_err(|e| format!("写入图片文件失败: {e}"))?;
@@ -511,18 +498,14 @@ pub fn save_data_url_image(data_url: String, path: String) -> Result<String, Str
 }
 
 #[tauri::command]
-pub fn save_temp_image(state: State<'_, AppState>, data_url: String) -> Result<String, String> {
-    let bytes = decode_data_url(&data_url)?;
-    let ext = extension_from_data_url(&data_url);
-    let tmp_dir = state.db.data_dir.join("tmp");
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
-    let file_path = tmp_dir.join(format!("doraemon-{}.{ext}", Uuid::new_v4()));
-    std::fs::write(&file_path, &bytes).map_err(|e| format!("写入临时图片失败: {e}"))?;
-    Ok(file_path.to_string_lossy().to_string())
+pub async fn save_data_url_image(data_url: String, path: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || save_data_url_image_sync(&data_url, &path))
+        .await
+        .map_err(|e| format!("保存图片任务异常中断: {e}"))?
 }
 
 #[tauri::command]
-pub fn create_pin_window(
+pub async fn create_pin_window(
     app: AppHandle,
     state: State<'_, AppState>,
     image_data_url: String,
@@ -530,16 +513,21 @@ pub fn create_pin_window(
     width: Option<u32>,
     height: Option<u32>,
 ) -> Result<PinItem, String> {
-    let raw_bytes = decode_data_url(&image_data_url)?;
-    let (src_w, src_h) = match (width.filter(|&w| w > 0), height.filter(|&h| h > 0)) {
-        (Some(w), Some(h)) => (w, h),
-        _ => {
-            let img = image::load_from_memory(&raw_bytes)
-                .map_err(|e| format!("无法解析贴图图片: {e}"))?;
-            (img.width(), img.height())
-        }
-    };
-    let (win_w, win_h) = compute_pin_window_size(src_w, src_h);
+    let (image_data_url, win_w, win_h) = tokio::task::spawn_blocking(move || {
+        let raw_bytes = decode_data_url(&image_data_url)?;
+        let (src_w, src_h) = match (width.filter(|&w| w > 0), height.filter(|&h| h > 0)) {
+            (Some(w), Some(h)) => (w, h),
+            _ => {
+                let img = image::load_from_memory(&raw_bytes)
+                    .map_err(|e| format!("无法解析贴图图片: {e}"))?;
+                (img.width(), img.height())
+            }
+        };
+        let (win_w, win_h) = compute_pin_window_size(src_w, src_h);
+        Ok::<(String, u32, u32), String>((image_data_url, win_w, win_h))
+    })
+    .await
+    .map_err(|e| format!("解析贴图任务异常中断: {e}"))??;
 
     let id = Uuid::new_v4().to_string();
     let window_label = format!("pin-{id}");
@@ -809,5 +797,22 @@ mod tests {
         assert_eq!(compute_pin_window_size(400, 300), (400, 300));
         assert_eq!(compute_pin_window_size(40, 30), (120, 90));
         assert_eq!(compute_pin_window_size(0, 0), (360, 240));
+    }
+
+    #[test]
+    fn save_data_url_image_rejects_disallowed_extensions() {
+        let dummy = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(b"abc"));
+        assert!(save_data_url_image_sync(&dummy, "/tmp/doraemon-test.plist").is_err());
+        assert!(save_data_url_image_sync(&dummy, "/tmp/doraemon-test.sh").is_err());
+        assert!(save_data_url_image_sync(&dummy, "/tmp/doraemon-test.svg").is_err());
+        assert!(save_data_url_image_sync(&dummy, "/tmp/doraemon-no-ext").is_err());
+        assert_eq!(
+            validate_save_image_extension(Path::new("/tmp/shot.PNG")).unwrap(),
+            "png"
+        );
+        assert_eq!(
+            validate_save_image_extension(Path::new("/tmp/shot.jpeg")).unwrap(),
+            "jpeg"
+        );
     }
 }

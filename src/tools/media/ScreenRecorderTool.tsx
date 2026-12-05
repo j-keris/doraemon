@@ -112,6 +112,27 @@ export default function ScreenRecorderTool() {
   const [previewFailed, setPreviewFailed] = useState(false);
 
   const userEditedPathRef = useRef(false);
+  const stoppingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const activeRecRef = useRef<{
+    outputPath: string;
+    format: string;
+    startedAtMs: number;
+    frameCount: number;
+  } | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleReveal = (targetPath: string) => {
+    void revealInFileManager(targetPath).catch((e) =>
+      toast(`无法打开文件位置: ${String(e)}`, "error"),
+    );
+  };
 
   // Sync default path once platformInfo.dataDir arrives (if user hasn't picked custom path)
   useEffect(() => {
@@ -128,7 +149,16 @@ export default function ScreenRecorderTool() {
       .then((s) => {
         setStatus(s);
         if (s.recording) {
-          setStartedAtMs(normalizeEpochMs(s.startedAt) ?? Date.now());
+          const startMs = normalizeEpochMs(s.startedAt) ?? Date.now();
+          setStartedAtMs(startMs);
+          if (s.outputPath) {
+            activeRecRef.current = {
+              outputPath: s.outputPath,
+              format: s.format ?? "gif",
+              startedAtMs: startMs,
+              frameCount: s.frameCount,
+            };
+          }
         }
       })
       .catch(() => {
@@ -141,15 +171,66 @@ export default function ScreenRecorderTool() {
     if (!native || !status.recording) return;
     let active = true;
     const poll = setInterval(() => {
+      if (stoppingRef.current) return;
       void api
         .getRecorderStatus()
         .then((next) => {
-          if (!active) return;
-          setStatus(next);
-          if (!next.recording) {
-            setStartedAtMs(null);
-            toast("录制已自动停止", "info");
+          if (!active || stoppingRef.current) return;
+          if (next.recording) {
+            setStatus(next);
+            if (activeRecRef.current) {
+              activeRecRef.current.frameCount = next.frameCount;
+              if (next.outputPath) activeRecRef.current.outputPath = next.outputPath;
+            }
+            return;
           }
+
+          // Real auto-stop (e.g. maxSeconds reached)
+          stoppingRef.current = true;
+          setBusy(true);
+          const prevRec = activeRecRef.current;
+          const savedPath = next.outputPath || prevRec?.outputPath || "";
+          const savedFormat = next.format || prevRec?.format || format;
+          const savedStarted = normalizeEpochMs(next.startedAt) ?? prevRec?.startedAtMs ?? null;
+          const savedFrames = next.frameCount || prevRec?.frameCount || 0;
+
+          setStatus(next);
+          setStartedAtMs(null);
+
+          void api
+            .stopScreenRecording()
+            .then((res) => {
+              if (!mountedRef.current) return;
+              activeRecRef.current = null;
+              setLastResult(res);
+              setStatus((prev) => ({ ...prev, recording: false, frameCount: res.frameCount }));
+              setPreviewFailed(false);
+              setPreviewUrl(`${convertFileSrc(res.outputPath)}?t=${Date.now()}`);
+              if (!userEditedPathRef.current) {
+                setOutputPath(buildDefaultPath(format, platformInfo?.dataDir));
+              }
+              toast(`录制已自动停止并保存 (${formatBytes(res.bytes)})`, "info");
+            })
+            .catch(() => {
+              if (!mountedRef.current) return;
+              activeRecRef.current = null;
+              if (savedPath) {
+                setLastResult({
+                  outputPath: savedPath,
+                  format: savedFormat,
+                  bytes: 0,
+                  durationMs: savedStarted ? Math.max(0, Date.now() - savedStarted) : 0,
+                  frameCount: savedFrames,
+                });
+                setPreviewFailed(false);
+                setPreviewUrl(`${convertFileSrc(savedPath)}?t=${Date.now()}`);
+              }
+              toast("录制已自动停止", "info");
+            })
+            .finally(() => {
+              stoppingRef.current = false;
+              if (mountedRef.current) setBusy(false);
+            });
         })
         .catch(() => {
           // ignore transient poll error
@@ -159,7 +240,7 @@ export default function ScreenRecorderTool() {
       active = false;
       clearInterval(poll);
     };
-  }, [native, status.recording, toast]);
+  }, [native, status.recording, format, platformInfo?.dataDir, toast]);
 
   // Smooth elapsed timer tick
   useEffect(() => {
@@ -203,7 +284,7 @@ export default function ScreenRecorderTool() {
   const activeFps = format === "gif" ? gifFps : mp4Fps;
 
   const handleStart = async () => {
-    if (!native || busy || status.recording) return;
+    if (!native || busy || stoppingRef.current || status.recording) return;
     let targetPath = outputPath.trim();
     if (!targetPath) {
       targetPath = buildDefaultPath(format, platformInfo?.dataDir);
@@ -223,8 +304,15 @@ export default function ScreenRecorderTool() {
         maxWidth,
         maxSeconds,
       });
+      const startMs = normalizeEpochMs(nextStatus.startedAt) ?? Date.now();
+      activeRecRef.current = {
+        outputPath: nextStatus.outputPath || targetPath,
+        format: nextStatus.format || format,
+        startedAtMs: startMs,
+        frameCount: nextStatus.frameCount,
+      };
       setStatus(nextStatus);
-      setStartedAtMs(normalizeEpochMs(nextStatus.startedAt) ?? Date.now());
+      setStartedAtMs(startMs);
       setLastResult(null);
       setPreviewUrl(null);
       setPreviewFailed(false);
@@ -237,10 +325,12 @@ export default function ScreenRecorderTool() {
   };
 
   const handleStop = async () => {
-    if (!native || busy || !status.recording) return;
+    if (!native || busy || stoppingRef.current || !status.recording) return;
+    stoppingRef.current = true;
     setBusy(true);
     try {
       const res = await api.stopScreenRecording();
+      activeRecRef.current = null;
       setLastResult(res);
       setStatus((prev) => ({ ...prev, recording: false, frameCount: res.frameCount }));
       setStartedAtMs(null);
@@ -253,11 +343,17 @@ export default function ScreenRecorderTool() {
     } catch (err) {
       toast(`停止录制失败: ${String(err)}`, "error");
       try {
-        setStatus(await api.getRecorderStatus());
+        const current = await api.getRecorderStatus();
+        setStatus(current);
+        if (!current.recording) {
+          setStartedAtMs(null);
+          activeRecRef.current = null;
+        }
       } catch {
         // ignore
       }
     } finally {
+      stoppingRef.current = false;
       setBusy(false);
     }
   };
@@ -565,7 +661,7 @@ export default function ScreenRecorderTool() {
                   <Button
                     size="xs"
                     variant="secondary"
-                    onClick={() => void revealInFileManager(lastResult.outputPath)}
+                    onClick={() => handleReveal(lastResult.outputPath)}
                   >
                     <FolderOpen className="h-3.5 w-3.5" />
                     在访达中显示
@@ -578,7 +674,7 @@ export default function ScreenRecorderTool() {
                   <div>
                     <p className="text-[10.5px] text-[var(--text-muted)]">文件大小</p>
                     <p className="mt-0.5 font-mono text-[13px] font-semibold text-[var(--text-primary)]">
-                      {formatBytes(lastResult.bytes)}
+                      {lastResult.bytes > 0 ? formatBytes(lastResult.bytes) : "—"}
                     </p>
                   </div>
                   <div>

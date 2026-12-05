@@ -131,6 +131,7 @@ pub fn get_sticky_note(state: State<'_, AppState>, id: String) -> Option<StickyN
 
 #[tauri::command]
 pub fn upsert_sticky_note(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: StickyNoteInput,
 ) -> Result<StickyNote, String> {
@@ -196,7 +197,9 @@ pub fn upsert_sticky_note(
     )
     .map_err(|e| format!("保存便签失败: {e}"))?;
 
-    Ok(StickyNote {
+    drop(conn);
+
+    let note = StickyNote {
         id,
         title: input.title,
         content: input.content,
@@ -205,7 +208,9 @@ pub fn upsert_sticky_note(
         opacity,
         created_at,
         updated_at: now,
-    })
+    };
+    let _ = app.emit("doraemon://note-updated", &note);
+    Ok(note)
 }
 
 #[tauri::command]
@@ -227,7 +232,7 @@ pub fn delete_sticky_note(
 }
 
 #[tauri::command]
-pub fn open_sticky_note_window(
+pub async fn open_sticky_note_window(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
@@ -273,6 +278,7 @@ pub fn open_sticky_note_window(
         .min_inner_size(220.0, 200.0)
         .resizable(true)
         .decorations(false)
+        .transparent(true)
         .always_on_top(true)
         .build()
         .map_err(|e| format!("创建便签窗口失败: {e}"))?;
@@ -366,6 +372,43 @@ fn is_http_url(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://")
 }
 
+pub(crate) fn resolve_openai_endpoint(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return "https://api.openai.com/v1/chat/completions".to_string();
+    }
+    let no_slash = trimmed.trim_end_matches('/');
+    if no_slash.ends_with("/chat/completions") {
+        no_slash.to_string()
+    } else {
+        format!("{no_slash}/chat/completions")
+    }
+}
+
+pub(crate) fn openai_model_supports_temperature(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    !(lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("gpt-5"))
+}
+
+pub(crate) fn resolve_deepl_endpoint(raw_url: &str, api_key: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("openai.com")
+        || trimmed.contains("/chat/completions")
+    {
+        if api_key.trim().ends_with(":fx") {
+            "https://api-free.deepl.com/v2/translate".to_string()
+        } else {
+            "https://api.deepl.com/v2/translate".to_string()
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[tauri::command]
 pub async fn translate_text(
     state: State<'_, AppState>,
@@ -438,12 +481,8 @@ pub async fn translate_text(
             (text, detected)
         }
         "openai" => {
-            let api_url = if config.api_url.trim().is_empty() {
-                "https://api.openai.com/v1/chat/completions"
-            } else {
-                config.api_url.trim()
-            };
-            if !is_http_url(api_url) {
+            let api_url = resolve_openai_endpoint(&config.api_url);
+            if !is_http_url(&api_url) {
                 return Err("OpenAI 接口地址必须以 http:// 或 https:// 开头".into());
             }
             let model = if config.model.trim().is_empty() {
@@ -459,16 +498,21 @@ pub async fn translate_text(
             let system_prompt = format!(
                 "You are a professional translator. Translate the user's text from {src_hint} into {target_lang}. Preserve line breaks, code blocks, and formatting. Output ONLY the translated text without explanations or surrounding quotes."
             );
-            let payload = serde_json::json!({
-                "model": model,
-                "temperature": 0.2,
-                "messages": [
+            let mut body = serde_json::Map::new();
+            body.insert("model".into(), serde_json::json!(model));
+            if openai_model_supports_temperature(model) {
+                body.insert("temperature".into(), serde_json::json!(0.2));
+            }
+            body.insert(
+                "messages".into(),
+                serde_json::json!([
                     { "role": "system", "content": system_prompt },
                     { "role": "user", "content": req.text }
-                ]
-            });
+                ]),
+            );
+            let payload = serde_json::Value::Object(body);
 
-            let mut builder = client.post(api_url).json(&payload);
+            let mut builder = client.post(&api_url).json(&payload);
             if !config.api_key.trim().is_empty() {
                 builder = builder.bearer_auth(config.api_key.trim());
             }
@@ -499,16 +543,8 @@ pub async fn translate_text(
             if config.api_key.trim().is_empty() {
                 return Err("DeepL 翻译需要配置 API Key".into());
             }
-            let raw_url = config.api_url.trim();
-            let api_url = if raw_url.is_empty()
-                || raw_url.contains("openai.com")
-                || raw_url.contains("/chat/completions")
-            {
-                "https://api-free.deepl.com/v2/translate"
-            } else {
-                raw_url
-            };
-            if !is_http_url(api_url) {
+            let api_url = resolve_deepl_endpoint(&config.api_url, &config.api_key);
+            if !is_http_url(&api_url) {
                 return Err("DeepL 接口地址必须以 http:// 或 https:// 开头".into());
             }
             let mut body = serde_json::Map::new();
@@ -524,7 +560,7 @@ pub async fn translate_text(
                 );
             }
             let resp = client
-                .post(api_url)
+                .post(&api_url)
                 .header(
                     "Authorization",
                     format!("DeepL-Auth-Key {}", config.api_key.trim()),
@@ -723,7 +759,7 @@ fn cleanup_keep_awake_child(ka: &mut KeepAwakeHandle) {
     ka.expires_at = None;
 }
 
-fn refresh_keep_awake_if_expired(ka: &mut KeepAwakeHandle) -> bool {
+pub(crate) fn refresh_keep_awake_if_expired(ka: &mut KeepAwakeHandle) -> bool {
     if !ka.active {
         return false;
     }
@@ -834,7 +870,7 @@ pub fn set_keep_awake_internal(
     duration_minutes: Option<u64>,
     prevent_display: Option<bool>,
 ) -> Result<KeepAwakeStatus, String> {
-    let (status, watcher_args) = {
+    let outcome: Result<(KeepAwakeStatus, Option<(i64, u64)>), (KeepAwakeStatus, String)> = {
         let mut ka = state
             .keep_awake
             .lock()
@@ -846,25 +882,40 @@ pub fn set_keep_awake_internal(
             let duration_secs = duration_minutes
                 .filter(|&m| m > 0)
                 .map(|m| m.saturating_mul(60));
-            let (child, backend) = spawn_keep_awake_process(prevent_disp, duration_secs)?;
-            let now = Utc::now().timestamp_millis();
-            let expires_at =
-                duration_secs.map(|s| now.saturating_add((s as i64).saturating_mul(1000)));
+            match spawn_keep_awake_process(prevent_disp, duration_secs) {
+                Ok((child, backend)) => {
+                    let now = Utc::now().timestamp_millis();
+                    let expires_at =
+                        duration_secs.map(|s| now.saturating_add((s as i64).saturating_mul(1000)));
 
-            ka.active = true;
-            ka.prevent_display = prevent_disp;
-            ka.started_at = Some(now);
-            ka.expires_at = expires_at;
-            ka.backend = backend.to_string();
-            ka.child = Some(child);
+                    ka.active = true;
+                    ka.prevent_display = prevent_disp;
+                    ka.started_at = Some(now);
+                    ka.expires_at = expires_at;
+                    ka.backend = backend.to_string();
+                    ka.child = Some(child);
 
-            let watch = duration_secs.map(|secs| (now, secs));
-            (keep_awake_to_status(&ka), watch)
+                    let watch = duration_secs.map(|secs| (now, secs));
+                    Ok((keep_awake_to_status(&ka), watch))
+                }
+                Err(err) => Err((keep_awake_to_status(&ka), err)),
+            }
         } else {
             if let Some(pd) = prevent_display {
                 ka.prevent_display = pd;
             }
-            (keep_awake_to_status(&ka), None)
+            Ok((keep_awake_to_status(&ka), None))
+        }
+    };
+
+    let (status, watcher_args) = match outcome {
+        Ok(pair) => pair,
+        Err((inactive_status, err)) => {
+            if !has_pomodoro_tray_title() {
+                crate::tray::set_tray_title(app, None);
+            }
+            let _ = app.emit("doraemon://keep-awake-changed", &inactive_status);
+            return Err(err);
         }
     };
 
@@ -1473,7 +1524,13 @@ fn applescript_escape(s: &str) -> String {
 }
 
 #[tauri::command]
-pub fn apply_system_hosts(content: String) -> Result<String, String> {
+pub async fn apply_system_hosts(content: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || apply_system_hosts_blocking(&content))
+        .await
+        .map_err(|e| format!("应用 Hosts 任务异常: {e}"))?
+}
+
+fn apply_system_hosts_blocking(content: &str) -> Result<String, String> {
     const MAX_HOSTS_BYTES: usize = 2 * 1024 * 1024;
     if content.contains('\0') {
         return Err("Hosts 内容不能包含 NUL 字符".into());
@@ -1483,7 +1540,7 @@ pub fn apply_system_hosts(content: String) -> Result<String, String> {
     }
 
     let hosts_path = system_hosts_path();
-    let ts = Local::now().format("%Y%m%d_%H%M%S");
+    let ts = Local::now().format("%Y%m%d_%H%M%S_%3f");
     let backup_path = format!("{hosts_path}.doraemon.bak.{ts}");
     let tmp_path =
         std::env::temp_dir().join(format!("doraemon-hosts-{}.tmp", uuid::Uuid::new_v4()));
@@ -1502,6 +1559,19 @@ pub fn apply_system_hosts(content: String) -> Result<String, String> {
     // Attempt direct backup + write first (succeeds if process already has write permission).
     match fs::copy(hosts_path, &backup_path).and_then(|_| fs::copy(&tmp_path, hosts_path)) {
         Ok(_) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(hosts_path, fs::Permissions::from_mode(0o644));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = Command::new("/usr/bin/dscacheutil")
+                    .arg("-flushcache")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             return Ok(format!("已成功更新 {hosts_path}（备份: {backup_path}）"));
         }
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
@@ -1517,7 +1587,7 @@ pub fn apply_system_hosts(content: String) -> Result<String, String> {
             .ok_or_else(|| "临时文件路径包含无效 UTF-8".to_string())?;
         // Only validated file paths are passed to the elevated shell script — never user content.
         let shell_cmd = format!(
-            "/bin/cp -p {h} {b} && /bin/cp {t} {h} && /bin/chmod 644 {h}",
+            "/bin/cp -p {h} {b} && /bin/cp {t} {h} && /bin/chmod 644 {h} && {{ /usr/bin/dscacheutil -flushcache 2>/dev/null; /usr/bin/killall -HUP mDNSResponder 2>/dev/null; true; }}",
             h = shell_single_quote(hosts_path),
             b = shell_single_quote(&backup_path),
             t = shell_single_quote(tmp_str),
@@ -1928,5 +1998,48 @@ utun0: flags=8051<UP,POINTOPOINT,RUNNING> mtu 1380
         assert_eq!(detect_source_lang_for_mymemory("안녕하세요", "en"), "ko");
         // Avoid identical src/dst pair
         assert_eq!(detect_source_lang_for_mymemory("Hello world", "en"), "zh-CN");
+    }
+
+    #[test]
+    fn test_resolve_deepl_and_openai_endpoints() {
+        assert_eq!(
+            resolve_deepl_endpoint("", "abc-123:fx"),
+            "https://api-free.deepl.com/v2/translate"
+        );
+        assert_eq!(
+            resolve_deepl_endpoint("https://api.openai.com/v1/chat/completions", "abc-123:fx"),
+            "https://api-free.deepl.com/v2/translate"
+        );
+        assert_eq!(
+            resolve_deepl_endpoint("", "abc-123-pro"),
+            "https://api.deepl.com/v2/translate"
+        );
+        assert_eq!(
+            resolve_deepl_endpoint("https://proxy.example.com/v2/translate", "abc-123:fx"),
+            "https://proxy.example.com/v2/translate"
+        );
+
+        assert_eq!(
+            resolve_openai_endpoint(""),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_openai_endpoint("http://localhost:11434/v1"),
+            "http://localhost:11434/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_openai_endpoint("https://api.deepseek.com/v1/"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_openai_endpoint("https://api.openai.com/v1/chat/completions"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+
+        assert!(openai_model_supports_temperature("gpt-4o-mini"));
+        assert!(!openai_model_supports_temperature("o1-mini"));
+        assert!(!openai_model_supports_temperature("O3"));
+        assert!(!openai_model_supports_temperature("o4-mini"));
+        assert!(!openai_model_supports_temperature("GPT-5-mini"));
     }
 }

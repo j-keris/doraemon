@@ -1,10 +1,10 @@
-import React, { Suspense, lazy, useEffect } from "react";
+import React, { Suspense, lazy, useEffect, useState } from "react";
 import { Sidebar } from "@/components/Sidebar";
 import { CommandPaletteModal } from "@/components/CommandPaletteModal";
 import { ToastHost } from "@/components/ui";
 import { isTauri } from "@/lib/tauri";
 import { applyThemeClass, useAppStore } from "@/store/useAppStore";
-import type { ToolId } from "@/types/tools";
+import type { AppSettings, ToolId } from "@/types/tools";
 
 const PaletteWindow = lazy(() => import("@/windows/PaletteWindow"));
 const CaptureOverlayWindow = lazy(() => import("@/windows/CaptureOverlayWindow"));
@@ -49,6 +49,8 @@ const TOOL_COMPONENTS: Record<ToolId, React.LazyExoticComponent<React.ComponentT
   settings: lazy(() => import("@/tools/settings/SettingsTool")),
 };
 
+const PomodoroToolComponent = TOOL_COMPONENTS.pomodoro;
+
 function LoadingFallback() {
   return (
     <div className="flex h-full w-full items-center justify-center text-[13px] text-[var(--text-muted)]">
@@ -68,13 +70,29 @@ export default function App() {
   const theme = useAppStore((s) => s.settings.theme);
   const triggerAction = useAppStore((s) => s.triggerAction);
   const sendHandoff = useAppStore((s) => s.sendHandoff);
+  const syncSettingsFromEvent = useAppStore((s) => s.syncSettingsFromEvent);
+  const setShortcutWarnings = useAppStore((s) => s.setShortcutWarnings);
+  const toast = useAppStore((s) => s.toast);
+
+  // Keep Pomodoro mounted after first visit so timers, tray title, and hydration reminders survive tool switches.
+  const [pomodoroMounted, setPomodoroMounted] = useState(activeTool === "pomodoro");
+  useEffect(() => {
+    if (activeTool === "pomodoro" && !pomodoroMounted) {
+      setPomodoroMounted(true);
+    }
+  }, [activeTool, pomodoroMounted]);
 
   useEffect(() => {
-    void loadBootstrap();
-  }, [loadBootstrap]);
+    void loadBootstrap({ skipPlatformInfo: Boolean(windowKind) });
+  }, [loadBootstrap, windowKind]);
 
   useEffect(() => {
-    if (windowKind === "palette" || windowKind === "capture" || windowKind === "pin") {
+    if (
+      windowKind === "palette" ||
+      windowKind === "capture" ||
+      windowKind === "pin" ||
+      windowKind === "note"
+    ) {
       document.documentElement.classList.add("window-transparent");
       return () => document.documentElement.classList.remove("window-transparent");
     }
@@ -92,6 +110,7 @@ export default function App() {
   useEffect(() => {
     if (windowKind) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen(!useAppStore.getState().paletteOpen);
@@ -104,38 +123,71 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [windowKind, setPaletteOpen, setActiveTool]);
 
+  // Keep settings & theme synced across all windows (fixes stale floating palette overwriting settings).
   useEffect(() => {
-    if (!isTauri() || windowKind) return;
-    let unlistenNav: (() => void) | undefined;
-    let unlistenAction: (() => void) | undefined;
-    let unlistenHandoff: (() => void) | undefined;
+    if (!isTauri()) return;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
 
-    void (async () => {
+    const register = async () => {
       const { listen } = await import("@tauri-apps/api/event");
-      unlistenNav = await listen<string>("doraemon://navigate", (e) => {
-        if (e.payload && e.payload in TOOL_COMPONENTS) {
-          setActiveTool(e.payload as ToolId);
+      const bind = async <T,>(event: string, handler: (payload: T) => void) => {
+        const unlisten = await listen<T>(event, (e) => {
+          if (!disposed) handler(e.payload);
+        });
+        if (disposed) {
+          unlisten();
+        } else {
+          unlisteners.push(unlisten);
         }
+      };
+
+      await bind<AppSettings>("doraemon://settings-changed", (payload) => {
+        if (payload) syncSettingsFromEvent(payload);
       });
-      unlistenAction = await listen<string>("doraemon://trigger-action", (e) => {
-        if (e.payload) triggerAction(e.payload);
-      });
-      unlistenHandoff = await listen<{
-        target: ToolId;
-        imageDataUrl?: string;
-        text?: string;
-        colorHex?: string;
-      }>("doraemon://handoff", (e) => {
-        if (e.payload?.target) sendHandoff(e.payload);
-      });
-    })();
+
+      if (!windowKind) {
+        await bind<string[]>("doraemon://shortcut-warnings", (warnings) => {
+          const list = Array.isArray(warnings) ? warnings : [];
+          setShortcutWarnings(list);
+          if (list.length > 0) {
+            toast(list[0], "error");
+          }
+        });
+        await bind<string>("doraemon://navigate", (payload) => {
+          if (payload && payload in TOOL_COMPONENTS) {
+            setActiveTool(payload as ToolId);
+          }
+        });
+        await bind<string>("doraemon://trigger-action", (payload) => {
+          if (payload) triggerAction(payload);
+        });
+        await bind<{
+          target: ToolId;
+          imageDataUrl?: string;
+          text?: string;
+          colorHex?: string;
+        }>("doraemon://handoff", (payload) => {
+          if (payload?.target) sendHandoff(payload);
+        });
+      }
+    };
+
+    void register();
 
     return () => {
-      unlistenNav?.();
-      unlistenAction?.();
-      unlistenHandoff?.();
+      disposed = true;
+      for (const fn of unlisteners) fn();
     };
-  }, [windowKind, setActiveTool, triggerAction, sendHandoff]);
+  }, [
+    windowKind,
+    setActiveTool,
+    triggerAction,
+    sendHandoff,
+    syncSettingsFromEvent,
+    setShortcutWarnings,
+    toast,
+  ]);
 
   if (windowKind === "palette") {
     return (
@@ -147,7 +199,9 @@ export default function App() {
   if (windowKind === "capture") {
     return (
       <Suspense fallback={null}>
-        <CaptureOverlayWindow mode={(params.get("mode") as "screenshot" | "color" | "ocr" | "qr") || "screenshot"} />
+        <CaptureOverlayWindow
+          mode={(params.get("mode") as "screenshot" | "color" | "ocr" | "qr") || "screenshot"}
+        />
       </Suspense>
     );
   }
@@ -169,13 +223,30 @@ export default function App() {
   const ActiveComponent = TOOL_COMPONENTS[activeTool] ?? TOOL_COMPONENTS.clipboard;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)]">
+    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-sidebar)] text-[var(--text-primary)]">
       <Sidebar />
-      <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-        <Suspense fallback={<LoadingFallback />}>
-          <ActiveComponent />
-        </Suspense>
-      </main>
+      <div className="flex min-w-0 flex-1 overflow-hidden p-2 pl-0">
+        <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-app)] [box-shadow:var(--panel-shadow)]">
+          {pomodoroMounted && (
+            <div
+              className={
+                activeTool === "pomodoro"
+                  ? "flex h-full min-h-0 flex-1 flex-col overflow-hidden"
+                  : "hidden"
+              }
+            >
+              <Suspense fallback={<LoadingFallback />}>
+                <PomodoroToolComponent />
+              </Suspense>
+            </div>
+          )}
+          {activeTool !== "pomodoro" && (
+            <Suspense fallback={<LoadingFallback />}>
+              <ActiveComponent />
+            </Suspense>
+          )}
+        </main>
+      </div>
       <CommandPaletteModal />
       <ToastHost />
     </div>

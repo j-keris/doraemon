@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from "react";
-import { AlertCircle, BookOpen, ChevronDown, ChevronRight, Trash2 } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, AlertTriangle, BookOpen, ChevronDown, ChevronRight, Trash2 } from "lucide-react";
 import { Badge, Button, CopyButton, SectionCard, ToolShell } from "@/components/ui";
 
 type FlagChar = "g" | "i" | "m" | "s" | "u";
@@ -101,41 +101,94 @@ interface MatchEntry {
 }
 
 const MAX_MATCHES = 1000;
+const REGEX_TIMEOUT_MS = 200;
+const REGEX_DEBOUNCE_MS = 80;
 
-export default function RegexTesterTool() {
-  const [pattern, setPattern] = useState(REGEX_PRESETS[0].pattern);
-  const [flags, setFlags] = useState<FlagChar[]>(REGEX_PRESETS[0].flags);
-  const [testText, setTestText] = useState(REGEX_PRESETS[0].sample);
-  const [replaceExpr, setReplaceExpr] = useState("$<user> [at] $<domain>");
-  const [showCheat, setShowCheat] = useState(false);
-
-  const flagStr = useMemo(() => flags.join(""), [flags]);
-
-  const toggleFlag = (f: FlagChar) => {
-    setFlags((prev) => (prev.includes(f) ? prev.filter((x) => x !== f) : [...prev, f]));
-  };
-
-  const compiled = useMemo(() => {
-    if (!pattern) return { regex: null as RegExp | null, error: "" };
-    try {
-      return { regex: new RegExp(pattern, flagStr), error: "" };
-    } catch (e) {
-      return {
-        regex: null as RegExp | null,
-        error: e instanceof Error ? e.message : String(e),
-      };
-    }
-  }, [pattern, flagStr]);
-
-  const { matches, truncated } = useMemo<{ matches: MatchEntry[]; truncated: boolean }>(() => {
-    if (!compiled.regex || !pattern) return { matches: [], truncated: false };
-    const results: MatchEntry[] = [];
-    const rx = new RegExp(compiled.regex.source, compiled.regex.flags);
+const REGEX_WORKER_SOURCE = `
+self.onmessage = function (e) {
+  const { seq, pattern, flags, text, replaceExpr, maxMatches } = e.data;
+  try {
+    const rx = new RegExp(pattern, flags);
+    const matches = [];
+    let truncated = false;
 
     if (!rx.global) {
-      const m = rx.exec(testText);
+      const m = rx.exec(text);
       if (m) {
-        results.push({
+        matches.push({
+          index: 1,
+          start: m.index,
+          end: m.index + m[0].length,
+          full: m[0],
+          groups: m.slice(1),
+          named: m.groups ? Object.assign({}, m.groups) : {},
+        });
+      }
+    } else {
+      let hit;
+      while ((hit = rx.exec(text)) !== null) {
+        matches.push({
+          index: matches.length + 1,
+          start: hit.index,
+          end: hit.index + hit[0].length,
+          full: hit[0],
+          groups: hit.slice(1),
+          named: hit.groups ? Object.assign({}, hit.groups) : {},
+        });
+        if (matches.length >= maxMatches) {
+          truncated = true;
+          break;
+        }
+        if (hit[0].length === 0) {
+          if (rx.lastIndex >= text.length) break;
+          rx.lastIndex += 1;
+        }
+      }
+    }
+
+    let replaced = text;
+    try {
+      const replaceRx = new RegExp(pattern, flags);
+      replaced = text.replace(replaceRx, replaceExpr);
+    } catch (_err) {
+      replaced = text;
+    }
+
+    self.postMessage({ seq, ok: true, matches, truncated, replaced });
+  } catch (err) {
+    self.postMessage({
+      seq,
+      ok: false,
+      error: err && err.message ? err.message : String(err),
+    });
+  }
+};
+`;
+
+interface WorkerRunResult {
+  matches: MatchEntry[];
+  truncated: boolean;
+  replacedText: string;
+  timedOut: boolean;
+  runtimeError: string;
+  snapshotText: string;
+}
+
+function runRegexSync(
+  pattern: string,
+  flagStr: string,
+  text: string,
+  replaceExpr: string,
+): WorkerRunResult {
+  try {
+    const rx = new RegExp(pattern, flagStr);
+    const matches: MatchEntry[] = [];
+    let truncated = false;
+
+    if (!rx.global) {
+      const m = rx.exec(text);
+      if (m) {
+        matches.push({
           index: 1,
           start: m.index,
           end: m.index + m[0].length,
@@ -144,33 +197,241 @@ export default function RegexTesterTool() {
           named: m.groups ? { ...m.groups } : {},
         });
       }
-      return { matches: results, truncated: false };
+    } else {
+      let hit: RegExpExecArray | null;
+      while ((hit = rx.exec(text)) !== null) {
+        matches.push({
+          index: matches.length + 1,
+          start: hit.index,
+          end: hit.index + hit[0].length,
+          full: hit[0],
+          groups: hit.slice(1),
+          named: hit.groups ? { ...hit.groups } : {},
+        });
+        if (matches.length >= MAX_MATCHES) {
+          truncated = true;
+          break;
+        }
+        if (hit[0].length === 0) {
+          if (rx.lastIndex >= text.length) break;
+          rx.lastIndex += 1;
+        }
+      }
     }
 
-    let hit: RegExpExecArray | null;
-    while ((hit = rx.exec(testText)) !== null) {
-      results.push({
-        index: results.length + 1,
-        start: hit.index,
-        end: hit.index + hit[0].length,
-        full: hit[0],
-        groups: hit.slice(1),
-        named: hit.groups ? { ...hit.groups } : {},
-      });
-      if (results.length >= MAX_MATCHES) {
-        return { matches: results, truncated: true };
-      }
-      // Guard against zero-length match infinite loops
-      if (hit[0].length === 0) {
-        if (rx.lastIndex >= testText.length) break;
-        rx.lastIndex += 1;
-      }
+    let replacedText = text;
+    try {
+      replacedText = text.replace(new RegExp(pattern, flagStr), replaceExpr);
+    } catch {
+      replacedText = text;
     }
-    return { matches: results, truncated: false };
-  }, [compiled.regex, pattern, testText]);
+
+    return {
+      matches,
+      truncated,
+      replacedText,
+      timedOut: false,
+      runtimeError: "",
+      snapshotText: text,
+    };
+  } catch (e) {
+    return {
+      matches: [],
+      truncated: false,
+      replacedText: text,
+      timedOut: false,
+      runtimeError: e instanceof Error ? e.message : String(e),
+      snapshotText: text,
+    };
+  }
+}
+
+export default function RegexTesterTool() {
+  const [pattern, setPattern] = useState(REGEX_PRESETS[0].pattern);
+  const [flags, setFlags] = useState<FlagChar[]>(REGEX_PRESETS[0].flags);
+  const [testText, setTestText] = useState(REGEX_PRESETS[0].sample);
+  const [replaceExpr, setReplaceExpr] = useState("$<user> [at] $<domain>");
+  const [showCheat, setShowCheat] = useState(false);
+
+  const [runState, setRunState] = useState<WorkerRunResult>(() => ({
+    matches: [],
+    truncated: false,
+    replacedText: REGEX_PRESETS[0].sample,
+    timedOut: false,
+    runtimeError: "",
+    snapshotText: REGEX_PRESETS[0].sample,
+  }));
+  const [isRunning, setIsRunning] = useState(false);
+  const seqRef = useRef(0);
+  const mountedRef = useRef(false);
+
+  const flagStr = useMemo(() => flags.join(""), [flags]);
+
+  const toggleFlag = (f: FlagChar) => {
+    setFlags((prev) => (prev.includes(f) ? prev.filter((x) => x !== f) : [...prev, f]));
+  };
+
+  // Validate syntax cheaply on main thread before spawning worker
+  const syntaxError = useMemo(() => {
+    if (!pattern) return "";
+    try {
+      // eslint-disable-next-line no-new
+      new RegExp(pattern, flagStr);
+      return "";
+    } catch (e) {
+      return e instanceof Error ? e.message : String(e);
+    }
+  }, [pattern, flagStr]);
+
+  useEffect(() => {
+    const seq = ++seqRef.current;
+    const isInitial = !mountedRef.current;
+    mountedRef.current = true;
+
+    if (!pattern || syntaxError) {
+      setIsRunning(false);
+      setRunState({
+        matches: [],
+        truncated: false,
+        replacedText: testText,
+        timedOut: false,
+        runtimeError: "",
+        snapshotText: testText,
+      });
+      return;
+    }
+
+    // Graceful fallback when Web Worker is unavailable (SSR / non-worker test env)
+    if (typeof Worker === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) {
+      setIsRunning(false);
+      setRunState(runRegexSync(pattern, flagStr, testText, replaceExpr));
+      return;
+    }
+
+    let worker: Worker | null = null;
+    let blobUrl: string | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+
+    const cleanupWorker = () => {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      if (worker) {
+        worker.terminate();
+        worker = null;
+      }
+      if (blobUrl) {
+        URL.revokeObjectURL(blobUrl);
+        blobUrl = null;
+      }
+    };
+
+    const startWorker = () => {
+      if (disposed || seq !== seqRef.current) return;
+      try {
+        const blob = new Blob([REGEX_WORKER_SOURCE], { type: "application/javascript" });
+        blobUrl = URL.createObjectURL(blob);
+        worker = new Worker(blobUrl);
+        setIsRunning(true);
+
+        worker.onmessage = (
+          ev: MessageEvent<
+            | {
+                seq: number;
+                ok: true;
+                matches: MatchEntry[];
+                truncated: boolean;
+                replaced: string;
+              }
+            | { seq: number; ok: false; error: string }
+          >,
+        ) => {
+          const data = ev.data;
+          if (disposed || !data || data.seq !== seqRef.current) return;
+          cleanupWorker();
+          setIsRunning(false);
+          if (data.ok) {
+            setRunState({
+              matches: data.matches,
+              truncated: data.truncated,
+              replacedText: data.replaced,
+              timedOut: false,
+              runtimeError: "",
+              snapshotText: testText,
+            });
+          } else {
+            setRunState({
+              matches: [],
+              truncated: false,
+              replacedText: testText,
+              timedOut: false,
+              runtimeError: data.error,
+              snapshotText: testText,
+            });
+          }
+        };
+
+        worker.onerror = (ev) => {
+          if (disposed || seq !== seqRef.current) return;
+          cleanupWorker();
+          setIsRunning(false);
+          setRunState({
+            matches: [],
+            truncated: false,
+            replacedText: testText,
+            timedOut: false,
+            runtimeError: ev.message ? `正则 Worker 错误: ${ev.message}` : "正则 Worker 执行失败",
+            snapshotText: testText,
+          });
+        };
+
+        timeoutId = setTimeout(() => {
+          if (disposed || seq !== seqRef.current) return;
+          cleanupWorker();
+          setIsRunning(false);
+          setRunState({
+            matches: [],
+            truncated: false,
+            replacedText: testText,
+            timedOut: true,
+            runtimeError: "",
+            snapshotText: testText,
+          });
+        }, REGEX_TIMEOUT_MS);
+
+        worker.postMessage({
+          seq,
+          pattern,
+          flags: flagStr,
+          text: testText,
+          replaceExpr,
+          maxMatches: MAX_MATCHES,
+        });
+      } catch {
+        cleanupWorker();
+        setIsRunning(false);
+        setRunState(runRegexSync(pattern, flagStr, testText, replaceExpr));
+      }
+    };
+
+    const debounceId = setTimeout(startWorker, isInitial ? 0 : REGEX_DEBOUNCE_MS);
+
+    return () => {
+      disposed = true;
+      clearTimeout(debounceId);
+      cleanupWorker();
+    };
+  }, [pattern, flagStr, testText, replaceExpr, syntaxError]);
+
+  const { matches, truncated, replacedText, timedOut, runtimeError, snapshotText } = runState;
+  const displayError = syntaxError || runtimeError;
 
   const highlightedNodes = useMemo(() => {
-    if (matches.length === 0) return [<span key="all">{testText}</span>];
+    if (matches.length === 0 || snapshotText !== testText) {
+      return [<span key="all">{testText}</span>];
+    }
     const nodes: React.ReactNode[] = [];
     let cursor = 0;
 
@@ -209,16 +470,7 @@ export default function RegexTesterTool() {
       nodes.push(<span key="tail">{testText.slice(cursor)}</span>);
     }
     return nodes;
-  }, [matches, testText]);
-
-  const replacedText = useMemo(() => {
-    if (!compiled.regex || !pattern) return testText;
-    try {
-      return testText.replace(compiled.regex, replaceExpr);
-    } catch {
-      return testText;
-    }
-  }, [compiled.regex, pattern, testText, replaceExpr]);
+  }, [matches, snapshotText, testText]);
 
   const literalText = `/${pattern}/${flagStr}`;
 
@@ -285,10 +537,17 @@ export default function RegexTesterTool() {
             </div>
           </div>
 
-          {compiled.error && (
+          {displayError && (
             <div className="mt-2.5 flex items-center gap-2 rounded-lg border border-rose-500/25 bg-rose-500/8 px-3 py-2 text-[12px] text-rose-600 dark:text-rose-300">
               <AlertCircle className="h-4 w-4 shrink-0" />
-              <span className="font-mono">{compiled.error}</span>
+              <span className="font-mono">{displayError}</span>
+            </div>
+          )}
+
+          {timedOut && !displayError && (
+            <div className="mt-2.5 flex items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[12px] font-medium text-amber-700 dark:text-amber-300">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>匹配超时（&gt;200ms），当前正则可能存在灾难性回溯 (ReDoS)</span>
             </div>
           )}
 
@@ -329,8 +588,12 @@ export default function RegexTesterTool() {
             title="高亮预览"
             extra={
               <div className="flex items-center gap-1.5">
-                <Badge tone={matches.length > 0 ? "green" : "neutral"}>
-                  {matches.length} 处匹配{truncated ? "（已截断）" : ""}
+                <Badge tone={timedOut ? "amber" : isRunning ? "blue" : matches.length > 0 ? "green" : "neutral"}>
+                  {timedOut
+                    ? "匹配超时"
+                    : isRunning
+                      ? "匹配中..."
+                      : `${matches.length} 处匹配${truncated ? "（已截断）" : ""}`}
                 </Badge>
                 <CopyButton
                   text={matches.map((m) => m.full).join("\n")}

@@ -159,6 +159,7 @@ export default function QrCodeTool() {
   const [genError, setGenError] = useState<string | null>(null);
 
   // Decoder state
+  const decodeSeqRef = useRef(0);
   const [decodePreview, setDecodePreview] = useState<string | null>(null);
   const [decodedItems, setDecodedItems] = useState<string[]>([]);
   const [decoding, setDecoding] = useState(false);
@@ -216,6 +217,7 @@ export default function QrCodeTool() {
 
   const runDecodeDataUrl = useCallback(
     async (dataUrl: string) => {
+      const seq = ++decodeSeqRef.current;
       setDecodePreview(dataUrl);
       setDecodedItems([]);
       setDecodeError(null);
@@ -223,36 +225,42 @@ export default function QrCodeTool() {
       try {
         if (native) {
           const items = await api.decodeQrImage({ imageDataUrl: dataUrl });
+          if (seq !== decodeSeqRef.current) return;
           setDecodedItems(items);
           if (items.length === 0) setDecodeError("未在图片中检测到二维码");
         } else {
           const res = await decodeInBrowser(dataUrl);
+          if (seq !== decodeSeqRef.current) return;
           setDecodedItems(res.results);
           if (res.error) setDecodeError(res.error);
           else if (res.results.length === 0) setDecodeError("未在图片中检测到二维码");
         }
       } catch (err) {
+        if (seq !== decodeSeqRef.current) return;
         setDecodeError(`识别失败: ${String(err)}`);
       } finally {
-        setDecoding(false);
+        if (seq === decodeSeqRef.current) setDecoding(false);
       }
     },
     [native],
   );
 
   const runDecodeNativePath = useCallback(async (imagePath: string) => {
+    const seq = ++decodeSeqRef.current;
     setDecodePreview(convertFileSrc(imagePath));
     setDecodedItems([]);
     setDecodeError(null);
     setDecoding(true);
     try {
       const items = await api.decodeQrImage({ imagePath });
+      if (seq !== decodeSeqRef.current) return;
       setDecodedItems(items);
       if (items.length === 0) setDecodeError("未在图片中检测到二维码");
     } catch (err) {
+      if (seq !== decodeSeqRef.current) return;
       setDecodeError(`识别失败: ${String(err)}`);
     } finally {
-      setDecoding(false);
+      if (seq === decodeSeqRef.current) setDecoding(false);
     }
   }, []);
 
@@ -730,6 +738,8 @@ export default function QrCodeTool() {
                     size="xs"
                     variant="ghost"
                     onClick={() => {
+                      decodeSeqRef.current += 1;
+                      setDecoding(false);
                       setDecodePreview(null);
                       setDecodedItems([]);
                       setDecodeError(null);

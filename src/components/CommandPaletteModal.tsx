@@ -547,6 +547,7 @@ export function CommandPaletteContent({
   }, [selectedIndex]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       if (entries.length > 0) setSelectedIndex((i) => (i + 1) % entries.length);
@@ -586,21 +587,21 @@ export function CommandPaletteContent({
   return (
     <div
       onKeyDown={handleKeyDown}
-      className={`flex flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)]/96 text-[var(--text-primary)] shadow-[0_24px_64px_-12px_rgba(0,0,0,0.32)] backdrop-blur-xl ${className}`}
+      className={`flex flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] ${className}`}
     >
       {/* Search bar */}
       <div
         data-tauri-drag-region={isWindow ? true : undefined}
-        className="flex shrink-0 items-center gap-3 border-b border-[var(--border-color)] px-4 py-3"
+        className="flex shrink-0 items-center gap-3 border-b border-[var(--border-subtle)] px-4 py-3"
       >
-        <Search className="h-[18px] w-[18px] shrink-0 text-[var(--accent)]" />
+        <Search className="h-[17px] w-[17px] shrink-0 text-[var(--text-muted)]" />
         <input
           ref={inputRef}
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="搜索 29 个工具、快捷动作、剪贴板、片段，或输入算式如 (128+32)*15%…"
-          className="min-w-0 flex-1 bg-transparent text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+          placeholder="搜索 29 个工具、快捷动作、剪贴板、片段，或输入算式如 100 km to mi…"
+          className="min-w-0 flex-1 border-none bg-transparent text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus-visible:shadow-none"
         />
         {query && (
           <button
@@ -610,7 +611,7 @@ export function CommandPaletteContent({
               inputRef.current?.focus();
             }}
             aria-label="清空搜索"
-            className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+            className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -618,7 +619,7 @@ export function CommandPaletteContent({
         {mode !== "embedded" && onClose && (
           <kbd
             onClick={onClose}
-            className="cursor-pointer rounded border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
           >
             ESC
           </kbd>
@@ -658,19 +659,19 @@ export function CommandPaletteContent({
                 data-palette-idx={idx}
                 onMouseEnter={() => setSelectedIndex(idx)}
                 onClick={() => void entry.run()}
-                className={`flex w-full items-center gap-3 rounded-xl px-3 text-left transition-colors ${
+                className={`flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 text-left transition-colors ${
                   isCalc ? "py-3" : "py-2"
                 } ${
                   active
-                    ? "bg-[var(--accent)]/12 text-[var(--text-primary)] ring-1 ring-[var(--accent)]/25"
-                    : "hover:bg-[var(--bg-subtle)]"
+                    ? "bg-[var(--cindy-surface-selected)] text-[var(--text-primary)]"
+                    : "hover:bg-[var(--cindy-surface-hover-soft)]"
                 }`}
               >
                 <span
                   className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
                     isCalc
-                      ? "border-[var(--accent)]/30 bg-[var(--accent)]/10"
-                      : "border-[var(--border-color)]/80 bg-[var(--bg-subtle)]"
+                      ? "border-[var(--accent)]/25 bg-[var(--accent)]/10"
+                      : "border-[var(--border-subtle)] bg-[var(--cindy-surface-chip)]"
                   }`}
                 >
                   {entry.icon}
@@ -692,12 +693,12 @@ export function CommandPaletteContent({
                   )}
                 </div>
                 {entry.badge && (
-                  <span className="shrink-0 rounded-md bg-[var(--bg-subtle)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
+                  <span className="shrink-0 rounded-full bg-[var(--cindy-surface-chip)] px-2.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
                     {entry.badge}
                   </span>
                 )}
                 {active && (
-                  <span className="inline-flex shrink-0 items-center text-[var(--accent)]">
+                  <span className="inline-flex shrink-0 items-center text-[var(--text-secondary)]">
                     {isCalc ? (
                       <Copy className="h-3.5 w-3.5" />
                     ) : (
@@ -712,23 +713,23 @@ export function CommandPaletteContent({
       </div>
 
       {/* Footer hints */}
-      <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-color)] bg-[var(--bg-subtle)]/60 px-4 py-2 text-[11px] text-[var(--text-muted)]">
+      <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-4 py-2 text-[11px] text-[var(--text-muted)]">
         <div className="flex items-center gap-3">
           <span>
-            <kbd className="rounded border border-[var(--border-color)] bg-[var(--bg-surface)] px-1 font-mono text-[10px]">
+            <kbd className="rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px]">
               ↑↓
             </kbd>{" "}
             选择
           </span>
           <span>
-            <kbd className="rounded border border-[var(--border-color)] bg-[var(--bg-surface)] px-1 font-mono text-[10px]">
+            <kbd className="rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px]">
               ↵
             </kbd>{" "}
             执行 / 复制
           </span>
           {isTauri() && (
             <span>
-              <kbd className="rounded border border-[var(--border-color)] bg-[var(--bg-surface)] px-1 font-mono text-[10px]">
+              <kbd className="rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px]">
                 ⇧↵
               </kbd>{" "}
               纯文本复制
@@ -755,10 +756,14 @@ export function CommandPaletteModal() {
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setOpen(false);
       }}
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/35 px-4 pt-[12vh] backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/30 px-4 pt-[12vh] backdrop-blur-[2px] dark:bg-black/50"
     >
       <div className="w-full max-w-[640px]">
-        <CommandPaletteContent mode="modal" onClose={() => setOpen(false)} />
+        <CommandPaletteContent
+          mode="modal"
+          onClose={() => setOpen(false)}
+          className="shadow-[0_24px_60px_-14px_rgba(0,0,0,0.28)] dark:shadow-[0_28px_68px_-14px_rgba(0,0,0,0.68)]"
+        />
       </div>
     </div>
   );

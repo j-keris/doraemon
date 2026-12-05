@@ -251,11 +251,21 @@ export default function ScreenshotTool() {
     const dims = canvasHandleRef.current?.getDimensions();
     if (isTauri()) {
       try {
+        let width: number | undefined;
+        let height: number | undefined;
+        if (dims && dims.width > 0 && dims.height > 0) {
+          const dpr = window.devicePixelRatio || 1;
+          const w = dims.width / dpr;
+          const h = dims.height / dpr;
+          const ratio = Math.min(1, 900 / w, 700 / h);
+          width = Math.max(1, Math.round(w * ratio));
+          height = Math.max(1, Math.round(h * ratio));
+        }
         await api.createPinWindow({
           imageDataUrl: dataUrl,
           title: "标注贴图",
-          width: dims ? Math.min(900, Math.round(dims.width / (window.devicePixelRatio || 1))) : undefined,
-          height: dims ? Math.min(700, Math.round(dims.height / (window.devicePixelRatio || 1))) : undefined,
+          width,
+          height,
         });
         toast("已创建悬浮贴图", "success");
       } catch (e) {

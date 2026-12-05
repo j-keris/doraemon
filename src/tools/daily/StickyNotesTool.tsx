@@ -172,6 +172,7 @@ export default function StickyNotesTool() {
   const dirtyRef = useRef(false);
   const saveTimerRef = useRef<number | null>(null);
   const latestDraftRef = useRef<StickyNoteInput | null>(null);
+  const lastSavedNoteRef = useRef<StickyNote | null>(null);
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedId;
 
@@ -202,13 +203,25 @@ export default function StickyNotesTool() {
         let saved: StickyNote;
         if (isTauri()) {
           saved = await api.upsertStickyNote(input);
+          lastSavedNoteRef.current = saved;
+          const hasNewerLocalEdit =
+            latestDraftRef.current !== null && latestDraftRef.current !== input;
           setNotes((prev) => {
             const exists = prev.some((n) => n.id === saved.id);
+            if (exists && hasNewerLocalEdit && selectedIdRef.current === saved.id) {
+              // Preserve the newer unsaved draft already shown on the active card
+              return prev;
+            }
             const next = exists
               ? prev.map((n) => (n.id === saved.id ? saved : n))
               : [saved, ...prev];
             return sortNotes(next);
           });
+          if (!hasNewerLocalEdit) {
+            dirtyRef.current = false;
+            latestDraftRef.current = null;
+            setSaveState("saved");
+          }
         } else {
           const now = Date.now();
           const id =
@@ -223,6 +236,8 @@ export default function StickyNotesTool() {
             createdAt: now,
             updatedAt: now,
           };
+          const hasNewerLocalEdit =
+            latestDraftRef.current !== null && latestDraftRef.current !== input;
           setNotes((prev) => {
             const existing = prev.find((n) => n.id === id);
             if (existing) saved.createdAt = existing.createdAt;
@@ -232,10 +247,12 @@ export default function StickyNotesTool() {
             saveLocalNotes(next);
             return next;
           });
+          if (!hasNewerLocalEdit) {
+            dirtyRef.current = false;
+            latestDraftRef.current = null;
+            setSaveState("saved");
+          }
         }
-        dirtyRef.current = false;
-        latestDraftRef.current = null;
-        setSaveState("saved");
         return saved;
       } catch (e) {
         setSaveState("idle");
@@ -309,27 +326,58 @@ export default function StickyNotesTool() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Listen for floating window note edits in Tauri
+  // Listen for note edits in Tauri (including floating windows, palette, and self-echoes)
   useEffect(() => {
     if (!isTauri()) return;
+    let disposed = false;
     let unlisten: (() => void) | undefined;
-    void (async () => {
-      const { listen } = await import("@tauri-apps/api/event");
-      unlisten = await listen<StickyNote>("doraemon://note-updated", (event) => {
-        const updated = event.payload;
-        if (!updated?.id) return;
-        setNotes((prev) => {
-          const exists = prev.some((n) => n.id === updated.id);
-          return sortNotes(
-            exists ? prev.map((n) => (n.id === updated.id ? updated : n)) : [updated, ...prev],
-          );
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) => {
+        if (disposed) return;
+        return listen<StickyNote>("doraemon://note-updated", (event) => {
+          if (disposed) return;
+          const updated = event.payload;
+          if (!updated?.id) return;
+          const isActive = selectedIdRef.current === updated.id;
+          const isActiveDirty = isActive && dirtyRef.current;
+
+          setNotes((prev) => {
+            const exists = prev.some((n) => n.id === updated.id);
+            if (exists && isActiveDirty) {
+              // Keep active unsaved edits on the card; avoid reverting on stale save echo
+              return prev;
+            }
+            return sortNotes(
+              exists ? prev.map((n) => (n.id === updated.id ? updated : n)) : [updated, ...prev],
+            );
+          });
+
+          if (!isActive || isActiveDirty) return;
+
+          const lastSelf = lastSavedNoteRef.current;
+          const isSelfEcho =
+            lastSelf !== null &&
+            lastSelf.id === updated.id &&
+            lastSelf.updatedAt === updated.updatedAt &&
+            lastSelf.title === updated.title &&
+            lastSelf.content === updated.content &&
+            lastSelf.color === updated.color &&
+            lastSelf.pinned === updated.pinned &&
+            lastSelf.opacity === updated.opacity;
+          if (!isSelfEcho) {
+            hydrateDraft(updated);
+          }
+        }).then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlisten = fn;
+          }
         });
-        if (selectedIdRef.current === updated.id && !dirtyRef.current) {
-          hydrateDraft(updated);
-        }
-      });
-    })();
+      })
+      .catch(() => {});
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, [hydrateDraft]);
@@ -495,7 +543,9 @@ export default function StickyNotesTool() {
     const href = anchor.getAttribute("href");
     if (!href || href.startsWith("#")) return;
     e.preventDefault();
-    void openExternalUrl(href);
+    if (/^(https?:|mailto:)/i.test(href)) {
+      void openExternalUrl(href).catch(() => {});
+    }
   };
 
   const activeStyle = getColorStyle(draftColor);

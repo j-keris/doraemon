@@ -342,6 +342,39 @@ describe("cronUtils", () => {
     expect(leap[0].getDate()).toBe(29);
   });
 
+  it("handles DOW edge cases (7-7 Sunday only, 5-7 Fri-Sun, 6-1 Sat-Mon) and Vixie stepped wildcard AND semantics", () => {
+    const start = new Date(2026, 0, 1, 0, 0, 0, 0);
+
+    // 7-7 must match ONLY Sunday (0), not every day
+    const sunRange = parseCron("0 0 * * 7-7");
+    expect(sunRange.valid && sunRange.fields.dayOfWeek.values).toEqual([0]);
+    const sunRuns = getNextCronRuns("0 0 * * 7-7", 5, start);
+    expect(sunRuns).toHaveLength(5);
+    expect(sunRuns.every((d) => d.getDay() === 0)).toBe(true);
+
+    // 5-7 must yield Fri (5), Sat (6), Sun (0)
+    const friSun = parseCron("0 0 * * 5-7");
+    expect(friSun.valid && friSun.fields.dayOfWeek.values).toEqual([0, 5, 6]);
+    const friSunRuns = getNextCronRuns("0 0 * * 5-7", 6, start);
+    expect(friSunRuns.map((d) => d.getDay())).toEqual([5, 6, 0, 5, 6, 0]);
+
+    // 6-1 wrap-around yields Sat (6), Sun (0), Mon (1)
+    const satMon = parseCron("0 0 * * 6-1");
+    expect(satMon.valid && satMon.fields.dayOfWeek.values).toEqual([0, 1, 6]);
+
+    // Stepped wildcard DOM (*/2) + explicit DOW (1) uses Vixie AND semantics: only Mondays on odd day-of-month
+    const oddMondays = getNextCronRuns("0 0 */2 * 1", 5, start);
+    expect(oddMondays).toHaveLength(5);
+    for (const d of oddMondays) {
+      expect(d.getDay()).toBe(1);
+      expect(d.getDate() % 2).toBe(1);
+    }
+
+    // Explicit DOM (15) + explicit DOW (1) preserves Vixie OR semantics
+    const explicitOr = getNextCronRuns("0 0 15 * 1", 4, start);
+    expect(explicitOr.map((d) => d.getDate())).toEqual([5, 12, 15, 19]);
+  });
+
   it("describes common expressions in concise Chinese", () => {
     expect(describeCronZh("* * * * *")).toContain("每分钟");
     expect(describeCronZh("*/5 * * * *")).toContain("5 分钟");

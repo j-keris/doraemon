@@ -10,12 +10,22 @@ use tauri::State;
 
 const MAX_LIST_FILES: usize = 5000;
 const MAX_LIST_DEPTH: usize = 32;
+const MAX_FILENAME_BYTES: usize = 255;
 const HASH_BUFFER_SIZE: usize = 256 * 1024;
 
 // ── Folder Listing (#11) ────────────────────────────────────────────────────
 
 #[tauri::command]
-pub fn list_folder_files(folder: String, recursive: bool) -> Result<Vec<FileEntryInfo>, String> {
+pub async fn list_folder_files(
+    folder: String,
+    recursive: bool,
+) -> Result<Vec<FileEntryInfo>, String> {
+    tokio::task::spawn_blocking(move || list_folder_files_blocking(&folder, recursive))
+        .await
+        .map_err(|e| format!("目录扫描任务异常: {e}"))?
+}
+
+fn list_folder_files_blocking(folder: &str, recursive: bool) -> Result<Vec<FileEntryInfo>, String> {
     let root = Path::new(folder.trim());
     if folder.trim().is_empty() || !root.exists() {
         return Err(format!("目录不存在: {folder}"));
@@ -99,24 +109,30 @@ fn should_skip_entry(name: &str) -> bool {
 // ── Safe Two-Phase Batch Rename (#11) ───────────────────────────────────────
 
 #[tauri::command]
-pub fn execute_batch_rename(
+pub async fn execute_batch_rename(
     state: State<'_, AppState>,
     items: Vec<RenamePair>,
 ) -> Result<BatchRenameResult, String> {
-    let (mut result, undo_pairs) = perform_two_phase_rename(&items);
+    let had_items = !items.is_empty();
+    let mut outcome = tokio::task::spawn_blocking(move || perform_two_phase_rename(&items))
+        .await
+        .map_err(|e| format!("批量重命名任务异常: {e}"))?;
+
     let mut undo_guard = state
         .last_rename_undo
         .lock()
         .map_err(|e| format!("撤销记录锁异常: {e}"))?;
-    if !undo_pairs.is_empty() {
-        *undo_guard = undo_pairs;
+    if !outcome.undo_pairs.is_empty() {
+        *undo_guard = outcome.undo_pairs;
+    } else if outcome.result.renamed == 0 && had_items {
+        undo_guard.clear();
     }
-    result.can_undo = !undo_guard.is_empty();
-    Ok(result)
+    outcome.result.can_undo = !undo_guard.is_empty();
+    Ok(outcome.result)
 }
 
 #[tauri::command]
-pub fn undo_last_batch_rename(state: State<'_, AppState>) -> Result<BatchRenameResult, String> {
+pub async fn undo_last_batch_rename(state: State<'_, AppState>) -> Result<BatchRenameResult, String> {
     let undo_items = {
         let mut undo_guard = state
             .last_rename_undo
@@ -128,9 +144,19 @@ pub fn undo_last_batch_rename(state: State<'_, AppState>) -> Result<BatchRenameR
         std::mem::take(&mut *undo_guard)
     };
 
-    let (mut result, _inverse) = perform_two_phase_rename(&undo_items);
-    result.can_undo = false;
-    Ok(result)
+    let mut outcome = tokio::task::spawn_blocking(move || perform_two_phase_rename(&undo_items))
+        .await
+        .map_err(|e| format!("撤销重命名任务异常: {e}"))?;
+
+    let mut undo_guard = state
+        .last_rename_undo
+        .lock()
+        .map_err(|e| format!("撤销记录锁异常: {e}"))?;
+    if !outcome.failed_pairs.is_empty() {
+        *undo_guard = outcome.failed_pairs;
+    }
+    outcome.result.can_undo = !undo_guard.is_empty();
+    Ok(outcome.result)
 }
 
 #[tauri::command]
@@ -168,9 +194,82 @@ fn normalized_fs_key(path: &Path) -> String {
     }
 }
 
-fn perform_two_phase_rename(items: &[RenamePair]) -> (BatchRenameResult, Vec<RenamePair>) {
+struct RenameOutcome {
+    result: BatchRenameResult,
+    undo_pairs: Vec<RenamePair>,
+    failed_pairs: Vec<RenamePair>,
+}
+
+fn target_filename_too_long(path: &Path) -> Option<usize> {
+    let len = path.file_name()?.as_encoded_bytes().len();
+    if len > MAX_FILENAME_BYTES {
+        Some(len)
+    } else {
+        None
+    }
+}
+
+fn execute_phase2_staged(
+    staged: Vec<(PathBuf, PathBuf, PathBuf)>,
+    errors: &mut Vec<String>,
+) -> (u32, Vec<RenamePair>, Vec<RenamePair>) {
+    let mut renamed = 0u32;
+    let mut undo_pairs = Vec::with_capacity(staged.len());
+    let mut failed_pairs = Vec::new();
+
+    for (from_path, tmp_path, to_path) in staged {
+        match fs::rename(&tmp_path, &to_path) {
+            Ok(()) => {
+                renamed += 1;
+                undo_pairs.push(RenamePair {
+                    from: to_path.to_string_lossy().to_string(),
+                    to: from_path.to_string_lossy().to_string(),
+                });
+            }
+            Err(e) => {
+                errors.push(format!(
+                    "重命名失败 ({} -> {}): {e}",
+                    from_path.display(),
+                    to_path.display()
+                ));
+                if fs::symlink_metadata(&from_path).is_err() {
+                    if let Err(rb_err) = fs::rename(&tmp_path, &from_path) {
+                        errors.push(format!(
+                            "回滚临时文件失败，文件保留于 {}: {rb_err}",
+                            tmp_path.display()
+                        ));
+                        failed_pairs.push(RenamePair {
+                            from: tmp_path.to_string_lossy().to_string(),
+                            to: to_path.to_string_lossy().to_string(),
+                        });
+                    } else {
+                        failed_pairs.push(RenamePair {
+                            from: from_path.to_string_lossy().to_string(),
+                            to: to_path.to_string_lossy().to_string(),
+                        });
+                    }
+                } else {
+                    errors.push(format!(
+                        "原路径 {} 已被占用，跳过回滚以避免覆盖；暂存文件保留于 {}",
+                        from_path.display(),
+                        tmp_path.display()
+                    ));
+                    failed_pairs.push(RenamePair {
+                        from: tmp_path.to_string_lossy().to_string(),
+                        to: to_path.to_string_lossy().to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    (renamed, undo_pairs, failed_pairs)
+}
+
+fn perform_two_phase_rename(items: &[RenamePair]) -> RenameOutcome {
     let mut errors = Vec::new();
     let mut skipped = 0u32;
+    let mut failed_pairs: Vec<RenamePair> = Vec::new();
 
     let mut seen_from: HashSet<String> = HashSet::new();
     let mut seen_to: HashSet<String> = HashSet::new();
@@ -179,10 +278,12 @@ fn perform_two_phase_rename(items: &[RenamePair]) -> (BatchRenameResult, Vec<Ren
     for pair in items {
         if has_unsafe_path_components(&pair.from) {
             errors.push(format!("非法源路径: {}", pair.from));
+            failed_pairs.push(pair.clone());
             continue;
         }
         if has_unsafe_path_components(&pair.to) {
             errors.push(format!("非法目标文件名或路径: {}", pair.to));
+            failed_pairs.push(pair.clone());
             continue;
         }
         if pair.from == pair.to {
@@ -193,16 +294,28 @@ fn perform_two_phase_rename(items: &[RenamePair]) -> (BatchRenameResult, Vec<Ren
         let from_path = PathBuf::from(&pair.from);
         let to_path = PathBuf::from(&pair.to);
 
+        if let Some(byte_len) = target_filename_too_long(&to_path) {
+            errors.push(format!(
+                "目标文件名超过 {MAX_FILENAME_BYTES} 字节限制（当前 {byte_len} 字节）: {}",
+                to_path.display()
+            ));
+            failed_pairs.push(pair.clone());
+            continue;
+        }
+
         if fs::symlink_metadata(&from_path).is_err() {
             errors.push(format!("源文件不存在: {}", pair.from));
+            failed_pairs.push(pair.clone());
             continue;
         }
         let Some(to_parent) = to_path.parent() else {
             errors.push(format!("目标路径缺少父目录: {}", pair.to));
+            failed_pairs.push(pair.clone());
             continue;
         };
         if !to_parent.is_dir() {
             errors.push(format!("目标目录不存在: {}", to_parent.display()));
+            failed_pairs.push(pair.clone());
             continue;
         }
 
@@ -211,10 +324,12 @@ fn perform_two_phase_rename(items: &[RenamePair]) -> (BatchRenameResult, Vec<Ren
 
         if !seen_from.insert(from_key.clone()) {
             errors.push(format!("重复的源文件: {}", pair.from));
+            failed_pairs.push(pair.clone());
             continue;
         }
         if !seen_to.insert(to_key.clone()) {
             errors.push(format!("目标文件名冲突: {}", pair.to));
+            failed_pairs.push(pair.clone());
             continue;
         }
 
@@ -237,29 +352,39 @@ fn perform_two_phase_rename(items: &[RenamePair]) -> (BatchRenameResult, Vec<Ren
             break;
         }
         for idx in collided.into_iter().rev() {
-            let (_, to_path, _, _) = candidates.remove(idx);
+            let (from_path, to_path, _, _) = candidates.remove(idx);
             errors.push(format!("目标文件已存在: {}", to_path.display()));
+            failed_pairs.push(RenamePair {
+                from: from_path.to_string_lossy().to_string(),
+                to: to_path.to_string_lossy().to_string(),
+            });
         }
     }
 
     if candidates.is_empty() {
-        return (
-            BatchRenameResult {
+        return RenameOutcome {
+            result: BatchRenameResult {
                 renamed: 0,
                 skipped,
                 errors,
                 can_undo: false,
             },
-            Vec::new(),
-        );
+            undo_pairs: Vec::new(),
+            failed_pairs,
+        };
     }
 
     // Phase 1: move each source file to a unique temporary file in its own parent dir.
     let batch_token = uuid::Uuid::new_v4().simple().to_string();
     let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(candidates.len());
+    let mut remaining_after_fail: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut phase1_failed = false;
 
     for (idx, (from_path, to_path, _, _)) in candidates.into_iter().enumerate() {
+        if phase1_failed {
+            remaining_after_fail.push((from_path, to_path));
+            continue;
+        }
         let parent = from_path.parent().unwrap_or_else(|| Path::new("."));
         let mut attempt = 0u32;
         let tmp_path = loop {
@@ -276,67 +401,66 @@ fn perform_two_phase_rename(items: &[RenamePair]) -> (BatchRenameResult, Vec<Ren
                 "暂存重命名失败 ({} -> 临时文件): {e}",
                 from_path.display()
             ));
+            remaining_after_fail.push((from_path, to_path));
             phase1_failed = true;
-            break;
+            continue;
         }
         staged.push((from_path, tmp_path, to_path));
     }
 
     if phase1_failed {
         // Roll back Phase 1 cleanly so no temporary files are left behind.
-        for (from_path, tmp_path, _) in staged.into_iter().rev() {
+        for (from_path, tmp_path, to_path) in staged.into_iter().rev() {
             if let Err(e) = fs::rename(&tmp_path, &from_path) {
                 errors.push(format!(
                     "回滚临时文件失败 ({} -> {}): {e}",
                     tmp_path.display(),
                     from_path.display()
                 ));
+                failed_pairs.push(RenamePair {
+                    from: tmp_path.to_string_lossy().to_string(),
+                    to: to_path.to_string_lossy().to_string(),
+                });
+            } else {
+                failed_pairs.push(RenamePair {
+                    from: from_path.to_string_lossy().to_string(),
+                    to: to_path.to_string_lossy().to_string(),
+                });
             }
         }
-        return (
-            BatchRenameResult {
+        for (from_path, to_path) in remaining_after_fail {
+            failed_pairs.push(RenamePair {
+                from: from_path.to_string_lossy().to_string(),
+                to: to_path.to_string_lossy().to_string(),
+            });
+        }
+        return RenameOutcome {
+            result: BatchRenameResult {
                 renamed: 0,
                 skipped,
                 errors,
                 can_undo: false,
             },
-            Vec::new(),
-        );
+            undo_pairs: Vec::new(),
+            failed_pairs,
+        };
     }
 
-    // Phase 2: move each staged temp file to its final destination.
-    let mut renamed = 0u32;
-    let mut undo_pairs = Vec::with_capacity(staged.len());
-    for (from_path, tmp_path, to_path) in staged {
-        match fs::rename(&tmp_path, &to_path) {
-            Ok(()) => {
-                renamed += 1;
-                undo_pairs.push(RenamePair {
-                    from: to_path.to_string_lossy().to_string(),
-                    to: from_path.to_string_lossy().to_string(),
-                });
-            }
-            Err(e) => {
-                errors.push(format!(
-                    "重命名失败 ({} -> {}): {e}",
-                    from_path.display(),
-                    to_path.display()
-                ));
-                let _ = fs::rename(&tmp_path, &from_path);
-            }
-        }
-    }
+    // Phase 2: move each staged temp file to its final destination without clobbering occupied origins.
+    let (renamed, undo_pairs, phase2_failed) = execute_phase2_staged(staged, &mut errors);
+    failed_pairs.extend(phase2_failed);
 
     let can_undo = !undo_pairs.is_empty();
-    (
-        BatchRenameResult {
+    RenameOutcome {
+        result: BatchRenameResult {
             renamed,
             skipped,
             errors,
             can_undo,
         },
         undo_pairs,
-    )
+        failed_pairs,
+    }
 }
 
 // ── Single-Pass Hashing (#12) ───────────────────────────────────────────────
@@ -489,17 +613,18 @@ mod tests {
                 to: a.to_string_lossy().to_string(),
             },
         ];
-        let (res, undo) = perform_two_phase_rename(&pairs);
-        assert_eq!(res.renamed, 2);
-        assert!(res.errors.is_empty());
-        assert!(res.can_undo);
+        let out = perform_two_phase_rename(&pairs);
+        assert_eq!(out.result.renamed, 2);
+        assert!(out.result.errors.is_empty());
+        assert!(out.result.can_undo);
+        assert!(out.failed_pairs.is_empty());
         assert_eq!(fs::read_to_string(&a).unwrap(), "content-B");
         assert_eq!(fs::read_to_string(&b).unwrap(), "content-A");
 
         // Undo restores original contents
-        let (undo_res, _) = perform_two_phase_rename(&undo);
-        assert_eq!(undo_res.renamed, 2);
-        assert!(undo_res.errors.is_empty());
+        let undo_out = perform_two_phase_rename(&out.undo_pairs);
+        assert_eq!(undo_out.result.renamed, 2);
+        assert!(undo_out.result.errors.is_empty());
         assert_eq!(fs::read_to_string(&a).unwrap(), "content-A");
         assert_eq!(fs::read_to_string(&b).unwrap(), "content-B");
 
@@ -514,23 +639,83 @@ mod tests {
                 to: format!("{}/../escape.txt", dir.display()),
             },
         ];
-        let (bad_res, bad_undo) = perform_two_phase_rename(&bad);
-        assert_eq!(bad_res.renamed, 0);
-        assert_eq!(bad_res.errors.len(), 2);
-        assert!(bad_undo.is_empty());
+        let bad_out = perform_two_phase_rename(&bad);
+        assert_eq!(bad_out.result.renamed, 0);
+        assert_eq!(bad_out.result.errors.len(), 2);
+        assert!(bad_out.undo_pairs.is_empty());
+        assert_eq!(bad_out.failed_pairs.len(), 2);
         assert_eq!(fs::read_to_string(&existing).unwrap(), "keep-me");
 
         // Case-only rename works on both case-insensitive (APFS) and case-sensitive FS
         let upper_a = dir.join("A.txt");
-        let (case_res, case_undo) = perform_two_phase_rename(&[RenamePair {
+        let case_out = perform_two_phase_rename(&[RenamePair {
             from: a.to_string_lossy().to_string(),
             to: upper_a.to_string_lossy().to_string(),
         }]);
-        assert_eq!(case_res.renamed, 1);
-        assert!(case_res.errors.is_empty());
-        let (case_undo_res, _) = perform_two_phase_rename(&case_undo);
-        assert_eq!(case_undo_res.renamed, 1);
+        assert_eq!(case_out.result.renamed, 1);
+        assert!(case_out.result.errors.is_empty());
+        let case_undo_out = perform_two_phase_rename(&case_out.undo_pairs);
+        assert_eq!(case_undo_out.result.renamed, 1);
         assert_eq!(fs::read_to_string(&a).unwrap(), "content-A");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_chain_rename_overlong_filename_rejected_and_phase2_preserves_occupied_origin() {
+        let dir = std::env::temp_dir().join(format!("doraemon-rename-safe-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1) Chain rename where 2nd target exceeds 255 bytes must be rejected upfront cleanly.
+        let f1 = dir.join("1.jpg");
+        let f2 = dir.join("2.jpg");
+        let too_long_name = format!("{}.jpg", "x".repeat(256));
+        let f_long = dir.join(&too_long_name);
+        fs::write(&f1, "one").unwrap();
+        fs::write(&f2, "two").unwrap();
+
+        let chain_out = perform_two_phase_rename(&[
+            RenamePair {
+                from: f1.to_string_lossy().to_string(),
+                to: f2.to_string_lossy().to_string(),
+            },
+            RenamePair {
+                from: f2.to_string_lossy().to_string(),
+                to: f_long.to_string_lossy().to_string(),
+            },
+        ]);
+        assert_eq!(chain_out.result.renamed, 0);
+        assert_eq!(chain_out.result.errors.len(), 2);
+        assert!(chain_out.result.errors.iter().any(|e| e.contains("255")));
+        assert_eq!(chain_out.failed_pairs.len(), 2);
+        assert_eq!(fs::read_to_string(&f1).unwrap(), "one");
+        assert_eq!(fs::read_to_string(&f2).unwrap(), "two");
+
+        // 2) Phase-2 rollback when from_path is already occupied by an earlier rename in the chain:
+        //    must NOT overwrite occupied origin and must preserve temp file + record its path.
+        let tmp1 = dir.join(".tmp_one");
+        let tmp2 = dir.join(".tmp_two");
+        fs::rename(&f1, &tmp1).unwrap();
+        fs::rename(&f2, &tmp2).unwrap();
+        let bad_dest = dir.join("nonexistent_subdir").join("final.jpg");
+
+        let mut errors = Vec::new();
+        let (renamed, undo_pairs, failed_pairs) = execute_phase2_staged(
+            vec![
+                (f1.clone(), tmp1.clone(), f2.clone()),
+                (f2.clone(), tmp2.clone(), bad_dest.clone()),
+            ],
+            &mut errors,
+        );
+        assert_eq!(renamed, 1);
+        assert_eq!(undo_pairs.len(), 1);
+        assert_eq!(failed_pairs.len(), 1);
+        assert_eq!(failed_pairs[0].from, tmp2.to_string_lossy());
+        assert_eq!(fs::read_to_string(&f2).unwrap(), "one");
+        assert_eq!(fs::read_to_string(&tmp2).unwrap(), "two");
+        assert!(errors
+            .iter()
+            .any(|e| e.contains(&tmp2.display().to_string())));
 
         let _ = fs::remove_dir_all(&dir);
     }

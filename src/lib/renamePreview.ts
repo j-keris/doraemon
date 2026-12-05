@@ -59,6 +59,8 @@ export interface RenamePreviewResult {
 }
 
 const INVALID_FILENAME_CHAR = /[\\/\0]/;
+const MAX_FILENAME_BYTES = 255;
+const UTF8_ENCODER = new TextEncoder();
 
 function escapeRegExp(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -202,6 +204,8 @@ export function computeRenamePreview(
       error = "文件名不能为空或为 . / ..";
     } else if (stem.length === 0 && entry.stem.length > 0) {
       error = "文件名主体不能为空";
+    } else if (UTF8_ENCODER.encode(newName).length > MAX_FILENAME_BYTES) {
+      error = "文件名超过 255 字节上限";
     }
 
     return {

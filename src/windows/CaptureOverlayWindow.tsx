@@ -220,39 +220,46 @@ export default function CaptureOverlayWindow({
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  // Load initial snapshot + listen to capture-ready
+  // Load initial snapshot + listen to capture-ready (StrictMode / unmount-safe)
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     if (isTauri()) {
       void api
         .getLastCapture()
         .then((snap) => {
-          if (snap) {
-            setSnapshot(snap);
-            if (snap.mode === "screenshot" || snap.mode === "color" || snap.mode === "ocr" || snap.mode === "qr") {
-              setActiveMode(snap.mode);
-            }
+          if (disposed || !snap) return;
+          setSnapshot(snap);
+          if (snap.mode === "screenshot" || snap.mode === "color" || snap.mode === "ocr" || snap.mode === "qr") {
+            setActiveMode(snap.mode);
           }
         })
         .catch(() => {});
 
-      void (async () => {
-        const { listen } = await import("@tauri-apps/api/event");
-        unlisten = await listen<CaptureSnapshot>("doraemon://capture-ready", (e) => {
-          if (e.payload) {
+      void import("@tauri-apps/api/event")
+        .then(({ listen }) =>
+          listen<CaptureSnapshot>("doraemon://capture-ready", (e) => {
+            if (disposed || !e.payload) return;
             resetOverlay();
             setSnapshot(e.payload);
             const m = e.payload.mode;
             if (m === "screenshot" || m === "color" || m === "ocr" || m === "qr") {
               setActiveMode(m);
             }
-          }
-        });
-      })();
+          }),
+        )
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
     } else {
       setSnapshot(makeBrowserDemoSnapshot());
     }
-    return () => unlisten?.();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [resetOverlay]);
 
   // Draw snapshot image into backing frame canvas

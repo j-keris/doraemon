@@ -1,19 +1,60 @@
 use crate::commands::capture::decode_data_url;
 use crate::db::{command_exists, AppState};
 use crate::models::OcrResult;
+#[cfg(any(target_os = "macos", test))]
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Instant;
 use tauri::State;
 use uuid::Uuid;
 
 #[cfg(target_os = "macos")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 const DEFAULT_OCR_LANGUAGES: &[&str] = &["zh-Hans", "zh-Hant", "en-US"];
 
+#[cfg(any(target_os = "macos", test))]
+fn short_sha256_prefix(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    hex::encode(&digest[..6])
+}
+
 #[cfg(target_os = "macos")]
-const SWIFT_OCR_VERSION: &str = "v1";
+fn resolved_macos_swiftc() -> Option<&'static PathBuf> {
+    static SWIFTC_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    SWIFTC_PATH
+        .get_or_init(|| {
+            let out = Command::new("/usr/bin/xcrun")
+                .args(["--find", "swiftc"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if raw.is_empty() {
+                return None;
+            }
+            let p = PathBuf::from(raw);
+            p.is_file().then_some(p)
+        })
+        .as_ref()
+}
+
+/// Check whether a real Swift toolchain is installed (avoids macOS `/usr/bin/swiftc` xcrun shim false positives).
+pub(crate) fn has_real_swift_toolchain() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        resolved_macos_swiftc().is_some()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        static HAS_SWIFT: OnceLock<bool> = OnceLock::new();
+        *HAS_SWIFT.get_or_init(|| command_exists("swiftc") || command_exists("swift"))
+    }
+}
 
 /// Offline Apple Vision OCR helper inspired by devoo/public/services/region-screenshot/macos-snapshot.swift.
 /// Includes EXIF orientation detection, VNRecognizeTextRequestRevision3 (macOS 13+), and reading-order line grouping.
@@ -259,7 +300,10 @@ pub fn map_tesseract_languages(languages: &[String]) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn ensure_swift_ocr_files(data_dir: &Path) -> Result<(PathBuf, Option<PathBuf>), String> {
+fn ensure_swift_ocr_files(
+    data_dir: &Path,
+    swiftc_path: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
     static COMPILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let _guard = COMPILE_LOCK
         .get_or_init(|| Mutex::new(()))
@@ -269,47 +313,60 @@ fn ensure_swift_ocr_files(data_dir: &Path) -> Result<(PathBuf, Option<PathBuf>),
     let bin_dir = data_dir.join("bin");
     std::fs::create_dir_all(&bin_dir).map_err(|e| format!("创建 OCR 缓存目录失败: {e}"))?;
 
-    let src_path = bin_dir.join("doraemon-ocr.swift");
-    let bin_path = bin_dir.join("doraemon-ocr");
-    let ver_path = bin_dir.join("doraemon-ocr.version");
+    let src_hash = short_sha256_prefix(SWIFT_OCR_SOURCE);
+    let src_path = bin_dir.join(format!("doraemon-ocr-{src_hash}.swift"));
+    let bin_path = bin_dir.join(format!("doraemon-ocr-{src_hash}"));
 
-    let current_ver = std::fs::read_to_string(&ver_path).unwrap_or_default();
-    if current_ver.trim() != SWIFT_OCR_VERSION || !src_path.exists() {
+    if !src_path.exists() {
         std::fs::write(&src_path, SWIFT_OCR_SOURCE)
             .map_err(|e| format!("写入 Swift OCR 脚本失败: {e}"))?;
-        let _ = std::fs::remove_file(&bin_path);
     }
 
-    if bin_path.exists() && current_ver.trim() == SWIFT_OCR_VERSION {
+    if bin_path.is_file() {
         return Ok((src_path, Some(bin_path)));
     }
 
-    if Path::new("/usr/bin/swiftc").exists() {
-        let tmp_bin = bin_dir.join(format!("doraemon-ocr.tmp.{}", std::process::id()));
-        let compile = Command::new("/usr/bin/swiftc")
-            .args([
-                "-O",
-                "-framework",
-                "Foundation",
-                "-framework",
-                "ImageIO",
-                "-framework",
-                "Vision",
-            ])
-            .arg(&src_path)
-            .arg("-o")
-            .arg(&tmp_bin)
-            .output();
-        if let Ok(out) = compile {
-            if out.status.success() && tmp_bin.exists() {
-                if std::fs::rename(&tmp_bin, &bin_path).is_ok() {
-                    let _ = std::fs::write(&ver_path, SWIFT_OCR_VERSION);
-                    return Ok((src_path, Some(bin_path)));
-                }
+    // Remove outdated cached helper binaries/sources when SWIFT_OCR_SOURCE changes.
+    if let Ok(entries) = std::fs::read_dir(&bin_dir) {
+        let keep_src = src_path.file_name();
+        let keep_bin = bin_path.file_name();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if text.starts_with("doraemon-ocr")
+                && Some(name.as_os_str()) != keep_src
+                && Some(name.as_os_str()) != keep_bin
+            {
+                let _ = std::fs::remove_file(entry.path());
             }
         }
-        let _ = std::fs::remove_file(&tmp_bin);
     }
+
+    let tmp_bin = bin_dir.join(format!(
+        "doraemon-ocr-{src_hash}.tmp.{}",
+        std::process::id()
+    ));
+    let compile = Command::new(swiftc_path)
+        .args([
+            "-O",
+            "-framework",
+            "Foundation",
+            "-framework",
+            "ImageIO",
+            "-framework",
+            "Vision",
+        ])
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&tmp_bin)
+        .output();
+    if let Ok(out) = compile {
+        if out.status.success() && tmp_bin.is_file() && std::fs::rename(&tmp_bin, &bin_path).is_ok()
+        {
+            return Ok((src_path, Some(bin_path)));
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_bin);
 
     Ok((src_path, None))
 }
@@ -350,7 +407,14 @@ fn run_macos_vision_ocr(
     img_path: &Path,
     languages: &[String],
 ) -> Result<(String, Vec<String>, String), String> {
-    let (src_path, compiled_bin) = ensure_swift_ocr_files(data_dir)?;
+    let Some(swiftc_path) = resolved_macos_swiftc() else {
+        return Err(
+            "未检测到 macOS Swift 工具链（请安装 Command Line Tools: xcode-select --install）"
+                .to_string(),
+        );
+    };
+
+    let (src_path, compiled_bin) = ensure_swift_ocr_files(data_dir, swiftc_path)?;
     let lang_csv = languages.join(",");
 
     if let Some(bin) = compiled_bin {
@@ -365,13 +429,12 @@ fn run_macos_vision_ocr(
         }
     }
 
-    if Path::new("/usr/bin/swift").exists() || command_exists("swift") {
-        let swift_bin = if Path::new("/usr/bin/swift").exists() {
-            "/usr/bin/swift"
-        } else {
-            "swift"
-        };
-        let out = Command::new(swift_bin)
+    let swift_bin = swiftc_path
+        .parent()
+        .map(|d| d.join("swift"))
+        .filter(|p| p.is_file());
+    if let Some(swift_path) = swift_bin {
+        let out = Command::new(&swift_path)
             .arg(&src_path)
             .arg(img_path)
             .args(["--languages", &lang_csv])
@@ -581,5 +644,16 @@ mod tests {
         let defaults = sanitize_languages(None);
         assert_eq!(defaults, vec!["zh-Hans", "zh-Hant", "en-US"]);
         assert_eq!(map_tesseract_languages(&defaults), "chi_sim+chi_tra+eng");
+    }
+
+    #[test]
+    fn short_sha256_prefix_is_stable_and_12_hex_chars() {
+        let h1 = short_sha256_prefix("swift-source-a");
+        let h2 = short_sha256_prefix("swift-source-a");
+        let h3 = short_sha256_prefix("swift-source-b");
+        assert_eq!(h1.len(), 12);
+        assert!(h1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
     }
 }

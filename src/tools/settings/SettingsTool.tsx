@@ -1,19 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   Copy,
   Download,
   ExternalLink,
   FolderOpen,
   Keyboard,
-  Monitor,
-  Moon,
   Plus,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
-  Sun,
   Trash2,
   Upload,
   X,
@@ -39,8 +37,19 @@ const SHORTCUT_ITEMS: Array<{ key: string; label: string; desc: string }> = [
   { key: "win_center", label: "窗口居中", desc: "将当前活动窗口居中摆放" },
 ];
 
-const SPECIAL_KEY_MAP: Record<string, string> = {
-  " ": "Space",
+const CODE_KEY_MAP: Record<string, string> = {
+  Space: "Space",
+  Slash: "Slash",
+  Comma: "Comma",
+  Period: "Period",
+  Minus: "Minus",
+  Equal: "Equal",
+  BracketLeft: "BracketLeft",
+  BracketRight: "BracketRight",
+  Backquote: "Backquote",
+  Semicolon: "Semicolon",
+  Quote: "Quote",
+  Backslash: "Backslash",
   ArrowUp: "Up",
   ArrowDown: "Down",
   ArrowLeft: "Left",
@@ -55,26 +64,140 @@ const SPECIAL_KEY_MAP: Record<string, string> = {
   Insert: "Insert",
 };
 
-function eventToAccelerator(e: React.KeyboardEvent): string | null {
-  const key = e.key;
-  if (["Control", "Shift", "Alt", "Meta"].includes(key)) return null;
+function eventToAccelerator(e: React.KeyboardEvent, isMac: boolean): string | null {
+  if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return null;
+  if (
+    [
+      "ControlLeft",
+      "ControlRight",
+      "ShiftLeft",
+      "ShiftRight",
+      "AltLeft",
+      "AltRight",
+      "MetaLeft",
+      "MetaRight",
+    ].includes(e.code)
+  ) {
+    return null;
+  }
+
   const parts: string[] = [];
-  if (e.metaKey) parts.push("CmdOrCtrl");
-  if (e.ctrlKey && !e.metaKey) parts.push("Ctrl");
+  if (e.metaKey) parts.push(isMac ? "Cmd" : "Super");
+  if (e.ctrlKey) parts.push("Ctrl");
   if (e.altKey) parts.push("Alt");
   if (e.shiftKey) parts.push("Shift");
   if (parts.length === 0) return null;
 
-  let normalized = SPECIAL_KEY_MAP[key];
+  let normalized = CODE_KEY_MAP[e.code];
   if (!normalized) {
-    if (/^F\d{1,2}$/i.test(key)) normalized = key.toUpperCase();
-    else if (key.length === 1 && /[a-zA-Z0-9]/.test(key)) normalized = key.toUpperCase();
-    else if (e.code.startsWith("Key")) normalized = e.code.slice(3).toUpperCase();
-    else if (e.code.startsWith("Digit")) normalized = e.code.slice(5);
-    else normalized = key;
+    if (/^Key[A-Z]$/.test(e.code)) {
+      normalized = e.code.slice(3);
+    } else if (/^Digit[0-9]$/.test(e.code)) {
+      normalized = e.code.slice(5);
+    } else if (/^F([1-9]|1[0-9]|2[0-4])$/.test(e.code)) {
+      normalized = e.code;
+    } else if (/^F\d{1,2}$/i.test(e.key)) {
+      normalized = e.key.toUpperCase();
+    } else if (e.key.length === 1 && /[a-zA-Z0-9]/.test(e.key)) {
+      normalized = e.key.toUpperCase();
+    } else {
+      return null;
+    }
   }
   parts.push(normalized);
   return parts.join("+");
+}
+
+interface MiniWindowProps {
+  bg: string;
+  sidebar: string;
+  bar: string;
+  card: string;
+  dot: string;
+}
+
+const CINDY_LIGHT_MINI: MiniWindowProps = {
+  bg: "#F2F2ED",
+  sidebar: "#EAEAE4",
+  bar: "#C9C9C2",
+  card: "#FDFDF8",
+  dot: "#B5B5AE",
+};
+
+const CINDY_DARK_MINI: MiniWindowProps = {
+  bg: "#181818",
+  sidebar: "#141414",
+  bar: "#3A3A3A",
+  card: "#1F1F1F",
+  dot: "#4E4E4E",
+};
+
+function MiniWindow({ bg, sidebar, bar, card, dot }: MiniWindowProps) {
+  return (
+    <div className="flex h-full w-full" style={{ background: bg }}>
+      <div className="flex w-[28%] flex-col gap-1 p-1.5" style={{ background: sidebar }}>
+        <div className="flex gap-0.5">
+          <span className="h-1 w-1 rounded-full" style={{ background: dot }} />
+          <span className="h-1 w-1 rounded-full" style={{ background: dot }} />
+          <span className="h-1 w-1 rounded-full" style={{ background: dot }} />
+        </div>
+        <div className="mt-0.5 h-1 w-4/5 rounded-xs" style={{ background: bar }} />
+        <div className="h-1 w-3/5 rounded-xs" style={{ background: bar }} />
+      </div>
+      <div className="flex flex-1 flex-col justify-between p-1.5">
+        <div className="space-y-1">
+          <div className="h-1 w-3/4 rounded-xs" style={{ background: bar }} />
+          <div className="h-1 w-1/2 rounded-xs" style={{ background: bar }} />
+        </div>
+        <div className="h-3.5 w-full rounded-[4px]" style={{ background: card }} />
+      </div>
+    </div>
+  );
+}
+
+function ModeThumbnail({
+  mode,
+  isDark,
+}: {
+  mode: AppSettings["theme"];
+  isDark: boolean;
+}) {
+  if (mode === "light") {
+    return (
+      <div className="h-[64px] w-full overflow-hidden rounded-[10px] border border-black/10">
+        <MiniWindow {...CINDY_LIGHT_MINI} />
+      </div>
+    );
+  }
+  if (mode === "dark") {
+    return (
+      <div className="h-[64px] w-full overflow-hidden rounded-[10px] border border-white/12">
+        <MiniWindow {...CINDY_DARK_MINI} />
+      </div>
+    );
+  }
+  return (
+    <div
+      className={`relative h-[64px] w-full overflow-hidden rounded-[10px] border ${
+        isDark ? "border-white/12" : "border-black/10"
+      }`}
+    >
+      <div className="absolute inset-0">
+        <MiniWindow {...CINDY_LIGHT_MINI} />
+      </div>
+      <div
+        className="absolute inset-0"
+        style={{ clipPath: "polygon(50% 0, 100% 0, 100% 100%, 50% 100%)" }}
+      >
+        <MiniWindow {...CINDY_DARK_MINI} />
+      </div>
+      <div
+        className={`pointer-events-none absolute inset-y-0 left-1/2 w-px ${
+          isDark ? "bg-white/18" : "bg-black/15"
+        }`}
+      />
+    </div>
+  );
 }
 
 function Toggle({
@@ -94,7 +217,7 @@ function Toggle({
       aria-label={label}
       onClick={() => onChange(!checked)}
       className={`relative inline-flex h-[22px] w-[38px] shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors ${
-        checked ? "bg-[var(--accent)]" : "bg-zinc-300 dark:bg-zinc-600"
+        checked ? "bg-[var(--accent)]" : "bg-black/15 dark:bg-white/18"
       }`}
     >
       <span
@@ -131,7 +254,12 @@ function permBadge(status: string) {
 
 export default function SettingsTool() {
   const settings = useAppStore((s) => s.settings);
+  const resolvedTheme = useAppStore((s) => s.resolvedTheme);
   const updateSettings = useAppStore((s) => s.updateSettings);
+  const setThemeWithTransition = useAppStore((s) => s.setThemeWithTransition);
+  const performanceMode = useAppStore((s) => s.performanceMode);
+  const setPerformanceMode = useAppStore((s) => s.setPerformanceMode);
+  const shortcutWarnings = useAppStore((s) => s.shortcutWarnings);
   const platformInfo = useAppStore((s) => s.platformInfo);
   const refreshPlatformInfo = useAppStore((s) => s.refreshPlatformInfo);
   const toast = useAppStore((s) => s.toast);
@@ -139,11 +267,26 @@ export default function SettingsTool() {
   const [tab, setTab] = useState<SettingsTab>("general");
   const [recordingKey, setRecordingKey] = useState<string | null>(null);
   const [newAppTag, setNewAppTag] = useState("");
+  const [maxItemsDraft, setMaxItemsDraft] = useState(String(settings.clipboardMaxItems));
+  const [pollMsDraft, setPollMsDraft] = useState(String(settings.clipboardPollMs));
   const [keepPinnedOnClear, setKeepPinnedOnClear] = useState(true);
   const [confirmClear, setConfirmClear] = useState(false);
   const [notifStatus, setNotifStatus] = useState<string>("unknown");
   const [refreshingPerms, setRefreshingPerms] = useState(false);
   const importInputRef = useRef<HTMLInputElement>(null);
+
+  const isMac =
+    platformInfo?.os === "macos" ||
+    (typeof navigator !== "undefined" && navigator.platform.includes("Mac"));
+  const isDark = resolvedTheme === "dark";
+
+  useEffect(() => {
+    setMaxItemsDraft(String(settings.clipboardMaxItems));
+  }, [settings.clipboardMaxItems]);
+
+  useEffect(() => {
+    setPollMsDraft(String(settings.clipboardPollMs));
+  }, [settings.clipboardPollMs]);
 
   const checkNotifPermission = useCallback(async () => {
     try {
@@ -178,16 +321,25 @@ export default function SettingsTool() {
     toast("权限状态已刷新", "info");
   };
 
-  const handleToggleLaunchAtLogin = async (next: boolean) => {
-    await updateSettings({ launchAtLogin: next });
-    if (isTauri()) {
-      try {
-        const autostart = await import("@tauri-apps/plugin-autostart");
-        if (next) await autostart.enable();
-        else await autostart.disable();
-      } catch {
-        // backend save_settings may also manage autostart; keep graceful
-      }
+  const commitMaxItems = () => {
+    const parsed = Number(maxItemsDraft.trim());
+    const clamped = Number.isFinite(parsed)
+      ? Math.max(50, Math.min(5000, Math.round(parsed)))
+      : settings.clipboardMaxItems;
+    setMaxItemsDraft(String(clamped));
+    if (clamped !== settings.clipboardMaxItems) {
+      void updateSettings({ clipboardMaxItems: clamped });
+    }
+  };
+
+  const commitPollMs = () => {
+    const parsed = Number(pollMsDraft.trim());
+    const clamped = Number.isFinite(parsed)
+      ? Math.max(250, Math.min(10000, Math.round(parsed)))
+      : settings.clipboardPollMs;
+    setPollMsDraft(String(clamped));
+    if (clamped !== settings.clipboardPollMs) {
+      void updateSettings({ clipboardPollMs: clamped });
     }
   };
 
@@ -254,7 +406,7 @@ export default function SettingsTool() {
       a.href = url;
       a.download = `doraemon-backup-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       toast("备份 JSON 已下载", "success");
     } catch (e) {
       toast(`导出失败: ${String(e)}`, "error");
@@ -311,9 +463,9 @@ export default function SettingsTool() {
     }
   };
 
-  const TABS: Array<{ id: SettingsTab; label: string }> = [
+  const TABS: Array<{ id: SettingsTab; label: string; warn?: boolean }> = [
     { id: "general", label: "外观与常规" },
-    { id: "shortcuts", label: "全局快捷键" },
+    { id: "shortcuts", label: "全局快捷键", warn: shortcutWarnings.length > 0 },
     { id: "clipboard", label: "剪贴板" },
     { id: "modules", label: `模块管理 (${enabledCount}/${TOOL_REGISTRY.length})` },
     { id: "permissions", label: "系统权限" },
@@ -324,11 +476,10 @@ export default function SettingsTool() {
     value: AppSettings["theme"];
     label: string;
     desc: string;
-    icon: React.ComponentType<{ className?: string }>;
   }> = [
-    { value: "system", label: "跟随系统", desc: "自动适配 macOS 外观", icon: Monitor },
-    { value: "light", label: "浅色模式", desc: "清爽明亮日间配色", icon: Sun },
-    { value: "dark", label: "深色模式", desc: "柔和低眩光夜间配色", icon: Moon },
+    { value: "light", label: "浅色 · 暖象牙", desc: "柔和纸感日间配色" },
+    { value: "dark", label: "深色 · 暖炭黑", desc: "低眩光中性夜间配色" },
+    { value: "system", label: "跟随系统", desc: "自动同步系统外观" },
   ];
 
   return (
@@ -338,7 +489,7 @@ export default function SettingsTool() {
     >
       <div className="mx-auto flex max-w-4xl flex-col gap-4">
         {/* Segmented pill nav */}
-        <div className="flex flex-wrap items-center gap-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-1">
+        <div className="flex w-fit max-w-full flex-wrap items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] p-1 [box-shadow:var(--card-shadow)]">
           {TABS.map((item) => (
             <button
               key={item.id}
@@ -347,13 +498,19 @@ export default function SettingsTool() {
                 setTab(item.id);
                 setRecordingKey(null);
               }}
-              className={`rounded-lg px-3 py-1.5 text-[12px] font-medium transition-colors ${
+              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition-colors ${
                 tab === item.id
-                  ? "bg-[var(--accent)] text-white shadow-xs"
-                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                  ? "bg-[var(--cindy-surface-selected)] text-[var(--text-primary)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover-soft)] hover:text-[var(--text-primary)]"
               }`}
             >
-              {item.label}
+              <span>{item.label}</span>
+              {item.warn && (
+                <span
+                  className="h-1.5 w-1.5 rounded-full bg-amber-500"
+                  title="存在快捷键冲突或注册警告"
+                />
+              )}
             </button>
           ))}
         </div>
@@ -364,44 +521,64 @@ export default function SettingsTool() {
             <SectionCard title="外观主题">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 {themeOptions.map((opt) => {
-                  const Icon = opt.icon;
                   const active = settings.theme === opt.value;
                   return (
                     <button
                       key={opt.value}
                       type="button"
-                      onClick={() => void updateSettings({ theme: opt.value })}
-                      className={`flex flex-col items-start gap-2 rounded-xl border p-3.5 text-left transition ${
+                      aria-pressed={active}
+                      onClick={(e) =>
+                        void setThemeWithTransition(opt.value, {
+                          clientX: e.clientX,
+                          clientY: e.clientY,
+                        })
+                      }
+                      className={`flex cursor-pointer flex-col gap-2.5 rounded-2xl border p-3 text-left transition ${
                         active
-                          ? "border-[var(--accent)] bg-[var(--accent)]/6 ring-1 ring-[var(--accent)]/30"
-                          : "border-[var(--border-color)] bg-[var(--bg-subtle)]/40 hover:bg-[var(--bg-subtle)]"
+                          ? "border-[var(--accent)] bg-[var(--cindy-surface-selected)]/60 ring-1 ring-[var(--accent)]/35"
+                          : "border-[var(--border-color)] bg-[var(--cindy-surface-hover-soft)] hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover)]"
                       }`}
                     >
-                      <span
-                        className={`inline-flex h-8 w-8 items-center justify-center rounded-lg ${
-                          active
-                            ? "bg-[var(--accent)] text-white"
-                            : "bg-[var(--bg-surface)] text-[var(--text-secondary)] ring-1 ring-[var(--border-color)]"
-                        }`}
-                      >
-                        <Icon className="h-4 w-4" />
-                      </span>
-                      <div>
-                        <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                          {opt.label}
+                      <ModeThumbnail mode={opt.value} isDark={isDark} />
+                      <div className="flex items-center justify-between gap-2 px-0.5">
+                        <div className="min-w-0">
+                          <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                            {opt.label}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                            {opt.desc}
+                          </div>
                         </div>
-                        <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                          {opt.desc}
-                        </div>
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full transition ${
+                            active ? "bg-[var(--accent)]" : "bg-transparent"
+                          }`}
+                        />
                       </div>
                     </button>
                   );
                 })}
               </div>
+
+              <div className="mt-4 flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] pt-3.5">
+                <div>
+                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                    性能 / 低功耗模式
+                  </div>
+                  <div className="text-[11.5px] text-[var(--text-muted)]">
+                    关闭毛玻璃模糊、脉冲动效与主题扩散过渡动画，降低 GPU 与电量占用
+                  </div>
+                </div>
+                <Toggle
+                  label="性能 / 低功耗模式"
+                  checked={performanceMode}
+                  onChange={setPerformanceMode}
+                />
+              </div>
             </SectionCard>
 
             <SectionCard title="常规行为">
-              <div className="divide-y divide-[var(--border-color)]">
+              <div className="divide-y divide-[var(--border-subtle)]">
                 <div className="flex items-center justify-between gap-4 py-3 first:pt-0">
                   <div>
                     <div className="text-[13px] font-medium text-[var(--text-primary)]">
@@ -414,7 +591,7 @@ export default function SettingsTool() {
                   <Toggle
                     label="开机自动启动"
                     checked={settings.launchAtLogin}
-                    onChange={(v) => void handleToggleLaunchAtLogin(v)}
+                    onChange={(v) => void updateSettings({ launchAtLogin: v })}
                   />
                 </div>
                 <div className="flex items-center justify-between gap-4 py-3">
@@ -471,10 +648,27 @@ export default function SettingsTool() {
               </Button>
             }
           >
+            {shortcutWarnings.length > 0 && (
+              <div
+                role="alert"
+                className="mb-3.5 flex items-start gap-2.5 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-[12px] text-amber-800 dark:text-amber-200"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                <div className="min-w-0 space-y-1">
+                  <div className="font-medium">部分全局快捷键注册失败或与其他应用冲突：</div>
+                  <ul className="list-disc space-y-0.5 pl-4 text-[11.5px] opacity-90">
+                    {shortcutWarnings.map((w, i) => (
+                      <li key={`${i}-${w}`}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            )}
+
             <p className="mb-3 text-[12px] text-[var(--text-muted)]">
               点击右侧快捷键框后按下组合键（需包含 ⌘ / Ctrl / Alt / Shift 之一）即可录制；按 Backspace 清空，按 Esc 取消录制。
             </p>
-            <div className="divide-y divide-[var(--border-color)]">
+            <div className="divide-y divide-[var(--border-subtle)]">
               {SHORTCUT_ITEMS.map((item) => {
                 const value = settings.shortcuts[item.key] ?? "";
                 const defaultVal = DEFAULT_SETTINGS.shortcuts[item.key] ?? "";
@@ -499,6 +693,7 @@ export default function SettingsTool() {
                         }}
                         onKeyDown={(e) => {
                           if (!recording) return;
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                           e.preventDefault();
                           e.stopPropagation();
                           if (e.key === "Escape") {
@@ -511,17 +706,17 @@ export default function SettingsTool() {
                             setRecordingKey(null);
                             return;
                           }
-                          const combo = eventToAccelerator(e);
+                          const combo = eventToAccelerator(e, isMac);
                           if (!combo) return;
                           const next = { ...settings.shortcuts, [item.key]: combo };
                           void updateSettings({ shortcuts: next });
                           setRecordingKey(null);
                           toast(`已更新「${item.label}」为 ${combo}`, "success");
                         }}
-                        className={`inline-flex min-w-[190px] items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 font-mono text-[11.5px] transition focus:outline-none ${
+                        className={`inline-flex min-w-[196px] cursor-pointer items-center justify-center gap-1.5 rounded-full border px-3.5 py-1.5 font-mono text-[11.5px] transition focus:outline-none ${
                           recording
                             ? "border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)] ring-2 ring-[var(--accent)]/25"
-                            : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-primary)] hover:border-[var(--accent)]/50"
+                            : "border-[var(--border-color)] bg-[var(--cindy-surface-chip)] text-[var(--text-primary)] hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover)]"
                         }`}
                       >
                         <Keyboard className="h-3.5 w-3.5 opacity-60" />
@@ -536,7 +731,7 @@ export default function SettingsTool() {
                               shortcuts: { ...settings.shortcuts, [item.key]: defaultVal },
                             })
                           }
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-color)] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                          className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-[var(--border-color)] text-[var(--text-muted)] transition hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
                         >
                           <RotateCcw className="h-3 w-3" />
                         </button>
@@ -563,15 +758,21 @@ export default function SettingsTool() {
                     min={50}
                     max={5000}
                     step={50}
-                    value={settings.clipboardMaxItems}
-                    onChange={(e) => {
-                      const v = Math.max(50, Math.min(5000, Number(e.target.value) || 500));
-                      void updateSettings({ clipboardMaxItems: v });
+                    value={maxItemsDraft}
+                    onChange={(e) => setMaxItemsDraft(e.target.value)}
+                    onBlur={commitMaxItems}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitMaxItems();
+                        e.currentTarget.blur();
+                      }
                     }}
-                    className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[13px] text-[var(--text-primary)] tabular-nums"
                   />
                   <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                    超出上限时自动淘汰最旧的未置顶记录（推荐 300–1000）。
+                    范围 50–5000，失焦或按回车保存；超出上限时自动淘汰最旧的未置顶记录。
                   </p>
                 </div>
 
@@ -581,18 +782,24 @@ export default function SettingsTool() {
                   </label>
                   <input
                     type="number"
-                    min={200}
-                    max={5000}
-                    step={100}
-                    value={settings.clipboardPollMs}
-                    onChange={(e) => {
-                      const v = Math.max(200, Math.min(5000, Number(e.target.value) || 600));
-                      void updateSettings({ clipboardPollMs: v });
+                    min={250}
+                    max={10000}
+                    step={50}
+                    value={pollMsDraft}
+                    onChange={(e) => setPollMsDraft(e.target.value)}
+                    onBlur={commitPollMs}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitPollMs();
+                        e.currentTarget.blur();
+                      }
                     }}
-                    className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[13px] text-[var(--text-primary)] tabular-nums"
                   />
                   <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                    间隔越短响应越快，默认 600ms 兼顾即时性与极低 CPU 占用。
+                    范围 250–10000 ms，失焦或按回车保存；默认 600 ms 兼顾响应与低 CPU 占用。
                   </p>
                 </div>
               </div>
@@ -622,14 +829,14 @@ export default function SettingsTool() {
                 {settings.clipboardIgnoredApps.map((app) => (
                   <span
                     key={app}
-                    className="inline-flex items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[12px] text-[var(--text-primary)]"
+                    className="inline-flex items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] px-2.5 py-1 text-[12px] text-[var(--text-primary)]"
                   >
                     <span>{app}</span>
                     <button
                       type="button"
                       onClick={() => handleRemoveIgnoredApp(app)}
                       aria-label={`移除 ${app}`}
-                      className="rounded-full p-0.5 text-[var(--text-muted)] hover:bg-black/10 hover:text-[var(--text-primary)] dark:hover:bg-white/15"
+                      className="cursor-pointer rounded-full p-0.5 text-[var(--text-muted)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -645,13 +852,14 @@ export default function SettingsTool() {
                   value={newAppTag}
                   onChange={(e) => setNewAppTag(e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === "Enter") {
                       e.preventDefault();
                       handleAddIgnoredApp();
                     }
                   }}
                   placeholder="输入应用名称，例如 Enpass、Dashlane…"
-                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                  className="min-w-0 flex-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3.5 py-1.5 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                 />
                 <Button variant="secondary" onClick={handleAddIgnoredApp}>
                   <Plus className="h-3.5 w-3.5" />
@@ -665,7 +873,7 @@ export default function SettingsTool() {
         {/* Module Manager (all 29 tools) */}
         {tab === "modules" && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-4 py-2.5 text-[12.5px]">
+            <div className="flex items-center justify-between rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-4 py-2.5 text-[12.5px] [box-shadow:var(--card-shadow)]">
               <span className="text-[var(--text-secondary)]">
                 已启用 <strong className="text-[var(--text-primary)]">{enabledCount}</strong> /{" "}
                 {TOOL_REGISTRY.length} 个工具模块（隐藏的模块不会出现在侧边栏与命令面板中）
@@ -715,12 +923,12 @@ export default function SettingsTool() {
                           key={tool.id}
                           className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2.5 transition ${
                             enabled
-                              ? "border-[var(--border-color)] bg-[var(--bg-subtle)]/35"
-                              : "border-[var(--border-color)]/60 bg-transparent opacity-60"
+                              ? "border-[var(--border-subtle)] bg-[var(--cindy-surface-hover-soft)]"
+                              : "border-[var(--border-subtle)] bg-transparent opacity-55"
                           }`}
                         >
                           <div className="flex min-w-0 items-center gap-2.5">
-                            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)]">
+                            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]">
                               <ToolIcon name={tool.icon} className="h-4 w-4" />
                             </span>
                             <div className="min-w-0">
@@ -764,7 +972,7 @@ export default function SettingsTool() {
                 </Button>
               }
             >
-              <div className="divide-y divide-[var(--border-color)]">
+              <div className="divide-y divide-[var(--border-subtle)]">
                 {[
                   {
                     kind: "screen_recording" as const,
@@ -818,13 +1026,13 @@ export default function SettingsTool() {
 
             <SectionCard title="运行环境与原生引擎">
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/40 p-3">
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--cindy-surface-hover-soft)] p-3">
                   <div className="text-[11px] text-[var(--text-muted)]">平台 / 架构</div>
                   <div className="mt-1 font-mono text-[12.5px] font-medium text-[var(--text-primary)]">
                     {platformInfo ? `${platformInfo.os} / ${platformInfo.arch}` : "—"}
                   </div>
                 </div>
-                <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/40 p-3">
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--cindy-surface-hover-soft)] p-3">
                   <div className="text-[11px] text-[var(--text-muted)]">Apple Swift / Vision</div>
                   <div className="mt-1">
                     <Badge tone={platformInfo?.hasSwift ? "green" : "neutral"}>
@@ -832,7 +1040,7 @@ export default function SettingsTool() {
                     </Badge>
                   </div>
                 </div>
-                <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/40 p-3">
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--cindy-surface-hover-soft)] p-3">
                   <div className="text-[11px] text-[var(--text-muted)]">Tesseract OCR</div>
                   <div className="mt-1">
                     <Badge tone={platformInfo?.hasTesseract ? "green" : "neutral"}>
@@ -840,7 +1048,7 @@ export default function SettingsTool() {
                     </Badge>
                   </div>
                 </div>
-                <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/40 p-3">
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--cindy-surface-hover-soft)] p-3">
                   <div className="text-[11px] text-[var(--text-muted)]">FFmpeg 录屏</div>
                   <div className="mt-1">
                     <Badge tone={platformInfo?.hasFfmpeg ? "green" : "neutral"}>
@@ -889,7 +1097,7 @@ export default function SettingsTool() {
 
             <SectionCard title="数据存储目录">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <code className="min-w-0 flex-1 truncate rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[11.5px] text-[var(--text-secondary)]">
+                <code className="min-w-0 flex-1 truncate rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[11.5px] text-[var(--text-secondary)]">
                   {platformInfo?.dataDir || "—"}
                 </code>
                 <Button
@@ -897,7 +1105,9 @@ export default function SettingsTool() {
                   disabled={!isTauri() || !platformInfo?.dataDir}
                   onClick={() => {
                     if (platformInfo?.dataDir) {
-                      void revealInFileManager(platformInfo.dataDir);
+                      void revealInFileManager(platformInfo.dataDir).catch((e) => {
+                        toast(`无法打开数据目录: ${String(e)}`, "error");
+                      });
                     }
                   }}
                 >

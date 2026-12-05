@@ -170,7 +170,6 @@ export const api = {
     invoke<CaptureSnapshot>("capture_screen", { mode, region: region ?? null }),
   saveDataUrlImage: (dataUrl: string, path: string) =>
     invoke<string>("save_data_url_image", { dataUrl, path }),
-  saveTempImage: (dataUrl: string) => invoke<string>("save_temp_image", { dataUrl }),
   createPinWindow: (params: {
     imageDataUrl: string;
     title?: string;

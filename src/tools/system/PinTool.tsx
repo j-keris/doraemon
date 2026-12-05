@@ -77,11 +77,14 @@ export default function PinTool() {
       if (isTauri()) {
         try {
           const dpr = window.devicePixelRatio || 1;
+          const w = Math.max(1, dims.width / dpr);
+          const h = Math.max(1, dims.height / dpr);
+          const ratio = Math.min(1, 900 / w, 700 / h);
           const item = await api.createPinWindow({
             imageDataUrl,
             title,
-            width: Math.max(120, Math.min(900, Math.round(dims.width / dpr))),
-            height: Math.max(90, Math.min(700, Math.round(dims.height / dpr))),
+            width: Math.max(1, Math.round(w * ratio)),
+            height: Math.max(1, Math.round(h * ratio)),
           });
           setPins((prev) => [item, ...prev.filter((p) => p.id !== item.id)]);
           toast("已创建置顶悬浮贴图", "success");

@@ -26,10 +26,14 @@
       }
     ],
     "security": {
-      "csp": null,
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost https://asset.localhost data: blob: https:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' https://api.mymemory.translated.net https://api.ipify.org http://127.0.0.1:* ws://127.0.0.1:*",
       "assetProtocol": {
         "enable": true,
-        "scope": ["$APPDATA/**", "$APPCACHE/**", "$TEMP/**", "$HOME/**"]
+        "scope": {
+          "allow": ["$APPDATA/**", "$APPCACHE/**", "$TEMP/**", "$HOME/**", "/Volumes/**"],
+          "deny": ["$HOME/.ssh/**", "$HOME/.aws/**", "$HOME/.gnupg/**", "$HOME/Library/Keychains/**"],
+          "requireLiteralLeadingDot": true
+        }
       }
     }
   },

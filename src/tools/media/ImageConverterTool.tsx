@@ -776,7 +776,11 @@ export default function ImageConverterTool() {
                     <Button
                       size="xs"
                       variant="secondary"
-                      onClick={() => void revealInFileManager(outputDir)}
+                      onClick={() =>
+                        void revealInFileManager(outputDir).catch((e) =>
+                          toast(`无法打开文件位置: ${String(e)}`, "error"),
+                        )
+                      }
                     >
                       <FolderOpen className="h-3 w-3" />
                       打开目录
@@ -834,7 +838,11 @@ export default function ImageConverterTool() {
                                 <Button
                                   size="xs"
                                   variant="ghost"
-                                  onClick={() => void revealInFileManager(r.outputPath)}
+                                  onClick={() =>
+                                    void revealInFileManager(r.outputPath).catch((e) =>
+                                      toast(`无法打开文件位置: ${String(e)}`, "error"),
+                                    )
+                                  }
                                 >
                                   <FolderOpen className="h-3.5 w-3.5" />
                                   定位

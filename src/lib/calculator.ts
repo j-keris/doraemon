@@ -108,13 +108,18 @@ const FUNCTIONS: Record<string, CalcFn> = {
     return Math.exp(a[0]);
   },
   round: (a) => {
-    if (a.length === 1) return Math.round(a[0]);
+    if (a.length === 1) {
+      const r = Math.round(a[0]);
+      return r === 0 ? 0 : r;
+    }
     if (a.length === 2) {
       if (!Number.isInteger(a[1]) || a[1] < 0 || a[1] > 12) {
         throw new Error("round 小数位数需为 0 到 12 的整数");
       }
       const factor = 10 ** a[1];
-      return Math.round((a[0] + Number.EPSILON) * factor) / factor;
+      const r =
+        (Math.sign(a[0]) * Math.round((Math.abs(a[0]) + Number.EPSILON) * factor)) / factor;
+      return r === 0 ? 0 : r;
     }
     throw new Error(`函数 round 需要 1 或 2 个参数，当前传入 ${a.length} 个`);
   },
@@ -506,7 +511,7 @@ class Parser {
       const operand = this.parseUnary();
       return {
         value: tok.op === "-" ? -operand.value : operand.value,
-        isPercent: false,
+        isPercent: operand.isPercent,
       };
     }
     return this.parsePower();
@@ -578,7 +583,7 @@ class Parser {
         throw new Error("缺少右括号 )");
       }
       this.consume();
-      return { value: inner.value, isPercent: false };
+      return { value: inner.value, isPercent: inner.isPercent };
     }
 
     if (tok.type === "ident") {

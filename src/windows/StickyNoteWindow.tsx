@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Eye, EyeOff, Pencil, X } from "lucide-react";
 import { renderSafeMarkdown } from "@/lib/safeMarkdown";
 import { api, isTauri } from "@/lib/tauri";
@@ -69,16 +70,21 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirtyRef = useRef(false);
+  const savingRef = useRef(false);
+  const lastSavedUpdatedAtRef = useRef<number | null>(null);
+  const titleFocusedRef = useRef(false);
   const latestRef = useRef({ title, content, color, opacity, pinned });
   latestRef.current = { title, content, color, opacity, pinned };
 
   const persistNow = useCallback(async () => {
     if (!noteId || !dirtyRef.current) return;
     dirtyRef.current = false;
+    savingRef.current = true;
     const cur = latestRef.current;
     setSaving(true);
     try {
       if (isTauri()) {
+        // Rust upsert_sticky_note broadcasts doraemon://note-updated to all windows.
         const saved = await api.upsertStickyNote({
           id: noteId,
           title: cur.title || "无标题便签",
@@ -87,8 +93,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
           pinned: cur.pinned,
           opacity: cur.opacity,
         });
-        const { emit } = await import("@tauri-apps/api/event");
-        await emit("doraemon://note-updated", saved).catch(() => {});
+        lastSavedUpdatedAtRef.current = saved.updatedAt;
       } else {
         const raw = localStorage.getItem(LOCAL_NOTES_KEY);
         const list: StickyNote[] = raw ? JSON.parse(raw) : [];
@@ -98,10 +103,12 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
           ? list.map((n) => (n.id === noteId ? { ...n, ...cur, updatedAt: now } : n))
           : [...list, { id: noteId, ...cur, createdAt: now, updatedAt: now }];
         localStorage.setItem(LOCAL_NOTES_KEY, JSON.stringify(next));
+        lastSavedUpdatedAtRef.current = now;
       }
     } catch {
       // ignore transient storage error
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }, [noteId]);
@@ -115,9 +122,15 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
   }, [persistNow]);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
-    const hydrate = (note: StickyNote) => {
-      setTitle(note.title);
+
+    const hydrate = (note: StickyNote, fromEvent = false) => {
+      if (disposed) return;
+      // Preserve an actively cleared title mid-edit instead of snapping to "无标题便签".
+      if (!(fromEvent && titleFocusedRef.current && latestRef.current.title === "")) {
+        setTitle(note.title);
+      }
       setContent(note.content);
       setColor(note.color || "yellow");
       setOpacity(note.opacity || 0.98);
@@ -129,19 +142,40 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
       void api
         .getStickyNote(noteId)
         .then((note) => {
-          if (note) hydrate(note);
-          else setLoaded(true);
-        })
-        .catch(() => setLoaded(true));
-
-      void (async () => {
-        const { listen } = await import("@tauri-apps/api/event");
-        unlisten = await listen<StickyNote>("doraemon://note-updated", (e) => {
-          if (e.payload?.id === noteId && !dirtyRef.current) {
-            hydrate(e.payload);
+          if (disposed) return;
+          if (note) {
+            lastSavedUpdatedAtRef.current = note.updatedAt;
+            hydrate(note);
+          } else {
+            setLoaded(true);
           }
+        })
+        .catch(() => {
+          if (!disposed) setLoaded(true);
         });
-      })();
+
+      void import("@tauri-apps/api/event")
+        .then(({ listen }) =>
+          listen<StickyNote>("doraemon://note-updated", (e) => {
+            const payload = e.payload;
+            if (disposed || !payload || payload.id !== noteId) return;
+            if (dirtyRef.current || savingRef.current) return;
+            if (
+              lastSavedUpdatedAtRef.current !== null &&
+              payload.updatedAt === lastSavedUpdatedAtRef.current
+            ) {
+              return;
+            }
+            if (titleFocusedRef.current && latestRef.current.title === "") return;
+            lastSavedUpdatedAtRef.current = payload.updatedAt;
+            hydrate(payload, true);
+          }),
+        )
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
     } else {
       try {
         const raw = localStorage.getItem(LOCAL_NOTES_KEY);
@@ -155,6 +189,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
     }
 
     return () => {
+      disposed = true;
       unlisten?.();
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       if (dirtyRef.current) void persistNow();
@@ -185,6 +220,12 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
     [content, previewMode],
   );
 
+  const handleHeaderMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!isTauri() || e.button !== 0 || e.detail !== 1) return;
+    if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) return;
+    void getCurrentWindow().startDragging().catch(() => {});
+  };
+
   return (
     <div
       style={{
@@ -193,24 +234,30 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
         color: palette.text,
         opacity,
       }}
-      className="flex h-screen w-screen flex-col overflow-hidden border transition-colors"
+      className="flex h-screen w-screen flex-col overflow-hidden rounded-xl border transition-colors"
     >
-      {/* Frameless drag header */}
+      {/* Frameless drag header (single-click only so double-click never maximizes) */}
       <div
-        data-tauri-drag-region
+        onMouseDown={handleHeaderMouseDown}
         style={{ backgroundColor: palette.header, borderColor: palette.border }}
-        className="flex shrink-0 items-center justify-between gap-2 border-b px-2.5 py-1.5 select-none"
+        className="flex shrink-0 cursor-move items-center justify-between gap-2 border-b px-2.5 py-1.5 select-none"
       >
         <input
           type="text"
           value={title}
+          onFocus={() => {
+            titleFocusedRef.current = true;
+          }}
           onChange={(e) => {
             setTitle(e.target.value);
             scheduleSave();
           }}
-          onBlur={() => void persistNow()}
+          onBlur={() => {
+            titleFocusedRef.current = false;
+            void persistNow();
+          }}
           placeholder="便签标题…"
-          className="min-w-0 flex-1 bg-transparent text-[12.5px] font-semibold placeholder:opacity-45 focus:outline-none"
+          className="min-w-0 flex-1 border-none bg-transparent text-[12.5px] font-semibold placeholder:opacity-45 focus:outline-none focus-visible:shadow-none"
         />
 
         <div className="flex shrink-0 items-center gap-1">
@@ -260,7 +307,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
             }}
             onBlur={() => void persistNow()}
             placeholder="支持 Markdown 语法，自动保存…"
-            className="h-full w-full resize-none bg-transparent text-[13px] leading-relaxed placeholder:opacity-45 focus:outline-none"
+            className="h-full w-full resize-none border-none bg-transparent text-[13px] leading-relaxed placeholder:opacity-45 focus:outline-none focus-visible:shadow-none"
           />
         )}
       </div>

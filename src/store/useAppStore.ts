@@ -1,3 +1,4 @@
+import { flushSync } from "react-dom";
 import { create } from "zustand";
 import { api, isTauri } from "@/lib/tauri";
 import {
@@ -14,12 +15,16 @@ export interface ToastItem {
   tone: "info" | "success" | "error";
 }
 
+export type ThemeClickCoords = { clientX: number; clientY: number };
+
 interface AppStore {
   activeTool: ToolId;
   settings: AppSettings;
   platformInfo: PlatformInfo | null;
   paletteOpen: boolean;
   sidebarCollapsed: boolean;
+  performanceMode: boolean;
+  shortcutWarnings: string[];
   handoff: ToolHandoff | null;
   pendingAction: { action: string; timestamp: number } | null;
   toasts: ToastItem[];
@@ -28,8 +33,15 @@ interface AppStore {
   setActiveTool: (id: ToolId) => void;
   setPaletteOpen: (open: boolean) => void;
   toggleSidebar: () => void;
-  loadBootstrap: () => Promise<void>;
+  setPerformanceMode: (enabled: boolean) => void;
+  setShortcutWarnings: (warnings: string[]) => void;
+  syncSettingsFromEvent: (settings: AppSettings) => void;
+  loadBootstrap: (options?: { skipPlatformInfo?: boolean }) => Promise<void>;
   updateSettings: (partial: Partial<AppSettings>) => Promise<void>;
+  setThemeWithTransition: (
+    nextPref: AppSettings["theme"],
+    coords?: ThemeClickCoords,
+  ) => Promise<void>;
   sendHandoff: (payload: Omit<ToolHandoff, "timestamp">) => void;
   consumeHandoff: (target: ToolId) => ToolHandoff | null;
   triggerAction: (action: string) => void;
@@ -40,6 +52,7 @@ interface AppStore {
 }
 
 const LOCAL_SETTINGS_KEY = "doraemon.settings.v1";
+const LOCAL_PERF_MODE_KEY = "doraemon.perfMode.v1";
 
 function loadLocalSettings(): AppSettings {
   try {
@@ -51,6 +64,20 @@ function loadLocalSettings(): AppSettings {
   }
 }
 
+function loadPerformanceMode(): boolean {
+  try {
+    return localStorage.getItem(LOCAL_PERF_MODE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+export function applyPerformanceClass(enabled: boolean): void {
+  if (typeof document !== "undefined") {
+    document.documentElement.classList.toggle("performance-mode", enabled);
+  }
+}
+
 export function applyThemeClass(theme: AppSettings["theme"]): "light" | "dark" {
   const prefersDark =
     typeof window !== "undefined" &&
@@ -58,7 +85,9 @@ export function applyThemeClass(theme: AppSettings["theme"]): "light" | "dark" {
   const effective: "light" | "dark" =
     theme === "system" ? (prefersDark ? "dark" : "light") : theme;
   if (typeof document !== "undefined") {
-    document.documentElement.classList.toggle("dark", effective === "dark");
+    const root = document.documentElement;
+    root.classList.toggle("dark", effective === "dark");
+    root.classList.toggle("light", effective === "light");
   }
   return effective;
 }
@@ -69,6 +98,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
   platformInfo: null,
   paletteOpen: false,
   sidebarCollapsed: false,
+  performanceMode: loadPerformanceMode(),
+  shortcutWarnings: [],
   handoff: null,
   pendingAction: null,
   toasts: [],
@@ -78,21 +109,48 @@ export const useAppStore = create<AppStore>((set, get) => ({
   setPaletteOpen: (open) => set({ paletteOpen: open }),
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
 
-  loadBootstrap: async () => {
+  setPerformanceMode: (enabled) => {
+    applyPerformanceClass(enabled);
+    set({ performanceMode: enabled });
+    try {
+      localStorage.setItem(LOCAL_PERF_MODE_KEY, String(enabled));
+    } catch {
+      // ignore storage quota
+    }
+  },
+
+  setShortcutWarnings: (warnings) => set({ shortcutWarnings: warnings }),
+
+  syncSettingsFromEvent: (settings) => {
+    const resolvedTheme = applyThemeClass(settings.theme);
+    set({ settings, resolvedTheme });
+    try {
+      localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(settings));
+    } catch {
+      // ignore storage quota
+    }
+  },
+
+  loadBootstrap: async (options) => {
+    const perf = loadPerformanceMode();
+    applyPerformanceClass(perf);
+
     let settings = loadLocalSettings();
-    let platformInfo: PlatformInfo | null = null;
+    let platformInfo: PlatformInfo | null = get().platformInfo;
     if (isTauri()) {
       try {
         settings = await api.getSettings();
       } catch (e) {
         console.warn("Failed to load settings from backend:", e);
       }
-      try {
-        platformInfo = await api.getPlatformInfo();
-      } catch (e) {
-        console.warn("Failed to load platform info:", e);
+      if (!options?.skipPlatformInfo) {
+        try {
+          platformInfo = await api.getPlatformInfo();
+        } catch (e) {
+          console.warn("Failed to load platform info:", e);
+        }
       }
-    } else {
+    } else if (!options?.skipPlatformInfo) {
       platformInfo = {
         os: navigator.platform.toLowerCase().includes("mac") ? "macos" : "web",
         arch: "browser",
@@ -104,7 +162,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       };
     }
     const resolvedTheme = applyThemeClass(settings.theme);
-    set({ settings, platformInfo, resolvedTheme });
+    set({ settings, platformInfo, resolvedTheme, performanceMode: perf });
   },
 
   refreshPlatformInfo: async () => {
@@ -134,11 +192,75 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (isTauri()) {
       try {
         const saved = await api.saveSettings(next);
-        set({ settings: saved });
+        // Guard against out-of-order/stale responses overwriting newer rapid toggles.
+        if (get().settings === next) {
+          const syncedTheme = applyThemeClass(saved.theme);
+          set({ settings: saved, resolvedTheme: syncedTheme });
+        }
       } catch (e) {
         get().toast(`保存设置失败: ${String(e)}`, "error");
       }
     }
+  },
+
+  setThemeWithTransition: async (nextPref, coords) => {
+    const doc = document as Document & {
+      startViewTransition?: (cb: () => void) => { ready: Promise<void> };
+    };
+    const prevResolved = get().resolvedTheme;
+    const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+    const nextResolved: "light" | "dark" =
+      nextPref === "system" ? (prefersDark ? "dark" : "light") : nextPref;
+
+    if (
+      get().performanceMode ||
+      !coords ||
+      prevResolved === nextResolved ||
+      typeof doc.startViewTransition !== "function"
+    ) {
+      await get().updateSettings({ theme: nextPref });
+      return;
+    }
+
+    const { clientX: x, clientY: y } = coords;
+    const endRadius = Math.hypot(
+      Math.max(x, window.innerWidth - x),
+      Math.max(y, window.innerHeight - y),
+    );
+    const isLightToDark = nextResolved === "dark";
+
+    const transition = doc.startViewTransition(() => {
+      flushSync(() => {
+        applyThemeClass(nextPref);
+        set((s) => ({
+          settings: { ...s.settings, theme: nextPref },
+          resolvedTheme: nextResolved,
+        }));
+      });
+    });
+
+    transition.ready
+      .then(() => {
+        const clipPath = [
+          `circle(0px at ${x}px ${y}px)`,
+          `circle(${endRadius}px at ${x}px ${y}px)`,
+        ];
+        document.documentElement.animate(
+          { clipPath: isLightToDark ? clipPath : [...clipPath].reverse() },
+          {
+            duration: 420,
+            easing: "ease-in-out",
+            pseudoElement: isLightToDark
+              ? "::view-transition-new(root)"
+              : "::view-transition-old(root)",
+          },
+        );
+      })
+      .catch(() => {
+        // Safely ignore interrupted view transitions.
+      });
+
+    await get().updateSettings({ theme: nextPref });
   },
 
   sendHandoff: (payload) => {

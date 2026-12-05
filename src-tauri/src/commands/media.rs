@@ -4,20 +4,31 @@ use crate::models::{
     RecordingResult, ScreenRegion, StartRecordingRequest,
 };
 use base64::Engine as _;
+use image::codecs::gif::GifEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, RgbImage, RgbaImage};
+use image::{
+    DynamicImage, ExtendedColorType, Frame as ImageFrame, ImageEncoder, ImageFormat, RgbImage,
+    RgbaImage,
+};
 use qrcode::{render::svg, EcLevel, QrCode};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::State;
+
+const MAX_RESIZE_PIXELS: u64 = 200_000_000;
+static HAS_FFMPEG: OnceLock<bool> = OnceLock::new();
+
+fn cached_has_ffmpeg() -> bool {
+    *HAS_FFMPEG.get_or_init(|| command_exists("ffmpeg"))
+}
 
 // ── Image Converter (#8) ────────────────────────────────────────────────────
 
@@ -123,13 +134,14 @@ fn resolve_unique_output_path(
     let src_key = path_identity_key(src);
 
     let mut candidate = output_dir.join(format!("{stem}{suffix}.{ext}"));
-    if path_identity_key(&candidate) == src_key {
+    if path_identity_key(&candidate) == src_key || fs::symlink_metadata(&candidate).is_ok() {
         candidate = output_dir.join(format!("{stem}{suffix}_converted.{ext}"));
     }
 
     let mut counter = 1u32;
     while claimed.contains(&path_identity_key(&candidate))
         || path_identity_key(&candidate) == src_key
+        || fs::symlink_metadata(&candidate).is_ok()
     {
         candidate = output_dir.join(format!("{stem}{suffix}_converted_{counter}.{ext}"));
         counter += 1;
@@ -167,7 +179,10 @@ fn convert_single_image(
         Err(e) => return fail(format!("无法解码图片: {e}")),
     };
 
-    let resized = apply_resize(img, req);
+    let resized = match apply_resize(img, req) {
+        Ok(r) => r,
+        Err(msg) => return fail(msg),
+    };
     let width = resized.width();
     let height = resized.height();
 
@@ -182,7 +197,8 @@ fn convert_single_image(
                         JpegEncoder::new_with_quality(&mut writer, req.quality.clamp(1, 100));
                     encoder
                         .encode(rgb.as_raw(), width, height, ExtendedColorType::Rgb8)
-                        .map_err(|e| format!("JPEG 编码失败: {e}"))
+                        .map_err(|e| format!("JPEG 编码失败: {e}"))?;
+                    writer.flush().map_err(|e| format!("写入 JPEG 失败: {e}"))
                 })
         }
         "png" => resized
@@ -200,9 +216,19 @@ fn convert_single_image(
                 .map_err(|e| format!("BMP 编码失败: {e}"))
         }
         "gif" => {
-            let rgba = DynamicImage::ImageRgba8(resized.to_rgba8());
-            rgba.save_with_format(&out_path, ImageFormat::Gif)
-                .map_err(|e| format!("GIF 编码失败: {e}"))
+            let rgba = resized.to_rgba8();
+            File::create(&out_path)
+                .map_err(|e| format!("无法创建输出文件: {e}"))
+                .and_then(|file| {
+                    let mut writer = BufWriter::new(file);
+                    {
+                        let mut encoder = GifEncoder::new_with_speed(&mut writer, 10);
+                        encoder
+                            .encode_frame(ImageFrame::new(rgba))
+                            .map_err(|e| format!("GIF 编码失败: {e}"))?;
+                    }
+                    writer.flush().map_err(|e| format!("写入 GIF 失败: {e}"))
+                })
         }
         _ => Err(format!("不支持的格式: {norm_fmt}")),
     };
@@ -224,15 +250,30 @@ fn convert_single_image(
     }
 }
 
-fn apply_resize(img: DynamicImage, req: &ImageConvertRequest) -> DynamicImage {
+fn check_pixel_limit(w: u32, h: u32) -> Result<(), String> {
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if pixels > MAX_RESIZE_PIXELS {
+        return Err(format!(
+            "目标图片尺寸 {w}×{h}（{pixels} 像素）超过 200,000,000 像素上限"
+        ));
+    }
+    Ok(())
+}
+
+fn apply_resize(img: DynamicImage, req: &ImageConvertRequest) -> Result<DynamicImage, String> {
     let orig_w = img.width().max(1);
     let orig_h = img.height().max(1);
 
     if let Some(pct) = req.scale_percent.filter(|&p| p > 0 && p != 100) {
         let pct = pct.clamp(1, 1000) as u64;
-        let new_w = ((orig_w as u64 * pct + 50) / 100).max(1) as u32;
-        let new_h = ((orig_h as u64 * pct + 50) / 100).max(1) as u32;
-        return img.resize_exact(new_w, new_h, FilterType::Lanczos3);
+        let new_w = ((orig_w as u64 * pct + 50) / 100).max(1);
+        let new_h = ((orig_h as u64 * pct + 50) / 100).max(1);
+        let (nw, nh) = (
+            u32::try_from(new_w).unwrap_or(u32::MAX),
+            u32::try_from(new_h).unwrap_or(u32::MAX),
+        );
+        check_pixel_limit(nw, nh)?;
+        return Ok(img.resize_exact(nw, nh, FilterType::Lanczos3));
     }
 
     let rw = req.resize_width.filter(|&w| w > 0);
@@ -240,28 +281,39 @@ fn apply_resize(img: DynamicImage, req: &ImageConvertRequest) -> DynamicImage {
     match (rw, rh) {
         (Some(w), Some(h)) => {
             if req.keep_aspect {
-                img.resize(w, h, FilterType::Lanczos3)
+                let wratio = w as f64 / orig_w as f64;
+                let hratio = h as f64 / orig_h as f64;
+                let ratio = wratio.min(hratio);
+                let est_w = (orig_w as f64 * ratio).round().max(1.0) as u32;
+                let est_h = (orig_h as f64 * ratio).round().max(1.0) as u32;
+                check_pixel_limit(est_w, est_h)?;
+                Ok(img.resize(w, h, FilterType::Lanczos3))
             } else {
-                img.resize_exact(w, h, FilterType::Lanczos3)
+                check_pixel_limit(w, h)?;
+                Ok(img.resize_exact(w, h, FilterType::Lanczos3))
             }
         }
         (Some(w), None) => {
             let h = if req.keep_aspect {
-                ((orig_h as u64 * w as u64 + orig_w as u64 / 2) / orig_w as u64).max(1) as u32
+                let calc = ((orig_h as u64 * w as u64 + orig_w as u64 / 2) / orig_w as u64).max(1);
+                u32::try_from(calc).unwrap_or(u32::MAX)
             } else {
                 orig_h
             };
-            img.resize_exact(w, h, FilterType::Lanczos3)
+            check_pixel_limit(w, h)?;
+            Ok(img.resize_exact(w, h, FilterType::Lanczos3))
         }
         (None, Some(h)) => {
             let w = if req.keep_aspect {
-                ((orig_w as u64 * h as u64 + orig_h as u64 / 2) / orig_h as u64).max(1) as u32
+                let calc = ((orig_w as u64 * h as u64 + orig_h as u64 / 2) / orig_h as u64).max(1);
+                u32::try_from(calc).unwrap_or(u32::MAX)
             } else {
                 orig_w
             };
-            img.resize_exact(w, h, FilterType::Lanczos3)
+            check_pixel_limit(w, h)?;
+            Ok(img.resize_exact(w, h, FilterType::Lanczos3))
         }
-        (None, None) => img,
+        (None, None) => Ok(img),
     }
 }
 
@@ -340,7 +392,16 @@ pub fn generate_qr_svg(
 }
 
 #[tauri::command]
-pub fn decode_qr_image(
+pub async fn decode_qr_image(
+    image_data_url: Option<String>,
+    image_path: Option<String>,
+) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || decode_qr_image_blocking(image_data_url, image_path))
+        .await
+        .map_err(|e| format!("二维码识别任务异常: {e}"))?
+}
+
+fn decode_qr_image_blocking(
     image_data_url: Option<String>,
     image_path: Option<String>,
 ) -> Result<Vec<String>, String> {
@@ -357,7 +418,7 @@ pub fn decode_qr_image(
             .map_err(|e| format!("无法解码 Base64 图片数据: {e}"))?;
         image::load_from_memory(&bytes).map_err(|e| format!("无法解析图片内容: {e}"))?
     } else if let Some(path) = image_path.filter(|s| !s.trim().is_empty()) {
-        image::open(path.trim()).map_err(|e| format!("无法打开图片文件: {e}"))?
+        image::open(expand_tilde(&path)).map_err(|e| format!("无法打开图片文件: {e}"))?
     } else {
         return Err("请提供图片 Data URL 或图片路径".into());
     };
@@ -597,7 +658,7 @@ pub(crate) fn build_icns_bytes(chunks: &[([u8; 4], Vec<u8>)]) -> Result<Vec<u8>,
 
 #[tauri::command]
 pub fn get_recorder_status(state: State<'_, AppState>) -> RecorderStatus {
-    let has_ffmpeg = command_exists("ffmpeg");
+    let has_ffmpeg = cached_has_ffmpeg();
     let Ok(mut rec) = state.recorder.lock() else {
         return RecorderStatus {
             recording: false,
@@ -684,7 +745,7 @@ pub fn start_screen_recording(
         let _ = old_worker.join();
     }
 
-    let has_ffmpeg = command_exists("ffmpeg");
+    let has_ffmpeg = cached_has_ffmpeg();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let frame_count = Arc::new(Mutex::new(0u32));
     let started_at = chrono::Utc::now().timestamp_millis();
@@ -952,7 +1013,7 @@ fn missing_ffmpeg_message() -> String {
     }
 }
 
-fn stop_child_gracefully(child: &mut Child) {
+pub(crate) fn stop_child_gracefully(child: &mut Child) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
     }
@@ -1184,7 +1245,14 @@ fn run_gif_capture_loop(
         }
     }
 
-    drop(encoder);
+    if let Some(enc) = encoder.take() {
+        let mut writer = enc
+            .into_inner()
+            .map_err(|e| format!("写入 GIF 结束标记失败: {e}"))?;
+        writer
+            .flush()
+            .map_err(|e| format!("刷新 GIF 文件缓冲失败: {e}"))?;
+    }
     if captured == 0 {
         let _ = fs::remove_file(output_path);
         return Err("未捕获到任何画面，请确认已授予屏幕录制权限".into());
@@ -1289,5 +1357,34 @@ mod tests {
         assert_eq!(&icns[20..24], b"ic10");
         assert_eq!(u32::from_be_bytes(icns[24..28].try_into().unwrap()), 11);
         assert_eq!(&icns[28..31], c2.as_slice());
+    }
+
+    #[test]
+    fn test_resolve_unique_output_path_never_overwrites_existing() {
+        let dir =
+            std::env::temp_dir().join(format!("doraemon-img-out-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("IMG_1.png");
+        let existing_jpg = dir.join("IMG_1.jpg");
+        fs::write(&src, b"png").unwrap();
+        fs::write(&existing_jpg, b"keep-jpg").unwrap();
+
+        let mut claimed = HashSet::new();
+        let first = resolve_unique_output_path(&src, &dir, "", "jpg", &mut claimed);
+        assert_eq!(first.file_name().unwrap(), "IMG_1_converted.jpg");
+
+        fs::write(&first, b"keep-converted").unwrap();
+        let second = resolve_unique_output_path(&src, &dir, "", "jpg", &mut claimed);
+        assert_eq!(second.file_name().unwrap(), "IMG_1_converted_1.jpg");
+
+        assert_eq!(fs::read(&existing_jpg).unwrap(), b"keep-jpg");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_check_pixel_limit() {
+        assert!(check_pixel_limit(10_000, 20_000).is_ok());
+        assert!(check_pixel_limit(20_000, 20_000).is_err());
     }
 }

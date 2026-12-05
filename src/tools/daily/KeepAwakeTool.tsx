@@ -73,17 +73,26 @@ export default function KeepAwakeTool() {
   // Listen to backend state changes (including timer expiration)
   useEffect(() => {
     if (!isTauri()) return;
+    let disposed = false;
     let unlisten: (() => void) | undefined;
-    void (async () => {
-      const { listen } = await import("@tauri-apps/api/event");
-      unlisten = await listen<KeepAwakeStatus>("doraemon://keep-awake-changed", (e) => {
-        if (e.payload) {
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) => {
+        if (disposed) return;
+        return listen<KeepAwakeStatus>("doraemon://keep-awake-changed", (e) => {
+          if (disposed || !e.payload) return;
           setStatus(e.payload);
           setPreventDisplay(e.payload.preventDisplay);
-        }
-      });
-    })();
+        }).then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlisten = fn;
+          }
+        });
+      })
+      .catch(() => {});
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);

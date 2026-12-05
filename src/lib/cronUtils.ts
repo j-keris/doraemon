@@ -179,14 +179,19 @@ function parseField(raw: string, spec: FieldSpec): { ok: true; field: CronField 
     }
 
     if (spec.isDow) {
-      // Allow FRI-SUN (5-0 -> 5-7) or 5-7 -> 5, 6, 0
+      // Normalize 7 -> 0 for both endpoints so 7-7 matches only Sunday ([0]),
+      // while supporting wrap-around ranges like 5-7 (FRI-SUN -> 5,6,0) and 6-1 (SAT-MON -> 6,0,1)
       const start = startRaw === 7 ? 0 : startRaw;
-      const end = endRaw === 0 && start > 0 ? 7 : endRaw;
-      if (start > end) {
-        return { ok: false, error: `${spec.label}字段范围起点不能大于终点 '${base}'` };
-      }
-      for (let v = start; v <= end; v += step) {
-        out.add(v === 7 ? 0 : v);
+      const end = endRaw === 7 ? 0 : endRaw;
+      if (start <= end) {
+        for (let v = start; v <= end; v += step) {
+          out.add(v);
+        }
+      } else {
+        const wrappedEnd = end + 7;
+        for (let v = start; v <= wrappedEnd; v += step) {
+          out.add(v % 7);
+        }
       }
     } else {
       if (startRaw > endRaw) {
@@ -305,7 +310,8 @@ export function describeCronZh(expr: string): string {
     dateParts.push(`每年 ${describeStepOrList(month, "月")}`);
   }
   if (!dayOfMonth.isWildcard && !dayOfWeek.isWildcard) {
-    dateParts.push(`${describeStepOrList(dayOfMonth, "日")}或${describeDow(dayOfWeek)}`);
+    const joiner = isVixieWildcard(dayOfMonth) || isVixieWildcard(dayOfWeek) ? "且" : "或";
+    dateParts.push(`${describeStepOrList(dayOfMonth, "日")}${joiner}${describeDow(dayOfWeek)}`);
   } else if (!dayOfMonth.isWildcard) {
     dateParts.push(month.isWildcard ? `每月 ${describeStepOrList(dayOfMonth, "日")}` : describeStepOrList(dayOfMonth, "日"));
   } else if (!dayOfWeek.isWildcard) {
@@ -378,15 +384,20 @@ function nextValue(sorted: number[], target: number): number | null {
   return null;
 }
 
+function isVixieWildcard(field: CronField): boolean {
+  return field.isWildcard || field.raw.startsWith("*") || field.raw.startsWith("?");
+}
+
 function matchesDay(date: Date, dom: CronField, dow: CronField): boolean {
   const d = date.getDate();
   const w = date.getDay();
   const domMatch = dom.values.includes(d);
   const dowMatch = dow.values.includes(w);
-  if (dom.isWildcard && dow.isWildcard) return true;
-  if (dom.isWildcard) return dowMatch;
-  if (dow.isWildcard) return domMatch;
-  // Standard Vixie cron union semantics when both DOM and DOW are restricted
+  // Standard Vixie cron: if either DOM or DOW starts with '*' or '?' (incl. stepped '*/n'),
+  // intersect (AND) both restrictions; only when both are explicit do we union (OR).
+  if (isVixieWildcard(dom) || isVixieWildcard(dow)) {
+    return domMatch && dowMatch;
+  }
   return domMatch || dowMatch;
 }
 
@@ -401,8 +412,8 @@ export function getNextCronRuns(
   const safeCount = Math.min(200, Math.floor(count));
   const { second, minute, hour, dayOfMonth, month, dayOfWeek } = parsed.fields;
 
-  // Quick check for impossible day-of-month across all selected months (when DOW is wildcard)
-  if (dayOfWeek.isWildcard && !dayOfMonth.isWildcard) {
+  // Quick check for impossible day-of-month across all selected months when AND semantics apply
+  if (isVixieWildcard(dayOfWeek) && !dayOfMonth.isWildcard) {
     const maxDaysPerMonth: Record<number, number> = {
       1: 31,
       2: 29,
