@@ -1,0 +1,273 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AppSettings,
+  BatchRenameResult,
+  CaptureSnapshot,
+  ClipboardItem,
+  ColorHistoryItem,
+  FileEntryInfo,
+  FileHashResult,
+  HostsPayload,
+  HostsProfile,
+  HostsProfileInput,
+  IconGenRequest,
+  IconGenResult,
+  ImageConvertRequest,
+  ImageConvertResult,
+  KeepAwakeStatus,
+  NetworkInfo,
+  OcrResult,
+  PinItem,
+  PlatformInfo,
+  PomodoroStats,
+  PortInfo,
+  RecorderStatus,
+  RecordingResult,
+  RenamePair,
+  ScreenRegion,
+  SnippetInput,
+  SnippetItem,
+  StartRecordingRequest,
+  StickyNote,
+  StickyNoteInput,
+  TranslateRequest,
+  TranslateResult,
+  TranslationHistoryItem,
+} from "@/types/tools";
+
+export function isTauri(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+  );
+}
+
+export async function copyText(text: string): Promise<void> {
+  if (isTauri()) {
+    await invoke("copy_text_to_clipboard", { text });
+    return;
+  }
+  await navigator.clipboard.writeText(text);
+}
+
+export async function copyImageDataUrl(dataUrl: string): Promise<void> {
+  if (isTauri()) {
+    await invoke("copy_image_base64_to_clipboard", { dataUrl });
+    return;
+  }
+  const res = await fetch(dataUrl);
+  const blob = await res.blob();
+  await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
+}
+
+export async function sendDesktopNotification(title: string, body: string): Promise<void> {
+  if (isTauri()) {
+    const mod = await import("@tauri-apps/plugin-notification");
+    let granted = await mod.isPermissionGranted();
+    if (!granted) {
+      const permission = await mod.requestPermission();
+      granted = permission === "granted";
+    }
+    if (granted) {
+      mod.sendNotification({ title, body });
+    }
+    return;
+  }
+  if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+    new Notification(title, { body });
+  }
+}
+
+export async function pickFiles(options?: {
+  multiple?: boolean;
+  directory?: boolean;
+  title?: string;
+  filters?: { name: string; extensions: string[] }[];
+}): Promise<string[] | null> {
+  if (!isTauri()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const result = await open({
+    multiple: options?.multiple ?? false,
+    directory: options?.directory ?? false,
+    title: options?.title,
+    filters: options?.filters,
+  });
+  if (!result) return null;
+  return Array.isArray(result) ? result : [result];
+}
+
+export async function pickSavePath(options?: {
+  title?: string;
+  defaultPath?: string;
+  filters?: { name: string; extensions: string[] }[];
+}): Promise<string | null> {
+  if (!isTauri()) return null;
+  const { save } = await import("@tauri-apps/plugin-dialog");
+  const result = await save(options);
+  return result ?? null;
+}
+
+export async function revealInFileManager(path: string): Promise<void> {
+  if (!isTauri()) return;
+  const { revealItemInDir } = await import("@tauri-apps/plugin-opener");
+  await revealItemInDir(path);
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (isTauri()) {
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(url);
+    return;
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+export const api = {
+  // System & Settings
+  getSettings: () => invoke<AppSettings>("get_settings"),
+  saveSettings: (settings: AppSettings) => invoke<AppSettings>("save_settings", { settings }),
+  getPlatformInfo: () => invoke<PlatformInfo>("get_platform_info"),
+  openPermissionSettings: (kind: "screen_recording" | "accessibility" | "notifications") =>
+    invoke<void>("open_permission_settings", { kind }),
+  applyWindowPreset: (preset: string) => invoke<string>("apply_window_preset", { preset }),
+  showMainWindow: (toolId?: string | null) => invoke<void>("show_main_window", { toolId: toolId ?? null }),
+  togglePaletteWindow: () => invoke<void>("toggle_palette_window"),
+  openCaptureWindow: (mode: "screenshot" | "color" | "ocr" | "qr") =>
+    invoke<CaptureSnapshot>("open_capture_window", { mode }),
+  getLastCapture: () => invoke<CaptureSnapshot | null>("get_last_capture"),
+  closeWindowByLabel: (label: string) => invoke<void>("close_window_by_label", { label }),
+  exportAppData: () => invoke<string>("export_app_data"),
+  importAppData: (json: string) => invoke<void>("import_app_data", { json }),
+
+  // Clipboard (#1)
+  listClipboard: (params?: {
+    query?: string;
+    kind?: string;
+    limit?: number;
+    pinnedOnly?: boolean;
+  }) =>
+    invoke<ClipboardItem[]>("list_clipboard", {
+      query: params?.query ?? null,
+      kind: params?.kind ?? null,
+      limit: params?.limit ?? 200,
+      pinnedOnly: params?.pinnedOnly ?? false,
+    }),
+  toggleClipboardPin: (id: string) => invoke<ClipboardItem>("toggle_clipboard_pin", { id }),
+  deleteClipboardItem: (id: string) => invoke<void>("delete_clipboard_item", { id }),
+  clearClipboardHistory: (keepPinned: boolean) =>
+    invoke<number>("clear_clipboard_history", { keepPinned }),
+  copyTextToClipboard: (text: string) => invoke<void>("copy_text_to_clipboard", { text }),
+  copyImageBase64ToClipboard: (dataUrl: string) =>
+    invoke<void>("copy_image_base64_to_clipboard", { dataUrl }),
+  copyClipboardItem: (id: string, plainText = false) =>
+    invoke<void>("copy_clipboard_item", { id, plainText }),
+  getClipboardImageDataUrl: (id: string) =>
+    invoke<string>("get_clipboard_image_data_url", { id }),
+  getCurrentClipboardImage: () => invoke<string | null>("get_current_clipboard_image"),
+
+  // Capture / Pin / Color Picker (#2, #3, #4)
+  captureScreen: (mode: "fullscreen" | "interactive" | "window" | "region", region?: ScreenRegion | null) =>
+    invoke<CaptureSnapshot>("capture_screen", { mode, region: region ?? null }),
+  saveDataUrlImage: (dataUrl: string, path: string) =>
+    invoke<string>("save_data_url_image", { dataUrl, path }),
+  saveTempImage: (dataUrl: string) => invoke<string>("save_temp_image", { dataUrl }),
+  createPinWindow: (params: {
+    imageDataUrl: string;
+    title?: string;
+    width?: number;
+    height?: number;
+  }) =>
+    invoke<PinItem>("create_pin_window", {
+      imageDataUrl: params.imageDataUrl,
+      title: params.title ?? null,
+      width: params.width ?? null,
+      height: params.height ?? null,
+    }),
+  listPins: () => invoke<PinItem[]>("list_pins"),
+  getPinItem: (id: string) => invoke<PinItem | null>("get_pin_item", { id }),
+  closePinWindow: (id: string) => invoke<void>("close_pin_window", { id }),
+  setPinClickThrough: (id: string, enabled: boolean) =>
+    invoke<void>("set_pin_click_through", { id, enabled }),
+  listColorHistory: () => invoke<ColorHistoryItem[]>("list_color_history"),
+  addColorHistory: (hex: string, label?: string | null) =>
+    invoke<ColorHistoryItem>("add_color_history", { hex, label: label ?? null }),
+  deleteColorHistory: (id: string) => invoke<void>("delete_color_history", { id }),
+  clearColorHistory: () => invoke<void>("clear_color_history"),
+
+  // OCR (#5)
+  runOcr: (params: { imageDataUrl?: string; imagePath?: string; languages?: string[] }) =>
+    invoke<OcrResult>("run_ocr", {
+      imageDataUrl: params.imageDataUrl ?? null,
+      imagePath: params.imagePath ?? null,
+      languages: params.languages ?? null,
+    }),
+
+  // Snippets (#7)
+  listSnippets: (query?: string, category?: string) =>
+    invoke<SnippetItem[]>("list_snippets", {
+      query: query ?? null,
+      category: category ?? null,
+    }),
+  upsertSnippet: (input: SnippetInput) => invoke<SnippetItem>("upsert_snippet", { input }),
+  deleteSnippet: (id: string) => invoke<void>("delete_snippet", { id }),
+  renderAndCopySnippet: (id: string) => invoke<string>("render_and_copy_snippet", { id }),
+
+  // Media (#8, #9, #10, #13)
+  convertImages: (req: ImageConvertRequest) =>
+    invoke<ImageConvertResult[]>("convert_images", { req }),
+  generateQrSvg: (text: string, fg: string, bg: string, ecLevel: string) =>
+    invoke<string>("generate_qr_svg", { text, fg, bg, ecLevel }),
+  decodeQrImage: (params: { imageDataUrl?: string; imagePath?: string }) =>
+    invoke<string[]>("decode_qr_image", {
+      imageDataUrl: params.imageDataUrl ?? null,
+      imagePath: params.imagePath ?? null,
+    }),
+  generateAppIcons: (req: IconGenRequest) => invoke<IconGenResult>("generate_app_icons", { req }),
+  getRecorderStatus: () => invoke<RecorderStatus>("get_recorder_status"),
+  startScreenRecording: (req: StartRecordingRequest) =>
+    invoke<RecorderStatus>("start_screen_recording", { req }),
+  stopScreenRecording: () => invoke<RecordingResult>("stop_screen_recording"),
+
+  // Files (#11, #12)
+  listFolderFiles: (folder: string, recursive = false) =>
+    invoke<FileEntryInfo[]>("list_folder_files", { folder, recursive }),
+  executeBatchRename: (items: RenamePair[]) =>
+    invoke<BatchRenameResult>("execute_batch_rename", { items }),
+  undoLastBatchRename: () => invoke<BatchRenameResult>("undo_last_batch_rename"),
+  hasUndoBatchRename: () => invoke<boolean>("has_undo_batch_rename"),
+  computeFileHashes: (paths: string[]) => invoke<FileHashResult[]>("compute_file_hashes", { paths }),
+  computeTextHashes: (text: string) => invoke<FileHashResult>("compute_text_hashes", { text }),
+
+  // Daily (#23-#27)
+  listStickyNotes: (query?: string) =>
+    invoke<StickyNote[]>("list_sticky_notes", { query: query ?? null }),
+  getStickyNote: (id: string) => invoke<StickyNote | null>("get_sticky_note", { id }),
+  upsertStickyNote: (input: StickyNoteInput) => invoke<StickyNote>("upsert_sticky_note", { input }),
+  deleteStickyNote: (id: string) => invoke<void>("delete_sticky_note", { id }),
+  openStickyNoteWindow: (id: string) => invoke<void>("open_sticky_note_window", { id }),
+  translateText: (req: TranslateRequest) => invoke<TranslateResult>("translate_text", { req }),
+  listTranslationHistory: (limit = 50) =>
+    invoke<TranslationHistoryItem[]>("list_translation_history", { limit }),
+  clearTranslationHistory: () => invoke<void>("clear_translation_history"),
+  getKeepAwakeStatus: () => invoke<KeepAwakeStatus>("get_keep_awake_status"),
+  setKeepAwake: (enabled: boolean, durationMinutes?: number | null, preventDisplay = true) =>
+    invoke<KeepAwakeStatus>("set_keep_awake", {
+      enabled,
+      durationMinutes: durationMinutes ?? null,
+      preventDisplay,
+    }),
+  getPomodoroStats: () => invoke<PomodoroStats>("get_pomodoro_stats"),
+  recordPomodoroSession: (kind: string, durationMinutes: number) =>
+    invoke<PomodoroStats>("record_pomodoro_session", { kind, durationMinutes }),
+  updateTrayStatus: (title: string | null) => invoke<void>("update_tray_status", { title }),
+  listListeningPorts: () => invoke<PortInfo[]>("list_listening_ports"),
+  killProcessByPid: (pid: number, force = false) =>
+    invoke<void>("kill_process_by_pid", { pid, force }),
+  readSystemHosts: () => invoke<HostsPayload>("read_system_hosts"),
+  saveHostsProfile: (input: HostsProfileInput) =>
+    invoke<HostsProfile>("save_hosts_profile", { input }),
+  deleteHostsProfile: (id: string) => invoke<void>("delete_hosts_profile", { id }),
+  applySystemHosts: (content: string) => invoke<string>("apply_system_hosts", { content }),
+  getNetworkInfo: (fetchPublicIp = false) =>
+    invoke<NetworkInfo>("get_network_info", { fetchPublicIp }),
+};

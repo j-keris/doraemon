@@ -1,0 +1,325 @@
+use crate::models::{AppSettings, CaptureSnapshot, PinItem, RenamePair};
+use rusqlite::{params, Connection};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Child;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+pub struct Database {
+    pub conn: Mutex<Connection>,
+    pub data_dir: PathBuf,
+    pub images_dir: PathBuf,
+}
+
+impl Database {
+    pub fn open(data_dir: PathBuf) -> Result<Self, String> {
+        let images_dir = data_dir.join("clipboard_images");
+        std::fs::create_dir_all(&images_dir)
+            .map_err(|e| format!("Failed to create app data dir: {e}"))?;
+
+        let db_path = data_dir.join("doraemon.db");
+        let conn = Connection::open(&db_path)
+            .map_err(|e| format!("Failed to open SQLite database: {e}"))?;
+
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS clipboard_items (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                content TEXT NOT NULL,
+                preview TEXT NOT NULL,
+                image_path TEXT,
+                image_width INTEGER,
+                image_height INTEGER,
+                source_app TEXT,
+                hash TEXT NOT NULL UNIQUE,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                char_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_clip_updated ON clipboard_items(pinned DESC, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS color_history (
+                id TEXT PRIMARY KEY,
+                hex TEXT NOT NULL,
+                label TEXT,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS snippets (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                keyword TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT '通用',
+                content TEXT NOT NULL,
+                use_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sticky_notes (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                color TEXT NOT NULL DEFAULT 'yellow',
+                pinned INTEGER NOT NULL DEFAULT 0,
+                opacity REAL NOT NULL DEFAULT 1.0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS translation_history (
+                id TEXT PRIMARY KEY,
+                source_lang TEXT NOT NULL,
+                target_lang TEXT NOT NULL,
+                source_text TEXT NOT NULL,
+                translated_text TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pomodoro_sessions (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                duration_minutes INTEGER NOT NULL,
+                day TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS hosts_profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                content TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            );
+            ",
+        )
+        .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
+
+        let db = Self {
+            conn: Mutex::new(conn),
+            data_dir,
+            images_dir,
+        };
+        db.seed_defaults()?;
+        Ok(db)
+    }
+
+    fn seed_defaults(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM snippets", [], |r| r.get(0))
+            .unwrap_or(0);
+        if count == 0 {
+            let now = chrono::Utc::now().timestamp_millis();
+            let defaults = [
+                (
+                    "today-date",
+                    "当前日期",
+                    "date",
+                    "常用",
+                    "{{date}}",
+                ),
+                (
+                    "git-commit-feat",
+                    "Git Commit 模板",
+                    "gfeat",
+                    "开发",
+                    "feat({{clipboard}}): ",
+                ),
+                (
+                    "meeting-note",
+                    "会议纪要模板",
+                    "meet",
+                    "办公",
+                    "# 会议纪要 ({{date}})\n\n- 参会人：\n- 议题：\n- 结论与行动项：\n  - [ ] ",
+                ),
+            ];
+            for (id, title, keyword, category, content) in defaults {
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO snippets (id, title, keyword, category, content, use_count, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+                    params![id, title, keyword, category, content, now],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_settings(&self) -> AppSettings {
+        let conn = match self.conn.lock() {
+            Ok(c) => c,
+            Err(_) => return AppSettings::default(),
+        };
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'app_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        match raw {
+            Some(s) => serde_json::from_str::<AppSettings>(&s).unwrap_or_default(),
+            None => AppSettings::default(),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let json = serde_json::to_string(settings).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+pub struct KeepAwakeHandle {
+    pub active: bool,
+    pub prevent_display: bool,
+    pub started_at: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub backend: String,
+    pub child: Option<Child>,
+}
+
+impl Default for KeepAwakeHandle {
+    fn default() -> Self {
+        Self {
+            active: false,
+            prevent_display: true,
+            started_at: None,
+            expires_at: None,
+            backend: default_keep_awake_backend().to_string(),
+            child: None,
+        }
+    }
+}
+
+impl Drop for KeepAwakeHandle {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn default_keep_awake_backend() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "caffeinate"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "powershell-execution-state"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "systemd-inhibit"
+    }
+}
+
+pub struct RecorderHandle {
+    pub recording: bool,
+    pub format: Option<String>,
+    pub output_path: Option<String>,
+    pub started_at: Option<i64>,
+    pub frame_count: Arc<Mutex<u32>>,
+    pub stop_flag: Arc<AtomicBool>,
+    pub child: Option<Child>,
+    pub worker: Option<std::thread::JoinHandle<Result<u32, String>>>,
+    pub engine: String,
+}
+
+impl Default for RecorderHandle {
+    fn default() -> Self {
+        Self {
+            recording: false,
+            format: None,
+            output_path: None,
+            started_at: None,
+            frame_count: Arc::new(Mutex::new(0)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            child: None,
+            worker: None,
+            engine: "idle".to_string(),
+        }
+    }
+}
+
+impl Drop for RecorderHandle {
+    fn drop(&mut self) {
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+pub struct AppState {
+    pub db: Arc<Database>,
+    pub pins: Mutex<HashMap<String, PinItem>>,
+    pub last_capture: Mutex<Option<CaptureSnapshot>>,
+    pub last_clipboard_hash: Mutex<String>,
+    pub last_rename_undo: Mutex<Vec<RenamePair>>,
+    pub keep_awake: Mutex<KeepAwakeHandle>,
+    pub recorder: Mutex<RecorderHandle>,
+}
+
+impl AppState {
+    pub fn new(db: Database) -> Self {
+        Self {
+            db: Arc::new(db),
+            pins: Mutex::new(HashMap::new()),
+            last_capture: Mutex::new(None),
+            last_clipboard_hash: Mutex::new(String::new()),
+            last_rename_undo: Mutex::new(Vec::new()),
+            keep_awake: Mutex::new(KeepAwakeHandle::default()),
+            recorder: Mutex::new(RecorderHandle::default()),
+        }
+    }
+
+    pub fn shutdown(&self) {
+        if let Ok(mut ka) = self.keep_awake.lock() {
+            if let Some(mut c) = ka.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            ka.active = false;
+        }
+        if let Ok(mut rec) = self.recorder.lock() {
+            rec.stop_flag
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(mut c) = rec.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            rec.recording = false;
+        }
+    }
+}
+
+pub fn command_exists(bin: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    let probe = std::process::Command::new("where").arg(bin).output();
+    #[cfg(not(target_os = "windows"))]
+    let probe = std::process::Command::new("which").arg(bin).output();
+    probe.map(|o| o.status.success()).unwrap_or(false)
+}

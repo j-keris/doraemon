@@ -1,0 +1,150 @@
+pub mod commands;
+pub mod db;
+pub mod models;
+pub mod shortcuts;
+pub mod tray;
+
+use db::{AppState, Database};
+use tauri::{Manager, WindowEvent};
+use tauri_plugin_autostart::MacosLauncher;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("Could not resolve app data dir: {e}"))?;
+            let database = Database::open(data_dir)?;
+            let settings = database.load_settings();
+            let state = AppState::new(database);
+            app.manage(state);
+
+            if let Err(e) = tray::setup_tray(app.handle()) {
+                eprintln!("[doraemon] tray setup warning: {e}");
+            }
+
+            shortcuts::apply_shortcuts(app.handle(), &settings.shortcuts);
+            commands::clipboard::spawn_clipboard_watcher(app.handle().clone());
+
+            if settings.start_minimized || std::env::args().any(|a| a == "--minimized") {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    let state = window.app_handle().state::<AppState>();
+                    let settings = state.db.load_settings();
+                    if settings.minimize_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                } else if window.label() == "palette" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            // system & window manager (#6, #29, settings)
+            commands::system::get_settings,
+            commands::system::save_settings,
+            commands::system::get_platform_info,
+            commands::system::open_permission_settings,
+            commands::system::apply_window_preset,
+            commands::system::show_main_window,
+            commands::system::toggle_palette_window,
+            commands::system::open_capture_window,
+            commands::system::get_last_capture,
+            commands::system::close_window_by_label,
+            commands::system::export_app_data,
+            commands::system::import_app_data,
+            // clipboard (#1)
+            commands::clipboard::list_clipboard,
+            commands::clipboard::toggle_clipboard_pin,
+            commands::clipboard::delete_clipboard_item,
+            commands::clipboard::clear_clipboard_history,
+            commands::clipboard::copy_text_to_clipboard,
+            commands::clipboard::copy_image_base64_to_clipboard,
+            commands::clipboard::copy_clipboard_item,
+            commands::clipboard::get_clipboard_image_data_url,
+            commands::clipboard::get_current_clipboard_image,
+            // capture / pin / color picker (#2, #3, #4)
+            commands::capture::capture_screen,
+            commands::capture::save_data_url_image,
+            commands::capture::save_temp_image,
+            commands::capture::create_pin_window,
+            commands::capture::list_pins,
+            commands::capture::get_pin_item,
+            commands::capture::close_pin_window,
+            commands::capture::set_pin_click_through,
+            commands::capture::list_color_history,
+            commands::capture::add_color_history,
+            commands::capture::delete_color_history,
+            commands::capture::clear_color_history,
+            // ocr (#5)
+            commands::ocr::run_ocr,
+            // snippets (#7)
+            commands::snippets::list_snippets,
+            commands::snippets::upsert_snippet,
+            commands::snippets::delete_snippet,
+            commands::snippets::render_and_copy_snippet,
+            // media (#8, #9, #10, #13)
+            commands::media::convert_images,
+            commands::media::generate_qr_svg,
+            commands::media::decode_qr_image,
+            commands::media::generate_app_icons,
+            commands::media::get_recorder_status,
+            commands::media::start_screen_recording,
+            commands::media::stop_screen_recording,
+            // files (#11, #12)
+            commands::files::list_folder_files,
+            commands::files::execute_batch_rename,
+            commands::files::undo_last_batch_rename,
+            commands::files::has_undo_batch_rename,
+            commands::files::compute_file_hashes,
+            commands::files::compute_text_hashes,
+            // daily (#23 - #27)
+            commands::daily::list_sticky_notes,
+            commands::daily::get_sticky_note,
+            commands::daily::upsert_sticky_note,
+            commands::daily::delete_sticky_note,
+            commands::daily::open_sticky_note_window,
+            commands::daily::translate_text,
+            commands::daily::list_translation_history,
+            commands::daily::clear_translation_history,
+            commands::daily::get_keep_awake_status,
+            commands::daily::set_keep_awake,
+            commands::daily::get_pomodoro_stats,
+            commands::daily::record_pomodoro_session,
+            commands::daily::update_tray_status,
+            commands::daily::list_listening_ports,
+            commands::daily::kill_process_by_pid,
+            commands::daily::read_system_hosts,
+            commands::daily::save_hosts_profile,
+            commands::daily::delete_hosts_profile,
+            commands::daily::apply_system_hosts,
+            commands::daily::get_network_info,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Doraemon application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app.state::<AppState>();
+                state.shutdown();
+            }
+        });
+}
