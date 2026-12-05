@@ -210,6 +210,7 @@ export default function App() {
       <Suspense fallback={null}>
         <CaptureOverlayWindow
           mode={(params.get("mode") as "screenshot" | "color" | "ocr" | "qr") || "screenshot"}
+          displayLabel={params.get("label") || "capture-0"}
         />
       </Suspense>
     );

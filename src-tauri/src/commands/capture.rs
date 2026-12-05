@@ -1,5 +1,7 @@
 use crate::db::AppState;
-use crate::models::{CaptureSnapshot, ColorHistoryItem, PinItem, ScreenRegion};
+#[cfg(target_os = "macos")]
+use crate::models::DetectedWindow;
+use crate::models::{CaptureRect, CaptureSnapshot, ColorHistoryItem, PinItem, ScreenRegion};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
@@ -17,6 +19,74 @@ const MIN_PIN_WIDTH: u32 = 120;
 const MIN_PIN_HEIGHT: u32 = 90;
 const MAX_PIN_WIDTH: u32 = 960;
 const MAX_PIN_HEIGHT: u32 = 720;
+const MIN_CAPTURE_RECT_SIDE: f64 = 4.0;
+const RECT_DEDUP_EPSILON: f64 = 2.0;
+
+/// Clip a global rectangle `(rx, ry, rw, rh)` to display `(dx, dy, dw, dh)` and translate into
+/// display-local coordinates. Rejects non-finite rects or clipped rects smaller than 4×4.
+pub fn clip_rect_to_display(
+    rx: f64,
+    ry: f64,
+    rw: f64,
+    rh: f64,
+    dx: f64,
+    dy: f64,
+    dw: f64,
+    dh: f64,
+) -> Option<CaptureRect> {
+    if ![rx, ry, rw, rh, dx, dy, dw, dh]
+        .iter()
+        .all(|v| v.is_finite())
+        || rw <= 0.0
+        || rh <= 0.0
+        || dw <= 0.0
+        || dh <= 0.0
+    {
+        return None;
+    }
+    let left = rx.max(dx);
+    let top = ry.max(dy);
+    let right = (rx + rw).min(dx + dw);
+    let bottom = (ry + rh).min(dy + dh);
+    let width = right - left;
+    let height = bottom - top;
+    if !width.is_finite()
+        || !height.is_finite()
+        || width < MIN_CAPTURE_RECT_SIDE
+        || height < MIN_CAPTURE_RECT_SIDE
+    {
+        return None;
+    }
+    Some(CaptureRect {
+        x: left - dx,
+        y: top - dy,
+        width,
+        height,
+    })
+}
+
+/// Drop near-duplicate rectangles (all 4 coordinates within `2.0px`), preserving input order.
+pub fn dedup_rects(rects: Vec<CaptureRect>) -> Vec<CaptureRect> {
+    let mut out: Vec<CaptureRect> = Vec::with_capacity(rects.len());
+    for rect in rects {
+        if ![rect.x, rect.y, rect.width, rect.height]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            continue;
+        }
+        let duplicate = out.iter().any(|existing| {
+            (existing.x - rect.x).abs() <= RECT_DEDUP_EPSILON
+                && (existing.y - rect.y).abs() <= RECT_DEDUP_EPSILON
+                && (existing.width - rect.width).abs() <= RECT_DEDUP_EPSILON
+                && (existing.height - rect.height).abs() <= RECT_DEDUP_EPSILON
+        });
+        if !duplicate {
+            out.push(rect);
+        }
+    }
+    out
+}
 
 /// Decode a `data:<mime>;base64,<payload>` URL into raw bytes.
 pub fn decode_data_url(data_url: &str) -> Result<Vec<u8>, String> {
@@ -190,7 +260,750 @@ pub fn capture_screen_sync(
         height,
         path: out_path.to_string_lossy().to_string(),
         mode: mode.to_string(),
+        display_label: None,
+        display_x: 0.0,
+        display_y: 0.0,
+        display_width: width as f64,
+        display_height: height as f64,
+        scale_factor: 1.0,
+        windows: Vec::new(),
     })
+}
+
+#[cfg(target_os = "macos")]
+mod macos_native {
+    use super::{clip_rect_to_display, dedup_rects, MIN_CAPTURE_RECT_SIDE};
+    use crate::models::CaptureRect;
+    use std::ffi::{c_char, c_void, CStr};
+    use std::time::{Duration, Instant};
+
+    pub type CFTypeRef = *const c_void;
+    type CFTypeID = usize;
+    type CFIndex = isize;
+    type CGDirectDisplayID = u32;
+    type CGWindowListOption = u32;
+    type CGWindowID = u32;
+    type CGWindowLevelKey = i32;
+    type CGError = i32;
+    type AXError = i32;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+    const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
+    const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: CGWindowListOption = 1 << 0;
+    const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: CGWindowListOption = 1 << 4;
+    const K_CG_NULL_WINDOW_ID: CGWindowID = 0;
+    const K_CG_DOCK_WINDOW_LEVEL_KEY: CGWindowLevelKey = 7;
+    const K_AX_VALUE_TYPE_CGPOINT: u32 = 1;
+    const K_AX_VALUE_TYPE_CGSIZE: u32 = 2;
+    const K_AX_ERROR_SUCCESS: AXError = 0;
+    const MAX_AX_PARENT_DEPTH: usize = 24;
+    const AX_TOTAL_BUDGET_MS: u64 = 200;
+    const AX_PER_ELEMENT_TIMEOUT_SECS: f32 = 0.05;
+    const MAX_DISPLAYS: usize = 32;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct CGPoint {
+        pub x: f64,
+        pub y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct CGSize {
+        pub width: f64,
+        pub height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct CGRect {
+        pub origin: CGPoint,
+        pub size: CGSize,
+    }
+
+    pub struct GlobalWindow {
+        pub id: u64,
+        pub pid: u32,
+        pub owner: String,
+        pub title: String,
+        pub x: f64,
+        pub y: f64,
+        pub width: f64,
+        pub height: f64,
+    }
+
+    /// RAII wrapper for CoreFoundation / Accessibility objects owned under the Create/Copy rule.
+    struct CfGuard(CFTypeRef);
+
+    impl CfGuard {
+        fn new(ptr: CFTypeRef) -> Option<Self> {
+            (!ptr.is_null()).then_some(Self(ptr))
+        }
+
+        fn as_ptr(&self) -> CFTypeRef {
+            self.0
+        }
+    }
+
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: CFTypeRef);
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> u8;
+        fn CFArrayGetCount(the_array: CFTypeRef) -> CFIndex;
+        fn CFArrayGetValueAtIndex(the_array: CFTypeRef, idx: CFIndex) -> CFTypeRef;
+        fn CFDictionaryGetTypeID() -> CFTypeID;
+        fn CFDictionaryGetValue(the_dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFStringCreateWithCString(
+            alloc: CFTypeRef,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> CFTypeRef;
+        fn CFStringGetLength(the_string: CFTypeRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+        fn CFStringGetCString(
+            the_string: CFTypeRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: u32,
+        ) -> u8;
+        fn CFNumberGetTypeID() -> CFTypeID;
+        fn CFNumberGetValue(number: CFTypeRef, the_type: isize, value_ptr: *mut c_void) -> u8;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        static kCGWindowNumber: CFTypeRef;
+        static kCGWindowLayer: CFTypeRef;
+        static kCGWindowBounds: CFTypeRef;
+        static kCGWindowAlpha: CFTypeRef;
+        static kCGWindowOwnerPID: CFTypeRef;
+        static kCGWindowOwnerName: CFTypeRef;
+        static kCGWindowName: CFTypeRef;
+
+        fn CGGetActiveDisplayList(
+            max_displays: u32,
+            active_displays: *mut CGDirectDisplayID,
+            display_count: *mut u32,
+        ) -> CGError;
+        fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
+        fn CGWindowListCopyWindowInfo(
+            option: CGWindowListOption,
+            relative_to_window: CGWindowID,
+        ) -> CFTypeRef;
+        fn CGWindowLevelForKey(key: CGWindowLevelKey) -> i32;
+        fn CGRectMakeWithDictionaryRepresentation(dict: CFTypeRef, rect: *mut CGRect) -> bool;
+        fn CGEventCreate(source: CFTypeRef) -> CFTypeRef;
+        fn CGEventGetLocation(event: CFTypeRef) -> CGPoint;
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+        fn AXUIElementGetTypeID() -> CFTypeID;
+        fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+        fn AXUIElementSetMessagingTimeout(element: CFTypeRef, timeout_in_seconds: f32) -> AXError;
+        fn AXUIElementCopyElementAtPosition(
+            application: CFTypeRef,
+            x: f32,
+            y: f32,
+            element: *mut CFTypeRef,
+        ) -> AXError;
+        fn AXUIElementCopyAttributeValue(
+            element: CFTypeRef,
+            attribute: CFTypeRef,
+            value: *mut CFTypeRef,
+        ) -> AXError;
+        fn AXValueGetTypeID() -> CFTypeID;
+        fn AXValueGetValue(value: CFTypeRef, the_type: u32, value_ptr: *mut c_void) -> u8;
+    }
+
+    unsafe fn cf_string_to_rust(ptr: CFTypeRef) -> Option<String> {
+        if ptr.is_null() || CFGetTypeID(ptr) != CFStringGetTypeID() {
+            return None;
+        }
+        let len = CFStringGetLength(ptr);
+        if len < 0 {
+            return None;
+        }
+        if len == 0 {
+            return Some(String::new());
+        }
+        let max_bytes = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8)
+            .checked_add(1)?;
+        if max_bytes <= 0 || max_bytes > 1_048_576 {
+            return None;
+        }
+        let mut buf = vec![0u8; max_bytes as usize];
+        let ok = CFStringGetCString(
+            ptr,
+            buf.as_mut_ptr() as *mut c_char,
+            max_bytes,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        if ok == 0 {
+            return None;
+        }
+        Some(
+            CStr::from_ptr(buf.as_ptr() as *const c_char)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    unsafe fn cf_number_to_i64(ptr: CFTypeRef) -> Option<i64> {
+        if ptr.is_null() || CFGetTypeID(ptr) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut val: i64 = 0;
+        if CFNumberGetValue(
+            ptr,
+            K_CF_NUMBER_SINT64_TYPE,
+            (&mut val as *mut i64).cast::<c_void>(),
+        ) != 0
+        {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn cf_number_to_f64(ptr: CFTypeRef) -> Option<f64> {
+        if ptr.is_null() || CFGetTypeID(ptr) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut val: f64 = 0.0;
+        if CFNumberGetValue(
+            ptr,
+            K_CF_NUMBER_FLOAT64_TYPE,
+            (&mut val as *mut f64).cast::<c_void>(),
+        ) != 0
+            && val.is_finite()
+        {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    pub fn active_display_bounds() -> Vec<CGRect> {
+        unsafe {
+            let mut count: u32 = 0;
+            if CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut count) != 0 || count == 0 {
+                return Vec::new();
+            }
+            let cap = (count as usize).min(MAX_DISPLAYS);
+            let mut ids = vec![0u32; cap];
+            let mut actual: u32 = 0;
+            if CGGetActiveDisplayList(cap as u32, ids.as_mut_ptr(), &mut actual) != 0 || actual == 0
+            {
+                return Vec::new();
+            }
+            ids.into_iter()
+                .take((actual as usize).min(cap))
+                .map(|id| CGDisplayBounds(id))
+                .filter(|r| {
+                    r.origin.x.is_finite()
+                        && r.origin.y.is_finite()
+                        && r.size.width.is_finite()
+                        && r.size.height.is_finite()
+                        && r.size.width > 0.0
+                        && r.size.height > 0.0
+                })
+                .collect()
+        }
+    }
+
+    pub fn cursor_global_dip() -> Option<(f64, f64)> {
+        unsafe {
+            let evt = CfGuard::new(CGEventCreate(std::ptr::null()))?;
+            let pt = CGEventGetLocation(evt.as_ptr());
+            (pt.x.is_finite() && pt.y.is_finite()).then_some((pt.x, pt.y))
+        }
+    }
+
+    pub fn list_on_screen_windows() -> Vec<GlobalWindow> {
+        unsafe {
+            let options = K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY
+                | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
+            let Some(list) = CfGuard::new(CGWindowListCopyWindowInfo(options, K_CG_NULL_WINDOW_ID))
+            else {
+                return Vec::new();
+            };
+
+            let dock_level = CGWindowLevelForKey(K_CG_DOCK_WINDOW_LEVEL_KEY) as i64;
+            let dict_type_id = CFDictionaryGetTypeID();
+            let self_pid = std::process::id();
+            let count = CFArrayGetCount(list.as_ptr());
+            let mut result = Vec::new();
+
+            for idx in 0..count {
+                let item = CFArrayGetValueAtIndex(list.as_ptr(), idx);
+                if item.is_null() || CFGetTypeID(item) != dict_type_id {
+                    continue;
+                }
+
+                let alpha = cf_number_to_f64(CFDictionaryGetValue(item, kCGWindowAlpha))
+                    .unwrap_or(1.0);
+                if alpha <= 0.01 {
+                    continue;
+                }
+
+                let layer = cf_number_to_i64(CFDictionaryGetValue(item, kCGWindowLayer))
+                    .unwrap_or(0);
+                if layer < 0 || layer >= dock_level {
+                    continue;
+                }
+
+                let owner = cf_string_to_rust(CFDictionaryGetValue(item, kCGWindowOwnerName))
+                    .unwrap_or_default();
+                if owner == "Window Server" {
+                    continue;
+                }
+
+                let Some(raw_pid) =
+                    cf_number_to_i64(CFDictionaryGetValue(item, kCGWindowOwnerPID))
+                else {
+                    continue;
+                };
+                if raw_pid <= 0 {
+                    continue;
+                }
+                let pid = raw_pid as u32;
+                if pid == self_pid {
+                    continue;
+                }
+
+                let Some(raw_id) = cf_number_to_i64(CFDictionaryGetValue(item, kCGWindowNumber))
+                else {
+                    continue;
+                };
+                if raw_id < 0 {
+                    continue;
+                }
+
+                let bounds_ref = CFDictionaryGetValue(item, kCGWindowBounds);
+                if bounds_ref.is_null() || CFGetTypeID(bounds_ref) != dict_type_id {
+                    continue;
+                }
+                let mut rect = CGRect::default();
+                if !CGRectMakeWithDictionaryRepresentation(bounds_ref, &mut rect) {
+                    continue;
+                }
+                if !rect.origin.x.is_finite()
+                    || !rect.origin.y.is_finite()
+                    || !rect.size.width.is_finite()
+                    || !rect.size.height.is_finite()
+                    || rect.size.width < MIN_CAPTURE_RECT_SIDE
+                    || rect.size.height < MIN_CAPTURE_RECT_SIDE
+                {
+                    continue;
+                }
+
+                let title = cf_string_to_rust(CFDictionaryGetValue(item, kCGWindowName))
+                    .unwrap_or_default();
+
+                result.push(GlobalWindow {
+                    id: raw_id as u64,
+                    pid,
+                    owner,
+                    title,
+                    x: rect.origin.x,
+                    y: rect.origin.y,
+                    width: rect.size.width,
+                    height: rect.size.height,
+                });
+            }
+
+            result
+        }
+    }
+
+    unsafe fn ax_element_rect(
+        element: CFTypeRef,
+        pos_key: CFTypeRef,
+        size_key: CFTypeRef,
+        ax_val_type_id: CFTypeID,
+    ) -> Option<CGRect> {
+        let mut pos_raw: CFTypeRef = std::ptr::null();
+        if AXUIElementCopyAttributeValue(element, pos_key, &mut pos_raw) != K_AX_ERROR_SUCCESS {
+            return None;
+        }
+        let pos_guard = CfGuard::new(pos_raw)?;
+        if CFGetTypeID(pos_guard.as_ptr()) != ax_val_type_id {
+            return None;
+        }
+
+        let mut size_raw: CFTypeRef = std::ptr::null();
+        if AXUIElementCopyAttributeValue(element, size_key, &mut size_raw) != K_AX_ERROR_SUCCESS {
+            return None;
+        }
+        let size_guard = CfGuard::new(size_raw)?;
+        if CFGetTypeID(size_guard.as_ptr()) != ax_val_type_id {
+            return None;
+        }
+
+        let mut point = CGPoint::default();
+        let mut size = CGSize::default();
+        let got_pt = AXValueGetValue(
+            pos_guard.as_ptr(),
+            K_AX_VALUE_TYPE_CGPOINT,
+            (&mut point as *mut CGPoint).cast::<c_void>(),
+        );
+        let got_sz = AXValueGetValue(
+            size_guard.as_ptr(),
+            K_AX_VALUE_TYPE_CGSIZE,
+            (&mut size as *mut CGSize).cast::<c_void>(),
+        );
+        if got_pt == 0
+            || got_sz == 0
+            || !point.x.is_finite()
+            || !point.y.is_finite()
+            || !size.width.is_finite()
+            || !size.height.is_finite()
+            || size.width < MIN_CAPTURE_RECT_SIDE
+            || size.height < MIN_CAPTURE_RECT_SIDE
+        {
+            return None;
+        }
+        Some(CGRect {
+            origin: point,
+            size,
+        })
+    }
+
+    pub fn inspect_element_chain(
+        pid: u32,
+        global_x: f64,
+        global_y: f64,
+        dx: f64,
+        dy: f64,
+        dw: f64,
+        dh: f64,
+    ) -> Vec<CaptureRect> {
+        if pid == 0
+            || pid > i32::MAX as u32
+            || ![global_x, global_y, dx, dy, dw, dh]
+                .iter()
+                .all(|v| v.is_finite())
+            || dw <= 0.0
+            || dh <= 0.0
+        {
+            return Vec::new();
+        }
+
+        unsafe {
+            if AXIsProcessTrusted() == 0 {
+                return Vec::new();
+            }
+
+            let Some(pos_key) = CfGuard::new(CFStringCreateWithCString(
+                std::ptr::null(),
+                c"AXPosition".as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            )) else {
+                return Vec::new();
+            };
+            let Some(size_key) = CfGuard::new(CFStringCreateWithCString(
+                std::ptr::null(),
+                c"AXSize".as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            )) else {
+                return Vec::new();
+            };
+            let Some(parent_key) = CfGuard::new(CFStringCreateWithCString(
+                std::ptr::null(),
+                c"AXParent".as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            )) else {
+                return Vec::new();
+            };
+
+            let deadline = Instant::now() + Duration::from_millis(AX_TOTAL_BUDGET_MS);
+            let Some(app_elem) = CfGuard::new(AXUIElementCreateApplication(pid as i32)) else {
+                return Vec::new();
+            };
+            AXUIElementSetMessagingTimeout(app_elem.as_ptr(), AX_PER_ELEMENT_TIMEOUT_SECS);
+
+            let mut hit_raw: CFTypeRef = std::ptr::null();
+            if AXUIElementCopyElementAtPosition(
+                app_elem.as_ptr(),
+                global_x as f32,
+                global_y as f32,
+                &mut hit_raw,
+            ) != K_AX_ERROR_SUCCESS
+            {
+                return Vec::new();
+            }
+            let Some(hit) = CfGuard::new(hit_raw) else {
+                return Vec::new();
+            };
+
+            let ax_elem_type = AXUIElementGetTypeID();
+            let ax_val_type = AXValueGetTypeID();
+            let mut raw_rects = Vec::new();
+            // Keep visited elements alive so CFEqual always compares valid refs, then drop all on exit.
+            let mut visited: Vec<CfGuard> = Vec::with_capacity(MAX_AX_PARENT_DEPTH);
+            let mut next_elem = Some(hit);
+
+            for _ in 0..MAX_AX_PARENT_DEPTH {
+                let remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f32();
+                if remaining <= 0.0 {
+                    break;
+                }
+                let Some(elem) = next_elem.take() else {
+                    break;
+                };
+                if CFGetTypeID(elem.as_ptr()) != ax_elem_type {
+                    break;
+                }
+                if visited
+                    .iter()
+                    .any(|seen| CFEqual(seen.as_ptr(), elem.as_ptr()) != 0)
+                {
+                    break;
+                }
+
+                AXUIElementSetMessagingTimeout(
+                    elem.as_ptr(),
+                    remaining.min(AX_PER_ELEMENT_TIMEOUT_SECS),
+                );
+
+                if let Some(r) =
+                    ax_element_rect(elem.as_ptr(), pos_key.as_ptr(), size_key.as_ptr(), ax_val_type)
+                {
+                    if let Some(clipped) = clip_rect_to_display(
+                        r.origin.x,
+                        r.origin.y,
+                        r.size.width,
+                        r.size.height,
+                        dx,
+                        dy,
+                        dw,
+                        dh,
+                    ) {
+                        raw_rects.push(clipped);
+                    }
+                }
+
+                let mut parent_raw: CFTypeRef = std::ptr::null();
+                if Instant::now() < deadline
+                    && AXUIElementCopyAttributeValue(
+                        elem.as_ptr(),
+                        parent_key.as_ptr(),
+                        &mut parent_raw,
+                    ) == K_AX_ERROR_SUCCESS
+                {
+                    next_elem = CfGuard::new(parent_raw);
+                }
+
+                visited.push(elem);
+            }
+
+            let mut deduped = dedup_rects(raw_rects);
+            deduped.sort_by(|a, b| {
+                (a.width * a.height)
+                    .total_cmp(&(b.width * b.height))
+                    .then_with(|| a.x.total_cmp(&b.x))
+                    .then_with(|| a.y.total_cmp(&b.y))
+            });
+            deduped
+        }
+    }
+}
+
+/// Return current global cursor position in logical top-left DIP coordinates on macOS.
+pub(crate) fn current_cursor_global_dip() -> Option<(f64, f64)> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_native::cursor_global_dip()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Inspect the native UI element hierarchy under `(global_x, global_y)` for `pid`,
+/// clipped to display `(dx, dy, dw, dh)`, deduplicated within 2px, and sorted smallest-area first.
+pub fn inspect_ui_element_chain(
+    pid: u32,
+    global_x: f64,
+    global_y: f64,
+    dx: f64,
+    dy: f64,
+    dw: f64,
+    dh: f64,
+) -> Vec<CaptureRect> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_native::inspect_element_chain(pid, global_x, global_y, dx, dy, dw, dh)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, global_x, global_y, dx, dy, dw, dh);
+        Vec::new()
+    }
+}
+
+/// Capture all active displays atomically in a single frame with per-display native resolution
+/// and front-to-back clipped window lists (macOS CoreGraphics + single `screencapture` call).
+pub fn capture_all_displays_sync(
+    data_dir: &Path,
+    mode: &str,
+) -> Result<Vec<CaptureSnapshot>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let displays = macos_native::active_display_bounds();
+        if displays.is_empty() {
+            let mut single = capture_screen_sync(data_dir, "fullscreen", None)?;
+            single.mode = mode.to_string();
+            single.display_label = Some("capture-0".to_string());
+            return Ok(vec![single]);
+        }
+
+        let global_windows = macos_native::list_on_screen_windows();
+        let captures_dir = data_dir.join("captures");
+        std::fs::create_dir_all(&captures_dir)
+            .map_err(|e| format!("无法创建截图缓存目录: {e}"))?;
+
+        let batch: Vec<(String, PathBuf, macos_native::CGRect)> = displays
+            .iter()
+            .enumerate()
+            .map(|(idx, &bounds)| {
+                let id = Uuid::new_v4().to_string();
+                let path = captures_dir.join(format!("capture-{id}-d{idx}.png"));
+                (id, path, bounds)
+            })
+            .collect();
+
+        let mut cmd = Command::new("/usr/sbin/screencapture");
+        if batch.len() == 1 {
+            cmd.args(["-x", "-m", "-t", "png"]);
+        } else {
+            cmd.args(["-x", "-t", "png"]);
+        }
+        for (_, path, _) in &batch {
+            cmd.arg(path);
+        }
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("调用 macOS screencapture 失败: {e}"))?;
+
+        if !output.status.success() {
+            for (_, path, _) in &batch {
+                let _ = std::fs::remove_file(path);
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let lower = stderr.to_ascii_lowercase();
+            if lower.contains("could not create image")
+                || lower.contains("permission")
+                || lower.contains("not permitted")
+            {
+                return Err(
+                    "需要 macOS「屏幕录制」权限才能截取屏幕，请在「系统设置 → 隐私与安全性 → 屏幕录制」中授权 Doraemon"
+                        .to_string(),
+                );
+            }
+            return Err(if stderr.is_empty() {
+                format!("screencapture 执行失败 (exit: {:?})", output.status.code())
+            } else {
+                format!("screencapture 执行失败: {stderr}")
+            });
+        }
+
+        let mut snapshots = Vec::with_capacity(batch.len());
+        for (id, out_path, bounds) in batch {
+            let file_len = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            if file_len == 0 {
+                let _ = std::fs::remove_file(&out_path);
+                continue;
+            }
+            let (pw, ph) = image::image_dimensions(&out_path).or_else(|_| {
+                let img =
+                    image::open(&out_path).map_err(|e| format!("无法解析截图尺寸: {e}"))?;
+                Ok::<(u32, u32), String>((img.width(), img.height()))
+            })?;
+            let bytes =
+                std::fs::read(&out_path).map_err(|e| format!("读取截图文件失败: {e}"))?;
+            let data_url = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&bytes));
+            let dx = bounds.origin.x;
+            let dy = bounds.origin.y;
+            let dw = bounds.size.width;
+            let dh = bounds.size.height;
+            let scale_factor = if dw > 0.0 {
+                (pw as f64 / dw).max(1.0)
+            } else {
+                1.0
+            };
+
+            let clipped_windows: Vec<DetectedWindow> = global_windows
+                .iter()
+                .filter_map(|w| {
+                    let local = clip_rect_to_display(w.x, w.y, w.width, w.height, dx, dy, dw, dh)?;
+                    Some(DetectedWindow {
+                        id: w.id,
+                        pid: w.pid,
+                        owner: w.owner.clone(),
+                        title: w.title.clone(),
+                        x: local.x,
+                        y: local.y,
+                        width: local.width,
+                        height: local.height,
+                    })
+                })
+                .collect();
+
+            let label = format!("capture-{}", snapshots.len());
+            snapshots.push(CaptureSnapshot {
+                id,
+                data_url,
+                width: pw,
+                height: ph,
+                path: out_path.to_string_lossy().to_string(),
+                mode: mode.to_string(),
+                display_label: Some(label),
+                display_x: dx,
+                display_y: dy,
+                display_width: dw,
+                display_height: dh,
+                scale_factor,
+                windows: clipped_windows,
+            });
+        }
+
+        if snapshots.is_empty() {
+            return Err(
+                "截图结果为空，请在「系统设置 → 隐私与安全性 → 屏幕录制」中为 Doraemon 开启权限后重试"
+                    .to_string(),
+            );
+        }
+
+        prune_old_captures(&captures_dir, MAX_CACHED_CAPTURES.max(displays.len() * 6));
+        Ok(snapshots)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut single = capture_screen_sync(data_dir, "fullscreen", None)?;
+        single.mode = mode.to_string();
+        single.display_label = Some("capture-0".to_string());
+        Ok(vec![single])
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -814,5 +1627,55 @@ mod tests {
             validate_save_image_extension(Path::new("/tmp/shot.jpeg")).unwrap(),
             "jpeg"
         );
+    }
+
+    #[test]
+    fn clip_rect_to_display_handles_local_partial_and_offscreen() {
+        // Inside primary display
+        let inside = clip_rect_to_display(100.0, 50.0, 400.0, 300.0, 0.0, 0.0, 1440.0, 900.0)
+            .expect("should clip inside primary");
+        assert_eq!((inside.x, inside.y, inside.width, inside.height), (100.0, 50.0, 400.0, 300.0));
+
+        // Window straddling across left/right dual monitors ([-1920, 0) and [0, 1440))
+        let on_left = clip_rect_to_display(-200.0, 100.0, 500.0, 400.0, -1920.0, 0.0, 1920.0, 1080.0)
+            .expect("should clip onto left monitor");
+        assert_eq!((on_left.x, on_left.y, on_left.width, on_left.height), (1720.0, 100.0, 200.0, 400.0));
+
+        let on_right = clip_rect_to_display(-200.0, 100.0, 500.0, 400.0, 0.0, 0.0, 1440.0, 900.0)
+            .expect("should clip onto right monitor");
+        assert_eq!((on_right.x, on_right.y, on_right.width, on_right.height), (0.0, 100.0, 300.0, 400.0));
+
+        // Completely off-screen and sliver smaller than 4px
+        assert!(clip_rect_to_display(2000.0, 0.0, 300.0, 300.0, 0.0, 0.0, 1440.0, 900.0).is_none());
+        assert!(clip_rect_to_display(1437.0, 0.0, 100.0, 100.0, 0.0, 0.0, 1440.0, 900.0).is_none());
+        assert!(clip_rect_to_display(f64::NAN, 0.0, 100.0, 100.0, 0.0, 0.0, 1440.0, 900.0).is_none());
+    }
+
+    #[test]
+    fn dedup_rects_drops_near_duplicates_preserving_order() {
+        let input = vec![
+            CaptureRect { x: 10.0, y: 20.0, width: 100.0, height: 50.0 },
+            CaptureRect { x: 11.5, y: 19.0, width: 101.0, height: 48.5 }, // dup within 2px
+            CaptureRect { x: 10.0, y: 20.0, width: 300.0, height: 200.0 }, // distinct
+            CaptureRect { x: 12.0, y: 22.0, width: 102.0, height: 52.0 }, // dup of first (exact 2px)
+            CaptureRect { x: 15.0, y: 20.0, width: 100.0, height: 50.0 }, // distinct (x diff 5px)
+        ];
+        let out = dedup_rects(input);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].width, 100.0);
+        assert_eq!(out[1].width, 300.0);
+        assert_eq!(out[2].x, 15.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_on_screen_windows_does_not_crash() {
+        let windows = macos_native::list_on_screen_windows();
+        let self_pid = std::process::id();
+        for w in &windows {
+            assert_ne!(w.pid, self_pid);
+            assert_ne!(w.owner, "Window Server");
+            assert!(w.width >= MIN_CAPTURE_RECT_SIDE && w.height >= MIN_CAPTURE_RECT_SIDE);
+        }
     }
 }

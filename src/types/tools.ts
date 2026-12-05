@@ -108,6 +108,24 @@ export interface ScreenRegion {
   height: number;
 }
 
+export interface DetectedWindow {
+  id: number;
+  pid: number;
+  owner: string;
+  title: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CaptureRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface CaptureSnapshot {
   id: string;
   dataUrl: string;
@@ -115,6 +133,13 @@ export interface CaptureSnapshot {
   height: number;
   path: string;
   mode: string;
+  displayLabel?: string | null;
+  displayX?: number;
+  displayY?: number;
+  displayWidth?: number;
+  displayHeight?: number;
+  scaleFactor?: number;
+  windows?: DetectedWindow[];
 }
 
 export interface PinItem {

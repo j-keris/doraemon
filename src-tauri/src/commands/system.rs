@@ -1,11 +1,15 @@
-use crate::commands::capture::{capture_screen_sync, normalize_hex_color};
+use crate::commands::capture::{
+    capture_all_displays_sync, current_cursor_global_dip, inspect_ui_element_chain,
+    normalize_hex_color,
+};
 use crate::db::{command_exists, AppState};
 use crate::models::{
-    AppSettings, CaptureSnapshot, ColorHistoryItem, HostsProfile, PermissionStatus, PlatformInfo,
-    SnippetItem, StickyNote,
+    AppSettings, CaptureRect, CaptureSnapshot, ColorHistoryItem, HostsProfile, PermissionStatus,
+    PlatformInfo, SnippetItem, StickyNote,
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
@@ -16,8 +20,127 @@ static LAST_PALETTE_SHOW_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_CLIPBOARD_SHOW_MS: AtomicI64 = AtomicI64::new(0);
 static CAPTURE_HID_MAIN: AtomicBool = AtomicBool::new(false);
 static CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_DESTROYING: AtomicBool = AtomicBool::new(false);
+static CAPTURE_POOL_GEN: AtomicU64 = AtomicU64::new(0);
 const PALETTE_BLUR_DEBOUNCE_MS: i64 = 300;
+const OVERLAY_IDLE_TIMEOUT_SECS: u64 = 300;
 const MAX_IMPORT_JSON_BYTES: usize = 10 * 1024 * 1024;
+
+fn is_capture_label(label: &str) -> bool {
+    label == "capture" || label.starts_with("capture-")
+}
+
+/// Returns true while the overlay pool is intentionally destroying stale/idle `capture-*` windows.
+pub fn is_destroying_capture_pool() -> bool {
+    CAPTURE_DESTROYING.load(Ordering::SeqCst)
+}
+
+fn destroy_capture_windows(app: &AppHandle, labels: &[String]) {
+    if labels.is_empty() {
+        return;
+    }
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            CAPTURE_DESTROYING.store(false, Ordering::SeqCst);
+        }
+    }
+    CAPTURE_DESTROYING.store(true, Ordering::SeqCst);
+    let _reset = ResetGuard;
+    for label in labels {
+        if let Some(win) = app.get_webview_window(label) {
+            if win.destroy().is_err() {
+                let _ = win.close();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "objc", kind = "dylib")]
+extern "C" {
+    fn sel_registerName(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn objc_msgSend();
+    fn objc_autoreleasePoolPush() -> *mut std::ffi::c_void;
+    fn objc_autoreleasePoolPop(pool: *mut std::ffi::c_void);
+}
+
+/// Elevate a macOS capture overlay `NSWindow` to `NSScreenSaverWindowLevel` (1000) so it covers
+/// the menu bar (24), Dock (20), and fullscreen Spaces without casting a drop shadow.
+#[cfg(target_os = "macos")]
+fn elevate_mac_capture_window(win: &tauri::WebviewWindow) {
+    use std::ffi::c_void;
+    const NS_SCREEN_SAVER_WINDOW_LEVEL: isize = 1000;
+    // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | IgnoresCycle (1<<6) | FullScreenAuxiliary (1<<8)
+    const COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8);
+
+    let win_main = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        let Ok(ns_win) = win_main.ns_window() else {
+            return;
+        };
+        if ns_win.is_null() {
+            return;
+        }
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let sel_level = sel_registerName(c"setLevel:".as_ptr());
+            let send_level: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            send_level(ns_win, sel_level, NS_SCREEN_SAVER_WINDOW_LEVEL);
+
+            let sel_behavior = sel_registerName(c"setCollectionBehavior:".as_ptr());
+            let send_behavior: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            send_behavior(ns_win, sel_behavior, COLLECTION_BEHAVIOR);
+
+            let sel_shadow = sel_registerName(c"setHasShadow:".as_ptr());
+            let send_shadow: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
+                std::mem::transmute(objc_msgSend as *const ());
+            send_shadow(ns_win, sel_shadow, 0);
+            objc_autoreleasePoolPop(pool);
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn elevate_mac_capture_window(_win: &tauri::WebviewWindow) {}
+
+/// Hide all pooled capture overlays, drop cached base64 snapshots from Rust/WebView memory,
+/// optionally restore `main`, and schedule automatic destruction after 5 minutes of inactivity.
+pub fn hide_all_capture_windows_internal(app: &AppHandle, restore_main: bool) {
+    for (label, win) in app.webview_windows() {
+        if is_capture_label(&label) {
+            let _ = win.hide();
+        }
+    }
+
+    if let Ok(mut map) = app.state::<AppState>().capture_snapshots.lock() {
+        map.clear();
+    }
+    let _ = app.emit("doraemon://capture-cleared", ());
+
+    let was_hidden = CAPTURE_HID_MAIN.swap(false, Ordering::SeqCst);
+    if restore_main && was_hidden {
+        restore_main_window_if_hidden(app);
+    }
+
+    let pool_gen = CAPTURE_POOL_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let app_for_timer = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(OVERLAY_IDLE_TIMEOUT_SECS)).await;
+        if CAPTURE_POOL_GEN.load(Ordering::SeqCst) != pool_gen {
+            return;
+        }
+        let hidden_labels: Vec<String> = app_for_timer
+            .webview_windows()
+            .into_iter()
+            .filter(|(label, win)| is_capture_label(label) && !win.is_visible().unwrap_or(false))
+            .map(|(label, _)| label)
+            .collect();
+        destroy_capture_windows(&app_for_timer, &hidden_labels);
+    });
+}
 
 fn restore_main_window_if_hidden(app: &AppHandle) {
     if let Some(main) = app.get_webview_window("main") {
@@ -601,11 +724,18 @@ pub async fn open_capture_window(
     };
 
     let gen = CAPTURE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    // Cancel any pending 5-minute idle pool destruction.
+    CAPTURE_POOL_GEN.fetch_add(1, Ordering::SeqCst);
     let prev_hid_main = CAPTURE_HID_MAIN.swap(false, Ordering::SeqCst);
 
-    if let Some(existing) = app.get_webview_window("capture") {
-        let _ = existing.hide();
-        let _ = existing.close();
+    let mut capture_was_visible = false;
+    for (label, win) in app.webview_windows() {
+        if is_capture_label(&label) {
+            if win.is_visible().unwrap_or(false) {
+                capture_was_visible = true;
+            }
+            let _ = win.hide();
+        }
     }
 
     let main_was_visible = app
@@ -644,7 +774,11 @@ pub async fn open_capture_window(
     let hid_main = prev_hid_main || main_was_visible;
 
     // Wait longer when hiding app windows so macOS fade/compositor settles before snapshotting.
-    let delay_ms = if main_was_visible || palette_was_visible || clipboard_was_visible {
+    let delay_ms = if capture_was_visible
+        || main_was_visible
+        || palette_was_visible
+        || clipboard_was_visible
+    {
         220
     } else {
         120
@@ -652,14 +786,22 @@ pub async fn open_capture_window(
     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
 
     let data_dir = state.db.data_dir.clone();
-    let snapshot_res =
-        tokio::task::spawn_blocking(move || capture_screen_sync(&data_dir, "fullscreen", None))
+    let mode_owned = valid_mode.to_string();
+    let snapshots_res =
+        tokio::task::spawn_blocking(move || capture_all_displays_sync(&data_dir, &mode_owned))
             .await
             .map_err(|e| format!("全屏采样任务异常: {e}"))
             .and_then(|r| r);
 
-    let mut snapshot = match snapshot_res {
-        Ok(s) => s,
+    #[allow(unused_mut)]
+    let mut snapshots = match snapshots_res {
+        Ok(list) if !list.is_empty() => list,
+        Ok(_) => {
+            if hid_main && CAPTURE_GEN.load(Ordering::SeqCst) == gen {
+                restore_main_window_if_hidden(&app);
+            }
+            return Err("未采集到有效的显示器截图".to_string());
+        }
         Err(e) => {
             if hid_main && CAPTURE_GEN.load(Ordering::SeqCst) == gen {
                 restore_main_window_if_hidden(&app);
@@ -667,63 +809,139 @@ pub async fn open_capture_window(
             return Err(e);
         }
     };
-    snapshot.mode = valid_mode.to_string();
 
-    if let Ok(mut guard) = state.last_capture.lock() {
-        *guard = Some(snapshot.clone());
+    if CAPTURE_GEN.load(Ordering::SeqCst) != gen {
+        return Ok(snapshots[0].clone());
     }
 
-    // shortcut: covers the primary display without triggering macOS native Space transition; upgrade to per-display overlay windows (like devoo capture.js) for mixed-DPI multi-monitor setups
-    let url = WebviewUrl::App(format!("index.html?window=capture&mode={valid_mode}").into());
-    let mut builder = WebviewWindowBuilder::new(&app, "capture", url)
-        .title("Doraemon Capture")
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .shadow(false)
-        .focused(true);
-
-    if let Ok(Some(monitor)) = app.primary_monitor() {
+    // On non-macOS single-display fallback, normalize logical display rect & scale from primary monitor.
+    #[cfg(not(target_os = "macos"))]
+    if let (Some(snap), Ok(Some(monitor))) = (snapshots.first_mut(), app.primary_monitor()) {
         let scale = monitor.scale_factor().max(1.0);
         let pos = monitor.position();
         let size = monitor.size();
-        builder = builder
-            .position(pos.x as f64 / scale, pos.y as f64 / scale)
-            .inner_size(size.width as f64 / scale, size.height as f64 / scale);
-    } else {
-        builder = builder.fullscreen(true);
+        snap.display_x = pos.x as f64 / scale;
+        snap.display_y = pos.y as f64 / scale;
+        snap.display_width = size.width as f64 / scale;
+        snap.display_height = size.height as f64 / scale;
+        snap.scale_factor = scale;
     }
 
-    let win = match builder.build() {
-        Ok(w) => w,
-        Err(e) => {
-            if hid_main && CAPTURE_GEN.load(Ordering::SeqCst) == gen {
-                restore_main_window_if_hidden(&app);
+    let mut active_labels = HashSet::with_capacity(snapshots.len());
+    {
+        if let Ok(mut map) = state.capture_snapshots.lock() {
+            map.clear();
+            for (idx, snap) in snapshots.iter().enumerate() {
+                let label = snap
+                    .display_label
+                    .clone()
+                    .unwrap_or_else(|| format!("capture-{idx}"));
+                active_labels.insert(label.clone());
+                map.insert(label, snap.clone());
             }
-            return Err(format!("创建全屏选区窗口失败: {e}"));
         }
-    };
+    }
+    if let Ok(mut guard) = state.last_capture.lock() {
+        *guard = Some(snapshots[0].clone());
+    }
+
+    let stale_labels: Vec<String> = app
+        .webview_windows()
+        .into_iter()
+        .map(|(label, _)| label)
+        .filter(|label| is_capture_label(label) && !active_labels.contains(label))
+        .collect();
+    destroy_capture_windows(&app, &stale_labels);
+
+    let cursor_dip = current_cursor_global_dip();
+    let focus_label = cursor_dip
+        .and_then(|(cx, cy)| {
+            snapshots.iter().enumerate().find_map(|(idx, s)| {
+                let inside = s.display_width > 0.0
+                    && s.display_height > 0.0
+                    && cx >= s.display_x
+                    && cx < s.display_x + s.display_width
+                    && cy >= s.display_y
+                    && cy < s.display_y + s.display_height;
+                inside.then(|| {
+                    s.display_label
+                        .clone()
+                        .unwrap_or_else(|| format!("capture-{idx}"))
+                })
+            })
+        })
+        .unwrap_or_else(|| {
+            snapshots[0]
+                .display_label
+                .clone()
+                .unwrap_or_else(|| "capture-0".to_string())
+        });
 
     CAPTURE_HID_MAIN.store(hid_main, Ordering::SeqCst);
-    let app_for_close = app.clone();
-    win.on_window_event(move |event| {
-        if matches!(
-            event,
-            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
-        ) && CAPTURE_GEN.load(Ordering::SeqCst) == gen
-            && CAPTURE_HID_MAIN.swap(false, Ordering::SeqCst)
-        {
-            restore_main_window_if_hidden(&app_for_close);
+
+    for (idx, snap) in snapshots.iter().enumerate() {
+        let label = snap
+            .display_label
+            .clone()
+            .unwrap_or_else(|| format!("capture-{idx}"));
+
+        if let Some(win) = app.get_webview_window(&label) {
+            if snap.display_width > 0.0 && snap.display_height > 0.0 {
+                let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(
+                    snap.display_x,
+                    snap.display_y,
+                )));
+                let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                    snap.display_width,
+                    snap.display_height,
+                )));
+            }
+            let _ = app.emit_to(&label, "doraemon://capture-ready", snap);
+            let _ = win.show();
+            let _ = win.set_visible_on_all_workspaces(true);
+            elevate_mac_capture_window(&win);
+            continue;
         }
-    });
 
-    let _ = win.set_visible_on_all_workspaces(true);
-    let _ = win.set_focus();
-    let _ = app.emit("doraemon://capture-ready", &snapshot);
+        let url = WebviewUrl::App(
+            format!("index.html?window=capture&mode={valid_mode}&label={label}").into(),
+        );
+        let mut builder = WebviewWindowBuilder::new(&app, &label, url)
+            .title("Doraemon Capture")
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(false)
+            .focused(label == focus_label);
 
-    Ok(snapshot)
+        if snap.display_width > 0.0 && snap.display_height > 0.0 {
+            builder = builder
+                .position(snap.display_x, snap.display_y)
+                .inner_size(snap.display_width, snap.display_height);
+        } else {
+            builder = builder.fullscreen(true);
+        }
+
+        let win = match builder.build() {
+            Ok(w) => w,
+            Err(e) => {
+                hide_all_capture_windows_internal(&app, true);
+                return Err(format!("创建全屏选区窗口 ({label}) 失败: {e}"));
+            }
+        };
+
+        let _ = win.set_visible_on_all_workspaces(true);
+        elevate_mac_capture_window(&win);
+        let _ = app.emit_to(&label, "doraemon://capture-ready", snap);
+    }
+
+    if let Some(target_win) = app.get_webview_window(&focus_label) {
+        let _ = target_win.set_focus();
+    }
+
+    Ok(snapshots[0].clone())
 }
 
 #[tauri::command]
@@ -732,10 +950,72 @@ pub fn get_last_capture(state: State<'_, AppState>) -> Option<CaptureSnapshot> {
 }
 
 #[tauri::command]
+pub fn get_capture_snapshot(
+    state: State<'_, AppState>,
+    label: Option<String>,
+) -> Option<CaptureSnapshot> {
+    if let Some(key) = label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return state
+            .capture_snapshots
+            .lock()
+            .ok()
+            .and_then(|map| map.get(key).cloned());
+    }
+    state
+        .capture_snapshots
+        .lock()
+        .ok()
+        .and_then(|map| map.get("capture-0").cloned())
+        .or_else(|| state.last_capture.lock().ok().and_then(|g| g.clone()))
+}
+
+#[tauri::command]
+pub async fn close_all_capture_windows(
+    app: AppHandle,
+    restore_main: Option<bool>,
+) -> Result<(), String> {
+    hide_all_capture_windows_internal(&app, restore_main.unwrap_or(true));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn inspect_capture_element(
+    pid: u32,
+    global_x: f64,
+    global_y: f64,
+    display_x: f64,
+    display_y: f64,
+    display_width: f64,
+    display_height: f64,
+) -> Vec<CaptureRect> {
+    tokio::task::spawn_blocking(move || {
+        inspect_ui_element_chain(
+            pid,
+            global_x,
+            global_y,
+            display_x,
+            display_y,
+            display_width,
+            display_height,
+        )
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
 pub fn close_window_by_label(app: AppHandle, label: String) -> Result<(), String> {
     let trimmed = label.trim();
     if trimmed.is_empty() {
         return Err("窗口标识不能为空".to_string());
+    }
+    if is_capture_label(trimmed) {
+        hide_all_capture_windows_internal(&app, true);
+        return Ok(());
     }
     if let Some(pin_id) = trimmed.strip_prefix("pin-") {
         if let Ok(mut pins) = app.state::<AppState>().pins.lock() {
@@ -745,8 +1025,8 @@ pub fn close_window_by_label(app: AppHandle, label: String) -> Result<(), String
     let Some(win) = app.get_webview_window(trimmed) else {
         return Ok(());
     };
-    if trimmed == "palette" {
-        win.hide().map_err(|e| format!("隐藏命令面板失败: {e}"))
+    if trimmed == "palette" || trimmed == "clipboard" {
+        win.hide().map_err(|e| format!("隐藏浮窗失败: {e}"))
     } else {
         win.close().map_err(|e| format!("关闭窗口失败: {e}"))
     }

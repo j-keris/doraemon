@@ -8,8 +8,10 @@ import React, {
 } from "react";
 import {
   ArrowUpRight,
+  Check,
   Circle,
   Crop,
+  Droplet,
   Grid2x2,
   Highlighter,
   ListOrdered,
@@ -21,7 +23,6 @@ import {
   Square,
   Type,
   Undo2,
-  Check,
   X,
 } from "lucide-react";
 
@@ -36,6 +37,7 @@ export type AnnotationTool =
   | "highlighter"
   | "text"
   | "mosaic"
+  | "blur"
   | "step";
 
 export type DrawableTool = Exclude<AnnotationTool, "select" | "crop">;
@@ -55,7 +57,7 @@ export interface Rect {
 export type Annotation =
   | {
       id: string;
-      kind: "rect" | "ellipse" | "arrow" | "line" | "mosaic";
+      kind: "rect" | "ellipse" | "arrow" | "line" | "mosaic" | "blur";
       from: Point;
       to: Point;
       color: string;
@@ -100,7 +102,11 @@ export const STROKE_WIDTHS = [2.5, 4.5, 8] as const;
 export const HIGHLIGHT_WIDTHS = [14, 22, 32] as const;
 export const TEXT_SIZES = [16, 24, 34] as const;
 export const MOSAIC_BLOCKS = [8, 14, 22] as const;
+export const BLUR_RADII = [6, 12, 20] as const;
 export const STEP_RADII = [13, 17, 22] as const;
+
+const MIN_SELECTION_EDGE = 4;
+const MAX_BLUR_SURFACE_DIM = 4096;
 
 let annIdSeq = 0;
 export function nextAnnotationId(): string {
@@ -121,6 +127,55 @@ export function normalizeRect(a: Point, b: Point): Rect {
   return { x, y, w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y) };
 }
 
+/**
+ * Pure helper for keyboard arrow nudging and Alt+Arrow right/bottom edge resizing.
+ */
+export function nudgeSelectionRect(
+  rect: Rect,
+  key: string,
+  step: number,
+  bounds: { w: number; h: number },
+  resizeEdge: boolean,
+): Rect {
+  if (!Number.isFinite(step) || step <= 0 || bounds.w <= 0 || bounds.h <= 0) {
+    return { ...rect };
+  }
+
+  if (resizeEdge) {
+    const minW = Math.min(MIN_SELECTION_EDGE, bounds.w);
+    const minH = Math.min(MIN_SELECTION_EDGE, bounds.h);
+    const maxW = Math.max(minW, bounds.w - rect.x);
+    const maxH = Math.max(minH, bounds.h - rect.y);
+    switch (key) {
+      case "ArrowRight":
+        return { ...rect, w: Math.max(minW, Math.min(maxW, rect.w + step)) };
+      case "ArrowLeft":
+        return { ...rect, w: Math.max(minW, Math.min(maxW, rect.w - step)) };
+      case "ArrowDown":
+        return { ...rect, h: Math.max(minH, Math.min(maxH, rect.h + step)) };
+      case "ArrowUp":
+        return { ...rect, h: Math.max(minH, Math.min(maxH, rect.h - step)) };
+      default:
+        return { ...rect };
+    }
+  }
+
+  const maxX = Math.max(0, bounds.w - rect.w);
+  const maxY = Math.max(0, bounds.h - rect.h);
+  switch (key) {
+    case "ArrowLeft":
+      return { ...rect, x: Math.max(0, Math.min(maxX, rect.x - step)) };
+    case "ArrowRight":
+      return { ...rect, x: Math.max(0, Math.min(maxX, rect.x + step)) };
+    case "ArrowUp":
+      return { ...rect, y: Math.max(0, Math.min(maxY, rect.y - step)) };
+    case "ArrowDown":
+      return { ...rect, y: Math.max(0, Math.min(maxY, rect.y + step)) };
+    default:
+      return { ...rect };
+  }
+}
+
 export function isMeaningfulAnnotation(ann: Annotation): boolean {
   if (ann.kind === "step") return true;
   if (ann.kind === "text") return ann.text.trim().length > 0;
@@ -128,6 +183,22 @@ export function isMeaningfulAnnotation(ann: Annotation): boolean {
   const dx = ann.to.x - ann.from.x;
   const dy = ann.to.y - ann.from.y;
   return Math.hypot(dx, dy) >= 4;
+}
+
+export function clearCanvasSurface(canvas: HTMLCanvasElement | null): void {
+  if (!canvas) return;
+  if (canvas.width !== 0) canvas.width = 0;
+  if (canvas.height !== 0) canvas.height = 0;
+}
+
+function getSourceDimensions(source: HTMLImageElement | HTMLCanvasElement): {
+  w: number;
+  h: number;
+} {
+  if (source instanceof HTMLImageElement) {
+    return { w: source.naturalWidth, h: source.naturalHeight };
+  }
+  return { w: source.width, h: source.height };
 }
 
 function drawArrowHead(
@@ -187,6 +258,116 @@ function drawMosaicRect(
   ctx.restore();
 }
 
+/**
+ * Draws a Gaussian-blurred rectangle sampled from `sourceImg` using padded overscan
+ * so edges never bleed dark or transparent borders. Falls back to multi-pass smooth
+ * downscale/upscale blur when Canvas 2D `ctx.filter` is unsupported.
+ */
+export function drawBlurRect(
+  ctx: CanvasRenderingContext2D,
+  sourceImg: HTMLImageElement | HTMLCanvasElement,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+  sourceScaleX = 1,
+  sourceScaleY = 1,
+): void {
+  if (w < 2 || h < 2 || radius <= 0) return;
+  const srcDim = getSourceDimensions(sourceImg);
+  if (srcDim.w <= 0 || srcDim.h <= 0) return;
+
+  const margin = Math.ceil(radius * 2);
+  const padX = x - margin;
+  const padY = y - margin;
+  const padW = w + margin * 2;
+  const padH = h + margin * 2;
+
+  const rawW = Math.max(1, Math.round(padW * sourceScaleX));
+  const rawH = Math.max(1, Math.round(padH * sourceScaleY));
+  const downCap = Math.min(1, MAX_BLUR_SURFACE_DIM / Math.max(rawW, rawH));
+  const bufW = Math.max(1, Math.round(rawW * downCap));
+  const bufH = Math.max(1, Math.round(rawH * downCap));
+
+  const srcX = padX * sourceScaleX;
+  const srcY = padY * sourceScaleY;
+  const srcW = padW * sourceScaleX;
+  const srcH = padH * sourceScaleY;
+
+  const clampedX0 = Math.max(0, Math.min(srcDim.w - 1, srcX));
+  const clampedY0 = Math.max(0, Math.min(srcDim.h - 1, srcY));
+  const clampedX1 = Math.max(clampedX0 + 1, Math.min(srcDim.w, srcX + srcW));
+  const clampedY1 = Math.max(clampedY0 + 1, Math.min(srcDim.h, srcY + srcH));
+  const clampedW = clampedX1 - clampedX0;
+  const clampedH = clampedY1 - clampedY0;
+
+  const rawCanvas = document.createElement("canvas");
+  rawCanvas.width = bufW;
+  rawCanvas.height = bufH;
+  const rctx = rawCanvas.getContext("2d");
+  if (!rctx) return;
+
+  // Stretch-fill clamped pixels underneath so overscan outside image bounds keeps edge tones.
+  rctx.imageSmoothingEnabled = true;
+  rctx.drawImage(sourceImg, clampedX0, clampedY0, clampedW, clampedH, 0, 0, bufW, bufH);
+  const offsetX = ((clampedX0 - srcX) / srcW) * bufW;
+  const offsetY = ((clampedY0 - srcY) / srcH) * bufH;
+  const alignedW = (clampedW / srcW) * bufW;
+  const alignedH = (clampedH / srcH) * bufH;
+  rctx.drawImage(
+    sourceImg,
+    clampedX0,
+    clampedY0,
+    clampedW,
+    clampedH,
+    offsetX,
+    offsetY,
+    alignedW,
+    alignedH,
+  );
+
+  const blurPx = Math.max(1, radius * ((sourceScaleX + sourceScaleY) / 2) * downCap);
+  const outCanvas = document.createElement("canvas");
+  outCanvas.width = bufW;
+  outCanvas.height = bufH;
+  const octx = outCanvas.getContext("2d");
+  if (!octx) return;
+
+  if (typeof octx.filter === "string") {
+    octx.filter = `blur(${blurPx.toFixed(2)}px)`;
+    octx.drawImage(rawCanvas, 0, 0, bufW, bufH);
+    octx.filter = "none";
+  } else {
+    // Multi-pass smooth downscale/upscale fallback for engines lacking CanvasRenderingContext2D.filter.
+    const factor = Math.max(2, Math.min(18, Math.round(blurPx * 0.75)));
+    const smallW = Math.max(1, Math.round(bufW / factor));
+    const smallH = Math.max(1, Math.round(bufH / factor));
+    const mid = document.createElement("canvas");
+    mid.width = smallW;
+    mid.height = smallH;
+    const mctx = mid.getContext("2d");
+    if (!mctx) return;
+    mctx.imageSmoothingEnabled = true;
+    mctx.imageSmoothingQuality = "high";
+    octx.imageSmoothingEnabled = true;
+    octx.imageSmoothingQuality = "high";
+    mctx.drawImage(rawCanvas, 0, 0, bufW, bufH, 0, 0, smallW, smallH);
+    octx.drawImage(mid, 0, 0, smallW, smallH, 0, 0, bufW, bufH);
+    mctx.clearRect(0, 0, smallW, smallH);
+    mctx.drawImage(outCanvas, 0, 0, bufW, bufH, 0, 0, smallW, smallH);
+    octx.clearRect(0, 0, bufW, bufH);
+    octx.drawImage(mid, 0, 0, smallW, smallH, 0, 0, bufW, bufH);
+  }
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, y, w, h);
+  ctx.clip();
+  ctx.drawImage(outCanvas, 0, 0, bufW, bufH, padX, padY, padW, padH);
+  ctx.restore();
+}
+
 export function drawAnnotation(
   ctx: CanvasRenderingContext2D,
   ann: Annotation,
@@ -234,8 +415,8 @@ export function drawAnnotation(
       const lineEnd =
         dist > headLen
           ? {
-              x: ann.to.x - (headLen * 0.72) * Math.cos(angle),
-              y: ann.to.y - (headLen * 0.72) * Math.sin(angle),
+              x: ann.to.x - headLen * 0.72 * Math.cos(angle),
+              y: ann.to.y - headLen * 0.72 * Math.sin(angle),
             }
           : ann.from;
       ctx.strokeStyle = ann.color;
@@ -276,6 +457,21 @@ export function drawAnnotation(
     case "mosaic": {
       const r = normalizeRect(ann.from, ann.to);
       drawMosaicRect(ctx, source, r, MOSAIC_BLOCKS[sizeIdx] * scale, sourceScaleX, sourceScaleY);
+      break;
+    }
+    case "blur": {
+      const r = normalizeRect(ann.from, ann.to);
+      drawBlurRect(
+        ctx,
+        source,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        BLUR_RADII[sizeIdx] * scale,
+        sourceScaleX,
+        sourceScaleY,
+      );
       break;
     }
     case "text": {
@@ -329,6 +525,53 @@ export function drawAnnotations(
   }
 }
 
+/**
+ * Renders the committed annotations (and optionally the base image) into a reusable
+ * offscreen cache canvas so pointermove draft frames only blit the cache + active draft.
+ */
+export function renderCommittedLayer(
+  cacheCanvas: HTMLCanvasElement,
+  img: HTMLImageElement | HTMLCanvasElement,
+  annotations: readonly Annotation[],
+  width: number,
+  height: number,
+  options?: {
+    includeBaseImage?: boolean;
+    scale?: number;
+    dpr?: number;
+    sourceScaleX?: number;
+    sourceScaleY?: number;
+  },
+): boolean {
+  if (width <= 0 || height <= 0) return false;
+  const dpr = options?.dpr ?? 1;
+  const pixelW = Math.max(1, Math.round(width * dpr));
+  const pixelH = Math.max(1, Math.round(height * dpr));
+  if (cacheCanvas.width !== pixelW || cacheCanvas.height !== pixelH) {
+    cacheCanvas.width = pixelW;
+    cacheCanvas.height = pixelH;
+  }
+  const ctx = cacheCanvas.getContext("2d");
+  if (!ctx) return false;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, pixelW, pixelH);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (options?.includeBaseImage !== false) {
+    ctx.drawImage(img, 0, 0, width, height);
+  }
+  if (annotations.length > 0) {
+    drawAnnotations(
+      ctx,
+      annotations,
+      img,
+      options?.scale ?? 1,
+      options?.sourceScaleX ?? 1,
+      options?.sourceScaleY ?? 1,
+    );
+  }
+  return true;
+}
+
 export interface AnnotationCanvasHandle {
   exportDataUrl: () => string | null;
   getDimensions: () => { width: number; height: number } | null;
@@ -351,6 +594,7 @@ const TOOL_BUTTONS: Array<{
   { id: "highlighter", label: "高亮笔", shortcut: "H", icon: Highlighter },
   { id: "text", label: "文字", shortcut: "T", icon: Type },
   { id: "mosaic", label: "马赛克", shortcut: "M", icon: Grid2x2 },
+  { id: "blur", label: "高斯模糊", shortcut: "B", icon: Droplet },
   { id: "step", label: "序号标记", shortcut: "N", icon: ListOrdered },
 ];
 
@@ -364,6 +608,7 @@ export const AnnotationCanvas = forwardRef<
   }
 >(function AnnotationCanvas({ imageDataUrl, onImageCropped, toolbarExtra, className = "" }, ref) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const committedCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const textInputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -379,6 +624,14 @@ export const AnnotationCanvas = forwardRef<
   const [cropAnchor, setCropAnchor] = useState<Point | null>(null);
   const [editingText, setEditingText] = useState<{ at: Point; value: string } | null>(null);
 
+  // Release offscreen cache memory on unmount
+  useEffect(() => {
+    return () => {
+      clearCanvasSurface(committedCanvasRef.current);
+      committedCanvasRef.current = null;
+    };
+  }, []);
+
   // Scale stroke proportionally when editing huge Retina captures
   const densityScale = imgSize
     ? Math.max(1, Math.min(2.6, Math.max(imgSize.width, imgSize.height) / 1100))
@@ -386,8 +639,10 @@ export const AnnotationCanvas = forwardRef<
 
   // Load image whenever source dataUrl changes
   useEffect(() => {
+    let cancelled = false;
     const img = new Image();
     img.onload = () => {
+      if (cancelled) return;
       imgRef.current = img;
       setImgSize({ width: img.naturalWidth, height: img.naturalHeight });
       setAnnotations([]);
@@ -398,9 +653,32 @@ export const AnnotationCanvas = forwardRef<
       setEditingText(null);
     };
     img.src = imageDataUrl;
+    return () => {
+      cancelled = true;
+    };
   }, [imageDataUrl]);
 
-  // Paint canvas
+  // Rebuild committed offscreen layer ONLY when base image, dimensions, or committed annotations change
+  useEffect(() => {
+    const img = imgRef.current;
+    if (!img || !imgSize) {
+      clearCanvasSurface(committedCanvasRef.current);
+      return;
+    }
+    if (!committedCanvasRef.current) {
+      committedCanvasRef.current = document.createElement("canvas");
+    }
+    renderCommittedLayer(
+      committedCanvasRef.current,
+      img,
+      annotations,
+      imgSize.width,
+      imgSize.height,
+      { includeBaseImage: true, scale: densityScale },
+    );
+  }, [annotations, densityScale, imgSize, imageDataUrl]);
+
+  // Fast composite frame: blit cached committed layer + draw only active draft & crop mask
   const repaint = useCallback(() => {
     const canvas = canvasRef.current;
     const img = imgRef.current;
@@ -412,8 +690,15 @@ export const AnnotationCanvas = forwardRef<
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, 0);
-    drawAnnotations(ctx, annotations, img, densityScale);
+
+    const cache = committedCanvasRef.current;
+    if (cache && cache.width === imgSize.width && cache.height === imgSize.height) {
+      ctx.drawImage(cache, 0, 0);
+    } else {
+      ctx.drawImage(img, 0, 0);
+      drawAnnotations(ctx, annotations, img, densityScale);
+    }
+
     if (draft) {
       drawAnnotation(ctx, draft, img, densityScale);
     }
@@ -490,13 +775,22 @@ export const AnnotationCanvas = forwardRef<
   const exportDataUrl = useCallback((): string | null => {
     const img = imgRef.current;
     if (!img || !imgSize) return null;
+    const cache = committedCanvasRef.current;
+    const hasPendingText = Boolean(editingText && editingText.value.trim());
+    if (!hasPendingText && cache && cache.width === imgSize.width && cache.height === imgSize.height) {
+      return cache.toDataURL("image/png");
+    }
     const out = document.createElement("canvas");
     out.width = imgSize.width;
     out.height = imgSize.height;
     const ctx = out.getContext("2d");
     if (!ctx) return null;
-    ctx.drawImage(img, 0, 0);
-    drawAnnotations(ctx, annotations, img, densityScale);
+    if (cache && cache.width === imgSize.width && cache.height === imgSize.height) {
+      ctx.drawImage(cache, 0, 0);
+    } else {
+      ctx.drawImage(img, 0, 0);
+      drawAnnotations(ctx, annotations, img, densityScale);
+    }
     if (editingText && editingText.value.trim()) {
       drawAnnotation(
         ctx,
@@ -518,24 +812,28 @@ export const AnnotationCanvas = forwardRef<
   const applyCrop = useCallback(() => {
     const img = imgRef.current;
     if (!img || !imgSize || !cropRect || cropRect.w < 4 || cropRect.h < 4) return;
-    const full = document.createElement("canvas");
-    full.width = imgSize.width;
-    full.height = imgSize.height;
-    const fctx = full.getContext("2d");
-    if (!fctx) return;
-    fctx.drawImage(img, 0, 0);
-    drawAnnotations(fctx, annotations, img, densityScale);
-
     const sx = Math.max(0, Math.round(cropRect.x));
     const sy = Math.max(0, Math.round(cropRect.y));
     const sw = Math.min(imgSize.width - sx, Math.round(cropRect.w));
     const sh = Math.min(imgSize.height - sy, Math.round(cropRect.h));
     if (sw < 4 || sh < 4) return;
 
+    let source: HTMLCanvasElement;
+    const cache = committedCanvasRef.current;
+    if (cache && cache.width === imgSize.width && cache.height === imgSize.height) {
+      source = cache;
+    } else {
+      source = document.createElement("canvas");
+      renderCommittedLayer(source, img, annotations, imgSize.width, imgSize.height, {
+        includeBaseImage: true,
+        scale: densityScale,
+      });
+    }
+
     const cropped = document.createElement("canvas");
     cropped.width = sw;
     cropped.height = sh;
-    cropped.getContext("2d")?.drawImage(full, sx, sy, sw, sh, 0, 0, sw, sh);
+    cropped.getContext("2d")?.drawImage(source, sx, sy, sw, sh, 0, 0, sw, sh);
     const dataUrl = cropped.toDataURL("image/png");
     setCropRect(null);
     setTool("select");
@@ -555,6 +853,7 @@ export const AnnotationCanvas = forwardRef<
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       const target = e.target as HTMLElement | null;
       if (target?.tagName === "TEXTAREA" || target?.tagName === "INPUT") {
         if (e.key === "Escape") {
@@ -700,13 +999,20 @@ export const AnnotationCanvas = forwardRef<
     setDraft(null);
   };
 
-  const showColorBar = tool !== "select" && tool !== "crop" && tool !== "mosaic";
+  const showColorBar =
+    tool !== "select" && tool !== "crop" && tool !== "mosaic" && tool !== "blur";
   const showSizeBar = tool !== "select" && tool !== "crop";
+  const sizeLabels =
+    tool === "mosaic" || tool === "blur"
+      ? ["弱强度", "中强度", "强强度"]
+      : tool === "text"
+        ? ["小字号", "中字号", "大字号"]
+        : ["细线条", "中线条", "粗线条"];
 
   return (
     <div className={`flex h-full min-h-0 flex-col gap-2.5 ${className}`}>
       {/* Annotation Toolbar */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1.5 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1.5 [box-shadow:var(--card-shadow)]">
         <div className="flex flex-wrap items-center gap-0.5">
           {TOOL_BUTTONS.map((btn) => {
             const Icon = btn.icon;
@@ -724,10 +1030,10 @@ export const AnnotationCanvas = forwardRef<
                   if (btn.id !== "crop") setCropRect(null);
                   if (btn.id === "highlighter" && color === "#FF3B30") setColor("#FFCC00");
                 }}
-                className={`inline-flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
+                className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
                   active
-                    ? "bg-[var(--accent)] text-white shadow-xs"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                    ? "bg-[var(--cta-bg)] text-[var(--cta-fg)] shadow-xs"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" />
@@ -744,12 +1050,12 @@ export const AnnotationCanvas = forwardRef<
                 <button
                   key={s}
                   type="button"
-                  title={s === 0 ? "细 / 小" : s === 1 ? "中" : "粗 / 大"}
+                  title={sizeLabels[s]}
                   onClick={() => setSize(s)}
-                  className={`inline-flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
+                  className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
                     size === s
-                      ? "bg-[var(--bg-subtle)] text-[var(--text-primary)] ring-1 ring-[var(--border-color)]"
-                      : "text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
+                      ? "bg-[var(--cindy-surface-selected)] text-[var(--text-primary)]"
+                      : "text-[var(--text-muted)] hover:bg-[var(--cindy-surface-hover)]"
                   }`}
                 >
                   <span
@@ -773,7 +1079,7 @@ export const AnnotationCanvas = forwardRef<
                     title={c.label}
                     aria-label={`颜色 ${c.label}`}
                     onClick={() => setColor(c.hex)}
-                    className={`inline-flex h-5.5 w-5.5 items-center justify-center rounded-full transition-transform ${
+                    className={`inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-full transition-transform ${
                       color === c.hex
                         ? "scale-110 ring-2 ring-[var(--accent)] ring-offset-1 ring-offset-[var(--bg-surface)]"
                         : "hover:scale-105"
@@ -798,7 +1104,7 @@ export const AnnotationCanvas = forwardRef<
             onClick={undo}
             title="撤销 (⌘Z)"
             aria-label="撤销"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-35"
+            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition hover:bg-[var(--cindy-surface-hover)] disabled:cursor-not-allowed disabled:opacity-35"
           >
             <Undo2 className="h-3.5 w-3.5" />
           </button>
@@ -808,7 +1114,7 @@ export const AnnotationCanvas = forwardRef<
             onClick={redo}
             title="重做 (⌘⇧Z)"
             aria-label="重做"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-35"
+            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition hover:bg-[var(--cindy-surface-hover)] disabled:cursor-not-allowed disabled:opacity-35"
           >
             <Redo2 className="h-3.5 w-3.5" />
           </button>
@@ -818,7 +1124,7 @@ export const AnnotationCanvas = forwardRef<
             onClick={resetAnnotations}
             title="清空所有标注"
             aria-label="清空所有标注"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-rose-500 disabled:opacity-35"
+            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition hover:bg-[var(--cindy-surface-hover)] hover:text-rose-500 disabled:cursor-not-allowed disabled:opacity-35"
           >
             <RotateCcw className="h-3.5 w-3.5" />
           </button>
@@ -829,7 +1135,7 @@ export const AnnotationCanvas = forwardRef<
 
       {/* Crop confirmation bar */}
       {cropRect && cropRect.w >= 6 && cropRect.h >= 6 && !cropAnchor && (
-        <div className="flex shrink-0 items-center justify-between rounded-lg border border-[var(--accent)]/30 bg-[var(--accent)]/8 px-3 py-1.5 text-[12px]">
+        <div className="flex shrink-0 items-center justify-between rounded-2xl border border-[var(--accent)]/30 bg-[var(--accent)]/8 px-3.5 py-1.5 text-[12px]">
           <span className="font-mono text-[var(--text-primary)] tabular-nums">
             裁剪区域：{Math.round(cropRect.w)} × {Math.round(cropRect.h)} px
           </span>
@@ -837,7 +1143,7 @@ export const AnnotationCanvas = forwardRef<
             <button
               type="button"
               onClick={() => setCropRect(null)}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover)]"
             >
               <X className="h-3 w-3" />
               取消
@@ -845,7 +1151,7 @@ export const AnnotationCanvas = forwardRef<
             <button
               type="button"
               onClick={applyCrop}
-              className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[var(--cta-bg)] px-3 py-1 text-[11px] font-medium text-[var(--cta-fg)] hover:bg-[var(--cta-bg-hover)]"
             >
               <Check className="h-3 w-3" />
               应用裁剪 (↵)
@@ -855,7 +1161,7 @@ export const AnnotationCanvas = forwardRef<
       )}
 
       {/* Main Canvas Stage */}
-      <div className="bg-checkerboard relative flex min-h-0 flex-1 items-center justify-center overflow-auto rounded-xl border border-[var(--border-color)] p-4">
+      <div className="bg-checkerboard relative flex min-h-0 flex-1 items-center justify-center overflow-auto rounded-2xl border border-[var(--border-color)] p-4">
         <div className="relative inline-block max-h-full max-w-full shadow-lg">
           <canvas
             ref={canvasRef}

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
   BatchRenameResult,
+  CaptureRect,
   CaptureSnapshot,
   ClipboardItem,
   ColorHistoryItem,
@@ -136,6 +137,19 @@ export const api = {
   openCaptureWindow: (mode: "screenshot" | "color" | "ocr" | "qr") =>
     invoke<CaptureSnapshot>("open_capture_window", { mode }),
   getLastCapture: () => invoke<CaptureSnapshot | null>("get_last_capture"),
+  getCaptureSnapshot: (label?: string | null) =>
+    invoke<CaptureSnapshot | null>("get_capture_snapshot", { label: label ?? null }),
+  closeAllCaptureWindows: (restoreMain = true) =>
+    invoke<void>("close_all_capture_windows", { restoreMain }),
+  inspectCaptureElement: (params: {
+    pid: number;
+    globalX: number;
+    globalY: number;
+    displayX: number;
+    displayY: number;
+    displayWidth: number;
+    displayHeight: number;
+  }) => invoke<CaptureRect[]>("inspect_capture_element", params),
   closeWindowByLabel: (label: string) => invoke<void>("close_window_by_label", { label }),
   exportAppData: () => invoke<string>("export_app_data"),
   importAppData: (json: string) => invoke<void>("import_app_data", { json }),

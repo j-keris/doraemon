@@ -123,6 +123,32 @@ pub struct ScreenRegion {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DetectedWindow {
+    pub id: u64,
+    pub pid: u32,
+    pub owner: String,
+    pub title: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+fn default_scale_factor() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CaptureSnapshot {
     pub id: String,
     pub data_url: String,
@@ -130,6 +156,20 @@ pub struct CaptureSnapshot {
     pub height: u32,
     pub path: String,
     pub mode: String,
+    #[serde(default)]
+    pub display_label: Option<String>,
+    #[serde(default)]
+    pub display_x: f64,
+    #[serde(default)]
+    pub display_y: f64,
+    #[serde(default)]
+    pub display_width: f64,
+    #[serde(default)]
+    pub display_height: f64,
+    #[serde(default = "default_scale_factor")]
+    pub scale_factor: f64,
+    #[serde(default)]
+    pub windows: Vec<DetectedWindow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

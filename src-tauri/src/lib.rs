@@ -61,6 +61,11 @@ pub fn run() {
                 } else if window.label() == "palette" || window.label() == "clipboard" {
                     api.prevent_close();
                     let _ = window.hide();
+                } else if (window.label() == "capture" || window.label().starts_with("capture-"))
+                    && !commands::system::is_destroying_capture_pool()
+                {
+                    api.prevent_close();
+                    commands::system::hide_all_capture_windows_internal(window.app_handle(), true);
                 }
             }
         })
@@ -76,6 +81,9 @@ pub fn run() {
             commands::system::toggle_clipboard_window,
             commands::system::open_capture_window,
             commands::system::get_last_capture,
+            commands::system::get_capture_snapshot,
+            commands::system::close_all_capture_windows,
+            commands::system::inspect_capture_element,
             commands::system::close_window_by_label,
             commands::system::export_app_data,
             commands::system::import_app_data,
