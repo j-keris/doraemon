@@ -58,7 +58,7 @@ pub fn run() {
                         state.shutdown();
                         window.app_handle().exit(0);
                     }
-                } else if window.label() == "palette" {
+                } else if window.label() == "palette" || window.label() == "clipboard" {
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -73,6 +73,7 @@ pub fn run() {
             commands::system::apply_window_preset,
             commands::system::show_main_window,
             commands::system::toggle_palette_window,
+            commands::system::toggle_clipboard_window,
             commands::system::open_capture_window,
             commands::system::get_last_capture,
             commands::system::close_window_by_label,

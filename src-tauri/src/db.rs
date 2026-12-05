@@ -185,7 +185,14 @@ impl Database {
             )
             .ok();
         match raw {
-            Some(s) => serde_json::from_str::<AppSettings>(&s).unwrap_or_default(),
+            Some(s) => {
+                let mut settings = serde_json::from_str::<AppSettings>(&s).unwrap_or_default();
+                // Backfill newly introduced shortcut keys for existing configs without overriding explicitly cleared ("") bindings.
+                for (k, v) in AppSettings::default().shortcuts {
+                    settings.shortcuts.entry(k).or_insert(v);
+                }
+                settings
+            }
             None => AppSettings::default(),
         }
     }

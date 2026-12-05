@@ -392,6 +392,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   disabledTools: [],
   shortcuts: {
     palette: "CmdOrCtrl+Shift+Space",
+    clipboard: "CmdOrCtrl+Shift+V",
     screenshot: "CmdOrCtrl+Shift+A",
     color_picker: "CmdOrCtrl+Shift+C",
     ocr: "CmdOrCtrl+Shift+O",

@@ -11,6 +11,7 @@ import {
   Image as ImageIcon,
   Languages,
   Palette,
+  PanelTopOpen,
   Pin,
   PinOff,
   QrCode,
@@ -533,6 +534,20 @@ export default function ClipboardTool() {
       actions={
         <>
           {demoMode && <Badge tone="amber">演示数据</Badge>}
+          {isTauri() && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() =>
+                void api
+                  .toggleClipboardWindow()
+                  .catch((e) => toast(`打开浮窗失败: ${String(e)}`, "error"))
+              }
+            >
+              <PanelTopOpen className="h-3.5 w-3.5" />
+              弹出浮窗
+            </Button>
+          )}
           <Button size="sm" variant="secondary" onClick={() => void fetchItems()}>
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             刷新

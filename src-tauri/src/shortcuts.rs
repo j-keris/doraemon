@@ -42,6 +42,12 @@ pub fn apply_shortcuts(app: &AppHandle, shortcuts: &HashMap<String, String>) -> 
                         let _ = commands::system::toggle_palette_window_internal(&handle);
                     });
                 }
+                "clipboard" => {
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = commands::system::toggle_clipboard_window_internal(&handle);
+                    });
+                }
                 "screenshot" => {
                     let _ = app.emit("doraemon://navigate", "screenshot");
                     let _ = app.emit("doraemon://trigger-action", "screenshot");

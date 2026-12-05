@@ -58,7 +58,13 @@ function loadLocalSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(LOCAL_SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      shortcuts: { ...DEFAULT_SETTINGS.shortcuts, ...(parsed.shortcuts ?? {}) },
+      translator: { ...DEFAULT_SETTINGS.translator, ...(parsed.translator ?? {}) },
+    };
   } catch {
     return DEFAULT_SETTINGS;
   }

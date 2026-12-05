@@ -7,6 +7,7 @@ import { applyThemeClass, useAppStore } from "@/store/useAppStore";
 import type { AppSettings, ToolId } from "@/types/tools";
 
 const PaletteWindow = lazy(() => import("@/windows/PaletteWindow"));
+const ClipboardWindow = lazy(() => import("@/windows/ClipboardWindow"));
 const CaptureOverlayWindow = lazy(() => import("@/windows/CaptureOverlayWindow"));
 const PinWindow = lazy(() => import("@/windows/PinWindow"));
 const StickyNoteWindow = lazy(() => import("@/windows/StickyNoteWindow"));
@@ -89,6 +90,7 @@ export default function App() {
   useEffect(() => {
     if (
       windowKind === "palette" ||
+      windowKind === "clipboard" ||
       windowKind === "capture" ||
       windowKind === "pin" ||
       windowKind === "note"
@@ -193,6 +195,13 @@ export default function App() {
     return (
       <Suspense fallback={null}>
         <PaletteWindow />
+      </Suspense>
+    );
+  }
+  if (windowKind === "clipboard") {
+    return (
+      <Suspense fallback={null}>
+        <ClipboardWindow />
       </Suspense>
     );
   }

@@ -132,6 +132,7 @@ export const api = {
   applyWindowPreset: (preset: string) => invoke<string>("apply_window_preset", { preset }),
   showMainWindow: (toolId?: string | null) => invoke<void>("show_main_window", { toolId: toolId ?? null }),
   togglePaletteWindow: () => invoke<void>("toggle_palette_window"),
+  toggleClipboardWindow: () => invoke<void>("toggle_clipboard_window"),
   openCaptureWindow: (mode: "screenshot" | "color" | "ocr" | "qr") =>
     invoke<CaptureSnapshot>("open_capture_window", { mode }),
   getLastCapture: () => invoke<CaptureSnapshot | null>("get_last_capture"),

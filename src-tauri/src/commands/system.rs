@@ -13,6 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder
 use tauri_plugin_autostart::ManagerExt;
 
 static LAST_PALETTE_SHOW_MS: AtomicI64 = AtomicI64::new(0);
+static LAST_CLIPBOARD_SHOW_MS: AtomicI64 = AtomicI64::new(0);
 static CAPTURE_HID_MAIN: AtomicBool = AtomicBool::new(false);
 static CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
 const PALETTE_BLUR_DEBOUNCE_MS: i64 = 300;
@@ -160,6 +161,63 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
     });
 
     let _ = win.set_focus();
+    Ok(())
+}
+
+pub fn toggle_clipboard_window_internal(app: &AppHandle) -> Result<(), String> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    if let Some(win) = app.get_webview_window("clipboard") {
+        if win.is_visible().unwrap_or(false) {
+            win.hide()
+                .map_err(|e| format!("隐藏剪贴板浮窗失败: {e}"))?;
+        } else {
+            LAST_CLIPBOARD_SHOW_MS.store(now_ms, Ordering::SeqCst);
+            let _ = win.center();
+            let _ = win.set_visible_on_all_workspaces(true);
+            win.show()
+                .map_err(|e| format!("显示剪贴板浮窗失败: {e}"))?;
+            win.set_focus()
+                .map_err(|e| format!("聚焦剪贴板浮窗失败: {e}"))?;
+            let _ = app.emit("doraemon://clipboard-window-opened", now_ms);
+        }
+        return Ok(());
+    }
+
+    LAST_CLIPBOARD_SHOW_MS.store(now_ms, Ordering::SeqCst);
+    let win = WebviewWindowBuilder::new(
+        app,
+        "clipboard",
+        WebviewUrl::App("index.html?window=clipboard".into()),
+    )
+    .title("Doraemon 剪贴板")
+    .inner_size(480.0, 640.0)
+    .center()
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .focused(true)
+    .build()
+    .map_err(|e| format!("创建剪贴板浮窗失败: {e}"))?;
+
+    let _ = win.set_visible_on_all_workspaces(true);
+
+    let win_for_blur = win.clone();
+    win.on_window_event(move |event| {
+        if let WindowEvent::Focused(false) = event {
+            let elapsed = chrono::Utc::now().timestamp_millis()
+                - LAST_CLIPBOARD_SHOW_MS.load(Ordering::SeqCst);
+            if elapsed > PALETTE_BLUR_DEBOUNCE_MS {
+                let _ = win_for_blur.hide();
+            }
+        }
+    });
+
+    let _ = win.set_focus();
+    let _ = app.emit("doraemon://clipboard-window-opened", now_ms);
     Ok(())
 }
 
@@ -524,6 +582,11 @@ pub async fn toggle_palette_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn toggle_clipboard_window(app: AppHandle) -> Result<(), String> {
+    toggle_clipboard_window_internal(&app)
+}
+
+#[tauri::command]
 pub async fn open_capture_window(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -567,10 +630,21 @@ pub async fn open_capture_window(
         })
         .unwrap_or(false);
 
+    let clipboard_was_visible = app
+        .get_webview_window("clipboard")
+        .map(|w| {
+            let visible = w.is_visible().unwrap_or(false);
+            if visible {
+                let _ = w.hide();
+            }
+            visible
+        })
+        .unwrap_or(false);
+
     let hid_main = prev_hid_main || main_was_visible;
 
     // Wait longer when hiding app windows so macOS fade/compositor settles before snapshotting.
-    let delay_ms = if main_was_visible || palette_was_visible {
+    let delay_ms = if main_was_visible || palette_was_visible || clipboard_was_visible {
         220
     } else {
         120

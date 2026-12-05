@@ -14,6 +14,9 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let palette = MenuItem::with_id(app, "palette", "命令面板", true, None::<&str>)
         .map_err(|e| e.to_string())?;
+    let clipboard_popup =
+        MenuItem::with_id(app, "clipboard_popup", "剪贴板浮窗", true, None::<&str>)
+            .map_err(|e| e.to_string())?;
     let sep1 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
     let screenshot = MenuItem::with_id(app, "screenshot", "快捷截图与标注", true, None::<&str>)
         .map_err(|e| e.to_string())?;
@@ -41,6 +44,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
         &[
             &show,
             &palette,
+            &clipboard_popup,
             &sep1,
             &screenshot,
             &color,
@@ -75,6 +79,12 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = commands::system::toggle_palette_window_internal(&handle);
+                    });
+                }
+                "clipboard_popup" => {
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = commands::system::toggle_clipboard_window_internal(&handle);
                     });
                 }
                 "screenshot" => {

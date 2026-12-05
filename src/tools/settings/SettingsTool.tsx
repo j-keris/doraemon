@@ -27,6 +27,7 @@ type SettingsTab = "general" | "shortcuts" | "clipboard" | "modules" | "permissi
 
 const SHORTCUT_ITEMS: Array<{ key: string; label: string; desc: string }> = [
   { key: "palette", label: "全局命令面板", desc: "呼出 / 隐藏悬浮 Spotlight 搜索框" },
+  { key: "clipboard", label: "剪贴板悬浮窗", desc: "呼出 / 隐藏独立剪贴板历史小窗" },
   { key: "screenshot", label: "区域截图与标注", desc: "打开全屏截图遮罩并框选" },
   { key: "color_picker", label: "屏幕取色器", desc: "启动像素放大镜吸管取色" },
   { key: "ocr", label: "截图 OCR 识字", desc: "框选区域离线提取文字" },

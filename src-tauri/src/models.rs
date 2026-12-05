@@ -40,6 +40,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         let mut shortcuts = HashMap::new();
         shortcuts.insert("palette".to_string(), "CmdOrCtrl+Shift+Space".to_string());
+        shortcuts.insert("clipboard".to_string(), "CmdOrCtrl+Shift+V".to_string());
         shortcuts.insert("screenshot".to_string(), "CmdOrCtrl+Shift+A".to_string());
         shortcuts.insert("color_picker".to_string(), "CmdOrCtrl+Shift+C".to_string());
         shortcuts.insert("ocr".to_string(), "CmdOrCtrl+Shift+O".to_string());
