@@ -1,0 +1,512 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { ArrowLeftRight, Pause, Play, RefreshCw } from "lucide-react";
+import { Badge, Button, CopyButton, SectionCard, ToolShell } from "@/components/ui";
+
+type UnixUnit = "auto" | "s" | "ms" | "us";
+
+const TIMEZONES = [
+  { label: "本地时区", tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" },
+  { label: "UTC / GMT", tz: "UTC" },
+  { label: "北京 / 上海", tz: "Asia/Shanghai" },
+  { label: "东京", tz: "Asia/Tokyo" },
+  { label: "新加坡", tz: "Asia/Singapore" },
+  { label: "伦敦", tz: "Europe/London" },
+  { label: "纽约", tz: "America/New_York" },
+  { label: "洛杉矶", tz: "America/Los_Angeles" },
+];
+
+function toDateTimeLocalValue(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours(),
+  )}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function detectUnixMs(raw: string, unit: UnixUnit): { ms: number; detected: "s" | "ms" | "us" } | null {
+  const s = raw.trim();
+  if (!s || !/^-?\d+(\.\d+)?$/.test(s)) return null;
+  const num = Number(s);
+  if (!Number.isFinite(num)) return null;
+
+  let effective: "s" | "ms" | "us";
+  if (unit === "auto") {
+    const abs = Math.abs(num);
+    if (abs >= 1e14) effective = "us";
+    else if (abs >= 1e11) effective = "ms";
+    else effective = "s";
+  } else {
+    effective = unit;
+  }
+
+  const ms =
+    effective === "s" ? num * 1000 : effective === "ms" ? num : Math.trunc(num / 1000);
+  if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return null;
+  return { ms, detected: effective };
+}
+
+function parseFlexibleTime(input: string): Date | null {
+  const s = input.trim();
+  if (!s) return null;
+  if (/^-?\d+(\.\d+)?$/.test(s)) {
+    const parsed = detectUnixMs(s, "auto");
+    return parsed ? new Date(parsed.ms) : null;
+  }
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function formatInTimezone(date: Date, timeZone: string): { formatted: string; offset: string } {
+  try {
+    const formatted = new Intl.DateTimeFormat("zh-CN", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+      weekday: "short",
+    }).format(date);
+
+    const offsetParts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      timeZoneName: "shortOffset",
+    }).formatToParts(date);
+    const offset = offsetParts.find((p) => p.type === "timeZoneName")?.value ?? "";
+    return { formatted, offset };
+  } catch {
+    return { formatted: date.toISOString(), offset: "UTC" };
+  }
+}
+
+function formatRelativeDiff(targetMs: number, nowMs: number): string {
+  const diffSec = Math.round((targetMs - nowMs) / 1000);
+  const abs = Math.abs(diffSec);
+  const suffix = diffSec >= 0 ? "后" : "前";
+  if (abs < 5) return "就是现在";
+  if (abs < 60) return `${abs} 秒${suffix}`;
+  const min = Math.floor(abs / 60);
+  if (min < 60) return `${min} 分钟${suffix}`;
+  const hour = Math.floor(min / 60);
+  if (hour < 24) return `${hour} 小时 ${min % 60} 分钟${suffix}`;
+  const day = Math.floor(hour / 24);
+  if (day < 365) return `${day} 天 ${hour % 24} 小时${suffix}`;
+  const year = Math.floor(day / 365);
+  return `${year} 年 ${day % 365} 天${suffix}`;
+}
+
+export default function TimestampTool() {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [paused, setPaused] = useState(false);
+
+  // Unix -> Date
+  const [unixInput, setUnixInput] = useState(() => String(Math.floor(Date.now() / 1000)));
+  const [unixUnit, setUnixUnit] = useState<UnixUnit>("auto");
+
+  // Date -> Unix
+  const [dateInput, setDateInput] = useState(() => toDateTimeLocalValue(new Date()));
+  const [isoInput, setIsoInput] = useState(() => new Date().toISOString());
+
+  // Timezone table source
+  const [tzSource, setTzSource] = useState<"live" | "converted">("live");
+
+  // Date difference calculator
+  const [diffA, setDiffA] = useState(() => toDateTimeLocalValue(new Date()));
+  const [diffB, setDiffB] = useState(() =>
+    toDateTimeLocalValue(new Date(Date.now() + 86400 * 1000 * 7 + 3661 * 1000)),
+  );
+
+  useEffect(() => {
+    if (paused) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 200);
+    return () => clearInterval(timer);
+  }, [paused]);
+
+  const nowDate = useMemo(() => new Date(nowMs), [nowMs]);
+  const nowSec = Math.floor(nowMs / 1000);
+
+  const unixResult = useMemo(() => {
+    const parsed = detectUnixMs(unixInput, unixUnit);
+    if (!parsed) return null;
+    const date = new Date(parsed.ms);
+    if (Number.isNaN(date.getTime())) return null;
+    return { ...parsed, date };
+  }, [unixInput, unixUnit]);
+
+  const dateToUnixResult = useMemo(() => {
+    const d = parseFlexibleTime(isoInput);
+    if (!d) return null;
+    return {
+      date: d,
+      s: Math.floor(d.getTime() / 1000),
+      ms: d.getTime(),
+      us: d.getTime() * 1000,
+    };
+  }, [isoInput]);
+
+  const tzDate = tzSource === "converted" && unixResult ? unixResult.date : nowDate;
+
+  const diffResult = useMemo(() => {
+    const a = parseFlexibleTime(diffA);
+    const b = parseFlexibleTime(diffB);
+    if (!a || !b) return null;
+    const rawMs = b.getTime() - a.getTime();
+    const absMs = Math.abs(rawMs);
+    const totalSec = Math.floor(absMs / 1000);
+    const days = Math.floor(totalSec / 86400);
+    const hours = Math.floor((totalSec % 86400) / 3600);
+    const minutes = Math.floor((totalSec % 3600) / 60);
+    const seconds = totalSec % 60;
+    const msRem = absMs % 1000;
+    return {
+      sign: rawMs < 0 ? "-" : "",
+      rawMs,
+      absMs,
+      days,
+      hours,
+      minutes,
+      seconds,
+      msRem,
+      totalDays: absMs / 86400000,
+      totalHours: absMs / 3600000,
+      totalMinutes: absMs / 60000,
+      totalSeconds: absMs / 1000,
+    };
+  }, [diffA, diffB]);
+
+  return (
+    <ToolShell
+      title="时间戳转换"
+      description="实时 Unix 时钟、秒/毫秒/微秒互转、多时区对照表与日期差值计算"
+      actions={
+        <Button size="xs" onClick={() => setPaused((p) => !p)}>
+          {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+          {paused ? "恢复计时" : "暂停时钟"}
+        </Button>
+      }
+    >
+      <div className="space-y-4">
+        {/* Live clock banner */}
+        <SectionCard
+          title="当前实时时钟"
+          extra={
+            <Badge tone={paused ? "amber" : "green"}>{paused ? "已暂停" : "实时跳动"}</Badge>
+          }
+        >
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            {[
+              { label: "Unix 秒 (s)", value: String(nowSec) },
+              { label: "Unix 毫秒 (ms)", value: String(nowMs) },
+              { label: "ISO 8601 (UTC)", value: nowDate.toISOString() },
+            ].map((item) => (
+              <div
+                key={item.label}
+                className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3.5 py-2.5"
+              >
+                <div className="min-w-0">
+                  <p className="text-[11px] text-[var(--text-muted)]">{item.label}</p>
+                  <p className="truncate font-mono text-[15px] font-semibold tabular-nums text-[var(--text-primary)]">
+                    {item.value}
+                  </p>
+                </div>
+                <CopyButton text={item.value} size="xs" />
+              </div>
+            ))}
+          </div>
+        </SectionCard>
+
+        {/* Bidirectional converters */}
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <SectionCard
+            title="Unix 时间戳 → 日期时间"
+            extra={
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => setUnixInput(String(Math.floor(Date.now() / 1000)))}
+              >
+                <RefreshCw className="h-3 w-3" />
+                当前秒
+              </Button>
+            }
+          >
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={unixInput}
+                onChange={(e) => setUnixInput(e.target.value)}
+                placeholder="输入秒 / 毫秒 / 微秒时间戳..."
+                className="flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[13px] tabular-nums text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+              />
+              <select
+                value={unixUnit}
+                onChange={(e) => setUnixUnit(e.target.value as UnixUnit)}
+                className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-2 text-[12px] text-[var(--text-primary)] outline-none"
+              >
+                <option value="auto">自动识别</option>
+                <option value="s">秒 (s)</option>
+                <option value="ms">毫秒 (ms)</option>
+                <option value="us">微秒 (µs)</option>
+              </select>
+            </div>
+
+            {unixResult ? (
+              <div className="mt-3 space-y-2">
+                <div className="flex items-center gap-2">
+                  <Badge tone="blue">
+                    单位:{" "}
+                    {unixResult.detected === "s"
+                      ? "秒 (10位)"
+                      : unixResult.detected === "ms"
+                        ? "毫秒 (13位)"
+                        : "微秒 (16位)"}
+                  </Badge>
+                  <Badge tone="neutral">{formatRelativeDiff(unixResult.ms, nowMs)}</Badge>
+                </div>
+                {[
+                  {
+                    k: "本地时间",
+                    v: unixResult.date.toLocaleString("zh-CN", { hour12: false }),
+                  },
+                  { k: "ISO 8601 (UTC)", v: unixResult.date.toISOString() },
+                  { k: "RFC 2822 / GMT", v: unixResult.date.toUTCString() },
+                ].map((row) => (
+                  <div
+                    key={row.k}
+                    className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-subtle)] px-3 py-1.5"
+                  >
+                    <span className="text-[11px] text-[var(--text-muted)]">{row.k}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-[12px] text-[var(--text-primary)]">
+                        {row.v}
+                      </span>
+                      <CopyButton text={row.v} size="xs" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="mt-3 text-[12px] text-rose-500">请输入有效的数字时间戳</p>
+            )}
+          </SectionCard>
+
+          <SectionCard
+            title="日期 / ISO → Unix 时间戳"
+            extra={
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  const d = new Date();
+                  setDateInput(toDateTimeLocalValue(d));
+                  setIsoInput(d.toISOString());
+                }}
+              >
+                <RefreshCw className="h-3 w-3" />
+                当前时间
+              </Button>
+            }
+          >
+            <div className="space-y-2">
+              <input
+                type="datetime-local"
+                step={1}
+                value={dateInput}
+                onChange={(e) => {
+                  setDateInput(e.target.value);
+                  const d = new Date(e.target.value);
+                  if (!Number.isNaN(d.getTime())) setIsoInput(d.toISOString());
+                }}
+                className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+              />
+              <input
+                type="text"
+                value={isoInput}
+                onChange={(e) => {
+                  setIsoInput(e.target.value);
+                  const d = parseFlexibleTime(e.target.value);
+                  if (d) setDateInput(toDateTimeLocalValue(d));
+                }}
+                placeholder="或直接输入 ISO 8601 / RFC 2822 字符串..."
+                className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+
+            {dateToUnixResult ? (
+              <div className="mt-3 space-y-2">
+                {[
+                  { k: "Unix 秒 (s)", v: String(dateToUnixResult.s) },
+                  { k: "Unix 毫秒 (ms)", v: String(dateToUnixResult.ms) },
+                  { k: "Unix 微秒 (µs)", v: String(dateToUnixResult.us) },
+                ].map((row) => (
+                  <div
+                    key={row.k}
+                    className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-subtle)] px-3 py-1.5"
+                  >
+                    <span className="text-[11px] text-[var(--text-muted)]">{row.k}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                        {row.v}
+                      </span>
+                      <CopyButton text={row.v} size="xs" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="mt-3 text-[12px] text-rose-500">无法解析该日期字符串</p>
+            )}
+          </SectionCard>
+        </div>
+
+        {/* Multi-timezone comparison */}
+        <SectionCard
+          title="多时区对照表"
+          extra={
+            <div className="inline-flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
+              {(
+                [
+                  ["live", "跟随当前时钟"],
+                  ["converted", "使用左侧时间戳"],
+                ] as const
+              ).map(([src, label]) => (
+                <button
+                  key={src}
+                  type="button"
+                  onClick={() => setTzSource(src)}
+                  className={`rounded-md px-2.5 py-0.5 text-[11px] font-medium ${
+                    tzSource === src
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                      : "text-[var(--text-muted)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          }
+        >
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-[12px]">
+              <thead>
+                <tr className="border-b border-[var(--border-color)] text-[11px] text-[var(--text-muted)]">
+                  <th className="py-2 pr-3 font-medium">地区</th>
+                  <th className="py-2 pr-3 font-medium">IANA 时区</th>
+                  <th className="py-2 pr-3 font-medium">偏移</th>
+                  <th className="py-2 pr-3 font-medium">时间</th>
+                  <th className="py-2 text-right font-medium">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-color)]">
+                {TIMEZONES.map((item, idx) => {
+                  const { formatted, offset } = formatInTimezone(tzDate, item.tz);
+                  return (
+                    <tr key={`${item.label}-${idx}`} className="hover:bg-[var(--bg-subtle)]/50">
+                      <td className="py-2 pr-3 font-medium text-[var(--text-primary)]">
+                        {item.label}
+                      </td>
+                      <td className="py-2 pr-3 font-mono text-[11.5px] text-[var(--text-secondary)]">
+                        {item.tz}
+                      </td>
+                      <td className="py-2 pr-3">
+                        <Badge tone="neutral">{offset}</Badge>
+                      </td>
+                      <td className="py-2 pr-3 font-mono tabular-nums text-[var(--text-primary)]">
+                        {formatted}
+                      </td>
+                      <td className="py-2 text-right">
+                        <CopyButton text={formatted} size="xs" />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </SectionCard>
+
+        {/* Date difference calculator */}
+        <SectionCard
+          title="日期 / 时间戳差值计算"
+          extra={
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => {
+                setDiffA(diffB);
+                setDiffB(diffA);
+              }}
+            >
+              <ArrowLeftRight className="h-3.5 w-3.5" />
+              交换起止
+            </Button>
+          }
+        >
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
+                起始时间（支持 ISO 日期或 Unix 时间戳）
+              </label>
+              <input
+                type="text"
+                value={diffA}
+                onChange={(e) => setDiffA(e.target.value)}
+                className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
+                结束时间（支持 ISO 日期或 Unix 时间戳）
+              </label>
+              <input
+                type="text"
+                value={diffB}
+                onChange={(e) => setDiffB(e.target.value)}
+                className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+          </div>
+
+          {diffResult ? (
+            <div className="mt-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-500/20 bg-blue-500/6 px-4 py-3">
+                <span className="font-mono text-[15px] font-semibold text-[var(--text-primary)]">
+                  {diffResult.sign}
+                  {diffResult.days} 天 {diffResult.hours} 小时 {diffResult.minutes} 分{" "}
+                  {diffResult.seconds} 秒
+                  {diffResult.msRem > 0 ? ` ${diffResult.msRem} 毫秒` : ""}
+                </span>
+                <CopyButton
+                  text={`${diffResult.sign}${diffResult.days} 天 ${diffResult.hours} 小时 ${diffResult.minutes} 分 ${diffResult.seconds} 秒`}
+                  size="xs"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                {[
+                  { label: "总天数", v: diffResult.totalDays.toFixed(2) },
+                  { label: "总小时", v: diffResult.totalHours.toFixed(2) },
+                  { label: "总分钟", v: diffResult.totalMinutes.toFixed(1) },
+                  { label: "总秒数", v: String(Math.round(diffResult.totalSeconds)) },
+                  { label: "总毫秒 (ms)", v: String(diffResult.rawMs) },
+                ].map((c) => (
+                  <div
+                    key={c.label}
+                    className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2"
+                  >
+                    <p className="text-[10.5px] text-[var(--text-muted)]">{c.label}</p>
+                    <p className="truncate font-mono text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                      {c.v}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <p className="mt-2.5 text-[12px] text-rose-500">请输入有效的起止时间或时间戳</p>
+          )}
+        </SectionCard>
+      </div>
+    </ToolShell>
+  );
+}

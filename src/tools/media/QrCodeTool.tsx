@@ -1,0 +1,864 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import QRCode from "qrcode";
+import {
+  ArrowLeftRight,
+  Braces,
+  Copy,
+  Download,
+  ExternalLink,
+  ImagePlus,
+  Languages,
+  Loader2,
+  QrCode,
+  ScanLine,
+  Scissors,
+  Trash2,
+  Wifi,
+} from "lucide-react";
+import {
+  Badge,
+  Button,
+  CopyButton,
+  EmptyState,
+  SectionCard,
+  ToolShell,
+} from "@/components/ui";
+import {
+  api,
+  copyImageDataUrl,
+  isTauri,
+  openExternalUrl,
+  pickFiles,
+  pickSavePath,
+} from "@/lib/tauri";
+import { useAppStore } from "@/store/useAppStore";
+
+type TabMode = "generate" | "decode";
+type ContentMode = "text" | "wifi";
+type EcLevel = "L" | "M" | "Q" | "H";
+type WifiEncryption = "WPA" | "WEP" | "nopass";
+
+interface BarcodeDetectorLike {
+  detect(source: ImageBitmapSource): Promise<Array<{ rawValue?: string }>>;
+}
+
+interface BarcodeDetectorCtor {
+  new (options?: { formats?: string[] }): BarcodeDetectorLike;
+}
+
+const EC_LEVELS: { value: EcLevel; label: string; hint: string }[] = [
+  { value: "L", label: "L", hint: "7%" },
+  { value: "M", label: "M", hint: "15%" },
+  { value: "Q", label: "Q", hint: "25%" },
+  { value: "H", label: "H", hint: "30%" },
+];
+
+const COLOR_PRESETS: { name: string; fg: string; bg: string }[] = [
+  { name: "经典黑", fg: "#111827", bg: "#ffffff" },
+  { name: "深海蓝", fg: "#0055cc", bg: "#f8fafc" },
+  { name: "翡翠绿", fg: "#047857", bg: "#ffffff" },
+  { name: "暗夜紫", fg: "#5b21b6", bg: "#faf5ff" },
+  { name: "反色暗", fg: "#f4f4f5", bg: "#18181b" },
+];
+
+function escapeWifiField(val: string): string {
+  return val.replace(/([\\;,:"])/g, "\\$1");
+}
+
+function buildWifiPayload(ssid: string, password: string, enc: WifiEncryption, hidden: boolean): string {
+  if (!ssid.trim()) return "";
+  const escapedSsid = escapeWifiField(ssid);
+  const escapedPass = enc === "nopass" ? "" : escapeWifiField(password);
+  const hiddenPart = hidden ? "H:true;" : "";
+  return `WIFI:T:${enc};S:${escapedSsid};P:${escapedPass};${hiddenPart};`;
+}
+
+function isHttpUrl(val: string): boolean {
+  return /^https?:\/\/\S+$/i.test(val.trim());
+}
+
+function isJsonText(val: string): boolean {
+  const trimmed = val.trim();
+  if (!(trimmed.startsWith("{") || trimmed.startsWith("["))) return false;
+  try {
+    JSON.parse(trimmed);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function decodeInBrowser(dataUrl: string): Promise<{ results: string[]; error?: string }> {
+  // shortcut: browser preview uses native BarcodeDetector when available; desktop Tauri backend provides offline decoding.
+  const ctor = (window as unknown as { BarcodeDetector?: BarcodeDetectorCtor }).BarcodeDetector;
+  if (!ctor) {
+    return {
+      results: [],
+      error: "当前浏览器不支持 BarcodeDetector API，请在桌面端使用离线二维码识别。",
+    };
+  }
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error("无法加载待识别图片"));
+    el.src = dataUrl;
+  });
+  const detector = new ctor({ formats: ["qr_code"] });
+  const detected = await detector.detect(img);
+  const values = detected
+    .map((d) => d.rawValue?.trim() ?? "")
+    .filter((v) => v.length > 0);
+  return { results: values };
+}
+
+export default function QrCodeTool() {
+  const native = isTauri();
+  const toast = useAppStore((s) => s.toast);
+  const handoff = useAppStore((s) => s.handoff);
+  const consumeHandoff = useAppStore((s) => s.consumeHandoff);
+  const sendHandoff = useAppStore((s) => s.sendHandoff);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const [tab, setTab] = useState<TabMode>("generate");
+
+  // Generator state
+  const [contentMode, setContentMode] = useState<ContentMode>("text");
+  const [text, setText] = useState("https://github.com");
+  const [wifiSsid, setWifiSsid] = useState("");
+  const [wifiPass, setWifiPass] = useState("");
+  const [wifiEnc, setWifiEnc] = useState<WifiEncryption>("WPA");
+  const [wifiHidden, setWifiHidden] = useState(false);
+
+  const [fgColor, setFgColor] = useState("#111827");
+  const [bgColor, setBgColor] = useState("#ffffff");
+  const [ecLevel, setEcLevel] = useState<EcLevel>("M");
+  const [size, setSize] = useState(384);
+  const [margin, setMargin] = useState(2);
+
+  const [pngDataUrl, setPngDataUrl] = useState("");
+  const [svgMarkup, setSvgMarkup] = useState("");
+  const [genError, setGenError] = useState<string | null>(null);
+
+  // Decoder state
+  const [decodePreview, setDecodePreview] = useState<string | null>(null);
+  const [decodedItems, setDecodedItems] = useState<string[]>([]);
+  const [decoding, setDecoding] = useState(false);
+  const [decodeError, setDecodeError] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+
+  const payload = useMemo(
+    () =>
+      contentMode === "wifi"
+        ? buildWifiPayload(wifiSsid, wifiPass, wifiEnc, wifiHidden)
+        : text,
+    [contentMode, text, wifiSsid, wifiPass, wifiEnc, wifiHidden],
+  );
+
+  // Live QR preview generation
+  useEffect(() => {
+    let cancelled = false;
+    if (!payload.trim()) {
+      setPngDataUrl("");
+      setSvgMarkup("");
+      setGenError(null);
+      return;
+    }
+    void (async () => {
+      try {
+        const [dataUrl, clientSvg] = await Promise.all([
+          QRCode.toDataURL(payload, {
+            width: size,
+            margin,
+            errorCorrectionLevel: ecLevel,
+            color: { dark: fgColor, light: bgColor },
+          }),
+          QRCode.toString(payload, {
+            type: "svg",
+            margin,
+            errorCorrectionLevel: ecLevel,
+            color: { dark: fgColor, light: bgColor },
+          }),
+        ]);
+        if (cancelled) return;
+        setPngDataUrl(dataUrl);
+        setSvgMarkup(clientSvg);
+        setGenError(null);
+      } catch (err) {
+        if (cancelled) return;
+        setPngDataUrl("");
+        setSvgMarkup("");
+        setGenError(err instanceof Error ? err.message : String(err));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [payload, size, margin, ecLevel, fgColor, bgColor]);
+
+  const runDecodeDataUrl = useCallback(
+    async (dataUrl: string) => {
+      setDecodePreview(dataUrl);
+      setDecodedItems([]);
+      setDecodeError(null);
+      setDecoding(true);
+      try {
+        if (native) {
+          const items = await api.decodeQrImage({ imageDataUrl: dataUrl });
+          setDecodedItems(items);
+          if (items.length === 0) setDecodeError("未在图片中检测到二维码");
+        } else {
+          const res = await decodeInBrowser(dataUrl);
+          setDecodedItems(res.results);
+          if (res.error) setDecodeError(res.error);
+          else if (res.results.length === 0) setDecodeError("未在图片中检测到二维码");
+        }
+      } catch (err) {
+        setDecodeError(`识别失败: ${String(err)}`);
+      } finally {
+        setDecoding(false);
+      }
+    },
+    [native],
+  );
+
+  const runDecodeNativePath = useCallback(async (imagePath: string) => {
+    setDecodePreview(convertFileSrc(imagePath));
+    setDecodedItems([]);
+    setDecodeError(null);
+    setDecoding(true);
+    try {
+      const items = await api.decodeQrImage({ imagePath });
+      setDecodedItems(items);
+      if (items.length === 0) setDecodeError("未在图片中检测到二维码");
+    } catch (err) {
+      setDecodeError(`识别失败: ${String(err)}`);
+    } finally {
+      setDecoding(false);
+    }
+  }, []);
+
+  // Consume tool handoff targeting "qrcode"
+  useEffect(() => {
+    if (!handoff || handoff.target !== "qrcode") return;
+    const item = consumeHandoff("qrcode");
+    if (!item) return;
+    if (item.imageDataUrl) {
+      setTab("decode");
+      void runDecodeDataUrl(item.imageDataUrl);
+    } else if (item.text) {
+      setTab("generate");
+      setContentMode("text");
+      setText(item.text);
+    }
+  }, [handoff, consumeHandoff, runDecodeDataUrl]);
+
+  // Paste image shortcut (Cmd+V / Ctrl+V) on decode tab
+  useEffect(() => {
+    if (tab !== "decode") return;
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (!file) continue;
+          e.preventDefault();
+          void fileToDataUrl(file).then((url) => runDecodeDataUrl(url));
+          return;
+        }
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [tab, runDecodeDataUrl]);
+
+  const handleCopyPng = async () => {
+    if (!pngDataUrl) return;
+    try {
+      await copyImageDataUrl(pngDataUrl);
+      toast("已复制二维码 PNG 到剪贴板", "success");
+    } catch (err) {
+      toast(`复制图片失败: ${String(err)}`, "error");
+    }
+  };
+
+  const handleSavePng = async () => {
+    if (!pngDataUrl) return;
+    try {
+      if (native) {
+        const path = await pickSavePath({
+          title: "保存二维码 PNG",
+          defaultPath: "qrcode.png",
+          filters: [{ name: "PNG 图片", extensions: ["png"] }],
+        });
+        if (!path) return;
+        await api.saveDataUrlImage(pngDataUrl, path);
+        toast("已保存 PNG 二维码", "success");
+      } else {
+        const res = await fetch(pngDataUrl);
+        downloadBlob(await res.blob(), "qrcode.png");
+      }
+    } catch (err) {
+      toast(`保存 PNG 失败: ${String(err)}`, "error");
+    }
+  };
+
+  const handleDownloadSvg = async () => {
+    if (!payload.trim()) return;
+    try {
+      let svg = svgMarkup;
+      if (native) {
+        try {
+          svg = await api.generateQrSvg(payload, fgColor, bgColor, ecLevel);
+        } catch {
+          // fallback to client SVG if backend rejects unusual options
+        }
+      }
+      if (!svg) return;
+      downloadBlob(new Blob([svg], { type: "image/svg+xml;charset=utf-8" }), "qrcode.svg");
+      toast("已导出 SVG 二维码", "success");
+    } catch (err) {
+      toast(`导出 SVG 失败: ${String(err)}`, "error");
+    }
+  };
+
+  const handlePickDecodeImage = async () => {
+    if (native) {
+      const picked = await pickFiles({
+        multiple: false,
+        title: "选择二维码图片",
+        filters: [{ name: "图片文件", extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif"] }],
+      });
+      if (picked?.[0]) await runDecodeNativePath(picked[0]);
+      return;
+    }
+    fileInputRef.current?.click();
+  };
+
+  const handleCaptureQr = async () => {
+    if (!native) {
+      toast("截图扫码需要在桌面端使用", "info");
+      return;
+    }
+    try {
+      await api.openCaptureWindow("qr");
+    } catch (err) {
+      toast(`启动截图扫码失败: ${String(err)}`, "error");
+    }
+  };
+
+  return (
+    <ToolShell
+      title="二维码工具"
+      description="自定义样式生成 SVG / PNG 二维码，支持拖图、粘贴或截图识别扫码"
+      actions={
+        <div className="inline-flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
+          <button
+            type="button"
+            onClick={() => setTab("generate")}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium transition ${
+              tab === "generate"
+                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <QrCode className="h-3.5 w-3.5" />
+            生成二维码
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab("decode")}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium transition ${
+              tab === "decode"
+                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <ScanLine className="h-3.5 w-3.5" />
+            识别二维码
+          </button>
+        </div>
+      }
+    >
+      {tab === "generate" ? (
+        <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
+          {/* Left: Input & Style */}
+          <div className="space-y-4">
+            <SectionCard
+              title="二维码内容"
+              extra={
+                <div className="inline-flex rounded-md border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setContentMode("text")}
+                    className={`rounded px-2 py-0.5 font-medium transition ${
+                      contentMode === "text"
+                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                        : "text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    文本 / URL
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setContentMode("wifi")}
+                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition ${
+                      contentMode === "wifi"
+                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                        : "text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    <Wifi className="h-3 w-3" />
+                    Wi-Fi 快捷
+                  </button>
+                </div>
+              }
+            >
+              {contentMode === "text" ? (
+                <div>
+                  <textarea
+                    rows={5}
+                    value={text}
+                    onChange={(e) => setText(e.target.value)}
+                    placeholder="输入网址、文本、JSON 或任意内容..."
+                    className="w-full resize-y rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12.5px] leading-relaxed outline-none focus:border-[var(--accent)]"
+                  />
+                  <div className="mt-2 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                    <span>{new TextEncoder().encode(text).length} 字节 · {text.length} 字符</span>
+                    {text && (
+                      <button
+                        type="button"
+                        onClick={() => setText("")}
+                        className="hover:text-[var(--text-primary)]"
+                      >
+                        清空
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-[12px] text-[var(--text-secondary)]">
+                        网络名称 (SSID)
+                      </label>
+                      <input
+                        type="text"
+                        value={wifiSsid}
+                        onChange={(e) => setWifiSsid(e.target.value)}
+                        placeholder="MyOffice-5G"
+                        className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[12px] outline-none focus:border-[var(--accent)]"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[12px] text-[var(--text-secondary)]">
+                        加密方式
+                      </label>
+                      <select
+                        value={wifiEnc}
+                        onChange={(e) => setWifiEnc(e.target.value as WifiEncryption)}
+                        className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[12px] outline-none focus:border-[var(--accent)]"
+                      >
+                        <option value="WPA">WPA / WPA2 / WPA3</option>
+                        <option value="WEP">WEP</option>
+                        <option value="nopass">无密码（开放网络）</option>
+                      </select>
+                    </div>
+                  </div>
+                  {wifiEnc !== "nopass" && (
+                    <div>
+                      <label className="mb-1 block text-[12px] text-[var(--text-secondary)]">
+                        Wi-Fi 密码
+                      </label>
+                      <input
+                        type="text"
+                        value={wifiPass}
+                        onChange={(e) => setWifiPass(e.target.value)}
+                        placeholder="输入密码..."
+                        className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12px] outline-none focus:border-[var(--accent)]"
+                      />
+                    </div>
+                  )}
+                  <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={wifiHidden}
+                      onChange={(e) => setWifiHidden(e.target.checked)}
+                      className="rounded accent-[var(--accent)]"
+                    />
+                    隐藏网络 (SSID 不广播)
+                  </label>
+                  {payload && (
+                    <div className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[11px] break-all text-[var(--text-muted)]">
+                      {payload}
+                    </div>
+                  )}
+                </div>
+              )}
+            </SectionCard>
+
+            <SectionCard title="外观与容错">
+              <div className="space-y-4">
+                {/* Color pickers */}
+                <div className="flex flex-wrap items-end gap-3">
+                  <div>
+                    <label className="mb-1 block text-[12px] text-[var(--text-secondary)]">
+                      前景色
+                    </label>
+                    <div className="flex items-center gap-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-1">
+                      <input
+                        type="color"
+                        value={fgColor}
+                        onChange={(e) => setFgColor(e.target.value)}
+                        className="h-6 w-6 cursor-pointer rounded border-0 bg-transparent p-0"
+                      />
+                      <input
+                        type="text"
+                        value={fgColor}
+                        onChange={(e) => setFgColor(e.target.value)}
+                        className="w-20 bg-transparent font-mono text-[12px] outline-none"
+                      />
+                    </div>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    title="互换前景色与背景色"
+                    onClick={() => {
+                      setFgColor(bgColor);
+                      setBgColor(fgColor);
+                    }}
+                  >
+                    <ArrowLeftRight className="h-3.5 w-3.5" />
+                  </Button>
+                  <div>
+                    <label className="mb-1 block text-[12px] text-[var(--text-secondary)]">
+                      背景色
+                    </label>
+                    <div className="flex items-center gap-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-1">
+                      <input
+                        type="color"
+                        value={bgColor}
+                        onChange={(e) => setBgColor(e.target.value)}
+                        className="h-6 w-6 cursor-pointer rounded border-0 bg-transparent p-0"
+                      />
+                      <input
+                        type="text"
+                        value={bgColor}
+                        onChange={(e) => setBgColor(e.target.value)}
+                        className="w-20 bg-transparent font-mono text-[12px] outline-none"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Quick color presets */}
+                <div className="flex flex-wrap gap-1.5">
+                  {COLOR_PRESETS.map((preset) => (
+                    <button
+                      key={preset.name}
+                      type="button"
+                      onClick={() => {
+                        setFgColor(preset.fg);
+                        setBgColor(preset.bg);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      <span
+                        className="h-3 w-3 rounded-full border border-black/15"
+                        style={{ backgroundColor: preset.fg }}
+                      />
+                      {preset.name}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Error correction */}
+                <div>
+                  <label className="mb-1.5 block text-[12px] text-[var(--text-secondary)]">
+                    容错级别 (ECC)
+                  </label>
+                  <div className="grid grid-cols-4 gap-2">
+                    {EC_LEVELS.map((lv) => (
+                      <button
+                        key={lv.value}
+                        type="button"
+                        onClick={() => setEcLevel(lv.value)}
+                        className={`rounded-lg border px-2 py-1.5 text-[12px] font-medium transition ${
+                          ecLevel === lv.value
+                            ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                            : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {lv.label} <span className="opacity-75">({lv.hint})</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Size & margin */}
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-[12px]">
+                      <span className="text-[var(--text-secondary)]">导出尺寸</span>
+                      <span className="font-mono text-[var(--text-primary)]">{size} px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={160}
+                      max={1024}
+                      step={16}
+                      value={size}
+                      onChange={(e) => setSize(Number(e.target.value))}
+                      className="w-full accent-[var(--accent)]"
+                    />
+                  </div>
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-[12px]">
+                      <span className="text-[var(--text-secondary)]">留白边距</span>
+                      <span className="font-mono text-[var(--text-primary)]">{margin}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={8}
+                      step={1}
+                      value={margin}
+                      onChange={(e) => setMargin(Number(e.target.value))}
+                      className="w-full accent-[var(--accent)]"
+                    />
+                  </div>
+                </div>
+              </div>
+            </SectionCard>
+          </div>
+
+          {/* Right: Live Preview */}
+          <SectionCard
+            title="实时预览"
+            extra={payload.trim() ? <Badge tone="blue">{size}×{size} · {ecLevel}</Badge> : undefined}
+            className="h-fit"
+          >
+            <div className="bg-checkerboard flex min-h-[280px] items-center justify-center rounded-xl border border-[var(--border-color)] p-6">
+              {genError ? (
+                <p className="text-center text-[12px] text-rose-500">{genError}</p>
+              ) : pngDataUrl ? (
+                <img
+                  src={pngDataUrl}
+                  alt="QR Code Preview"
+                  className="h-56 w-56 rounded-lg shadow-sm"
+                  style={{ imageRendering: "pixelated" }}
+                />
+              ) : (
+                <p className="text-[12px] text-[var(--text-muted)]">
+                  {contentMode === "wifi" ? "请输入 Wi-Fi 名称 (SSID)" : "输入内容以实时生成二维码"}
+                </p>
+              )}
+            </div>
+
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <Button variant="primary" onClick={() => void handleCopyPng()} disabled={!pngDataUrl}>
+                <Copy className="h-3.5 w-3.5" />
+                复制 PNG
+              </Button>
+              <Button variant="secondary" onClick={() => void handleSavePng()} disabled={!pngDataUrl}>
+                <Download className="h-3.5 w-3.5" />
+                保存 PNG
+              </Button>
+              <Button variant="secondary" onClick={() => void handleDownloadSvg()} disabled={!svgMarkup}>
+                <Download className="h-3.5 w-3.5" />
+                下载 SVG
+              </Button>
+              <CopyButton text={svgMarkup} label="复制 SVG" className="justify-center" />
+            </div>
+          </SectionCard>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) void fileToDataUrl(file).then((url) => runDecodeDataUrl(url));
+              e.target.value = "";
+            }}
+          />
+
+          <SectionCard
+            title="导入二维码图片"
+            extra={
+              <div className="flex items-center gap-2">
+                <Button
+                  size="xs"
+                  variant="primary"
+                  onClick={() => void handleCaptureQr()}
+                  disabled={!native}
+                  title={native ? "框选屏幕区域直接识别二维码" : "需在桌面端使用"}
+                >
+                  <Scissors className="h-3.5 w-3.5" />
+                  截图扫码
+                </Button>
+                <Button size="xs" variant="secondary" onClick={() => void handlePickDecodeImage()}>
+                  <ImagePlus className="h-3.5 w-3.5" />
+                  选择图片
+                </Button>
+                {decodePreview && (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => {
+                      setDecodePreview(null);
+                      setDecodedItems([]);
+                      setDecodeError(null);
+                    }}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    清除
+                  </Button>
+                )}
+              </div>
+            }
+          >
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOver(false);
+                const file = e.dataTransfer.files?.[0];
+                if (file && file.type.startsWith("image/")) {
+                  void fileToDataUrl(file).then((url) => runDecodeDataUrl(url));
+                }
+              }}
+              className={`rounded-xl transition ${dragOver ? "ring-2 ring-[var(--accent)]" : ""}`}
+            >
+              {!decodePreview ? (
+                <EmptyState
+                  icon={<ScanLine className="h-10 w-10" />}
+                  title="拖拽图片到此处，或按 Cmd+V 粘贴截图"
+                  description="支持同时识别单张图片中的多个二维码；桌面端支持全屏框选截图扫码"
+                  action={
+                    <div className="flex items-center gap-2">
+                      <Button variant="primary" onClick={() => void handlePickDecodeImage()}>
+                        <ImagePlus className="h-4 w-4" />
+                        选择图片
+                      </Button>
+                      {native && (
+                        <Button variant="secondary" onClick={() => void handleCaptureQr()}>
+                          <Scissors className="h-4 w-4" />
+                          截图扫码
+                        </Button>
+                      )}
+                    </div>
+                  }
+                />
+              ) : (
+                <div className="grid gap-4 md:grid-cols-[240px_minmax(0,1fr)]">
+                  <div className="bg-checkerboard flex h-56 items-center justify-center overflow-hidden rounded-xl border border-[var(--border-color)] p-3">
+                    <img
+                      src={decodePreview}
+                      alt="待识别二维码"
+                      className="max-h-full max-w-full rounded object-contain"
+                    />
+                  </div>
+                  <div className="flex flex-col justify-center space-y-3">
+                    {decoding ? (
+                      <div className="flex items-center gap-2 text-[13px] text-[var(--text-secondary)]">
+                        <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+                        正在识别二维码...
+                      </div>
+                    ) : decodeError ? (
+                      <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-[12.5px] text-amber-700 dark:text-amber-300">
+                        {decodeError}
+                      </div>
+                    ) : (
+                      decodedItems.map((val, idx) => {
+                        const urlLike = isHttpUrl(val);
+                        const jsonLike = isJsonText(val);
+                        return (
+                          <div
+                            key={`${idx}-${val.slice(0, 24)}`}
+                            className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3.5"
+                          >
+                            <div className="mb-2 flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5">
+                                <Badge tone="green">
+                                  {decodedItems.length > 1 ? `结果 #${idx + 1}` : "识别成功"}
+                                </Badge>
+                                {urlLike && <Badge tone="blue">URL</Badge>}
+                                {jsonLike && <Badge tone="blue">JSON</Badge>}
+                                {val.startsWith("WIFI:") && <Badge tone="neutral">Wi-Fi</Badge>}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <CopyButton text={val} size="xs" />
+                                {urlLike && (
+                                  <Button
+                                    size="xs"
+                                    variant="secondary"
+                                    onClick={() => void openExternalUrl(val.trim())}
+                                  >
+                                    <ExternalLink className="h-3 w-3" />
+                                    打开链接
+                                  </Button>
+                                )}
+                                <Button
+                                  size="xs"
+                                  variant={jsonLike ? "primary" : "ghost"}
+                                  onClick={() => sendHandoff({ target: "json-tool", text: val })}
+                                >
+                                  <Braces className="h-3 w-3" />
+                                  JSON 工具
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  onClick={() => sendHandoff({ target: "translator", text: val })}
+                                >
+                                  <Languages className="h-3 w-3" />
+                                  翻译
+                                </Button>
+                              </div>
+                            </div>
+                            <pre className="max-h-48 overflow-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] p-2.5 font-mono text-[12px] whitespace-pre-wrap break-all text-[var(--text-primary)]">
+                              {val}
+                            </pre>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </SectionCard>
+        </div>
+      )}
+    </ToolShell>
+  );
+}

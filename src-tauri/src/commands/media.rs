@@ -1,52 +1,1293 @@
-use crate::db::AppState;
+use crate::db::{command_exists, AppState};
 use crate::models::{
     IconGenRequest, IconGenResult, ImageConvertRequest, ImageConvertResult, RecorderStatus,
-    RecordingResult, StartRecordingRequest,
+    RecordingResult, ScreenRegion, StartRecordingRequest,
 };
+use base64::Engine as _;
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::imageops::FilterType;
+use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, RgbImage, RgbaImage};
+use qrcode::{render::svg, EcLevel, QrCode};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::State;
 
+// ── Image Converter (#8) ────────────────────────────────────────────────────
+
 #[tauri::command]
-pub async fn convert_images(_req: ImageConvertRequest) -> Result<Vec<ImageConvertResult>, String> {
-    Err("not implemented".into())
+pub async fn convert_images(req: ImageConvertRequest) -> Result<Vec<ImageConvertResult>, String> {
+    tokio::task::spawn_blocking(move || convert_images_blocking(req))
+        .await
+        .map_err(|e| format!("图片转换任务异常: {e}"))?
+}
+
+fn expand_tilde(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home).join(rest).to_string_lossy().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn convert_images_blocking(req: ImageConvertRequest) -> Result<Vec<ImageConvertResult>, String> {
+    let (norm_fmt, ext) = normalize_image_format(&req.format)?;
+    let out_dir_str = expand_tilde(&req.output_dir);
+    if out_dir_str.is_empty() {
+        return Err("输出目录不能为空".into());
+    }
+    let suffix = req.suffix.as_deref().unwrap_or("");
+    if suffix.contains('/') || suffix.contains('\\') || suffix.contains('\0') || suffix.contains("..")
+    {
+        return Err("文件名后缀包含非法路径字符".into());
+    }
+
+    let output_dir = PathBuf::from(out_dir_str);
+    fs::create_dir_all(&output_dir).map_err(|e| format!("无法创建输出目录: {e}"))?;
+
+    let mut claimed_outputs: HashSet<String> = HashSet::new();
+    let mut results = Vec::with_capacity(req.input_paths.len());
+
+    for input_path in &req.input_paths {
+        let res = convert_single_image(
+            input_path,
+            &output_dir,
+            norm_fmt,
+            ext,
+            suffix,
+            &req,
+            &mut claimed_outputs,
+        );
+        results.push(res);
+    }
+
+    Ok(results)
+}
+
+fn normalize_image_format(fmt: &str) -> Result<(&'static str, &'static str), String> {
+    match fmt.trim().to_ascii_lowercase().as_str() {
+        "png" => Ok(("png", "png")),
+        "jpg" | "jpeg" => Ok(("jpeg", "jpg")),
+        "webp" => Ok(("webp", "webp")),
+        "bmp" => Ok(("bmp", "bmp")),
+        "gif" => Ok(("gif", "gif")),
+        other => Err(format!(
+            "不支持的目标图片格式: {other}（支持 png/jpeg/webp/bmp/gif）"
+        )),
+    }
+}
+
+fn path_identity_key(path: &Path) -> String {
+    let resolved = path
+        .canonicalize()
+        .or_else(|_| {
+            let parent = path
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let name = path.file_name().unwrap_or_default();
+            Ok::<PathBuf, std::io::Error>(parent.join(name))
+        })
+        .unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy().to_string();
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        s.to_lowercase()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        s
+    }
+}
+
+fn resolve_unique_output_path(
+    src: &Path,
+    output_dir: &Path,
+    suffix: &str,
+    ext: &str,
+    claimed: &mut HashSet<String>,
+) -> PathBuf {
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image");
+    let src_key = path_identity_key(src);
+
+    let mut candidate = output_dir.join(format!("{stem}{suffix}.{ext}"));
+    if path_identity_key(&candidate) == src_key {
+        candidate = output_dir.join(format!("{stem}{suffix}_converted.{ext}"));
+    }
+
+    let mut counter = 1u32;
+    while claimed.contains(&path_identity_key(&candidate))
+        || path_identity_key(&candidate) == src_key
+    {
+        candidate = output_dir.join(format!("{stem}{suffix}_converted_{counter}.{ext}"));
+        counter += 1;
+    }
+    claimed.insert(path_identity_key(&candidate));
+    candidate
+}
+
+fn convert_single_image(
+    input_path: &str,
+    output_dir: &Path,
+    norm_fmt: &str,
+    ext: &str,
+    suffix: &str,
+    req: &ImageConvertRequest,
+    claimed: &mut HashSet<String>,
+) -> ImageConvertResult {
+    let src = Path::new(input_path);
+    let original_bytes = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+    let out_path = resolve_unique_output_path(src, output_dir, suffix, ext, claimed);
+    let out_path_str = out_path.to_string_lossy().to_string();
+
+    let fail = |msg: String| ImageConvertResult {
+        input_path: input_path.to_string(),
+        output_path: out_path_str.clone(),
+        original_bytes,
+        output_bytes: 0,
+        width: 0,
+        height: 0,
+        error: Some(msg),
+    };
+
+    let img = match image::open(src) {
+        Ok(i) => i,
+        Err(e) => return fail(format!("无法解码图片: {e}")),
+    };
+
+    let resized = apply_resize(img, req);
+    let width = resized.width();
+    let height = resized.height();
+
+    let encode_res: Result<(), String> = match norm_fmt {
+        "jpeg" => {
+            let rgb = flatten_to_rgb_white(&resized);
+            File::create(&out_path)
+                .map_err(|e| format!("无法创建输出文件: {e}"))
+                .and_then(|file| {
+                    let mut writer = BufWriter::new(file);
+                    let mut encoder =
+                        JpegEncoder::new_with_quality(&mut writer, req.quality.clamp(1, 100));
+                    encoder
+                        .encode(rgb.as_raw(), width, height, ExtendedColorType::Rgb8)
+                        .map_err(|e| format!("JPEG 编码失败: {e}"))
+                })
+        }
+        "png" => resized
+            .save_with_format(&out_path, ImageFormat::Png)
+            .map_err(|e| format!("PNG 编码失败: {e}")),
+        "webp" => {
+            // shortcut: image 0.25 built-in WebP encoder is lossless-only without libwebp lossy quality control; swap in webp crate when lossy quality knob is needed
+            let rgba = DynamicImage::ImageRgba8(resized.to_rgba8());
+            rgba.save_with_format(&out_path, ImageFormat::WebP)
+                .map_err(|e| format!("WebP 编码失败: {e}"))
+        }
+        "bmp" => {
+            let rgb = DynamicImage::ImageRgb8(flatten_to_rgb_white(&resized));
+            rgb.save_with_format(&out_path, ImageFormat::Bmp)
+                .map_err(|e| format!("BMP 编码失败: {e}"))
+        }
+        "gif" => {
+            let rgba = DynamicImage::ImageRgba8(resized.to_rgba8());
+            rgba.save_with_format(&out_path, ImageFormat::Gif)
+                .map_err(|e| format!("GIF 编码失败: {e}"))
+        }
+        _ => Err(format!("不支持的格式: {norm_fmt}")),
+    };
+
+    if let Err(err) = encode_res {
+        let _ = fs::remove_file(&out_path);
+        return fail(err);
+    }
+
+    let output_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    ImageConvertResult {
+        input_path: input_path.to_string(),
+        output_path: out_path_str,
+        original_bytes,
+        output_bytes,
+        width,
+        height,
+        error: None,
+    }
+}
+
+fn apply_resize(img: DynamicImage, req: &ImageConvertRequest) -> DynamicImage {
+    let orig_w = img.width().max(1);
+    let orig_h = img.height().max(1);
+
+    if let Some(pct) = req.scale_percent.filter(|&p| p > 0 && p != 100) {
+        let pct = pct.clamp(1, 1000) as u64;
+        let new_w = ((orig_w as u64 * pct + 50) / 100).max(1) as u32;
+        let new_h = ((orig_h as u64 * pct + 50) / 100).max(1) as u32;
+        return img.resize_exact(new_w, new_h, FilterType::Lanczos3);
+    }
+
+    let rw = req.resize_width.filter(|&w| w > 0);
+    let rh = req.resize_height.filter(|&h| h > 0);
+    match (rw, rh) {
+        (Some(w), Some(h)) => {
+            if req.keep_aspect {
+                img.resize(w, h, FilterType::Lanczos3)
+            } else {
+                img.resize_exact(w, h, FilterType::Lanczos3)
+            }
+        }
+        (Some(w), None) => {
+            let h = if req.keep_aspect {
+                ((orig_h as u64 * w as u64 + orig_w as u64 / 2) / orig_w as u64).max(1) as u32
+            } else {
+                orig_h
+            };
+            img.resize_exact(w, h, FilterType::Lanczos3)
+        }
+        (None, Some(h)) => {
+            let w = if req.keep_aspect {
+                ((orig_w as u64 * h as u64 + orig_h as u64 / 2) / orig_h as u64).max(1) as u32
+            } else {
+                orig_w
+            };
+            img.resize_exact(w, h, FilterType::Lanczos3)
+        }
+        (None, None) => img,
+    }
+}
+
+/// Composite RGBA onto an opaque white background so transparent PNGs convert cleanly to JPEG/BMP/luma.
+fn flatten_to_rgb_white(img: &DynamicImage) -> RgbImage {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut rgb = RgbImage::new(w, h);
+    for (x, y, px) in rgba.enumerate_pixels() {
+        let a = px[3] as u16;
+        if a == 255 {
+            rgb.put_pixel(x, y, image::Rgb([px[0], px[1], px[2]]));
+        } else {
+            let inv = 255 - a;
+            let r = ((px[0] as u16 * a + 255 * inv + 127) / 255) as u8;
+            let g = ((px[1] as u16 * a + 255 * inv + 127) / 255) as u8;
+            let b = ((px[2] as u16 * a + 255 * inv + 127) / 255) as u8;
+            rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+        }
+    }
+    rgb
+}
+
+// ── QR Code (#9) ────────────────────────────────────────────────────────────
+
+pub(crate) fn validate_hex_color(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    let Some(hex_part) = trimmed.strip_prefix('#') else {
+        return Err(format!("无效的十六进制颜色值: {input}（必须以 # 开头）"));
+    };
+    let valid_len = matches!(hex_part.len(), 3 | 4 | 6 | 8);
+    if !valid_len || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "无效的十六进制颜色值: {input}（仅支持 #RGB/#RGBA/#RRGGBB/#RRGGBBAA）"
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 #[tauri::command]
 pub fn generate_qr_svg(
-    _text: String,
-    _fg: String,
-    _bg: String,
-    _ec_level: String,
+    text: String,
+    fg: String,
+    bg: String,
+    ec_level: String,
 ) -> Result<String, String> {
-    Err("not implemented".into())
+    if text.is_empty() {
+        return Err("二维码内容不能为空".into());
+    }
+    let fg_safe = validate_hex_color(&fg)?;
+    let bg_safe = if bg.trim().eq_ignore_ascii_case("transparent") {
+        "transparent".to_string()
+    } else {
+        validate_hex_color(&bg)?
+    };
+    let level = match ec_level.trim().to_ascii_uppercase().as_str() {
+        "L" => EcLevel::L,
+        "M" | "" => EcLevel::M,
+        "Q" => EcLevel::Q,
+        "H" => EcLevel::H,
+        other => return Err(format!("不支持的容错级别: {other}（可选 L/M/Q/H）")),
+    };
+
+    let code = QrCode::with_error_correction_level(text.as_bytes(), level)
+        .map_err(|e| format!("生成二维码失败: {e}"))?;
+
+    let svg_markup = code
+        .render::<svg::Color>()
+        .min_dimensions(256, 256)
+        .quiet_zone(true)
+        .dark_color(svg::Color(&fg_safe))
+        .light_color(svg::Color(&bg_safe))
+        .build();
+
+    Ok(svg_markup)
 }
 
 #[tauri::command]
 pub fn decode_qr_image(
-    _image_data_url: Option<String>,
-    _image_path: Option<String>,
+    image_data_url: Option<String>,
+    image_path: Option<String>,
 ) -> Result<Vec<String>, String> {
-    Err("not implemented".into())
+    let img = if let Some(data_url) = image_data_url.filter(|s| !s.trim().is_empty()) {
+        let trimmed = data_url.trim();
+        let b64 = if let Some((_, payload)) = trimmed.split_once(',') {
+            payload
+        } else {
+            trimmed
+        };
+        let cleaned: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .map_err(|e| format!("无法解码 Base64 图片数据: {e}"))?;
+        image::load_from_memory(&bytes).map_err(|e| format!("无法解析图片内容: {e}"))?
+    } else if let Some(path) = image_path.filter(|s| !s.trim().is_empty()) {
+        image::open(path.trim()).map_err(|e| format!("无法打开图片文件: {e}"))?
+    } else {
+        return Err("请提供图片 Data URL 或图片路径".into());
+    };
+
+    let flattened = DynamicImage::ImageRgb8(flatten_to_rgb_white(&img));
+    let luma = flattened.to_luma8();
+    let (w, h) = luma.dimensions();
+
+    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(w as usize, h as usize, |x, y| {
+        luma.get_pixel(x as u32, y as u32)[0]
+    });
+
+    let mut payloads = Vec::new();
+    for grid in prepared.detect_grids() {
+        if let Ok((_meta, content)) = grid.decode() {
+            payloads.push(content);
+        }
+    }
+    Ok(payloads)
 }
 
-#[tauri::command]
-pub async fn generate_app_icons(_req: IconGenRequest) -> Result<IconGenResult, String> {
-    Err("not implemented".into())
-}
+// ── App Icon Generator (#10) ────────────────────────────────────────────────
 
 #[tauri::command]
-pub fn get_recorder_status(_state: State<'_, AppState>) -> RecorderStatus {
-    unimplemented!()
+pub async fn generate_app_icons(req: IconGenRequest) -> Result<IconGenResult, String> {
+    tokio::task::spawn_blocking(move || generate_app_icons_blocking(req))
+        .await
+        .map_err(|e| format!("图标生成任务异常: {e}"))?
+}
+
+fn generate_app_icons_blocking(req: IconGenRequest) -> Result<IconGenResult, String> {
+    if req.input_path.trim().is_empty() {
+        return Err("源图片路径不能为空".into());
+    }
+    if req.output_dir.trim().is_empty() {
+        return Err("输出目录不能为空".into());
+    }
+
+    let mut sizes: Vec<u32> = req
+        .sizes
+        .into_iter()
+        .filter(|&s| (1..=2048).contains(&s))
+        .collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+
+    if sizes.is_empty() && !req.generate_ico && !req.generate_icns && !req.generate_manifest {
+        return Err("请至少选择一种输出尺寸或图标格式".into());
+    }
+
+    let source = image::open(expand_tilde(&req.input_path))
+        .map_err(|e| format!("无法打开源图片: {e}"))?;
+    let output_dir = PathBuf::from(expand_tilde(&req.output_dir));
+    fs::create_dir_all(&output_dir).map_err(|e| format!("无法创建输出目录: {e}"))?;
+
+    let mut png_cache: HashMap<u32, Vec<u8>> = HashMap::new();
+    let mut get_png = |size: u32| -> Result<Vec<u8>, String> {
+        if let Some(cached) = png_cache.get(&size) {
+            return Ok(cached.clone());
+        }
+        let canvas = render_square_icon(&source, size);
+        let bytes = encode_rgba_png(&canvas)?;
+        png_cache.insert(size, bytes.clone());
+        Ok(bytes)
+    };
+
+    let mut generated_files = Vec::new();
+    for &size in &sizes {
+        let bytes = get_png(size)?;
+        let out_path = output_dir.join(format!("icon_{size}x{size}.png"));
+        fs::write(&out_path, &bytes).map_err(|e| format!("写入 {} 失败: {e}", out_path.display()))?;
+        generated_files.push(out_path.to_string_lossy().to_string());
+    }
+
+    if req.generate_ico {
+        const ICO_SIZES: &[u32] = &[16, 32, 48, 64, 128, 256];
+        let mut entries = Vec::with_capacity(ICO_SIZES.len());
+        for &s in ICO_SIZES {
+            entries.push((s, get_png(s)?));
+        }
+        let ico_bytes = build_ico_bytes(&entries)?;
+        let ico_path = output_dir.join("favicon.ico");
+        fs::write(&ico_path, ico_bytes).map_err(|e| format!("写入 favicon.ico 失败: {e}"))?;
+        generated_files.push(ico_path.to_string_lossy().to_string());
+    }
+
+    if req.generate_icns {
+        const ICNS_SPEC: &[([u8; 4], u32)] = &[
+            (*b"ic07", 128),
+            (*b"ic08", 256),
+            (*b"ic09", 512),
+            (*b"ic10", 1024),
+            (*b"ic11", 32),
+            (*b"ic12", 64),
+            (*b"ic13", 256),
+            (*b"ic14", 512),
+        ];
+        let mut chunks = Vec::with_capacity(ICNS_SPEC.len());
+        for &(tag, size) in ICNS_SPEC {
+            chunks.push((tag, get_png(size)?));
+        }
+        let icns_bytes = build_icns_bytes(&chunks)?;
+        let icns_path = output_dir.join("AppIcon.icns");
+        fs::write(&icns_path, icns_bytes).map_err(|e| format!("写入 AppIcon.icns 失败: {e}"))?;
+        generated_files.push(icns_path.to_string_lossy().to_string());
+    }
+
+    let manifest_json = if req.generate_manifest {
+        let icons: Vec<serde_json::Value> = sizes
+            .iter()
+            .map(|&s| {
+                serde_json::json!({
+                    "src": format!("icon_{s}x{s}.png"),
+                    "sizes": format!("{s}x{s}"),
+                    "type": "image/png"
+                })
+            })
+            .collect();
+        let manifest = serde_json::json!({
+            "icons": icons
+        });
+        let pretty =
+            serde_json::to_string_pretty(&manifest).map_err(|e| format!("序列化 manifest 失败: {e}"))?;
+        let manifest_path = output_dir.join("manifest.json");
+        fs::write(&manifest_path, &pretty).map_err(|e| format!("写入 manifest.json 失败: {e}"))?;
+        generated_files.push(manifest_path.to_string_lossy().to_string());
+        Some(pretty)
+    } else {
+        None
+    };
+
+    Ok(IconGenResult {
+        output_dir: output_dir.to_string_lossy().to_string(),
+        generated_files,
+        manifest_json,
+    })
+}
+
+fn render_square_icon(source: &DynamicImage, size: u32) -> RgbaImage {
+    if source.width() == source.height() {
+        return source
+            .resize_exact(size, size, FilterType::Lanczos3)
+            .to_rgba8();
+    }
+    let fitted = source.resize(size, size, FilterType::Lanczos3).to_rgba8();
+    let mut canvas = RgbaImage::new(size, size);
+    let offset_x = (size.saturating_sub(fitted.width())) / 2;
+    let offset_y = (size.saturating_sub(fitted.height())) / 2;
+    image::imageops::overlay(&mut canvas, &fitted, offset_x as i64, offset_y as i64);
+    canvas
+}
+
+fn encode_rgba_png(img: &RgbaImage) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let encoder = PngEncoder::new(&mut buf);
+    encoder
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| format!("PNG 编码失败: {e}"))?;
+    Ok(buf)
+}
+
+/// Pure Rust multi-resolution PNG-in-ICO builder (supports 1..=256px entries).
+pub(crate) fn build_ico_bytes(entries: &[(u32, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    if entries.is_empty() || entries.len() > u16::MAX as usize {
+        return Err("ICO 图标条目数量无效".into());
+    }
+    let header_len = 6usize;
+    let dir_len = entries.len() * 16;
+    let total_payload: usize = entries.iter().map(|(_, d)| d.len()).sum();
+    let mut out = Vec::with_capacity(header_len + dir_len + total_payload);
+
+    // ICONDIR header
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // type = 1 (ICO)
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+
+    let mut offset = (header_len + dir_len) as u32;
+    for (size, data) in entries {
+        if *size == 0 || *size > 256 {
+            return Err(format!("ICO 仅支持 1..=256 尺寸，收到 {size}"));
+        }
+        let dim = if *size == 256 { 0u8 } else { *size as u8 };
+        let len_u32 = u32::try_from(data.len()).map_err(|_| "ICO 图像数据过大".to_string())?;
+        out.push(dim); // bWidth
+        out.push(dim); // bHeight
+        out.push(0); // bColorCount
+        out.push(0); // bReserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // wPlanes
+        out.extend_from_slice(&32u16.to_le_bytes()); // wBitCount
+        out.extend_from_slice(&len_u32.to_le_bytes()); // dwBytesInRes
+        out.extend_from_slice(&offset.to_le_bytes()); // dwImageOffset
+        offset = offset
+            .checked_add(len_u32)
+            .ok_or_else(|| "ICO 文件大小溢出".to_string())?;
+    }
+
+    for (_, data) in entries {
+        out.extend_from_slice(data);
+    }
+    Ok(out)
+}
+
+/// Pure Rust macOS ICNS container builder wrapping PNG payloads (cross-platform).
+pub(crate) fn build_icns_bytes(chunks: &[([u8; 4], Vec<u8>)]) -> Result<Vec<u8>, String> {
+    if chunks.is_empty() {
+        return Err("ICNS 块不能为空".into());
+    }
+    let mut total_len: u32 = 8;
+    for (_, data) in chunks {
+        let chunk_len = u32::try_from(data.len())
+            .ok()
+            .and_then(|n| n.checked_add(8))
+            .ok_or_else(|| "ICNS 块大小溢出".to_string())?;
+        total_len = total_len
+            .checked_add(chunk_len)
+            .ok_or_else(|| "ICNS 文件大小溢出".to_string())?;
+    }
+
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.extend_from_slice(b"icns");
+    out.extend_from_slice(&total_len.to_be_bytes());
+    for (tag, data) in chunks {
+        let chunk_len = (data.len() as u32) + 8;
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&chunk_len.to_be_bytes());
+        out.extend_from_slice(data);
+    }
+    Ok(out)
+}
+
+// ── Screen Recorder (#13) ───────────────────────────────────────────────────
+
+#[tauri::command]
+pub fn get_recorder_status(state: State<'_, AppState>) -> RecorderStatus {
+    let has_ffmpeg = command_exists("ffmpeg");
+    let Ok(mut rec) = state.recorder.lock() else {
+        return RecorderStatus {
+            recording: false,
+            format: None,
+            output_path: None,
+            started_at: None,
+            frame_count: 0,
+            has_ffmpeg,
+            engine: "idle".to_string(),
+        };
+    };
+
+    if rec.recording {
+        let child_exited = rec
+            .child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok())
+            .flatten()
+            .is_some();
+        let worker_exited = rec.worker.as_ref().is_some_and(|w| w.is_finished());
+        if child_exited || worker_exited {
+            rec.recording = false;
+        }
+    }
+
+    let frames = rec.frame_count.lock().map(|g| *g).unwrap_or(0);
+    RecorderStatus {
+        recording: rec.recording,
+        format: rec.format.clone(),
+        output_path: rec.output_path.clone(),
+        started_at: rec.started_at,
+        frame_count: frames,
+        has_ffmpeg,
+        engine: rec.engine.clone(),
+    }
 }
 
 #[tauri::command]
 pub fn start_screen_recording(
-    _state: State<'_, AppState>,
-    _req: StartRecordingRequest,
+    state: State<'_, AppState>,
+    req: StartRecordingRequest,
 ) -> Result<RecorderStatus, String> {
-    Err("not implemented".into())
+    let format = req.format.trim().to_ascii_lowercase();
+    if format != "mp4" && format != "gif" {
+        return Err(format!("不支持的录制格式: {}（仅支持 mp4/gif）", req.format));
+    }
+    let output_path = expand_tilde(&req.output_path);
+    if output_path.is_empty() {
+        return Err("输出文件路径不能为空".into());
+    }
+    if let Some(region) = &req.region {
+        if region.width == 0 || region.height == 0 {
+            return Err("录制区域宽高必须大于 0".into());
+        }
+    }
+    if let Some(parent) = Path::new(&output_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("无法创建输出目录: {e}"))?;
+        }
+    }
+
+    let mut rec = state
+        .recorder
+        .lock()
+        .map_err(|e| format!("录屏状态锁异常: {e}"))?;
+
+    if rec.recording {
+        let still_running = rec
+            .child
+            .as_mut()
+            .map(|c| matches!(c.try_wait(), Ok(None)))
+            .unwrap_or(false)
+            || rec.worker.as_ref().is_some_and(|w| !w.is_finished());
+        if still_running {
+            return Err("当前正在录制中，请先停止现有录屏".into());
+        }
+    }
+
+    // Reap any previously finished worker/child before starting a new session.
+    if let Some(mut old_child) = rec.child.take() {
+        let _ = old_child.wait();
+    }
+    if let Some(old_worker) = rec.worker.take() {
+        let _ = old_worker.join();
+    }
+
+    let has_ffmpeg = command_exists("ffmpeg");
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let frame_count = Arc::new(Mutex::new(0u32));
+    let started_at = chrono::Utc::now().timestamp_millis();
+
+    if format == "mp4" {
+        let (child, engine) = spawn_mp4_recorder(&output_path, &req, has_ffmpeg)?;
+        rec.recording = true;
+        rec.format = Some("mp4".to_string());
+        rec.output_path = Some(output_path.clone());
+        rec.started_at = Some(started_at);
+        rec.frame_count = frame_count;
+        rec.stop_flag = stop_flag;
+        rec.child = Some(child);
+        rec.worker = None;
+        rec.engine = engine.to_string();
+    } else {
+        #[cfg(not(target_os = "macos"))]
+        if !has_ffmpeg {
+            return Err(missing_ffmpeg_message());
+        }
+
+        let fps = req.fps.clamp(1, 15);
+        let max_width = req.max_width.unwrap_or(800).clamp(64, 3840);
+        let max_seconds = req.max_seconds.unwrap_or(30).clamp(1, 300);
+        let region = req.region.clone();
+        let out_clone = output_path.clone();
+        let stop_clone = Arc::clone(&stop_flag);
+        let count_clone = Arc::clone(&frame_count);
+
+        let worker = std::thread::Builder::new()
+            .name("doraemon-gif-recorder".to_string())
+            .spawn(move || {
+                run_gif_capture_loop(
+                    &out_clone,
+                    region.as_ref(),
+                    fps,
+                    max_width,
+                    max_seconds,
+                    stop_clone,
+                    count_clone,
+                )
+            })
+            .map_err(|e| format!("无法启动 GIF 录制线程: {e}"))?;
+
+        #[cfg(target_os = "macos")]
+        let engine = "rust-gif-screencapture";
+        #[cfg(not(target_os = "macos"))]
+        let engine = "rust-gif-ffmpeg";
+
+        rec.recording = true;
+        rec.format = Some("gif".to_string());
+        rec.output_path = Some(output_path.clone());
+        rec.started_at = Some(started_at);
+        rec.frame_count = frame_count;
+        rec.stop_flag = stop_flag;
+        rec.child = None;
+        rec.worker = Some(worker);
+        rec.engine = engine.to_string();
+    }
+
+    Ok(RecorderStatus {
+        recording: rec.recording,
+        format: rec.format.clone(),
+        output_path: rec.output_path.clone(),
+        started_at: rec.started_at,
+        frame_count: 0,
+        has_ffmpeg,
+        engine: rec.engine.clone(),
+    })
 }
 
 #[tauri::command]
-pub async fn stop_screen_recording(_state: State<'_, AppState>) -> Result<RecordingResult, String> {
-    Err("not implemented".into())
+pub async fn stop_screen_recording(state: State<'_, AppState>) -> Result<RecordingResult, String> {
+    let (format, output_path, started_at, stop_flag, frame_count, child, worker) = {
+        let mut rec = state
+            .recorder
+            .lock()
+            .map_err(|e| format!("录屏状态锁异常: {e}"))?;
+
+        let has_session = rec.recording || rec.child.is_some() || rec.worker.is_some();
+        if !has_session {
+            return Err("当前没有正在进行的录屏".into());
+        }
+
+        let format = rec.format.take().unwrap_or_else(|| "mp4".to_string());
+        let output_path = rec
+            .output_path
+            .take()
+            .ok_or_else(|| "缺少录屏输出路径".to_string())?;
+        let started_at = rec
+            .started_at
+            .take()
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+        let stop_flag = Arc::clone(&rec.stop_flag);
+        let frame_count = Arc::clone(&rec.frame_count);
+        let child = rec.child.take();
+        let worker = rec.worker.take();
+        rec.recording = false;
+        rec.engine = "idle".to_string();
+
+        (
+            format,
+            output_path,
+            started_at,
+            stop_flag,
+            frame_count,
+            child,
+            worker,
+        )
+    };
+
+    tokio::task::spawn_blocking(move || {
+        stop_flag.store(true, Ordering::SeqCst);
+
+        if let Some(mut c) = child {
+            stop_child_gracefully(&mut c);
+        }
+
+        let mut final_frames = frame_count.lock().map(|g| *g).unwrap_or(0);
+        if let Some(handle) = worker {
+            match handle.join() {
+                Ok(Ok(count)) => final_frames = count,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err("GIF 录制线程意外中止".into()),
+            }
+        }
+
+        let duration_ms = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_sub(started_at)
+            .max(0) as u64;
+        let bytes = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
+        if bytes == 0 {
+            return Err("录屏文件为空或未生成，请确认已授予屏幕录制权限".into());
+        }
+
+        Ok(RecordingResult {
+            output_path,
+            format,
+            bytes,
+            duration_ms,
+            frame_count: final_frames,
+        })
+    })
+    .await
+    .map_err(|e| format!("停止录屏任务异常: {e}"))?
+}
+
+fn spawn_mp4_recorder(
+    output_path: &str,
+    req: &StartRecordingRequest,
+    has_ffmpeg: bool,
+) -> Result<(Child, &'static str), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = has_ffmpeg;
+        let mut cmd = Command::new("/usr/sbin/screencapture");
+        cmd.args(["-v", "-x"]);
+        if let Some(r) = &req.region {
+            cmd.arg("-R")
+                .arg(format!("{},{},{},{}", r.x, r.y, r.width, r.height));
+        }
+        if let Some(secs) = req.max_seconds.filter(|&s| s > 0) {
+            cmd.arg("-V").arg(secs.to_string());
+        }
+        cmd.arg(output_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("无法启动 macOS screencapture: {e}"))?;
+        Ok((child, "screencapture"))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if !has_ffmpeg {
+            return Err(missing_ffmpeg_message());
+        }
+        let fps = req.fps.clamp(1, 60);
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-y", "-f", "gdigrab", "-framerate", &fps.to_string()]);
+        if let Some(r) = &req.region {
+            cmd.args([
+                "-offset_x",
+                &r.x.to_string(),
+                "-offset_y",
+                &r.y.to_string(),
+                "-video_size",
+                &format!("{}x{}", r.width, r.height),
+            ]);
+        }
+        cmd.args(["-i", "desktop"]);
+        if let Some(secs) = req.max_seconds.filter(|&s| s > 0) {
+            cmd.args(["-t", &secs.to_string()]);
+        }
+        cmd.args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            output_path,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("无法启动 ffmpeg: {e}"))?;
+        Ok((child, "ffmpeg"))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if !has_ffmpeg {
+            return Err(missing_ffmpeg_message());
+        }
+        // shortcut: Linux MP4 recording uses ffmpeg x11grab on DISPLAY; add PipeWire/xdg-desktop-portal capture for Wayland-only sessions
+        let fps = req.fps.clamp(1, 60);
+        let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-y", "-f", "x11grab", "-framerate", &fps.to_string()]);
+        let input = if let Some(r) = &req.region {
+            cmd.args(["-video_size", &format!("{}x{}", r.width, r.height)]);
+            format!("{display}+{},{}", r.x, r.y)
+        } else {
+            display
+        };
+        cmd.args(["-i", &input]);
+        if let Some(secs) = req.max_seconds.filter(|&s| s > 0) {
+            cmd.args(["-t", &secs.to_string()]);
+        }
+        cmd.args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            output_path,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("无法启动 ffmpeg: {e}"))?;
+        Ok((child, "ffmpeg"))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn missing_ffmpeg_message() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        "未检测到 ffmpeg，请先安装（例如运行 `winget install Gyan.FFmpeg`）并重启应用。".into()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "未检测到 ffmpeg，请先安装（例如 `sudo apt install ffmpeg` 或 `brew install ffmpeg`）后重试。"
+            .into()
+    }
+}
+
+fn stop_child_gracefully(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        let pid = child.id().to_string();
+        let _ = Command::new("/bin/kill")
+            .args(["-INT", &pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .or_else(|_| Command::new("kill").args(["-INT", &pid]).status());
+    }
+
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"q\n");
+            let _ = stdin.flush();
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn capture_single_png_frame(tmp_path: &Path, region: Option<&ScreenRegion>) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("/usr/sbin/screencapture");
+        cmd.args(["-x", "-t", "png"]);
+        if let Some(r) = region {
+            cmd.arg("-R")
+                .arg(format!("{},{},{},{}", r.x, r.y, r.width, r.height));
+        }
+        let status = cmd
+            .arg(tmp_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("无法调用 screencapture: {e}"))?;
+        if !status.success() {
+            return Err("screencapture 抓帧失败，请检查屏幕录制权限".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-y", "-f", "gdigrab"]);
+        if let Some(r) = region {
+            cmd.args([
+                "-offset_x",
+                &r.x.to_string(),
+                "-offset_y",
+                &r.y.to_string(),
+                "-video_size",
+                &format!("{}x{}", r.width, r.height),
+            ]);
+        }
+        let status = cmd
+            .args(["-i", "desktop", "-frames:v", "1"])
+            .arg(tmp_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("无法调用 ffmpeg: {e}"))?;
+        if !status.success() {
+            return Err("ffmpeg 抓帧失败".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-y", "-f", "x11grab"]);
+        let input = if let Some(r) = region {
+            cmd.args(["-video_size", &format!("{}x{}", r.width, r.height)]);
+            format!("{display}+{},{}", r.x, r.y)
+        } else {
+            display
+        };
+        let status = cmd
+            .args(["-i", &input, "-frames:v", "1"])
+            .arg(tmp_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("无法调用 ffmpeg: {e}"))?;
+        if !status.success() {
+            return Err("ffmpeg 抓帧失败".into());
+        }
+        Ok(())
+    }
+}
+
+fn run_gif_capture_loop(
+    output_path: &str,
+    region: Option<&ScreenRegion>,
+    fps: u8,
+    max_width: u32,
+    max_seconds: u64,
+    stop_flag: Arc<AtomicBool>,
+    frame_count: Arc<Mutex<u32>>,
+) -> Result<u32, String> {
+    let tmp_guard = TempFileGuard(
+        std::env::temp_dir().join(format!("doraemon-gif-frame-{}.png", uuid::Uuid::new_v4())),
+    );
+    let interval = Duration::from_millis((1000 / fps.max(1) as u64).max(1));
+    let max_duration = Duration::from_secs(max_seconds);
+    let session_start = Instant::now();
+
+    let mut encoder: Option<gif::Encoder<BufWriter<File>>> = None;
+    let mut target_dims: Option<(u32, u32)> = None;
+    let mut captured = 0u32;
+    let mut consecutive_errors = 0u32;
+
+    while !stop_flag.load(Ordering::SeqCst) && session_start.elapsed() < max_duration {
+        let frame_start = Instant::now();
+
+        if let Err(err) = capture_single_png_frame(&tmp_guard.0, region) {
+            let _ = fs::remove_file(&tmp_guard.0);
+            consecutive_errors += 1;
+            if captured == 0 && consecutive_errors >= 3 {
+                return Err(err);
+            }
+            if consecutive_errors >= 10 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
+        let decoded = image::open(&tmp_guard.0);
+        let _ = fs::remove_file(&tmp_guard.0);
+
+        let img = match decoded {
+            Ok(i) => {
+                consecutive_errors = 0;
+                i
+            }
+            Err(_) => {
+                consecutive_errors += 1;
+                if consecutive_errors >= 10 {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let (tw, th) = match target_dims {
+            Some(dims) => dims,
+            None => {
+                let w = img.width().max(1);
+                let h = img.height().max(1);
+                let (nw, nh) = if w > max_width {
+                    let nh = ((h as u64 * max_width as u64 + w as u64 / 2) / w as u64).max(1) as u32;
+                    (max_width, nh)
+                } else {
+                    (w, h)
+                };
+                let dims = (nw.min(u16::MAX as u32), nh.min(u16::MAX as u32));
+                let file = File::create(output_path)
+                    .map_err(|e| format!("无法创建 GIF 输出文件: {e}"))?;
+                let writer = BufWriter::new(file);
+                let mut enc = gif::Encoder::new(writer, dims.0 as u16, dims.1 as u16, &[])
+                    .map_err(|e| format!("初始化 GIF 编码器失败: {e}"))?;
+                enc.set_repeat(gif::Repeat::Infinite)
+                    .map_err(|e| format!("设置 GIF 循环失败: {e}"))?;
+                encoder = Some(enc);
+                target_dims = Some(dims);
+                dims
+            }
+        };
+
+        let rgba_img = if img.width() == tw && img.height() == th {
+            img.to_rgba8()
+        } else {
+            img.resize_exact(tw, th, FilterType::Triangle).to_rgba8()
+        };
+
+        // Sleep remaining interval in small ticks so stopping responds immediately.
+        while !stop_flag.load(Ordering::SeqCst) {
+            let elapsed = frame_start.elapsed();
+            if elapsed >= interval {
+                break;
+            }
+            let remaining = interval - elapsed;
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
+
+        let delay_cs = ((frame_start.elapsed().as_millis() + 5) / 10).clamp(2, 200) as u16;
+        let mut raw = rgba_img.into_raw();
+        let mut frame = gif::Frame::from_rgba_speed(tw as u16, th as u16, &mut raw, 10);
+        frame.delay = delay_cs;
+
+        if let Some(enc) = encoder.as_mut() {
+            enc.write_frame(&frame)
+                .map_err(|e| format!("写入 GIF 帧失败: {e}"))?;
+        }
+
+        captured += 1;
+        if let Ok(mut guard) = frame_count.lock() {
+            *guard = captured;
+        }
+    }
+
+    drop(encoder);
+    if captured == 0 {
+        let _ = fs::remove_file(output_path);
+        return Err("未捕获到任何画面，请确认已授予屏幕录制权限".into());
+    }
+
+    Ok(captured)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_hex_color() {
+        assert_eq!(validate_hex_color("#fff").unwrap(), "#fff");
+        assert_eq!(validate_hex_color(" #00AAff ").unwrap(), "#00AAff");
+        assert_eq!(validate_hex_color("#1234").unwrap(), "#1234");
+        assert_eq!(validate_hex_color("#11223344").unwrap(), "#11223344");
+
+        assert!(validate_hex_color("red").is_err());
+        assert!(validate_hex_color("#12").is_err());
+        assert!(validate_hex_color("#12345").is_err());
+        assert!(validate_hex_color("#zzzzzz").is_err());
+        assert!(validate_hex_color("#000\" onload=\"alert(1)").is_err());
+    }
+
+    #[test]
+    fn test_generate_qr_svg_valid_and_safe() {
+        let svg = generate_qr_svg(
+            "https://doraemon.dev".to_string(),
+            "#111827".to_string(),
+            "#ffffff".to_string(),
+            "M".to_string(),
+        )
+        .unwrap();
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("#111827"));
+        assert!(svg.contains("#ffffff"));
+
+        assert!(generate_qr_svg(
+            "".to_string(),
+            "#000000".to_string(),
+            "#ffffff".to_string(),
+            "M".to_string()
+        )
+        .is_err());
+
+        assert!(generate_qr_svg(
+            "hello".to_string(),
+            "#000\"/><script>alert(1)</script>".to_string(),
+            "#ffffff".to_string(),
+            "M".to_string()
+        )
+        .is_err());
+
+        assert!(generate_qr_svg(
+            "hello".to_string(),
+            "#000".to_string(),
+            "#fff".to_string(),
+            "X".to_string()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_build_ico_header_and_offsets() {
+        let png16 = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let png256 = vec![0x89, b'P', b'N', b'G', 9, 8, 7, 6, 5];
+        let ico = build_ico_bytes(&[(16, png16.clone()), (256, png256.clone())]).unwrap();
+
+        // ICONDIR: reserved=0, type=1, count=2
+        assert_eq!(&ico[0..6], &[0, 0, 1, 0, 2, 0]);
+        // Entry 0: 16x16, len=8, offset=6 + 32 = 38
+        assert_eq!(ico[6], 16);
+        assert_eq!(ico[7], 16);
+        assert_eq!(u32::from_le_bytes(ico[14..18].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(ico[18..22].try_into().unwrap()), 38);
+        // Entry 1: 256 encoded as 0x00, len=9, offset=46
+        assert_eq!(ico[22], 0);
+        assert_eq!(ico[23], 0);
+        assert_eq!(u32::from_le_bytes(ico[30..34].try_into().unwrap()), 9);
+        assert_eq!(u32::from_le_bytes(ico[34..38].try_into().unwrap()), 46);
+        // Payloads match
+        assert_eq!(&ico[38..46], png16.as_slice());
+        assert_eq!(&ico[46..55], png256.as_slice());
+    }
+
+    #[test]
+    fn test_build_icns_header_and_chunks() {
+        let c1 = vec![1u8, 2, 3, 4];
+        let c2 = vec![5u8, 6, 7];
+        let icns = build_icns_bytes(&[(*b"ic07", c1.clone()), (*b"ic10", c2.clone())]).unwrap();
+
+        // Total length: 8 + (8 + 4) + (8 + 3) = 31
+        assert_eq!(&icns[0..4], b"icns");
+        assert_eq!(u32::from_be_bytes(icns[4..8].try_into().unwrap()), 31);
+        // Chunk 1
+        assert_eq!(&icns[8..12], b"ic07");
+        assert_eq!(u32::from_be_bytes(icns[12..16].try_into().unwrap()), 12);
+        assert_eq!(&icns[16..20], c1.as_slice());
+        // Chunk 2
+        assert_eq!(&icns[20..24], b"ic10");
+        assert_eq!(u32::from_be_bytes(icns[24..28].try_into().unwrap()), 11);
+        assert_eq!(&icns[28..31], c2.as_slice());
+    }
 }

@@ -1,0 +1,80 @@
+import {
+  AppWindow,
+  ArrowLeftRight,
+  Binary,
+  Braces,
+  Calculator,
+  CalendarClock,
+  ClipboardList,
+  Clock,
+  Coffee,
+  Command,
+  FileCode2,
+  FolderPen,
+  GitCompareArrows,
+  ImageDown,
+  KeyRound,
+  Languages,
+  LayoutGrid,
+  Network,
+  Palette,
+  Pin,
+  Pipette,
+  QrCode,
+  Regex,
+  ScanText,
+  Scissors,
+  Settings,
+  ShieldCheck,
+  StickyNote,
+  Timer,
+  Video,
+  Wrench,
+  type LucideIcon,
+} from "lucide-react";
+
+const ICON_MAP: Record<string, LucideIcon> = {
+  ClipboardList,
+  Scissors,
+  Pin,
+  Pipette,
+  ScanText,
+  Command,
+  FileCode2,
+  ImageDown,
+  QrCode,
+  AppWindow,
+  FolderPen,
+  ShieldCheck,
+  Video,
+  Braces,
+  Binary,
+  Clock,
+  GitCompareArrows,
+  Regex,
+  KeyRound,
+  CalendarClock,
+  Palette,
+  ArrowLeftRight,
+  StickyNote,
+  Languages,
+  Coffee,
+  Timer,
+  Network,
+  Calculator,
+  LayoutGrid,
+  Settings,
+};
+
+export function ToolIcon({
+  name,
+  className = "h-4 w-4",
+  strokeWidth = 1.8,
+}: {
+  name: string;
+  className?: string;
+  strokeWidth?: number;
+}) {
+  const Icon = ICON_MAP[name] ?? Wrench;
+  return <Icon className={className} strokeWidth={strokeWidth} aria-hidden="true" />;
+}
