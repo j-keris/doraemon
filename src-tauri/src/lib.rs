@@ -54,7 +54,10 @@ pub fn run() {
                 if window.label() == "main" {
                     let state = window.app_handle().state::<AppState>();
                     let settings = state.db.load_settings();
-                    if settings.minimize_to_tray {
+                    // On non-macOS there is no Dock icon to reopen a hidden window if the tray icon is disabled.
+                    let can_hide_to_tray = settings.minimize_to_tray
+                        && (cfg!(target_os = "macos") || settings.menubar.enabled);
+                    if can_hide_to_tray {
                         api.prevent_close();
                         let _ = window.hide();
                         tray::sync_macos_activation_policy(window.app_handle(), &settings.menubar);
@@ -62,10 +65,10 @@ pub fn run() {
                         state.shutdown();
                         window.app_handle().exit(0);
                     }
-                } else if window.label() == "palette"
-                    || window.label() == "clipboard"
-                    || window.label() == "menubar"
-                {
+                } else if window.label() == "clipboard" {
+                    api.prevent_close();
+                    commands::system::hide_clipboard_window_internal(window.app_handle(), true);
+                } else if window.label() == "palette" || window.label() == "menubar" {
                     api.prevent_close();
                     let _ = window.hide();
                 } else if (window.label() == "capture" || window.label().starts_with("capture-"))
@@ -86,7 +89,12 @@ pub fn run() {
             commands::system::show_main_window,
             commands::system::toggle_palette_window,
             commands::system::toggle_clipboard_window,
+            commands::system::hide_clipboard_window,
+            commands::system::set_clipboard_window_expanded,
+            commands::system::set_clipboard_window_pinned,
+            commands::system::set_clipboard_paste_stack_active,
             commands::system::toggle_menubar_window,
+            commands::system::toggle_menubar_hidden_icons,
             commands::system::get_menubar_status,
             commands::system::open_capture_window,
             commands::system::get_last_capture,
@@ -99,11 +107,15 @@ pub fn run() {
             // clipboard (#1)
             commands::clipboard::list_clipboard,
             commands::clipboard::toggle_clipboard_pin,
+            commands::clipboard::update_clipboard_item_text,
             commands::clipboard::delete_clipboard_item,
             commands::clipboard::clear_clipboard_history,
             commands::clipboard::copy_text_to_clipboard,
             commands::clipboard::copy_image_base64_to_clipboard,
             commands::clipboard::copy_clipboard_item,
+            commands::clipboard::paste_clipboard_item,
+            commands::clipboard::get_clipboard_app_icons,
+            commands::clipboard::check_clipboard_paste_permission,
             commands::clipboard::get_clipboard_image_data_url,
             commands::clipboard::get_current_clipboard_image,
             // capture / pin / color picker (#2, #3, #4)

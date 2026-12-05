@@ -88,22 +88,266 @@ export type Annotation =
     };
 
 export const ANNOTATION_COLORS = [
-  { hex: "#FF3B30", label: "红" },
-  { hex: "#FF9500", label: "橙" },
-  { hex: "#FFCC00", label: "黄" },
-  { hex: "#34C759", label: "绿" },
-  { hex: "#007AFF", label: "蓝" },
-  { hex: "#AF52DE", label: "紫" },
-  { hex: "#111827", label: "黑" },
-  { hex: "#FFFFFF", label: "白" },
+  { hex: "#FF3B30", label: "红色" },
+  { hex: "#FF9500", label: "橙色" },
+  { hex: "#FFCC00", label: "黄色" },
+  { hex: "#34C759", label: "绿色" },
+  { hex: "#007AFF", label: "蓝色" },
+  { hex: "#AF52DE", label: "紫色" },
+  { hex: "#000000", label: "黑色" },
+  { hex: "#FFFFFF", label: "白色" },
 ] as const;
 
-export const STROKE_WIDTHS = [2.5, 4.5, 8] as const;
-export const HIGHLIGHT_WIDTHS = [14, 22, 32] as const;
-export const TEXT_SIZES = [16, 24, 34] as const;
-export const MOSAIC_BLOCKS = [8, 14, 22] as const;
-export const BLUR_RADII = [6, 12, 20] as const;
-export const STEP_RADII = [13, 17, 22] as const;
+/** Exact 6 ink colors from devoo/src/features/screenshot/screenshotColors.ts */
+export const DEVOO_ANNOTATION_COLORS = [
+  { hex: "#FF3B30", label: "红色" },
+  { hex: "#FFCC00", label: "黄色" },
+  { hex: "#34C759", label: "绿色" },
+  { hex: "#007AFF", label: "蓝色" },
+  { hex: "#000000", label: "黑色" },
+  { hex: "#FFFFFF", label: "白色" },
+] as const;
+
+/** Functional overlay colors independent of light/dark UI theme (from devoo screenshotColors.ts) */
+export const SCREENSHOT_OVERLAY = {
+  backdrop: "#000000",
+  shade: "rgba(0, 0, 0, 0.45)",
+  edge: "#FFFFFF",
+  edgeOuter: "rgba(0, 0, 0, 0.6)",
+  crosshair: "rgba(0, 0, 0, 0.35)",
+} as const;
+
+export type ResizeHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
+
+export const STROKE_WIDTHS = [2, 4, 6] as const;
+export const HIGHLIGHT_WIDTHS = [12, 18, 26] as const;
+export const TEXT_SIZES = [16, 22, 30] as const;
+export const TEXT_LINE_HEIGHT = 1.25;
+export const MOSAIC_BLOCKS = [6, 10, 16] as const;
+export const BLUR_RADII = [4, 8, 14] as const;
+export const STEP_RADII = [11, 14, 18] as const;
+export const WHEEL_GESTURE_GAP_MS = 220;
+
+export function textFont(size: number, scale = 1): string {
+  const idx = Math.max(0, Math.min(2, size));
+  return `500 ${TEXT_SIZES[idx] * scale}px -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif`;
+}
+
+export function isPreciseWheel(event: WheelEvent): boolean {
+  const legacy = (event as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY;
+  if (legacy) return legacy === -3 * event.deltaY;
+  return event.deltaMode === 0 && !Number.isInteger(event.deltaY);
+}
+
+export function pinchZoomFactor(deltaY: number): number {
+  return Math.exp(-Math.max(-50, Math.min(50, deltaY)) / 100);
+}
+
+export function snapToPixelGrid(value: number, scale: number): number {
+  const s = scale > 0 && Number.isFinite(scale) ? scale : 1;
+  return Math.round(value * s) / s;
+}
+
+export function normalizeSelectionToPixelGrid(
+  rect: Rect,
+  bounds: { w: number; h: number },
+  scale = 1,
+): Rect | null {
+  const s = scale > 0 && Number.isFinite(scale) ? scale : 1;
+  const left = Math.max(0, snapToPixelGrid(Math.min(rect.x, rect.x + rect.w), s));
+  const top = Math.max(0, snapToPixelGrid(Math.min(rect.y, rect.y + rect.h), s));
+  const right = Math.min(bounds.w, snapToPixelGrid(Math.max(rect.x, rect.x + rect.w), s));
+  const bottom = Math.min(bounds.h, snapToPixelGrid(Math.max(rect.y, rect.y + rect.h), s));
+  if ((right - left) * s < 1 - 1e-6 || (bottom - top) * s < 1 - 1e-6) return null;
+  return { x: left, y: top, w: right - left, h: bottom - top };
+}
+
+export function rectFromDrag(
+  anchor: Point,
+  point: Point,
+  bounds: { w: number; h: number },
+  square = false,
+): Rect {
+  let x = Math.max(0, Math.min(bounds.w, point.x));
+  let y = Math.max(0, Math.min(bounds.h, point.y));
+  if (square) {
+    const dirX = x >= anchor.x ? 1 : -1;
+    const dirY = y >= anchor.y ? 1 : -1;
+    const room = Math.min(
+      dirX > 0 ? bounds.w - anchor.x : anchor.x,
+      dirY > 0 ? bounds.h - anchor.y : anchor.y,
+    );
+    const side = Math.min(Math.max(Math.abs(x - anchor.x), Math.abs(y - anchor.y)), room);
+    x = anchor.x + dirX * side;
+    y = anchor.y + dirY * side;
+  }
+  return {
+    x: Math.min(anchor.x, x),
+    y: Math.min(anchor.y, y),
+    w: Math.abs(x - anchor.x),
+    h: Math.abs(y - anchor.y),
+  };
+}
+
+export function regionHandleAt(rect: Rect, point: Point, tolerance = 6): ResizeHandle | null {
+  const right = rect.x + rect.w;
+  const bottom = rect.y + rect.h;
+  if (point.x < rect.x - tolerance || point.x > right + tolerance) return null;
+  if (point.y < rect.y - tolerance || point.y > bottom + tolerance) return null;
+  const near = (value: number, edge: number) => Math.abs(value - edge) <= tolerance;
+  const vertical = near(point.y, rect.y) ? "n" : near(point.y, bottom) ? "s" : "";
+  const horizontal = near(point.x, rect.x) ? "w" : near(point.x, right) ? "e" : "";
+  const handle = `${vertical}${horizontal}`;
+  return handle ? (handle as ResizeHandle) : null;
+}
+
+/** Shift-constrain: line/arrow snap to 45° increments; shapes snap to square/circle. */
+export function constrainShape(
+  kind: "rect" | "ellipse" | "arrow" | "line" | "mosaic" | "blur",
+  from: Point,
+  to: Point,
+): Point {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  if (kind === "line" || kind === "arrow") {
+    const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+    const length = Math.hypot(dx, dy);
+    return { x: from.x + Math.cos(angle) * length, y: from.y + Math.sin(angle) * length };
+  }
+  const side = Math.max(Math.abs(dx), Math.abs(dy));
+  return { x: from.x + Math.sign(dx || 1) * side, y: from.y + Math.sign(dy || 1) * side };
+}
+
+let measureCtx: CanvasRenderingContext2D | null = null;
+
+export function textBounds(text: string, at: Point, size: number): Rect {
+  const idx = Math.max(0, Math.min(2, size));
+  const lines = text.split(/\r?\n/);
+  const lineHeight = TEXT_SIZES[idx] * TEXT_LINE_HEIGHT;
+  let width = 0;
+  if (typeof document !== "undefined") {
+    measureCtx ??= document.createElement("canvas").getContext("2d");
+    if (measureCtx) {
+      measureCtx.font = textFont(idx);
+      for (const line of lines) width = Math.max(width, measureCtx.measureText(line).width);
+    }
+  }
+  if (width === 0) {
+    width = Math.max(...lines.map((l) => l.length), 1) * TEXT_SIZES[idx] * 0.6;
+  }
+  return { x: at.x, y: at.y, w: width, h: lines.length * lineHeight };
+}
+
+export function annotationBounds(ann: Annotation): Rect {
+  const idx = Math.max(0, Math.min(2, ann.size));
+  switch (ann.kind) {
+    case "text":
+      return textBounds(ann.text, ann.at, idx);
+    case "step": {
+      const r = STEP_RADII[idx];
+      return { x: ann.at.x - r, y: ann.at.y - r, w: r * 2, h: r * 2 };
+    }
+    case "pen":
+    case "highlighter": {
+      if (ann.points.length === 0) return { x: 0, y: 0, w: 0, h: 0 };
+      let minX = ann.points[0].x;
+      let maxX = minX;
+      let minY = ann.points[0].y;
+      let maxY = minY;
+      for (let i = 1; i < ann.points.length; i += 1) {
+        const p = ann.points[i];
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+      }
+      const pad = (ann.kind === "highlighter" ? HIGHLIGHT_WIDTHS : STROKE_WIDTHS)[idx] / 2;
+      return { x: minX - pad, y: minY - pad, w: maxX + pad - (minX - pad), h: maxY + pad - (minY - pad) };
+    }
+    default:
+      return normalizeRect(ann.from, ann.to);
+  }
+}
+
+function distanceToSegment(p: Point, a: Point, b: Point): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  const t = lenSq === 0 ? 0 : Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+
+function pointInsideRect(r: Rect, p: Point, pad = 0): boolean {
+  return (
+    p.x >= r.x - pad &&
+    p.x <= r.x + r.w + pad &&
+    p.y >= r.y - pad &&
+    p.y <= r.y + r.h + pad
+  );
+}
+
+/** Matches devoo annotations.ts hit-testing (outline for rect/ellipse, interior for mosaic/blur/text/step). */
+export function hitAnnotation(ann: Annotation, point: Point): boolean {
+  const idx = Math.max(0, Math.min(2, ann.size));
+  const tol = 6;
+  switch (ann.kind) {
+    case "rect": {
+      const r = normalizeRect(ann.from, ann.to);
+      return (
+        pointInsideRect(r, point, tol) &&
+        !pointInsideRect(
+          { x: r.x + tol, y: r.y + tol, w: r.w - tol * 2, h: r.h - tol * 2 },
+          point,
+        )
+      );
+    }
+    case "ellipse": {
+      const r = normalizeRect(ann.from, ann.to);
+      const rx = r.w / 2;
+      const ry = r.h / 2;
+      if (rx < 1 || ry < 1) return pointInsideRect(r, point, tol);
+      const nx = (point.x - (r.x + rx)) / rx;
+      const ny = (point.y - (r.y + ry)) / ry;
+      return Math.abs(Math.hypot(nx, ny) - 1) * Math.min(rx, ry) <= tol;
+    }
+    case "line":
+    case "arrow":
+      return distanceToSegment(point, ann.from, ann.to) <= tol + STROKE_WIDTHS[idx];
+    case "pen":
+    case "highlighter": {
+      const w = (ann.kind === "highlighter" ? HIGHLIGHT_WIDTHS : STROKE_WIDTHS)[idx];
+      const pts = ann.points;
+      if (pts.length === 1) return Math.hypot(point.x - pts[0].x, point.y - pts[0].y) <= tol + w;
+      for (let i = 1; i < pts.length; i += 1) {
+        if (distanceToSegment(point, pts[i - 1], pts[i]) <= tol + w / 2) return true;
+      }
+      return false;
+    }
+    default:
+      return pointInsideRect(annotationBounds(ann), point, 2);
+  }
+}
+
+export function annotationAt(list: readonly Annotation[], point: Point): Annotation | null {
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (hitAnnotation(list[i], point)) return list[i];
+  }
+  return null;
+}
+
+export function moveAnnotation(ann: Annotation, dx: number, dy: number): Annotation {
+  const shift = (p: Point): Point => ({ x: p.x + dx, y: p.y + dy });
+  switch (ann.kind) {
+    case "pen":
+    case "highlighter":
+      return { ...ann, points: ann.points.map(shift) };
+    case "text":
+    case "step":
+      return { ...ann, at: shift(ann.at) };
+    default:
+      return { ...ann, from: shift(ann.from), to: shift(ann.to) };
+  }
+}
 
 const MIN_SELECTION_EDGE = 4;
 const MAX_BLUR_SURFACE_DIM = 4096;
@@ -179,10 +423,10 @@ export function nudgeSelectionRect(
 export function isMeaningfulAnnotation(ann: Annotation): boolean {
   if (ann.kind === "step") return true;
   if (ann.kind === "text") return ann.text.trim().length > 0;
-  if ("points" in ann) return ann.points.length >= 2;
+  if ("points" in ann) return ann.points.length >= 1;
   const dx = ann.to.x - ann.from.x;
   const dy = ann.to.y - ann.from.y;
-  return Math.hypot(dx, dy) >= 4;
+  return Math.hypot(dx, dy) >= 3;
 }
 
 export function clearCanvasSurface(canvas: HTMLCanvasElement | null): void {
@@ -208,18 +452,37 @@ function drawArrowHead(
   headLen: number,
 ) {
   const angle = Math.atan2(to.y - from.y, to.x - from.x);
+  const spread = Math.PI / 7;
   ctx.beginPath();
   ctx.moveTo(to.x, to.y);
   ctx.lineTo(
-    to.x - headLen * Math.cos(angle - Math.PI / 6),
-    to.y - headLen * Math.sin(angle - Math.PI / 6),
+    to.x - headLen * Math.cos(angle - spread),
+    to.y - headLen * Math.sin(angle - spread),
   );
   ctx.lineTo(
-    to.x - headLen * Math.cos(angle + Math.PI / 6),
-    to.y - headLen * Math.sin(angle + Math.PI / 6),
+    to.x - headLen * Math.cos(angle + spread),
+    to.y - headLen * Math.sin(angle + spread),
   );
   ctx.closePath();
   ctx.fill();
+}
+
+function drawSmoothStroke(ctx: CanvasRenderingContext2D, points: readonly Point[]) {
+  if (points.length === 0) return;
+  ctx.beginPath();
+  ctx.moveTo(points[0].x, points[0].y);
+  if (points.length === 1) {
+    ctx.lineTo(points[0].x + 0.01, points[0].y);
+  } else {
+    for (let i = 1; i < points.length - 1; i += 1) {
+      const midX = (points[i].x + points[i + 1].x) / 2;
+      const midY = (points[i].y + points[i + 1].y) / 2;
+      ctx.quadraticCurveTo(points[i].x, points[i].y, midX, midY);
+    }
+    const last = points[points.length - 1];
+    ctx.lineTo(last.x, last.y);
+  }
+  ctx.stroke();
 }
 
 function drawMosaicRect(
@@ -409,16 +672,13 @@ export function drawAnnotation(
     }
     case "arrow": {
       const sw = STROKE_WIDTHS[sizeIdx] * scale;
-      const headLen = Math.max(12 * scale, sw * 3.8);
-      const angle = Math.atan2(ann.to.y - ann.from.y, ann.to.x - ann.from.x);
       const dist = Math.hypot(ann.to.x - ann.from.x, ann.to.y - ann.from.y);
-      const lineEnd =
-        dist > headLen
-          ? {
-              x: ann.to.x - headLen * 0.72 * Math.cos(angle),
-              y: ann.to.y - headLen * 0.72 * Math.sin(angle),
-            }
-          : ann.from;
+      const headLen = Math.min(dist, sw * 3 + 10 * scale);
+      const angle = Math.atan2(ann.to.y - ann.from.y, ann.to.x - ann.from.x);
+      const lineEnd = {
+        x: ann.to.x - Math.cos(angle) * headLen * 0.8,
+        y: ann.to.y - Math.sin(angle) * headLen * 0.8,
+      };
       ctx.strokeStyle = ann.color;
       ctx.fillStyle = ann.color;
       ctx.lineWidth = sw;
@@ -430,28 +690,17 @@ export function drawAnnotation(
       break;
     }
     case "pen": {
-      if (ann.points.length < 2) break;
       ctx.strokeStyle = ann.color;
       ctx.lineWidth = STROKE_WIDTHS[sizeIdx] * scale;
-      ctx.beginPath();
-      ctx.moveTo(ann.points[0].x, ann.points[0].y);
-      for (let i = 1; i < ann.points.length; i += 1) {
-        ctx.lineTo(ann.points[i].x, ann.points[i].y);
-      }
-      ctx.stroke();
+      drawSmoothStroke(ctx, ann.points);
       break;
     }
     case "highlighter": {
-      if (ann.points.length < 2) break;
-      ctx.globalAlpha = 0.36;
+      ctx.globalAlpha = 0.4;
+      ctx.lineCap = "square";
       ctx.strokeStyle = ann.color;
       ctx.lineWidth = HIGHLIGHT_WIDTHS[sizeIdx] * scale;
-      ctx.beginPath();
-      ctx.moveTo(ann.points[0].x, ann.points[0].y);
-      for (let i = 1; i < ann.points.length; i += 1) {
-        ctx.lineTo(ann.points[i].x, ann.points[i].y);
-      }
-      ctx.stroke();
+      drawSmoothStroke(ctx, ann.points);
       break;
     }
     case "mosaic": {
@@ -475,13 +724,10 @@ export function drawAnnotation(
       break;
     }
     case "text": {
-      const fontSize = TEXT_SIZES[sizeIdx] * scale;
-      const lineHeight = fontSize * 1.28;
-      ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+      const lineHeight = TEXT_SIZES[sizeIdx] * scale * TEXT_LINE_HEIGHT;
+      ctx.font = textFont(sizeIdx, scale);
       ctx.textBaseline = "top";
       ctx.fillStyle = ann.color;
-      ctx.shadowColor = ann.color === "#FFFFFF" ? "rgba(0,0,0,0.65)" : "rgba(255,255,255,0.45)";
-      ctx.shadowBlur = 3 * scale;
       const lines = ann.text.split(/\r?\n/);
       lines.forEach((line, idx) => {
         ctx.fillText(line, ann.at.x, ann.at.y + idx * lineHeight);
@@ -491,21 +737,15 @@ export function drawAnnotation(
     case "step": {
       const radius = STEP_RADII[sizeIdx] * scale;
       ctx.fillStyle = ann.color;
-      ctx.shadowColor = "rgba(0,0,0,0.28)";
-      ctx.shadowBlur = 4 * scale;
       ctx.beginPath();
       ctx.arc(ann.at.x, ann.at.y, radius, 0, Math.PI * 2);
       ctx.fill();
-      ctx.shadowBlur = 0;
-      ctx.strokeStyle = ann.color === "#FFFFFF" ? "rgba(0,0,0,0.35)" : "rgba(255,255,255,0.9)";
-      ctx.lineWidth = 2 * scale;
-      ctx.stroke();
       ctx.fillStyle =
-        ann.color === "#FFFFFF" || ann.color === "#FFCC00" ? "#111827" : "#FFFFFF";
-      ctx.font = `700 ${Math.round(radius * 1.15)}px -apple-system, BlinkMacSystemFont, sans-serif`;
+        ann.color === "#FFFFFF" || ann.color === "#FFCC00" ? "#000000" : "#FFFFFF";
+      ctx.font = `600 ${Math.round(radius * 1.15)}px Inter, -apple-system, BlinkMacSystemFont, system-ui, sans-serif`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(String(ann.num), ann.at.x, ann.at.y + 0.5 * scale);
+      ctx.fillText(String(ann.num), ann.at.x, ann.at.y + radius * 0.05);
       break;
     }
   }
@@ -588,14 +828,14 @@ const TOOL_BUTTONS: Array<{
   { id: "crop", label: "裁剪", shortcut: "C", icon: Crop },
   { id: "rect", label: "矩形", shortcut: "R", icon: Square },
   { id: "ellipse", label: "椭圆", shortcut: "E", icon: Circle },
-  { id: "arrow", label: "箭头", shortcut: "A", icon: ArrowUpRight },
   { id: "line", label: "直线", shortcut: "L", icon: Minus },
+  { id: "arrow", label: "箭头", shortcut: "A", icon: ArrowUpRight },
   { id: "pen", label: "画笔", shortcut: "P", icon: Pencil },
-  { id: "highlighter", label: "高亮笔", shortcut: "H", icon: Highlighter },
+  { id: "highlighter", label: "荧光笔", shortcut: "M", icon: Highlighter },
   { id: "text", label: "文字", shortcut: "T", icon: Type },
-  { id: "mosaic", label: "马赛克", shortcut: "M", icon: Grid2x2 },
-  { id: "blur", label: "高斯模糊", shortcut: "B", icon: Droplet },
-  { id: "step", label: "序号标记", shortcut: "N", icon: ListOrdered },
+  { id: "mosaic", label: "马赛克", shortcut: "X", icon: Grid2x2 },
+  { id: "blur", label: "模糊", shortcut: "B", icon: Droplet },
+  { id: "step", label: "序号", shortcut: "N", icon: ListOrdered },
 ];
 
 export const AnnotationCanvas = forwardRef<
@@ -887,7 +1127,10 @@ export const AnnotationCanvas = forwardRef<
         return;
       }
       if (!mod && !e.altKey) {
-        const hit = TOOL_BUTTONS.find((t) => t.shortcut.toLowerCase() === key);
+        const hit =
+          key === "h"
+            ? TOOL_BUTTONS.find((t) => t.id === "highlighter")
+            : TOOL_BUTTONS.find((t) => t.shortcut.toLowerCase() === key);
         if (hit) {
           setTool(hit.id);
           if (hit.id !== "crop") setCropRect(null);
@@ -969,16 +1212,7 @@ export const AnnotationCanvas = forwardRef<
     if ("points" in draft) {
       setDraft({ ...draft, points: [...draft.points, pt] });
     } else if ("from" in draft) {
-      let to = pt;
-      if (e.shiftKey && (draft.kind === "rect" || draft.kind === "ellipse")) {
-        const dx = pt.x - draft.from.x;
-        const dy = pt.y - draft.from.y;
-        const side = Math.max(Math.abs(dx), Math.abs(dy));
-        to = {
-          x: draft.from.x + Math.sign(dx || 1) * side,
-          y: draft.from.y + Math.sign(dy || 1) * side,
-        };
-      }
+      const to = e.shiftKey ? constrainShape(draft.kind, draft.from, pt) : pt;
       setDraft({ ...draft, to });
     }
   };
@@ -1011,8 +1245,8 @@ export const AnnotationCanvas = forwardRef<
 
   return (
     <div className={`flex h-full min-h-0 flex-col gap-2.5 ${className}`}>
-      {/* Annotation Toolbar */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1.5 [box-shadow:var(--card-shadow)]">
+      {/* Devoo-aligned Annotation Toolbar */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-black/[0.08] bg-[#FDFDF8]/95 px-2 py-1 text-black/88 shadow-xs dark:border-white/10 dark:bg-[#1F1F1F]/95 dark:text-white/82">
         <div className="flex flex-wrap items-center gap-0.5">
           {TOOL_BUTTONS.map((btn) => {
             const Icon = btn.icon;
@@ -1030,18 +1264,18 @@ export const AnnotationCanvas = forwardRef<
                   if (btn.id !== "crop") setCropRect(null);
                   if (btn.id === "highlighter" && color === "#FF3B30") setColor("#FFCC00");
                 }}
-                className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
+                className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#417CDD] ${
                   active
-                    ? "bg-[var(--cta-bg)] text-[var(--cta-fg)] shadow-xs"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
+                    ? "bg-black/[0.08] text-[#1F1F1E] dark:bg-white/12 dark:text-[#EEEEEE]"
+                    : "bg-transparent text-black/56 hover:bg-black/[0.05] hover:text-black/88 dark:text-white/55 dark:hover:bg-white/[0.06] dark:hover:text-white/85"
                 }`}
               >
-                <Icon className="h-3.5 w-3.5" />
+                <Icon className="h-[15px] w-[15px]" />
               </button>
             );
           })}
 
-          <span className="mx-1.5 h-4 w-px bg-[var(--border-color)]" />
+          <span className="mx-1 h-4 w-px bg-black/[0.08] dark:bg-white/10" />
 
           {/* Stroke / Strength size dots */}
           {showSizeBar && (
@@ -1051,16 +1285,18 @@ export const AnnotationCanvas = forwardRef<
                   key={s}
                   type="button"
                   title={sizeLabels[s]}
+                  aria-label={sizeLabels[s]}
+                  aria-pressed={size === s}
                   onClick={() => setSize(s)}
-                  className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
+                  className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#417CDD] ${
                     size === s
-                      ? "bg-[var(--cindy-surface-selected)] text-[var(--text-primary)]"
-                      : "text-[var(--text-muted)] hover:bg-[var(--cindy-surface-hover)]"
+                      ? "bg-black/[0.08] text-[#1F1F1E] dark:bg-white/12 dark:text-[#EEEEEE]"
+                      : "text-black/56 hover:bg-black/[0.05] hover:text-black/88 dark:text-white/55 dark:hover:bg-white/[0.06] dark:hover:text-white/85"
                   }`}
                 >
                   <span
                     className="rounded-full bg-current"
-                    style={{ width: 5 + s * 3, height: 5 + s * 3 }}
+                    style={{ width: 4 + s * 3, height: 4 + s * 3 }}
                   />
                 </button>
               ))}
@@ -1070,23 +1306,24 @@ export const AnnotationCanvas = forwardRef<
           {/* Color swatches */}
           {showColorBar && (
             <>
-              <span className="mx-1 h-4 w-px bg-[var(--border-color)]" />
-              <div className="flex items-center gap-1">
+              <span className="mx-1 h-4 w-px bg-black/[0.08] dark:bg-white/10" />
+              <div className="flex items-center gap-0.5">
                 {ANNOTATION_COLORS.map((c) => (
                   <button
                     key={c.hex}
                     type="button"
                     title={c.label}
                     aria-label={`颜色 ${c.label}`}
+                    aria-pressed={color === c.hex}
                     onClick={() => setColor(c.hex)}
-                    className={`inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-full transition-transform ${
+                    className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#417CDD] ${
                       color === c.hex
-                        ? "scale-110 ring-2 ring-[var(--accent)] ring-offset-1 ring-offset-[var(--bg-surface)]"
-                        : "hover:scale-105"
+                        ? "bg-black/[0.08] ring-1 ring-black/22 dark:bg-white/15 dark:ring-white/30"
+                        : "bg-transparent hover:bg-black/[0.05] dark:hover:bg-white/10"
                     }`}
                   >
                     <span
-                      className="h-4 w-4 rounded-full border border-black/20 dark:border-white/25"
+                      className="h-4 w-4 rounded-full border border-black/15 dark:border-white/25"
                       style={{ backgroundColor: c.hex }}
                     />
                   </button>
@@ -1095,7 +1332,7 @@ export const AnnotationCanvas = forwardRef<
             </>
           )}
 
-          <span className="mx-1.5 h-4 w-px bg-[var(--border-color)]" />
+          <span className="mx-1 h-4 w-px bg-black/[0.08] dark:bg-white/10" />
 
           {/* Undo / Redo / Reset */}
           <button
@@ -1104,9 +1341,9 @@ export const AnnotationCanvas = forwardRef<
             onClick={undo}
             title="撤销 (⌘Z)"
             aria-label="撤销"
-            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition hover:bg-[var(--cindy-surface-hover)] disabled:cursor-not-allowed disabled:opacity-35"
+            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-black/56 transition-colors hover:bg-black/[0.05] hover:text-black/88 disabled:cursor-default disabled:opacity-35 dark:text-white/55 dark:hover:bg-white/[0.06] dark:hover:text-white/85"
           >
-            <Undo2 className="h-3.5 w-3.5" />
+            <Undo2 className="h-[15px] w-[15px]" />
           </button>
           <button
             type="button"
@@ -1114,9 +1351,9 @@ export const AnnotationCanvas = forwardRef<
             onClick={redo}
             title="重做 (⌘⇧Z)"
             aria-label="重做"
-            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition hover:bg-[var(--cindy-surface-hover)] disabled:cursor-not-allowed disabled:opacity-35"
+            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-black/56 transition-colors hover:bg-black/[0.05] hover:text-black/88 disabled:cursor-default disabled:opacity-35 dark:text-white/55 dark:hover:bg-white/[0.06] dark:hover:text-white/85"
           >
-            <Redo2 className="h-3.5 w-3.5" />
+            <Redo2 className="h-[15px] w-[15px]" />
           </button>
           <button
             type="button"
@@ -1124,9 +1361,9 @@ export const AnnotationCanvas = forwardRef<
             onClick={resetAnnotations}
             title="清空所有标注"
             aria-label="清空所有标注"
-            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition hover:bg-[var(--cindy-surface-hover)] hover:text-rose-500 disabled:cursor-not-allowed disabled:opacity-35"
+            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-black/56 transition-colors hover:bg-black/[0.05] hover:text-rose-500 disabled:cursor-default disabled:opacity-35 dark:text-white/55 dark:hover:bg-white/[0.06] dark:hover:text-rose-400"
           >
-            <RotateCcw className="h-3.5 w-3.5" />
+            <RotateCcw className="h-[15px] w-[15px]" />
           </button>
         </div>
 
@@ -1192,8 +1429,11 @@ export const AnnotationCanvas = forwardRef<
                 left: `${(editingText.at.x / imgSize.width) * 100}%`,
                 top: `${(editingText.at.y / imgSize.height) * 100}%`,
                 color,
+                caretColor: color,
+                outline: "1px dashed #FFFFFF",
+                outlineOffset: 3,
               }}
-              className="absolute z-20 min-w-[120px] resize rounded-md border border-[var(--accent)] bg-black/55 px-2 py-1 text-[14px] font-semibold shadow-md backdrop-blur-xs placeholder:text-white/50 focus:outline-none"
+              className="absolute z-20 min-w-[48px] resize-none overflow-hidden border-0 bg-transparent p-0 text-[16px] leading-[1.25] font-medium focus:shadow-none focus:outline-dashed"
             />
           )}
         </div>

@@ -10,14 +10,25 @@ use crate::models::{
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+#[cfg(not(target_os = "windows"))]
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 
 static LAST_PALETTE_SHOW_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_CLIPBOARD_SHOW_MS: AtomicI64 = AtomicI64::new(0);
+static CLIPBOARD_SUPPRESS_BLUR_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
+static CLIPBOARD_TARGET_PID: AtomicI32 = AtomicI32::new(0);
+static CLIPBOARD_PINNED: AtomicBool = AtomicBool::new(false);
+static CLIPBOARD_EXPANDED: AtomicBool = AtomicBool::new(false);
+static CLIPBOARD_PASTE_STACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+const CLIPBOARD_COMPACT_WIDTH: f64 = 460.0;
+const CLIPBOARD_COMPACT_HEIGHT: f64 = 800.0;
+const CLIPBOARD_EXPANDED_WIDTH: f64 = 680.0;
+const CLIPBOARD_EXPANDED_HEIGHT: f64 = 800.0;
+const CLIPBOARD_EDGE_MARGIN: f64 = 12.0;
 static LAST_MENUBAR_SHOW_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_MENUBAR_HIDE_MS: AtomicI64 = AtomicI64::new(0);
 const MENUBAR_WIDTH: f64 = 356.0;
@@ -261,6 +272,9 @@ fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
         // Guard against hiding both menu bar icon and Dock icon simultaneously.
         settings.menubar.hide_dock_icon = false;
     }
+    if !settings.menubar.hidden_bar_enabled {
+        settings.menubar.hidden_bar_collapsed = false;
+    }
     if settings.sync.listen_port < 1024 {
         settings.sync.listen_port = 39421;
     }
@@ -357,61 +371,257 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-pub fn toggle_clipboard_window_internal(app: &AppHandle) -> Result<(), String> {
-    let now_ms = chrono::Utc::now().timestamp_millis();
+/// Elevate the floating clipboard panel to NSPopUpMenuWindowLevel (101) so it appears
+/// over normal and fullscreen Spaces without casting an OS frame shadow (matches devoo panel-window.js).
+#[cfg(target_os = "macos")]
+fn configure_mac_clipboard_window(win: &tauri::WebviewWindow) {
+    use std::ffi::c_void;
+    const NS_POP_UP_MENU_WINDOW_LEVEL: isize = 101;
+    // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | FullScreenAuxiliary (1<<8)
+    const COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 8);
 
+    let win_main = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        let Ok(ns_win) = win_main.ns_window() else {
+            return;
+        };
+        if ns_win.is_null() {
+            return;
+        }
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let sel_level = sel_registerName(c"setLevel:".as_ptr());
+            let send_level: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            send_level(ns_win, sel_level, NS_POP_UP_MENU_WINDOW_LEVEL);
+
+            let sel_behavior = sel_registerName(c"setCollectionBehavior:".as_ptr());
+            let send_behavior: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            send_behavior(ns_win, sel_behavior, COLLECTION_BEHAVIOR);
+
+            let sel_shadow = sel_registerName(c"setHasShadow:".as_ptr());
+            let send_shadow: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
+                std::mem::transmute(objc_msgSend as *const ());
+            send_shadow(ns_win, sel_shadow, 0);
+            objc_autoreleasePoolPop(pool);
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn configure_mac_clipboard_window(_win: &tauri::WebviewWindow) {}
+
+pub fn compute_clipboard_panel_bounds(
+    wx: f64,
+    wy: f64,
+    ww: f64,
+    wh: f64,
+    expanded: bool,
+) -> (f64, f64, f64, f64) {
+    let target_w = if expanded {
+        CLIPBOARD_EXPANDED_WIDTH
+    } else {
+        CLIPBOARD_COMPACT_WIDTH
+    };
+    let target_h = if expanded {
+        CLIPBOARD_EXPANDED_HEIGHT
+    } else {
+        CLIPBOARD_COMPACT_HEIGHT
+    };
+    let width = target_w.min((ww - CLIPBOARD_EDGE_MARGIN * 2.0).max(1.0));
+    let height = target_h.min((wh - CLIPBOARD_EDGE_MARGIN * 2.0).max(1.0));
+    let x = (wx + (ww - width) / 2.0).round();
+    let y = (wy + (wh - height) / 2.0).round();
+    (x, y, width, height)
+}
+
+fn resolve_clipboard_work_area(app: &AppHandle, anchor: Option<(f64, f64)>) -> Option<(f64, f64, f64, f64)> {
+    let pt = anchor.or_else(current_cursor_global_dip).unwrap_or((0.0, 0.0));
+    if let Some(area) = crate::commands::clipboard::macos_display_work_area(pt.0, pt.1) {
+        return Some(area);
+    }
+    let monitors = app.available_monitors().unwrap_or_default();
+    let picked = monitors
+        .into_iter()
+        .find(|m| {
+            let sf = m.scale_factor();
+            let mp = m.position().to_logical::<f64>(sf);
+            let ms = m.size().to_logical::<f64>(sf);
+            pt.0 >= mp.x && pt.0 < mp.x + ms.width && pt.1 >= mp.y && pt.1 < mp.y + ms.height
+        })
+        .or_else(|| app.primary_monitor().ok().flatten())?;
+    let sf = picked.scale_factor();
+    let mp = picked.position().to_logical::<f64>(sf);
+    let ms = picked.size().to_logical::<f64>(sf);
+    Some((mp.x, mp.y, ms.width, ms.height))
+}
+
+fn apply_clipboard_panel_bounds(
+    app: &AppHandle,
+    win: &tauri::WebviewWindow,
+    anchor: Option<(f64, f64)>,
+    expanded: bool,
+) {
+    if let Some((wx, wy, ww, wh)) = resolve_clipboard_work_area(app, anchor) {
+        let (x, y, w, h) = compute_clipboard_panel_bounds(wx, wy, ww, wh, expanded);
+        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
+        let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
+    } else {
+        let w = if expanded {
+            CLIPBOARD_EXPANDED_WIDTH
+        } else {
+            CLIPBOARD_COMPACT_WIDTH
+        };
+        let h = if expanded {
+            CLIPBOARD_EXPANDED_HEIGHT
+        } else {
+            CLIPBOARD_COMPACT_HEIGHT
+        };
+        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
+        let _ = win.center();
+    }
+}
+
+pub fn get_clipboard_target_pid() -> i32 {
+    CLIPBOARD_TARGET_PID.load(Ordering::SeqCst)
+}
+
+pub fn suppress_clipboard_blur(duration_ms: i64) {
+    let until = chrono::Utc::now().timestamp_millis() + duration_ms.max(0);
+    CLIPBOARD_SUPPRESS_BLUR_UNTIL_MS.store(until, Ordering::SeqCst);
+}
+
+pub fn hide_clipboard_window_internal(app: &AppHandle, restore_focus: bool) {
+    CLIPBOARD_EXPANDED.store(false, Ordering::SeqCst);
+    CLIPBOARD_PASTE_STACK_ACTIVE.store(false, Ordering::SeqCst);
     if let Some(win) = app.get_webview_window("clipboard") {
         if win.is_visible().unwrap_or(false) {
-            win.hide()
-                .map_err(|e| format!("隐藏剪贴板浮窗失败: {e}"))?;
-        } else {
-            LAST_CLIPBOARD_SHOW_MS.store(now_ms, Ordering::SeqCst);
-            let _ = win.center();
-            let _ = win.set_visible_on_all_workspaces(true);
-            win.show()
-                .map_err(|e| format!("显示剪贴板浮窗失败: {e}"))?;
-            win.set_focus()
-                .map_err(|e| format!("聚焦剪贴板浮窗失败: {e}"))?;
-            let _ = app.emit("doraemon://clipboard-window-opened", now_ms);
+            let _ = win.hide();
         }
+    }
+    if restore_focus {
+        let pid = CLIPBOARD_TARGET_PID.load(Ordering::SeqCst);
+        if pid > 0 && pid as u32 != std::process::id() {
+            let _ = crate::commands::clipboard::macos_activate_pid(pid);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn show_clipboard_window_preserve_target(app: &AppHandle) {
+    let _ = show_clipboard_window_with_options(app, true);
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClipboardWindowOpenedPayload {
+    opened_at: i64,
+    accessibility_trusted: bool,
+    pinned: bool,
+    has_target_app: bool,
+}
+
+fn show_clipboard_window_with_options(app: &AppHandle, preserve_target: bool) -> Result<(), String> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let self_pid = std::process::id() as i32;
+
+    if !preserve_target {
+        let already_focused = app
+            .get_webview_window("clipboard")
+            .and_then(|w| w.is_focused().ok())
+            .unwrap_or(false);
+        if !already_focused {
+            let front = crate::commands::clipboard::macos_frontmost_pid();
+            let valid = if front > 0 && front != self_pid { front } else { 0 };
+            CLIPBOARD_TARGET_PID.store(valid, Ordering::SeqCst);
+        }
+    }
+
+    let payload = ClipboardWindowOpenedPayload {
+        opened_at: now_ms,
+        accessibility_trusted: crate::commands::clipboard::macos_can_post_events(false),
+        pinned: CLIPBOARD_PINNED.load(Ordering::SeqCst),
+        has_target_app: CLIPBOARD_TARGET_PID.load(Ordering::SeqCst) > 0,
+    };
+
+    CLIPBOARD_EXPANDED.store(false, Ordering::SeqCst);
+    LAST_CLIPBOARD_SHOW_MS.store(now_ms, Ordering::SeqCst);
+    suppress_clipboard_blur(320);
+
+    if let Some(win) = app.get_webview_window("clipboard") {
+        apply_clipboard_panel_bounds(app, &win, None, false);
+        let _ = win.set_visible_on_all_workspaces(true);
+        configure_mac_clipboard_window(&win);
+        win.show()
+            .map_err(|e| format!("显示剪贴板浮窗失败: {e}"))?;
+        win.set_focus()
+            .map_err(|e| format!("聚焦剪贴板浮窗失败: {e}"))?;
+        let _ = app.emit_to("clipboard", "doraemon://clipboard-window-opened", payload);
         return Ok(());
     }
 
-    LAST_CLIPBOARD_SHOW_MS.store(now_ms, Ordering::SeqCst);
-    let win = WebviewWindowBuilder::new(
+    let (init_x, init_y, init_w, init_h) = resolve_clipboard_work_area(app, None)
+        .map(|(wx, wy, ww, wh)| compute_clipboard_panel_bounds(wx, wy, ww, wh, false))
+        .unwrap_or((0.0, 0.0, CLIPBOARD_COMPACT_WIDTH, CLIPBOARD_COMPACT_HEIGHT));
+
+    let mut builder = WebviewWindowBuilder::new(
         app,
         "clipboard",
         WebviewUrl::App("index.html?window=clipboard".into()),
     )
     .title("Doraemon 剪贴板")
-    .inner_size(480.0, 640.0)
-    .center()
+    .inner_size(init_w, init_h)
     .decorations(false)
     .transparent(true)
     .always_on_top(true)
     .skip_taskbar(true)
     .resizable(false)
     .shadow(false)
-    .focused(true)
-    .build()
-    .map_err(|e| format!("创建剪贴板浮窗失败: {e}"))?;
+    .focused(true);
+
+    if resolve_clipboard_work_area(app, None).is_some() {
+        builder = builder.position(init_x, init_y);
+    } else {
+        builder = builder.center();
+    }
+
+    let win = builder
+        .build()
+        .map_err(|e| format!("创建剪贴板浮窗失败: {e}"))?;
 
     let _ = win.set_visible_on_all_workspaces(true);
+    configure_mac_clipboard_window(&win);
 
-    let win_for_blur = win.clone();
+    let app_for_blur = app.clone();
     win.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
-            let elapsed = chrono::Utc::now().timestamp_millis()
-                - LAST_CLIPBOARD_SHOW_MS.load(Ordering::SeqCst);
-            if elapsed > PALETTE_BLUR_DEBOUNCE_MS {
-                let _ = win_for_blur.hide();
+            let now = chrono::Utc::now().timestamp_millis();
+            let elapsed = now - LAST_CLIPBOARD_SHOW_MS.load(Ordering::SeqCst);
+            if elapsed <= PALETTE_BLUR_DEBOUNCE_MS
+                || now < CLIPBOARD_SUPPRESS_BLUR_UNTIL_MS.load(Ordering::SeqCst)
+                || CLIPBOARD_PINNED.load(Ordering::SeqCst)
+                || CLIPBOARD_PASTE_STACK_ACTIVE.load(Ordering::SeqCst)
+            {
+                return;
             }
+            hide_clipboard_window_internal(&app_for_blur, false);
         }
     });
 
     let _ = win.set_focus();
-    let _ = app.emit("doraemon://clipboard-window-opened", now_ms);
+    let _ = app.emit_to("clipboard", "doraemon://clipboard-window-opened", payload);
     Ok(())
+}
+
+pub fn toggle_clipboard_window_internal(app: &AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("clipboard") {
+        if win.is_visible().unwrap_or(false) {
+            hide_clipboard_window_internal(app, true);
+            return Ok(());
+        }
+    }
+    show_clipboard_window_with_options(app, false)
 }
 
 fn position_menubar_window(app: &AppHandle, win: &tauri::WebviewWindow, anchor: Option<tauri::Rect>) {
@@ -468,7 +678,12 @@ fn position_menubar_window(app: &AppHandle, win: &tauri::WebviewWindow, anchor: 
         let mp = m.position().to_logical::<f64>(sf);
         let ms = m.size().to_logical::<f64>(sf);
         let x = (mp.x + ms.width - MENUBAR_WIDTH - 12.0).max(mp.x + 8.0);
-        let y = mp.y + 32.0;
+        // On Windows, fallback near the bottom-right system tray above the taskbar.
+        let y = if cfg!(target_os = "windows") {
+            (mp.y + ms.height - MENUBAR_HEIGHT - 52.0).max(mp.y + 8.0)
+        } else {
+            mp.y + 32.0
+        };
         let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
     }
 }
@@ -932,8 +1147,50 @@ pub async fn toggle_clipboard_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn hide_clipboard_window(app: AppHandle, restore_focus: Option<bool>) -> Result<(), String> {
+    hide_clipboard_window_internal(&app, restore_focus.unwrap_or(true));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_clipboard_window_expanded(app: AppHandle, expanded: bool) -> Result<bool, String> {
+    let prev = CLIPBOARD_EXPANDED.swap(expanded, Ordering::SeqCst);
+    if prev == expanded {
+        return Ok(expanded);
+    }
+    if let Some(win) = app.get_webview_window("clipboard") {
+        let anchor = (|| {
+            let sf = win.scale_factor().ok().unwrap_or(1.0).max(1.0);
+            let pos = win.outer_position().ok()?.to_logical::<f64>(sf);
+            let size = win.outer_size().ok()?.to_logical::<f64>(sf);
+            Some((pos.x + size.width / 2.0, pos.y + size.height / 2.0))
+        })();
+        suppress_clipboard_blur(260);
+        apply_clipboard_panel_bounds(&app, &win, anchor, expanded);
+    }
+    Ok(expanded)
+}
+
+#[tauri::command]
+pub fn set_clipboard_window_pinned(pinned: bool) -> bool {
+    CLIPBOARD_PINNED.store(pinned, Ordering::SeqCst);
+    pinned
+}
+
+#[tauri::command]
+pub fn set_clipboard_paste_stack_active(active: bool) -> bool {
+    CLIPBOARD_PASTE_STACK_ACTIVE.store(active, Ordering::SeqCst);
+    active
+}
+
+#[tauri::command]
 pub async fn toggle_menubar_window(app: AppHandle) -> Result<(), String> {
     toggle_menubar_window_internal(&app, None)
+}
+
+#[tauri::command]
+pub fn toggle_menubar_hidden_icons(app: AppHandle) -> Result<bool, String> {
+    crate::tray::toggle_hidden_bar(&app)
 }
 
 #[tauri::command]
@@ -1662,5 +1919,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.color_history.unwrap()[0].hex, "#AABBCC");
+    }
+
+    #[test]
+    fn clipboard_panel_bounds_match_devoo_compact_expanded_and_clamp() {
+        assert_eq!(
+            compute_clipboard_panel_bounds(0.0, 25.0, 1440.0, 875.0, false),
+            (490.0, 63.0, 460.0, 800.0)
+        );
+        assert_eq!(
+            compute_clipboard_panel_bounds(0.0, 25.0, 1440.0, 875.0, true),
+            (380.0, 63.0, 680.0, 800.0)
+        );
+        // Small display clamps cleanly with 12px margin on each side.
+        assert_eq!(
+            compute_clipboard_panel_bounds(100.0, 0.0, 600.0, 700.0, true),
+            (112.0, 12.0, 576.0, 676.0)
+        );
     }
 }

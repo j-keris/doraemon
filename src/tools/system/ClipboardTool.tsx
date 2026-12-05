@@ -2,141 +2,111 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Braces,
   Check,
-  ClipboardList,
-  Code2,
   Copy,
-  FileText,
+  Eye,
   FolderOpen,
   GitCompareArrows,
-  Image as ImageIcon,
+  Inbox,
   Languages,
   Palette,
   PanelTopOpen,
+  Pencil,
   Pin,
-  PinOff,
   QrCode,
   RefreshCw,
+  Save,
   ScanText,
   Search,
-  Sparkles,
+  Star,
   StickyNote,
   Trash2,
   X,
+  Zap,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { Badge, Button, NativeOnlyNotice, ToolShell } from "@/components/ui";
 import {
-  Badge,
-  Button,
-  CopyButton,
-  EmptyState,
-  NativeOnlyNotice,
-  ToolShell,
-  formatRelativeTime,
-} from "@/components/ui";
+  DEVELOPER_TRANSFORMS,
+  KIND_LABELS,
+  estimateItemByteSize,
+  formatByteMetric,
+  formatCardTimestamp,
+  formatItemMetric,
+  inferDisplayKind,
+  parseColorString,
+  previewTextTransform,
+  splitFilePaths,
+} from "@/lib/clipboardUtils";
 import { api, copyImageDataUrl, copyText, isTauri } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type { ClipboardItem } from "@/types/tools";
 
 type FilterTab = "all" | "text" | "code" | "image" | "file" | "pinned";
+type InspectorTab = "preview" | "transform" | "edit";
 
-const FILTER_TABS: Array<{ id: FilterTab; label: string }> = [
-  { id: "all", label: "全部" },
-  { id: "text", label: "文本" },
-  { id: "code", label: "代码" },
-  { id: "image", label: "图片" },
-  { id: "file", label: "文件" },
-  { id: "pinned", label: "已置顶" },
+interface FilterTabConfig {
+  id: FilterTab;
+  label: string;
+  badgeBgLight: string;
+  badgeTextLight: string;
+  badgeBgDark: string;
+  badgeTextDark: string;
+}
+
+const FILTER_TABS: readonly FilterTabConfig[] = [
+  {
+    id: "all",
+    label: "全部",
+    badgeBgLight: "#417CDD",
+    badgeTextLight: "#FFFFFF",
+    badgeBgDark: "#417CDD",
+    badgeTextDark: "#FFFFFF",
+  },
+  {
+    id: "text",
+    label: "文本",
+    badgeBgLight: "rgba(16, 185, 129, 0.14)",
+    badgeTextLight: "#047857",
+    badgeBgDark: "rgba(16, 185, 129, 0.22)",
+    badgeTextDark: "#6EE7B7",
+  },
+  {
+    id: "code",
+    label: "代码",
+    badgeBgLight: "rgba(13, 148, 136, 0.14)",
+    badgeTextLight: "#0F766E",
+    badgeBgDark: "rgba(20, 184, 166, 0.22)",
+    badgeTextDark: "#5EEAD4",
+  },
+  {
+    id: "image",
+    label: "图片",
+    badgeBgLight: "rgba(245, 158, 11, 0.16)",
+    badgeTextLight: "#B45309",
+    badgeBgDark: "rgba(245, 158, 11, 0.22)",
+    badgeTextDark: "#FCD34D",
+  },
+  {
+    id: "file",
+    label: "文件",
+    badgeBgLight: "rgba(65, 124, 221, 0.14)",
+    badgeTextLight: "#2B59A8",
+    badgeBgDark: "rgba(65, 124, 221, 0.24)",
+    badgeTextDark: "#7CA8F0",
+  },
+  {
+    id: "pinned",
+    label: "收藏",
+    badgeBgLight: "rgba(217, 119, 6, 0.14)",
+    badgeTextLight: "#92400E",
+    badgeBgDark: "rgba(245, 158, 11, 0.20)",
+    badgeTextDark: "#FBBF24",
+  },
 ];
 
-const QUICK_TRANSFORMS = [
-  { id: "json-pretty", label: "JSON 美化" },
-  { id: "json-minify", label: "JSON 压缩" },
-  { id: "base64-encode", label: "B64 编码" },
-  { id: "base64-decode", label: "B64 解码" },
-  { id: "url-encode", label: "URL 编码" },
-  { id: "url-decode", label: "URL 解码" },
-  { id: "trim", label: "去空白" },
-  { id: "single-line", label: "转单行" },
-  { id: "uppercase", label: "大写" },
-  { id: "lowercase", label: "小写" },
-  { id: "timestamp-convert", label: "时间戳互转" },
-] as const;
-
-type TransformId = (typeof QUICK_TRANSFORMS)[number]["id"];
-
-function utf8ToBase64(str: string): string {
-  const bytes = new TextEncoder().encode(str);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
-  return btoa(binary);
-}
-
-function base64ToUtf8(b64: string): string {
-  const cleaned = b64.trim().replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
-  if (!cleaned) return "";
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned) || cleaned.length % 4 === 1) {
-    throw new Error("无效的 Base64 格式");
-  }
-  const padded = cleaned.length % 4 === 0 ? cleaned : cleaned + "=".repeat(4 - (cleaned.length % 4));
-  const binary = atob(padded);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-}
-
-function formatDateTime(date: Date): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
-    date.getHours(),
-  )}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
-}
-
-function applyTransform(input: string, id: TransformId): string {
-  switch (id) {
-    case "json-pretty":
-      return JSON.stringify(JSON.parse(input.trim()), null, 2);
-    case "json-minify":
-      return JSON.stringify(JSON.parse(input.trim()));
-    case "base64-encode":
-      return utf8ToBase64(input);
-    case "base64-decode":
-      return base64ToUtf8(input);
-    case "url-encode":
-      return encodeURIComponent(input);
-    case "url-decode":
-      return decodeURIComponent(input.trim());
-    case "trim":
-      return input
-        .split(/\r?\n/)
-        .map((line) => line.trimEnd())
-        .join("\n")
-        .trim();
-    case "single-line":
-      return input.replace(/\r?\n+/g, " ").replace(/\s{2,}/g, " ").trim();
-    case "uppercase":
-      return input.toUpperCase();
-    case "lowercase":
-      return input.toLowerCase();
-    case "timestamp-convert": {
-      const trimmed = input.trim();
-      if (/^\d{10}$/.test(trimmed)) {
-        const d = new Date(Number(trimmed) * 1000);
-        if (!Number.isNaN(d.getTime())) return formatDateTime(d);
-      }
-      if (/^\d{13}$/.test(trimmed)) {
-        const d = new Date(Number(trimmed));
-        if (!Number.isNaN(d.getTime())) return formatDateTime(d);
-      }
-      const d = new Date(trimmed);
-      if (!Number.isNaN(d.getTime())) return String(d.getTime());
-      throw new Error("不是有效的 10/13 位时间戳或日期格式");
-    }
-  }
-}
-
 function makeDemoImageSvgDataUrl(): string {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0071e3"/><stop offset="100%" stop-color="#5856d6"/></linearGradient></defs><rect width="640" height="360" rx="16" fill="url(#g)"/><text x="48" y="164" fill="white" font-family="-apple-system,sans-serif" font-size="30" font-weight="600">Doraemon Preview Capture</text><text x="48" y="210" fill="rgba(255,255,255,0.8)" font-family="monospace" font-size="18">640 × 360 · 浏览器预览示例图片</text></svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#417CDD"/><stop offset="100%" stop-color="#4DAAA0"/></linearGradient></defs><rect width="640" height="360" rx="16" fill="url(#g)"/><text x="48" y="164" fill="white" font-family="-apple-system,sans-serif" font-size="30" font-weight="600">Doraemon Preview Capture</text><text x="48" y="210" fill="rgba(255,255,255,0.8)" font-family="monospace" font-size="18">640 × 360 · 浏览器预览示例图片</text></svg>`;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
@@ -152,6 +122,8 @@ function createDemoItems(): ClipboardItem[] {
       hash: "d1",
       pinned: true,
       charCount: 92,
+      byteSize: 92,
+      useCount: 3,
       createdAt: now - 35_000,
       updatedAt: now - 35_000,
     },
@@ -164,6 +136,8 @@ function createDemoItems(): ClipboardItem[] {
       hash: "d2",
       pinned: false,
       charCount: 49,
+      byteSize: 112,
+      useCount: 1,
       createdAt: now - 4 * 60_000,
       updatedAt: now - 4 * 60_000,
     },
@@ -178,6 +152,8 @@ function createDemoItems(): ClipboardItem[] {
       hash: "d3",
       pinned: false,
       charCount: 0,
+      byteSize: 48_200,
+      useCount: 0,
       createdAt: now - 18 * 60_000,
       updatedAt: now - 18 * 60_000,
     },
@@ -190,18 +166,22 @@ function createDemoItems(): ClipboardItem[] {
       hash: "d4",
       pinned: false,
       charCount: 10,
+      byteSize: 10,
+      useCount: 0,
       createdAt: now - 52 * 60_000,
       updatedAt: now - 52 * 60_000,
     },
     {
       id: "demo-5",
       kind: "text",
-      content: "#0071E3",
-      preview: "#0071E3",
+      content: "#417CDD",
+      preview: "#417CDD",
       sourceApp: "Figma",
       hash: "d5",
       pinned: false,
       charCount: 7,
+      byteSize: 7,
+      useCount: 2,
       createdAt: now - 2 * 3600_000,
       updatedAt: now - 2 * 3600_000,
     },
@@ -214,34 +194,18 @@ function createDemoItems(): ClipboardItem[] {
       hash: "d6",
       pinned: false,
       charCount: 70,
+      byteSize: 70,
+      useCount: 0,
       createdAt: now - 5 * 3600_000,
       updatedAt: now - 5 * 3600_000,
     },
   ];
 }
 
-function isHexColor(text: string): string | null {
-  const t = text.trim();
-  if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(t)) return t;
-  return null;
-}
-
-function kindMeta(kind: string) {
-  switch (kind) {
-    case "code":
-      return { label: "代码", icon: Code2, tone: "blue" as const };
-    case "image":
-      return { label: "图片", icon: ImageIcon, tone: "green" as const };
-    case "file":
-      return { label: "文件", icon: FolderOpen, tone: "amber" as const };
-    default:
-      return { label: "文本", icon: FileText, tone: "neutral" as const };
-  }
-}
-
 export default function ClipboardTool() {
   const sendHandoff = useAppStore((s) => s.sendHandoff);
   const toast = useAppStore((s) => s.toast);
+  const isDark = useAppStore((s) => s.resolvedTheme === "dark");
 
   const [items, setItems] = useState<ClipboardItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -250,14 +214,17 @@ export default function ClipboardTool() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [imageCache, setImageCache] = useState<Record<string, string>>({});
+  const [iconCache, setIconCache] = useState<Record<string, string>>({});
   const [imgZoom, setImgZoom] = useState(1);
-  const [transformResult, setTransformResult] = useState<{ label: string; output: string } | null>(
-    null,
-  );
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("preview");
+  const [selectedTransform, setSelectedTransform] = useState<string>("json-pretty");
+  const [draftText, setDraftText] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
 
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const pendingImagesRef = useRef<Set<string>>(new Set());
+  const requestedBundlesRef = useRef<Set<string>>(new Set());
   const fetchItemsRef = useRef<() => Promise<void>>(async () => {});
   const demoMode = !isTauri();
 
@@ -290,11 +257,10 @@ export default function ClipboardTool() {
   useEffect(() => {
     const timer = setTimeout(() => {
       void fetchItems();
-    }, 90);
+    }, 80);
     return () => clearTimeout(timer);
   }, [fetchItems]);
 
-  // Listen to backend clipboard watcher updates ONCE (StrictMode / unmount-safe)
   useEffect(() => {
     if (demoMode) return;
     let disposed = false;
@@ -321,7 +287,10 @@ export default function ClipboardTool() {
     const q = query.trim().toLowerCase();
     return items.filter((item) => {
       if (filter === "pinned" && !item.pinned) return false;
-      if (filter !== "all" && filter !== "pinned" && item.kind !== filter) return false;
+      if (filter === "text" && item.kind !== "text" && item.kind !== "code") return false;
+      if (filter !== "all" && filter !== "pinned" && filter !== "text" && item.kind !== filter) {
+        return false;
+      }
       if (!q) return true;
       return (
         item.content.toLowerCase().includes(q) ||
@@ -331,7 +300,6 @@ export default function ClipboardTool() {
     });
   }, [demoMode, filter, items, query]);
 
-  // Keep valid selection
   useEffect(() => {
     if (visibleItems.length === 0) {
       setSelectedId(null);
@@ -347,13 +315,20 @@ export default function ClipboardTool() {
     [selectedId, visibleItems],
   );
 
-  // Reset inspector transform & zoom when switching items
-  useEffect(() => {
-    setTransformResult(null);
-    setImgZoom(1);
-  }, [selectedId]);
+  const isTextCapable = Boolean(
+    selectedItem && selectedItem.kind !== "image" && selectedItem.kind !== "file",
+  );
 
-  // Lazy load thumbnails for visible image entries
+  useEffect(() => {
+    setImgZoom(1);
+    if (selectedItem) {
+      setDraftText(selectedItem.content);
+      if (selectedItem.kind === "image" || selectedItem.kind === "file") {
+        setInspectorTab("preview");
+      }
+    }
+  }, [selectedItem]);
+
   const ensureImageLoaded = useCallback(
     (id: string) => {
       if (demoMode || imageCache[id] || pendingImagesRef.current.has(id)) return;
@@ -380,6 +355,35 @@ export default function ClipboardTool() {
   useEffect(() => {
     if (selectedItem?.kind === "image") ensureImageLoaded(selectedItem.id);
   }, [ensureImageLoaded, selectedItem]);
+
+  useEffect(() => {
+    if (demoMode) return;
+    const missing: string[] = [];
+    for (const item of visibleItems.slice(0, 64)) {
+      const bid = item.sourceBundle?.trim();
+      if (!bid || iconCache[bid] || requestedBundlesRef.current.has(bid)) continue;
+      requestedBundlesRef.current.add(bid);
+      missing.push(bid);
+    }
+    if (missing.length === 0) return;
+    let cancelled = false;
+    void api
+      .getClipboardAppIcons(missing)
+      .then((fetched) => {
+        if (cancelled || !fetched) return;
+        const entries = Object.entries(fetched).filter(([, u]) => Boolean(u));
+        if (entries.length === 0) return;
+        setIconCache((prev) => {
+          const next = { ...prev };
+          for (const [bid, u] of entries) next[bid] = u;
+          return next;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [demoMode, iconCache, visibleItems]);
 
   const handleCopyItem = useCallback(
     async (item: ClipboardItem, plainText = false) => {
@@ -422,7 +426,7 @@ export default function ClipboardTool() {
             .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt),
         );
       } catch (e) {
-        toast(`置顶操作失败: ${String(e)}`, "error");
+        toast(`收藏操作失败: ${String(e)}`, "error");
       }
     },
     [demoMode, toast],
@@ -446,17 +450,43 @@ export default function ClipboardTool() {
     [demoMode, toast],
   );
 
-  const handleTransform = async (id: TransformId, label: string) => {
-    if (!selectedItem) return;
-    try {
-      const output = applyTransform(selectedItem.content, id);
-      setTransformResult({ label, output });
-      await copyText(output);
-      toast(`${label} 完成并已复制`, "success");
-    } catch (e) {
-      toast(`${label} 失败: ${e instanceof Error ? e.message : String(e)}`, "error");
-    }
-  };
+  const handleSaveEdit = useCallback(
+    async (copyAfter = false) => {
+      if (!selectedItem || savingEdit) return;
+      setSavingEdit(true);
+      try {
+        if (demoMode) {
+          setItems((prev) =>
+            prev.map((x) =>
+              x.id === selectedItem.id
+                ? {
+                    ...x,
+                    content: draftText,
+                    preview: draftText.slice(0, 300),
+                    charCount: draftText.length,
+                    updatedAt: Date.now(),
+                  }
+                : x,
+            ),
+          );
+        } else if (draftText !== selectedItem.content) {
+          const updated = await api.updateClipboardItemText(selectedItem.id, draftText);
+          setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+        }
+        if (copyAfter) {
+          await copyText(draftText);
+          toast("已保存并复制到剪贴板", "success");
+        } else {
+          toast("已更新文本内容", "success");
+        }
+      } catch (e) {
+        toast(`保存失败: ${e instanceof Error ? e.message : String(e)}`, "error");
+      } finally {
+        setSavingEdit(false);
+      }
+    },
+    [demoMode, draftText, savingEdit, selectedItem, toast],
+  );
 
   const handlePinImage = async (dataUrl: string) => {
     if (isTauri()) {
@@ -471,7 +501,6 @@ export default function ClipboardTool() {
     }
   };
 
-  // Keyboard navigation (with IME guard)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
@@ -483,12 +512,24 @@ export default function ClipboardTool() {
         searchRef.current?.select();
         return;
       }
-      if (target?.tagName === "TEXTAREA" || (target?.tagName === "INPUT" && target !== searchRef.current)) {
+      if (
+        target?.tagName === "TEXTAREA" ||
+        (target?.tagName === "INPUT" && target !== searchRef.current)
+      ) {
         return;
       }
       if (visibleItems.length === 0) return;
-      const curIdx = visibleItems.findIndex((x) => x.id === selectedId);
 
+      if (mod && !e.altKey && /^[1-9]$/.test(e.key)) {
+        const hit = visibleItems[Number(e.key) - 1];
+        if (hit) {
+          e.preventDefault();
+          void handleCopyItem(hit, e.shiftKey);
+        }
+        return;
+      }
+
+      const curIdx = visibleItems.findIndex((x) => x.id === selectedId);
       if (e.key === "ArrowDown") {
         e.preventDefault();
         const next = visibleItems[Math.min(visibleItems.length - 1, curIdx + 1)];
@@ -510,7 +551,7 @@ export default function ClipboardTool() {
       } else if (e.key === "Enter" && selectedItem) {
         e.preventDefault();
         void handleCopyItem(selectedItem, e.shiftKey);
-      } else if (mod && e.key.toLowerCase() === "d" && selectedItem) {
+      } else if (mod && (e.key.toLowerCase() === "d" || e.key.toLowerCase() === "s") && selectedItem) {
         e.preventDefault();
         void handleTogglePin(selectedItem);
       } else if (mod && (e.key === "Backspace" || e.key === "Delete") && selectedItem) {
@@ -523,13 +564,23 @@ export default function ClipboardTool() {
   }, [handleCopyItem, handleDelete, handleTogglePin, selectedId, selectedItem, visibleItems]);
 
   const selectedImageUrl = selectedItem?.kind === "image" ? imageCache[selectedItem.id] : undefined;
-  const detectedHex =
-    selectedItem && selectedItem.kind !== "image" ? isHexColor(selectedItem.content) : null;
+  const detectedColor =
+    selectedItem && selectedItem.kind !== "image" && selectedItem.kind !== "file"
+      ? parseColorString(selectedItem.content)
+      : null;
+  const transformResult = useMemo(() => {
+    if (!selectedItem || !isTextCapable || inspectorTab !== "transform") return null;
+    return previewTextTransform(selectedItem.content, selectedTransform);
+  }, [inspectorTab, isTextCapable, selectedItem, selectedTransform]);
+  const selectedFilePaths = useMemo(
+    () => (selectedItem?.kind === "file" ? splitFilePaths(selectedItem.content) : []),
+    [selectedItem],
+  );
 
   return (
     <ToolShell
       title="剪贴板历史"
-      description="自动记录文本、代码、图片与文件路径 · ↑↓ 切换 · ↵ 复制 · ⇧↵ 纯文本复制 · ⌘D 置顶"
+      description="自动记录文本、代码、链接、颜色、图片与文件 · ↑↓ 切换 · ⌘1-9 速复制 · ↵ 复制 · ⇧↵ 纯文本 · ⌘D 收藏"
       fullHeight
       actions={
         <>
@@ -555,206 +606,334 @@ export default function ClipboardTool() {
         </>
       }
     >
-      <div className="flex h-full min-h-0 flex-col">
-        <NativeOnlyNotice message="浏览器预览模式展示示例剪贴板记录，可直接体验搜索、筛选与 Devoo 风格一键转换；桌面端将自动后台监听系统剪贴板并忽略密码管理器。" />
+      <div className="clip-dock-shell flex h-full min-h-0 flex-col">
+        <NativeOnlyNotice message="浏览器预览模式展示示例剪贴板记录，可直接体验搜索、筛选、开发者转换与就地编辑；桌面端支持后台监听、忽略密码管理器与快捷键浮窗自动粘贴。" />
 
-        {/* Search & Filter Row */}
-        <div className="mb-3 flex shrink-0 flex-wrap items-center gap-2.5">
-          <div className="relative min-w-[220px] flex-1">
-            <Search className="pointer-events-none absolute top-1/2 left-3.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+        {/* Devoo-style colored filter pills + capsule search */}
+        <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+            {FILTER_TABS.map((t) => {
+              const active = filter === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setFilter(t.id)}
+                  className={`inline-flex h-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-none px-3 text-[12px] font-semibold whitespace-nowrap transition-all ${
+                    active
+                      ? isDark
+                        ? "shadow-xs ring-1 ring-white/15"
+                        : "shadow-xs ring-1 ring-black/10"
+                      : "opacity-85 hover:opacity-100"
+                  }`}
+                  style={{
+                    backgroundColor: active
+                      ? isDark
+                        ? t.badgeBgDark
+                        : t.badgeBgLight
+                      : isDark
+                        ? "rgba(255, 255, 255, 0.06)"
+                        : "rgba(0, 0, 0, 0.045)",
+                    color: active
+                      ? isDark
+                        ? t.badgeTextDark
+                        : t.badgeTextLight
+                      : isDark
+                        ? "rgba(255, 255, 255, 0.66)"
+                        : "rgba(0, 0, 0, 0.64)",
+                  }}
+                >
+                  {t.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div
+            className={`relative flex h-7.5 min-w-[200px] max-w-[300px] flex-1 items-center rounded-full border px-2.5 transition-colors ${
+              isDark
+                ? "bg-white/[0.05] border-white/[0.10] focus-within:border-[#417CDD] focus-within:bg-white/[0.09]"
+                : "bg-black/[0.04] border-black/[0.09] focus-within:border-[#417CDD] focus-within:bg-[#FDFDF8]"
+            }`}
+          >
+            <Search
+              className={`mr-1.5 h-3.5 w-3.5 shrink-0 ${
+                isDark ? "text-white/45" : "text-black/44"
+              }`}
+            />
             <input
               ref={searchRef}
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="搜索内容或来源应用 (⌘F)…"
-              className="w-full rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] py-1.5 pr-8 pl-9 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+              className={`w-full border-none bg-transparent text-[12px] outline-none ${
+                isDark
+                  ? "text-white/92 placeholder:text-white/38"
+                  : "text-black/88 placeholder:text-black/42"
+              }`}
             />
             {query && (
               <button
                 type="button"
-                onClick={() => setQuery("")}
-                className="absolute top-1/2 right-2.5 -translate-y-1/2 cursor-pointer rounded-full p-0.5 text-[var(--text-muted)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
+                aria-label="清空搜索"
+                onClick={() => {
+                  setQuery("");
+                  searchRef.current?.focus();
+                }}
+                className={`flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border-none ${
+                  isDark
+                    ? "bg-white/15 text-white/70 hover:bg-white/25"
+                    : "bg-black/12 text-black/62 hover:bg-black/20"
+                }`}
               >
-                <X className="h-3.5 w-3.5" />
+                <X className="h-2.5 w-2.5" />
               </button>
             )}
           </div>
-
-          <div className="flex items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] p-1">
-            {FILTER_TABS.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setFilter(t.id)}
-                className={`cursor-pointer rounded-full px-3 py-1 text-[11.5px] font-medium transition-colors ${
-                  filter === t.id
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:var(--card-shadow)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover-soft)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
         </div>
 
-        {/* Split-pane List + Detail Inspector */}
+        {/* Split-pane Devoo card list + Devoo 3-tab detail inspector */}
         <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 lg:grid-cols-12">
-          {/* Left: Clip Cards List */}
+          {/* Left: Vertical ClipCard list */}
           <div
             ref={listRef}
-            className="flex min-h-0 flex-col gap-1.5 overflow-y-auto pr-1 lg:col-span-5"
+            className={`clip-list-scroll flex min-h-0 flex-col gap-2 overflow-y-auto rounded-2xl border p-2.5 lg:col-span-5 ${
+              isDark
+                ? "border-white/[0.08] bg-[rgba(24,24,24,0.72)]"
+                : "border-black/[0.07] bg-[#F2F2ED]"
+            }`}
           >
             {visibleItems.length === 0 ? (
-              <EmptyState
-                icon={<ClipboardList className="h-9 w-9 opacity-60" />}
-                title={query ? "没有匹配的剪贴板记录" : "暂无剪贴板历史"}
-                description={
-                  query
-                    ? "试试更换关键词或切换全部分类"
-                    : "复制任意文本、代码或截图后会自动出现在这里"
-                }
-              />
+              <div className="flex h-full min-h-[240px] flex-col items-center justify-center gap-2 text-center">
+                <Inbox
+                  className={`h-8 w-8 ${isDark ? "text-white/20" : "text-black/22"}`}
+                  strokeWidth={1.5}
+                />
+                <span className={`text-[12.5px] ${isDark ? "text-white/45" : "text-black/52"}`}>
+                  {query || filter !== "all"
+                    ? "没有匹配的剪贴板记录"
+                    : "暂无剪贴板历史，复制任意内容即可自动归档"}
+                </span>
+              </div>
             ) : (
               visibleItems.map((item, idx) => {
                 const selected = item.id === selectedId;
-                const meta = kindMeta(item.kind);
-                const thumbUrl = item.kind === "image" ? imageCache[item.id] : undefined;
-                const itemHex = item.kind !== "image" ? isHexColor(item.content) : null;
+                const displayKind = inferDisplayKind(item);
+                const thumbUrl = displayKind === "image" ? imageCache[item.id] : undefined;
+                const itemColor =
+                  displayKind === "color" ? parseColorString(item.content || item.preview) : null;
+                const iconUrl = item.sourceBundle ? iconCache[item.sourceBundle] : undefined;
+                const metricLabel = formatItemMetric(item, displayKind);
+                const timeLabel = formatCardTimestamp(item.updatedAt || item.createdAt);
+
                 return (
                   <div
                     key={item.id}
                     data-clip-row={item.id}
                     role="button"
                     tabIndex={0}
+                    aria-pressed={selected}
                     onClick={() => setSelectedId(item.id)}
                     onDoubleClick={() => void handleCopyItem(item)}
                     onKeyDown={(e) => {
                       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                       if (e.key === "Enter") void handleCopyItem(item, e.shiftKey);
                     }}
-                    className={`group flex cursor-pointer items-start gap-2.5 rounded-2xl border px-3 py-2.5 transition-all select-none ${
-                      selected
-                        ? "border-[var(--cindy-border-strong)] bg-[var(--cindy-surface-selected)]"
-                        : "border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover-soft)]"
+                    className={`group flex shrink-0 cursor-pointer items-start gap-2.5 rounded-2xl border px-3 py-2.5 transition-all select-none ${
+                      isDark
+                        ? selected
+                          ? "bg-[#272727] border-white/[0.18] text-white/90"
+                          : "bg-[#1F1F1F] border-white/[0.08] hover:border-white/[0.16] hover:bg-[#262626] text-white/88"
+                        : selected
+                          ? "bg-[#FAFAF5] border-black/[0.16] text-black/88 shadow-2xs"
+                          : "bg-[#FDFDF8] border-black/[0.08] hover:border-black/[0.15] hover:bg-[#FAFAF5] text-black/88 shadow-2xs"
                     }`}
                   >
-                    {/* Shortcut slot indicator inspired by Devoo */}
-                    <div className="flex w-5 shrink-0 justify-center pt-0.5">
+                    <div className="flex w-6 shrink-0 items-center justify-center pt-0.5">
                       {idx < 9 ? (
-                        <span className="font-mono text-[11.5px] font-bold text-[#4DAAA0] tabular-nums dark:text-[#56B3A8]">
+                        <span
+                          className={`font-mono text-[13.5px] leading-none font-bold tracking-tight tabular-nums ${
+                            isDark ? "text-[#56B3A8]" : "text-[#4DAAA0]"
+                          }`}
+                        >
                           {idx + 1}
                         </span>
                       ) : (
-                        <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]/35" />
+                        <span
+                          className={`mt-1.5 h-1.5 w-1.5 rounded-full ${
+                            isDark ? "bg-white/22" : "bg-black/20"
+                          }`}
+                        />
                       )}
                     </div>
 
-                    <div className="min-w-0 flex-1">
-                      <div className="mb-1 flex items-center justify-between gap-1.5">
+                    <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                      <div className="flex items-center justify-between gap-1.5">
                         <div className="flex min-w-0 items-center gap-1.5">
-                          <Badge tone={meta.tone} className="px-1.5 py-0 text-[10px]">
-                            {meta.label}
-                          </Badge>
-                          {item.sourceApp && (
-                            <span className="truncate text-[11px] font-medium text-[var(--text-secondary)]">
-                              {item.sourceApp}
+                          {iconUrl ? (
+                            <img
+                              src={iconUrl}
+                              alt=""
+                              draggable={false}
+                              className="h-4 w-4 shrink-0 rounded-[3px] object-contain"
+                            />
+                          ) : (
+                            <span
+                              className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-[9px] font-bold ${
+                                isDark
+                                  ? "bg-white/10 text-white/70"
+                                  : "bg-black/[0.07] text-black/72"
+                              }`}
+                            >
+                              {(item.sourceApp || "App").slice(0, 1).toUpperCase()}
                             </span>
                           )}
-                          <span className="shrink-0 text-[10.5px] text-[var(--text-muted)]">
-                            {formatRelativeTime(item.updatedAt || item.createdAt)}
+                          <span
+                            className={`shrink-0 text-[12px] font-semibold ${
+                              isDark ? "text-white/90" : "text-black/88"
+                            }`}
+                          >
+                            {KIND_LABELS[displayKind]}
+                          </span>
+                          <span
+                            className={`truncate text-[11px] ${
+                              isDark ? "text-white/45" : "text-black/48"
+                            }`}
+                          >
+                            {metricLabel} {timeLabel}
                           </span>
                           {item.pinned && (
-                            <Pin className="h-3 w-3 shrink-0 fill-amber-400 text-amber-500" />
+                            <Star className="h-2.5 w-2.5 shrink-0 fill-amber-400 text-amber-400" />
                           )}
                         </div>
 
-                        {/* Quick hover actions */}
-                        <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                        <div className="flex shrink-0 items-center gap-0.5">
                           <button
                             type="button"
                             title="复制"
+                            aria-label="复制"
                             onClick={(e) => {
                               e.stopPropagation();
                               void handleCopyItem(item);
                             }}
-                            className="inline-flex h-5.5 w-5.5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                            className={`inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-md border-none bg-transparent transition-colors ${
+                              copiedId === item.id
+                                ? "text-emerald-500"
+                                : isDark
+                                  ? "text-white/45 hover:bg-white/10 hover:text-white"
+                                  : "text-black/44 hover:bg-black/[0.06] hover:text-black/88"
+                            }`}
                           >
                             {copiedId === item.id ? (
-                              <Check className="h-3 w-3 text-emerald-500" />
+                              <Check className="h-2.5 w-2.5" strokeWidth={2.5} />
                             ) : (
-                              <Copy className="h-3 w-3" />
+                              <Copy className="h-[11px] w-[11px]" />
                             )}
                           </button>
                           <button
                             type="button"
-                            title={item.pinned ? "取消置顶" : "置顶"}
+                            title={item.pinned ? "取消收藏 (⌘D)" : "收藏 (⌘D)"}
+                            aria-label={item.pinned ? "取消收藏" : "收藏"}
                             onClick={(e) => {
                               e.stopPropagation();
                               void handleTogglePin(item);
                             }}
-                            className="inline-flex h-5.5 w-5.5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-amber-500"
+                            className={`hidden h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-md border-none bg-transparent transition-colors group-hover:inline-flex group-focus-within:inline-flex ${
+                              item.pinned
+                                ? "text-amber-400"
+                                : isDark
+                                  ? "text-white/45 hover:bg-white/10 hover:text-amber-400"
+                                  : "text-black/44 hover:bg-black/[0.06] hover:text-amber-600"
+                            }`}
                           >
-                            {item.pinned ? (
-                              <PinOff className="h-3 w-3" />
-                            ) : (
-                              <Pin className="h-3 w-3" />
-                            )}
+                            <Star
+                              className={`h-[11px] w-[11px] ${item.pinned ? "fill-amber-400" : ""}`}
+                            />
                           </button>
                           <button
                             type="button"
-                            title="删除"
+                            title="删除 (⌘⌫)"
+                            aria-label="删除"
                             onClick={(e) => {
                               e.stopPropagation();
                               void handleDelete(item);
                             }}
-                            className="inline-flex h-5.5 w-5.5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-rose-500"
+                            className={`hidden h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-md border-none bg-transparent transition-colors group-hover:inline-flex group-focus-within:inline-flex ${
+                              isDark
+                                ? "text-white/45 hover:bg-white/10 hover:text-white"
+                                : "text-black/44 hover:bg-black/[0.06] hover:text-black/88"
+                            }`}
                           >
-                            <Trash2 className="h-3 w-3" />
+                            <Trash2 className="h-[11px] w-[11px]" />
                           </button>
                         </div>
                       </div>
 
-                      {item.kind === "image" ? (
-                        <div className="bg-checkerboard flex max-h-[68px] items-center justify-center overflow-hidden rounded-lg border border-[var(--border-color)]">
+                      {displayKind === "image" ? (
+                        <div
+                          className={`flex max-h-[70px] items-center justify-center overflow-hidden rounded-lg border ${
+                            isDark
+                              ? "border-white/[0.06] bg-black/25"
+                              : "border-black/[0.06] bg-black/[0.03]"
+                          }`}
+                        >
                           {thumbUrl ? (
                             <img
                               src={thumbUrl}
                               alt="剪贴板图片"
-                              className="max-h-[68px] max-w-full object-contain"
+                              className="max-h-[70px] max-w-full object-contain"
                             />
                           ) : (
-                            <span className="py-3 text-[11px] text-[var(--text-muted)]">
-                              加载缩略图…
+                            <span
+                              className={`py-2.5 text-[11px] ${
+                                isDark ? "text-white/40" : "text-black/44"
+                              }`}
+                            >
+                              图片缩略图加载中…
                             </span>
                           )}
                         </div>
-                      ) : itemHex ? (
+                      ) : displayKind === "color" && itemColor ? (
                         <div className="flex items-center gap-2 py-0.5">
                           <span
-                            className="h-4.5 w-4.5 rounded border border-black/15 shadow-xs"
-                            style={{ backgroundColor: itemHex }}
+                            className="h-4.5 w-4.5 rounded-md border border-black/10 shadow-xs shrink-0"
+                            style={{ backgroundColor: itemColor.colorCss }}
                           />
-                          <span className="font-mono text-[12px] font-semibold text-[var(--text-primary)]">
-                            {itemHex}
+                          <span className="font-mono text-[11.5px] font-semibold tabular-nums">
+                            {itemColor.colorHex}
                           </span>
                         </div>
-                      ) : item.kind === "code" ? (
-                        <pre className="m-0 line-clamp-2 overflow-hidden rounded-md border border-[var(--border-color)]/70 bg-[var(--bg-subtle)] px-2 py-1 font-mono text-[11px] leading-snug break-all whitespace-pre-wrap text-[var(--text-primary)]">
-                          {item.preview || item.content}
+                      ) : displayKind === "file" ? (
+                        <div className="flex items-center gap-1.5 truncate py-0.5 text-[11px]">
+                          <FolderOpen
+                            className={`h-3 w-3 shrink-0 ${
+                              isDark ? "text-[#7CA8F0]" : "text-[#417CDD]"
+                            }`}
+                          />
+                          <span className="truncate font-medium">
+                            {item.preview || item.content}
+                          </span>
+                        </div>
+                      ) : displayKind === "code" ? (
+                        <pre
+                          className={`m-0 line-clamp-2 overflow-hidden rounded-md border px-2.5 py-1 font-mono text-[11.5px] leading-[1.40] break-words whitespace-pre-wrap ${
+                            isDark
+                              ? "border-white/[0.06] bg-[#141414] text-emerald-200"
+                              : "border-black/[0.06] bg-[#F2F2ED] text-black/85"
+                          }`}
+                        >
+                          {item.content || item.preview}
                         </pre>
                       ) : (
-                        <div className="line-clamp-2 text-[12px] leading-relaxed break-words text-[var(--text-primary)]">
+                        <div
+                          className={`line-clamp-2 text-[12px] leading-[1.44] break-words whitespace-pre-wrap ${
+                            isDark ? "text-white/85" : "text-black/84"
+                          }`}
+                        >
                           {item.preview || item.content}
                         </div>
                       )}
-
-                      <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
-                        {item.kind === "image"
-                          ? `${item.imageWidth ?? "?"} × ${item.imageHeight ?? "?"} px`
-                          : `${item.charCount || item.content.length} 字符`}
-                      </div>
                     </div>
                   </div>
                 );
@@ -762,297 +941,496 @@ export default function ClipboardTool() {
             )}
           </div>
 
-          {/* Right: Detail Inspector */}
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] lg:col-span-7">
+          {/* Right: Devoo-style 3-tab Detail Inspector */}
+          <div
+            className={`flex min-h-0 flex-col overflow-hidden rounded-2xl border lg:col-span-7 ${
+              isDark
+                ? "border-white/[0.10] bg-[#1F1F1F]"
+                : "border-black/[0.08] bg-[#FDFDF8] shadow-2xs"
+            }`}
+          >
             {!selectedItem ? (
-              <div className="flex h-full items-center justify-center p-8 text-[13px] text-[var(--text-muted)]">
+              <div
+                className={`flex h-full items-center justify-center p-8 text-[13px] ${
+                  isDark ? "text-white/45" : "text-black/48"
+                }`}
+              >
                 选择左侧任意一条剪贴板记录查看详情
               </div>
             ) : (
               <>
-                {/* Inspector Header */}
-                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-2.5">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <Badge tone={kindMeta(selectedItem.kind).tone}>
-                      {kindMeta(selectedItem.kind).label}
-                    </Badge>
-                    {selectedItem.sourceApp && (
-                      <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
-                        {selectedItem.sourceApp}
-                      </span>
+                {/* Inspector Header: Devoo mode tabs + actions */}
+                <div
+                  className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 ${
+                    isDark ? "border-white/[0.08]" : "border-black/[0.06]"
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setInspectorTab("preview")}
+                      className={`inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium transition-colors ${
+                        inspectorTab === "preview"
+                          ? isDark
+                            ? "border-[#417CDD]/45 bg-[#417CDD]/18 text-[#7CA8F0]"
+                            : "border-[#417CDD]/32 bg-[#417CDD]/10 text-[#417CDD]"
+                          : isDark
+                            ? "border-transparent bg-transparent text-white/58 hover:text-white/88"
+                            : "border-transparent bg-transparent text-black/58 hover:text-black/88"
+                      }`}
+                    >
+                      <Eye className="h-3 w-3" />
+                      <span>完整预览</span>
+                    </button>
+                    {isTextCapable && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setInspectorTab("transform")}
+                          className={`inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium transition-colors ${
+                            inspectorTab === "transform"
+                              ? isDark
+                                ? "border-emerald-500/45 bg-emerald-500/16 text-emerald-400"
+                                : "border-emerald-500/32 bg-emerald-500/10 text-emerald-700"
+                              : isDark
+                                ? "border-transparent bg-transparent text-white/58 hover:text-white/88"
+                                : "border-transparent bg-transparent text-black/58 hover:text-black/88"
+                          }`}
+                        >
+                          <Zap className="h-3 w-3" />
+                          <span>开发者转换</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setInspectorTab("edit")}
+                          className={`inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium transition-colors ${
+                            inspectorTab === "edit"
+                              ? isDark
+                                ? "border-amber-500/45 bg-amber-500/16 text-amber-400"
+                                : "border-amber-500/32 bg-amber-500/10 text-amber-700"
+                              : isDark
+                                ? "border-transparent bg-transparent text-white/58 hover:text-white/88"
+                                : "border-transparent bg-transparent text-black/58 hover:text-black/88"
+                          }`}
+                        >
+                          <Pencil className="h-3 w-3" />
+                          <span>就地编辑</span>
+                        </button>
+                      </>
                     )}
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      {new Date(selectedItem.updatedAt || selectedItem.createdAt).toLocaleString(
-                        "zh-CN",
-                      )}
-                    </span>
                   </div>
+
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Button
-                      size="xs"
-                      variant="primary"
+                    <button
+                      type="button"
                       onClick={() => void handleCopyItem(selectedItem, false)}
+                      className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border-none bg-[#417CDD] px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-[#5289E3]"
                     >
                       <Copy className="h-3 w-3" />
-                      复制原文
-                    </Button>
+                      <span>复制原文</span>
+                    </button>
                     {selectedItem.kind !== "image" && (
-                      <Button
-                        size="xs"
-                        variant="secondary"
+                      <button
+                        type="button"
                         onClick={() => void handleCopyItem(selectedItem, true)}
+                        className={`inline-flex h-6.5 cursor-pointer items-center rounded-full border px-2.5 text-[11px] transition-colors ${
+                          isDark
+                            ? "border-white/12 bg-white/[0.05] text-white/82 hover:bg-white/10"
+                            : "border-black/10 bg-black/[0.04] text-black/80 hover:bg-black/8"
+                        }`}
                       >
                         纯文本
-                      </Button>
+                      </button>
                     )}
-                    <Button
-                      size="xs"
-                      variant="secondary"
+                    <button
+                      type="button"
                       onClick={() => void handleTogglePin(selectedItem)}
+                      className={`inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border px-2.5 text-[11px] transition-colors ${
+                        selectedItem.pinned
+                          ? isDark
+                            ? "border-amber-500/35 bg-amber-500/14 text-amber-300"
+                            : "border-amber-500/30 bg-amber-500/10 text-amber-700"
+                          : isDark
+                            ? "border-white/12 bg-white/[0.05] text-white/75 hover:bg-white/10"
+                            : "border-black/10 bg-black/[0.04] text-black/72 hover:bg-black/8"
+                      }`}
                     >
-                      {selectedItem.pinned ? (
-                        <>
-                          <PinOff className="h-3 w-3" />
-                          取消置顶
-                        </>
-                      ) : (
-                        <>
-                          <Pin className="h-3 w-3" />
-                          置顶
-                        </>
-                      )}
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      className="text-rose-500 hover:bg-rose-500/10 hover:text-rose-600"
+                      <Star
+                        className={`h-3 w-3 ${selectedItem.pinned ? "fill-amber-400 text-amber-400" : ""}`}
+                      />
+                      <span>{selectedItem.pinned ? "已收藏" : "收藏"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      title="删除记录"
+                      aria-label="删除记录"
                       onClick={() => void handleDelete(selectedItem)}
+                      className={`inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-full border-none bg-transparent transition-colors ${
+                        isDark
+                          ? "text-white/50 hover:bg-rose-500/15 hover:text-rose-400"
+                          : "text-black/48 hover:bg-rose-500/10 hover:text-rose-600"
+                      }`}
                     >
-                      <Trash2 className="h-3 w-3" />
-                    </Button>
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
                   </div>
                 </div>
 
                 {/* Inspector Body */}
-                <div className="min-h-0 flex-1 overflow-auto p-4">
-                  {selectedItem.kind === "image" ? (
-                    <div className="flex h-full flex-col gap-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5">
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            onClick={() => setImgZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))}
-                          >
-                            <ZoomOut className="h-3 w-3" />
-                          </Button>
-                          <span className="w-11 text-center font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
-                            {Math.round(imgZoom * 100)}%
-                          </span>
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            onClick={() => setImgZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)))}
-                          >
-                            <ZoomIn className="h-3 w-3" />
-                          </Button>
-                        </div>
-                        {selectedImageUrl && (
-                          <div className="flex flex-wrap items-center gap-1.5">
+                {inspectorTab === "preview" && (
+                  <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3.5 select-text">
+                    {selectedItem.kind === "image" ? (
+                      <div className="flex h-full flex-col gap-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 select-none">
+                          <div className="flex items-center gap-1.5">
                             <Button
                               size="xs"
                               variant="secondary"
-                              onClick={() => void handlePinImage(selectedImageUrl)}
+                              onClick={() => setImgZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))}
                             >
-                              <Pin className="h-3 w-3" />
-                              贴图
+                              <ZoomOut className="h-3 w-3" />
                             </Button>
+                            <span className="w-11 text-center font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+                              {Math.round(imgZoom * 100)}%
+                            </span>
                             <Button
                               size="xs"
                               variant="secondary"
-                              onClick={() =>
-                                sendHandoff({ target: "screenshot", imageDataUrl: selectedImageUrl })
-                              }
+                              onClick={() => setImgZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)))}
                             >
-                              标注
-                            </Button>
-                            <Button
-                              size="xs"
-                              variant="secondary"
-                              onClick={() =>
-                                sendHandoff({ target: "ocr", imageDataUrl: selectedImageUrl })
-                              }
-                            >
-                              <ScanText className="h-3 w-3" />
-                              OCR
-                            </Button>
-                            <Button
-                              size="xs"
-                              variant="secondary"
-                              onClick={() =>
-                                sendHandoff({ target: "qrcode", imageDataUrl: selectedImageUrl })
-                              }
-                            >
-                              <QrCode className="h-3 w-3" />
-                              扫码
+                              <ZoomIn className="h-3 w-3" />
                             </Button>
                           </div>
-                        )}
-                      </div>
-                      <div className="bg-checkerboard flex min-h-0 flex-1 items-center justify-center overflow-auto rounded-xl border border-[var(--border-color)] p-4">
-                        {selectedImageUrl ? (
-                          <img
-                            src={selectedImageUrl}
-                            alt="剪贴板图片详情"
-                            style={{
-                              transform: `scale(${imgZoom})`,
-                              transformOrigin: "center",
-                            }}
-                            className="max-h-full max-w-full rounded shadow-sm transition-transform"
-                          />
-                        ) : (
-                          <span className="text-[12px] text-[var(--text-muted)]">加载原图中…</span>
-                        )}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="flex flex-col gap-3">
-                      {detectedHex && (
-                        <div className="flex items-center justify-between rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/50 p-3">
-                          <div className="flex items-center gap-3">
-                            <span
-                              className="h-10 w-10 rounded-lg border border-black/15 shadow-xs"
-                              style={{ backgroundColor: detectedHex }}
+                          {selectedImageUrl && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Button
+                                size="xs"
+                                variant="secondary"
+                                onClick={() => void handlePinImage(selectedImageUrl)}
+                              >
+                                <Pin className="h-3 w-3" />
+                                贴图
+                              </Button>
+                              <Button
+                                size="xs"
+                                variant="secondary"
+                                onClick={() =>
+                                  sendHandoff({ target: "screenshot", imageDataUrl: selectedImageUrl })
+                                }
+                              >
+                                标注
+                              </Button>
+                              <Button
+                                size="xs"
+                                variant="secondary"
+                                onClick={() =>
+                                  sendHandoff({ target: "ocr", imageDataUrl: selectedImageUrl })
+                                }
+                              >
+                                <ScanText className="h-3 w-3" />
+                                OCR
+                              </Button>
+                              <Button
+                                size="xs"
+                                variant="secondary"
+                                onClick={() =>
+                                  sendHandoff({ target: "qrcode", imageDataUrl: selectedImageUrl })
+                                }
+                              >
+                                <QrCode className="h-3 w-3" />
+                                扫码
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+                        <div
+                          className={`flex min-h-0 flex-1 items-center justify-center overflow-auto rounded-xl border p-4 ${
+                            isDark
+                              ? "clip-checkerboard-dark border-white/10"
+                              : "clip-checkerboard-light border-black/10"
+                          }`}
+                        >
+                          {selectedImageUrl ? (
+                            <img
+                              src={selectedImageUrl}
+                              alt="剪贴板图片详情"
+                              style={{ transform: `scale(${imgZoom})`, transformOrigin: "center" }}
+                              className="max-h-full max-w-full rounded shadow-sm transition-transform"
                             />
-                            <div>
-                              <div className="font-mono text-[14px] font-semibold">
-                                {detectedHex.toUpperCase()}
-                              </div>
-                              <div className="text-[11px] text-[var(--text-muted)]">
-                                检测到十六进制色值
+                          ) : (
+                            <span className="text-[12px] text-[var(--text-muted)]">加载原图中…</span>
+                          )}
+                        </div>
+                        <div
+                          className={`flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums ${
+                            isDark ? "text-white/50" : "text-black/52"
+                          }`}
+                        >
+                          <span>
+                            尺寸: {selectedItem.imageWidth ?? "?"} × {selectedItem.imageHeight ?? "?"} px
+                          </span>
+                          <span>大小: {formatByteMetric(estimateItemByteSize(selectedItem))}</span>
+                          <span>来源: {selectedItem.sourceApp || "未知应用"}</span>
+                        </div>
+                      </div>
+                    ) : selectedItem.kind === "file" ? (
+                      <div className="flex flex-col gap-1.5">
+                        {selectedFilePaths.map((p, i) => (
+                          <div
+                            key={`${p}-${i}`}
+                            className={`rounded-lg px-2.5 py-1.5 font-mono text-[11.5px] break-all ${
+                              isDark ? "bg-white/[0.04] text-white/85" : "bg-black/[0.03] text-black/82"
+                            }`}
+                          >
+                            {p}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <>
+                        {detectedColor && (
+                          <div
+                            className={`flex items-center justify-between rounded-xl border p-3 select-none ${
+                              isDark
+                                ? "border-white/[0.08] bg-[#181818]"
+                                : "border-black/[0.08] bg-[#FAFAF5]"
+                            }`}
+                          >
+                            <div className="flex items-center gap-3">
+                              <span
+                                className="h-9 w-9 rounded-lg border border-black/15 shadow-xs"
+                                style={{ backgroundColor: detectedColor.colorCss }}
+                              />
+                              <div>
+                                <div className="font-mono text-[13.5px] font-semibold">
+                                  {detectedColor.colorHex}
+                                </div>
+                                <div
+                                  className={`text-[11px] ${
+                                    isDark ? "text-white/48" : "text-black/48"
+                                  }`}
+                                >
+                                  {detectedColor.colorCss}
+                                </div>
                               </div>
                             </div>
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              onClick={() =>
+                                sendHandoff({
+                                  target: "color-studio",
+                                  colorHex: detectedColor.colorHex,
+                                })
+                              }
+                            >
+                              <Palette className="h-3 w-3" />
+                              发送到颜色工具
+                            </Button>
                           </div>
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            onClick={() =>
-                              sendHandoff({ target: "color-studio", colorHex: detectedHex })
-                            }
-                          >
-                            <Palette className="h-3 w-3" />
-                            发送到颜色工具
-                          </Button>
-                        </div>
-                      )}
+                        )}
+                        <pre
+                          className={`m-0 flex-1 rounded-xl border p-3.5 font-mono text-[12px] leading-[1.55] break-words whitespace-pre-wrap ${
+                            isDark
+                              ? "border-white/[0.08] bg-[#181818] text-white/88"
+                              : "border-black/[0.06] bg-[#FAFAF5] text-black/86"
+                          }`}
+                        >
+                          {selectedItem.content}
+                        </pre>
+                      </>
+                    )}
+                  </div>
+                )}
 
-                      <pre
-                        className={`m-0 min-h-[160px] rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/50 p-3.5 text-[12.5px] leading-relaxed break-words whitespace-pre-wrap text-[var(--text-primary)] select-text ${
-                          selectedItem.kind === "code" || selectedItem.kind === "file"
-                            ? "font-mono text-[12px]"
-                            : ""
+                {inspectorTab === "transform" && isTextCapable && (
+                  <div className="flex min-h-0 flex-1 gap-3 p-3">
+                    <div className="flex w-44 shrink-0 flex-wrap content-start gap-1 overflow-y-auto pr-1">
+                      {DEVELOPER_TRANSFORMS.map((opt) => {
+                        const active = selectedTransform === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setSelectedTransform(opt.id)}
+                            className={`cursor-pointer rounded-full border px-2.5 py-1 text-[11px] transition-colors ${
+                              active
+                                ? isDark
+                                  ? "border-[#417CDD] bg-[#417CDD]/20 font-medium text-[#7CA8F0]"
+                                  : "border-[#417CDD]/45 bg-[#417CDD]/12 font-medium text-[#417CDD]"
+                                : isDark
+                                  ? "border-white/10 bg-white/[0.03] text-white/65 hover:text-white/90"
+                                  : "border-black/8 bg-black/[0.025] text-black/68 hover:text-black/90"
+                            }`}
+                          >
+                            {opt.shortLabel}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex min-w-0 flex-1 flex-col gap-2">
+                      <div
+                        className={`min-h-0 flex-1 overflow-auto rounded-xl border p-3 select-text ${
+                          isDark
+                            ? "border-white/[0.08] bg-[#181818]"
+                            : "border-black/[0.08] bg-[#FAFAF5]"
                         }`}
                       >
-                        {selectedItem.content}
-                      </pre>
-
-                      {/* Transform output banner */}
-                      {transformResult && (
-                        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/6 p-3">
-                          <div className="mb-1.5 flex items-center justify-between">
-                            <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300">
-                              <Sparkles className="h-3.5 w-3.5" />
-                              {transformResult.label} 结果（已自动复制）
-                            </span>
-                            <div className="flex items-center gap-1">
-                              <CopyButton text={transformResult.output} size="xs" />
-                              <button
-                                type="button"
-                                onClick={() => setTransformResult(null)}
-                                className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
-                              >
-                                <X className="h-3 w-3" />
-                              </button>
-                            </div>
-                          </div>
-                          <pre className="m-0 max-h-[180px] overflow-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] p-2.5 font-mono text-[11.5px] break-all whitespace-pre-wrap text-[var(--text-primary)] select-text">
+                        {transformResult?.ok ? (
+                          <pre
+                            className={`m-0 font-mono text-[11.5px] leading-[1.5] break-words whitespace-pre-wrap ${
+                              isDark ? "text-emerald-200/95" : "text-emerald-950"
+                            }`}
+                          >
                             {transformResult.output}
                           </pre>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {/* Footer: Devoo-style Quick Transforms & Cross-tool Handoffs */}
-                {selectedItem.kind !== "image" && (
-                  <div className="shrink-0 space-y-2 border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 px-4 py-2.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="mr-0.5 text-[11px] font-medium text-[var(--text-muted)]">
-                        快捷转换:
-                      </span>
-                      {QUICK_TRANSFORMS.map((tf) => (
-                        <button
-                          key={tf.id}
-                          type="button"
-                          onClick={() => void handleTransform(tf.id, tf.label)}
-                          className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] px-2.5 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-selected)] hover:text-[var(--text-primary)]"
-                        >
-                          {tf.label}
-                        </button>
-                      ))}
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[11px] font-medium text-[var(--text-muted)]">
-                          发送到:
-                        </span>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          onClick={() =>
-                            sendHandoff({ target: "json-tool", text: selectedItem.content })
-                          }
-                        >
-                          <Braces className="h-3 w-3" />
-                          JSON 工具
-                        </Button>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          onClick={() =>
-                            sendHandoff({ target: "text-diff", text: selectedItem.content })
-                          }
-                        >
-                          <GitCompareArrows className="h-3 w-3" />
-                          文本对比
-                        </Button>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          onClick={() =>
-                            sendHandoff({ target: "translator", text: selectedItem.content })
-                          }
-                        >
-                          <Languages className="h-3 w-3" />
-                          翻译
-                        </Button>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          onClick={() =>
-                            sendHandoff({ target: "sticky-notes", text: selectedItem.content })
-                          }
-                        >
-                          <StickyNote className="h-3 w-3" />
-                          便签
-                        </Button>
+                        ) : (
+                          <div className={`text-[12px] ${isDark ? "text-rose-400" : "text-rose-600"}`}>
+                            {transformResult?.error || "无法转换"}
+                          </div>
+                        )}
                       </div>
-                      <span className="font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
-                        {selectedItem.charCount || selectedItem.content.length} 字符 ·{" "}
-                        {selectedItem.content.split(/\r?\n/).length} 行
-                      </span>
+                      <div className="flex shrink-0 items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          disabled={!transformResult?.ok}
+                          onClick={() => {
+                            if (!transformResult?.ok) return;
+                            void copyText(transformResult.output)
+                              .then(() => toast("转换结果已复制到剪贴板", "success"))
+                              .catch((e) => toast(`复制失败: ${String(e)}`, "error"));
+                          }}
+                          className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border-none bg-[#417CDD] px-3.5 text-[11.5px] font-medium text-white transition-colors hover:bg-[#5289E3] disabled:cursor-default disabled:opacity-40"
+                        >
+                          <Copy className="h-3 w-3" />
+                          <span>复制转换结果</span>
+                        </button>
+                      </div>
                     </div>
+                  </div>
+                )}
+
+                {inspectorTab === "edit" && isTextCapable && (
+                  <div className="flex min-h-0 flex-1 flex-col gap-2.5 p-3">
+                    <textarea
+                      autoFocus
+                      value={draftText}
+                      onChange={(e) => setDraftText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                          e.preventDefault();
+                          void handleSaveEdit(true);
+                        }
+                      }}
+                      placeholder="输入文本内容"
+                      className={`w-full flex-1 resize-none rounded-xl border p-3 font-mono text-[12px] leading-[1.55] outline-none ${
+                        isDark
+                          ? "border-white/[0.10] bg-[#181818] text-white/92 focus:border-[#417CDD]"
+                          : "border-black/[0.10] bg-[#FAFAF5] text-black/88 focus:border-[#417CDD]"
+                      }`}
+                    />
+                    <div className="flex shrink-0 items-center justify-between gap-2">
+                      <span className={`text-[11px] ${isDark ? "text-white/40" : "text-black/45"}`}>
+                        按 ⌘ + Enter 保存并复制修改后的内容
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={savingEdit}
+                          onClick={() => void handleSaveEdit(false)}
+                          className={`inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border px-3 text-[11.5px] transition-colors disabled:opacity-40 ${
+                            isDark
+                              ? "border-white/12 bg-white/[0.05] text-white/85 hover:bg-white/10"
+                              : "border-black/10 bg-black/[0.04] text-black/82 hover:bg-black/8"
+                          }`}
+                        >
+                          <Save className="h-3 w-3" />
+                          <span>保存修改</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingEdit}
+                          onClick={() => void handleSaveEdit(true)}
+                          className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border-none bg-[#417CDD] px-3.5 text-[11.5px] font-medium text-white transition-colors hover:bg-[#5289E3] disabled:opacity-40"
+                        >
+                          <Copy className="h-3 w-3" />
+                          <span>保存并复制 (⌘↵)</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Footer: metadata + cross-tool handoffs */}
+                {selectedItem.kind !== "image" && (
+                  <div
+                    className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-t px-3.5 py-2 ${
+                      isDark
+                        ? "border-white/[0.08] bg-white/[0.02]"
+                        : "border-black/[0.06] bg-black/[0.018]"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span
+                        className={`mr-1 text-[11px] ${
+                          isDark ? "text-white/42" : "text-black/45"
+                        }`}
+                      >
+                        发送到:
+                      </span>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() =>
+                          sendHandoff({ target: "json-tool", text: selectedItem.content })
+                        }
+                      >
+                        <Braces className="h-3 w-3" />
+                        JSON 工具
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() =>
+                          sendHandoff({ target: "text-diff", text: selectedItem.content })
+                        }
+                      >
+                        <GitCompareArrows className="h-3 w-3" />
+                        文本对比
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() =>
+                          sendHandoff({ target: "translator", text: selectedItem.content })
+                        }
+                      >
+                        <Languages className="h-3 w-3" />
+                        翻译
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() =>
+                          sendHandoff({ target: "sticky-notes", text: selectedItem.content })
+                        }
+                      >
+                        <StickyNote className="h-3 w-3" />
+                        便签
+                      </Button>
+                    </div>
+                    <span
+                      className={`font-mono text-[10.5px] tabular-nums ${
+                        isDark ? "text-white/42" : "text-black/45"
+                      }`}
+                    >
+                      {selectedItem.sourceApp || "系统剪贴板"} ·{" "}
+                      {formatByteMetric(estimateItemByteSize(selectedItem))} ·{" "}
+                      {selectedItem.charCount || selectedItem.content.length} 字符 · 已粘贴{" "}
+                      {selectedItem.useCount ?? 0} 次
+                    </span>
                   </div>
                 )}
               </>

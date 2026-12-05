@@ -5,6 +5,7 @@ import type {
   CaptureRect,
   CaptureSnapshot,
   ClipboardItem,
+  ClipboardPasteResult,
   ColorHistoryItem,
   FileEntryInfo,
   FileHashResult,
@@ -149,7 +150,16 @@ export const api = {
   showMainWindow: (toolId?: string | null) => invoke<void>("show_main_window", { toolId: toolId ?? null }),
   togglePaletteWindow: () => invoke<void>("toggle_palette_window"),
   toggleClipboardWindow: () => invoke<void>("toggle_clipboard_window"),
+  hideClipboardWindow: (restoreFocus = true) =>
+    invoke<void>("hide_clipboard_window", { restoreFocus }),
+  setClipboardWindowExpanded: (expanded: boolean) =>
+    invoke<boolean>("set_clipboard_window_expanded", { expanded }),
+  setClipboardWindowPinned: (pinned: boolean) =>
+    invoke<boolean>("set_clipboard_window_pinned", { pinned }),
+  setClipboardPasteStackActive: (active: boolean) =>
+    invoke<boolean>("set_clipboard_paste_stack_active", { active }),
   toggleMenubarWindow: () => invoke<void>("toggle_menubar_window"),
+  toggleMenubarHiddenIcons: () => invoke<boolean>("toggle_menubar_hidden_icons"),
   getMenubarStatus: () => invoke<MenubarStatusSnapshot>("get_menubar_status"),
   openCaptureWindow: (mode: "screenshot" | "color" | "ocr" | "qr") =>
     invoke<CaptureSnapshot>("open_capture_window", { mode }),
@@ -185,6 +195,8 @@ export const api = {
       pinnedOnly: params?.pinnedOnly ?? false,
     }),
   toggleClipboardPin: (id: string) => invoke<ClipboardItem>("toggle_clipboard_pin", { id }),
+  updateClipboardItemText: (id: string, content: string) =>
+    invoke<ClipboardItem>("update_clipboard_item_text", { id, content }),
   deleteClipboardItem: (id: string) => invoke<void>("delete_clipboard_item", { id }),
   clearClipboardHistory: (keepPinned: boolean) =>
     invoke<number>("clear_clipboard_history", { keepPinned }),
@@ -193,6 +205,25 @@ export const api = {
     invoke<void>("copy_image_base64_to_clipboard", { dataUrl }),
   copyClipboardItem: (id: string, plainText = false) =>
     invoke<void>("copy_clipboard_item", { id, plainText }),
+  pasteClipboardItem: (params: {
+    id?: string | null;
+    plainText?: boolean;
+    overrideText?: string | null;
+    keepPanelOpen?: boolean;
+  }) =>
+    invoke<ClipboardPasteResult>("paste_clipboard_item", {
+      id: params.id ?? null,
+      plainText: params.plainText ?? false,
+      overrideText: params.overrideText ?? null,
+      keepPanelOpen: params.keepPanelOpen ?? false,
+    }),
+  getClipboardAppIcons: (bundleIds: string[]) =>
+    invoke<Record<string, string>>("get_clipboard_app_icons", { bundleIds }),
+  checkClipboardPastePermission: (options?: { prompt?: boolean; openSettings?: boolean }) =>
+    invoke<boolean>("check_clipboard_paste_permission", {
+      prompt: options?.prompt ?? false,
+      openSettings: options?.openSettings ?? false,
+    }),
   getClipboardImageDataUrl: (id: string) =>
     invoke<string>("get_clipboard_image_data_url", { id }),
   getCurrentClipboardImage: () => invoke<string | null>("get_current_clipboard_image"),

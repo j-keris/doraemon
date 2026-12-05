@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { nudgeSelectionRect, type Rect } from "@/tools/system/AnnotationCanvas";
+import {
+  annotationAt,
+  constrainShape,
+  moveAnnotation,
+  normalizeSelectionToPixelGrid,
+  nudgeSelectionRect,
+  pinchZoomFactor,
+  rectFromDrag,
+  regionHandleAt,
+  type Annotation,
+  type Rect,
+} from "@/tools/system/AnnotationCanvas";
 
 describe("nudgeSelectionRect", () => {
   const bounds = { w: 1200, h: 800 };
@@ -141,5 +152,62 @@ describe("nudgeSelectionRect", () => {
     const result = nudgeSelectionRect(start, "KeyA", 10, bounds, false);
     expect(result).toEqual(start);
     expect(result).not.toBe(start);
+  });
+});
+
+describe("devoo screenshot geometry & annotation hit-testing", () => {
+  it("snaps selections to physical pixel grid and supports Shift-square drag", () => {
+    expect(
+      normalizeSelectionToPixelGrid({ x: 10.2, y: 20.6, w: 100.3, h: 50.1 }, { w: 800, h: 600 }, 2),
+    ).toEqual({ x: 10, y: 20.5, w: 100.5, h: 50 });
+
+    const sq = rectFromDrag({ x: 100, y: 100 }, { x: 220, y: 140 }, { w: 500, h: 500 }, true);
+    expect(sq).toEqual({ x: 100, y: 100, w: 120, h: 120 });
+  });
+
+  it("detects corner and edge resize handles within tolerance", () => {
+    const r: Rect = { x: 100, y: 100, w: 200, h: 100 };
+    expect(regionHandleAt(r, { x: 102, y: 101 }, 6)).toBe("nw");
+    expect(regionHandleAt(r, { x: 200, y: 203 }, 6)).toBe("s");
+    expect(regionHandleAt(r, { x: 300, y: 150 }, 6)).toBe("e");
+    expect(regionHandleAt(r, { x: 200, y: 150 }, 6)).toBeNull();
+  });
+
+  it("constrains lines to 45° increments and rects to squares", () => {
+    const lineEnd = constrainShape("line", { x: 0, y: 0 }, { x: 100, y: 12 });
+    expect(Math.round(lineEnd.y)).toBe(0);
+    const rectEnd = constrainShape("rect", { x: 10, y: 20 }, { x: 60, y: 40 });
+    expect(rectEnd).toEqual({ x: 60, y: 70 });
+  });
+
+  it("hit-tests rect outlines only and moves annotations accurately", () => {
+    const rectAnn: Annotation = {
+      id: "r1",
+      kind: "rect",
+      from: { x: 10, y: 10 },
+      to: { x: 110, y: 110 },
+      color: "#FF3B30",
+      size: 1,
+    };
+    const stepAnn: Annotation = {
+      id: "s1",
+      kind: "step",
+      at: { x: 60, y: 60 },
+      num: 1,
+      color: "#FF3B30",
+      size: 1,
+    };
+    expect(annotationAt([rectAnn], { x: 60, y: 60 })).toBeNull();
+    expect(annotationAt([rectAnn], { x: 11, y: 50 })?.id).toBe("r1");
+    expect(annotationAt([rectAnn, stepAnn], { x: 60, y: 60 })?.id).toBe("s1");
+
+    const moved = moveAnnotation(stepAnn, 15, -10);
+    expect(moved.kind === "step" && moved.at).toEqual({ x: 75, y: 50 });
+  });
+
+  it("computes bounded continuous pinch zoom factors", () => {
+    expect(pinchZoomFactor(-10)).toBeGreaterThan(1);
+    expect(pinchZoomFactor(10)).toBeLessThan(1);
+    expect(pinchZoomFactor(0)).toBe(1);
   });
 });

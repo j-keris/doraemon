@@ -14,7 +14,20 @@ pub struct Database {
     pub sync_partial_dir: PathBuf,
 }
 
+/// Builds a `std::process::Command` that suppresses console window flashes on Windows GUI builds.
+pub fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
 pub fn default_device_name() -> String {
+    #[cfg(target_os = "macos")]
     if let Ok(out) = std::process::Command::new("scutil")
         .args(["--get", "ComputerName"])
         .output()
@@ -26,6 +39,14 @@ pub fn default_device_name() -> String {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    if let Ok(name) = std::env::var("COMPUTERNAME") {
+        let trimmed = name.trim().to_string();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
     if let Ok(out) = std::process::Command::new("hostname").arg("-s").output() {
         if out.status.success() {
             let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -223,9 +244,43 @@ impl Database {
             sync_trash_dir,
             sync_partial_dir,
         };
+        db.migrate_clipboard_columns()?;
         db.seed_defaults()?;
         db.ensure_device_identity();
         Ok(db)
+    }
+
+    fn migrate_clipboard_columns(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(clipboard_items)")
+            .map_err(|e| e.to_string())?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        if !cols.iter().any(|c| c == "source_bundle") {
+            conn.execute("ALTER TABLE clipboard_items ADD COLUMN source_bundle TEXT", [])
+                .map_err(|e| format!("Failed migrating clipboard_items.source_bundle: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "byte_size") {
+            conn.execute(
+                "ALTER TABLE clipboard_items ADD COLUMN byte_size INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("Failed migrating clipboard_items.byte_size: {e}"))?;
+        }
+        if !cols.iter().any(|c| c == "use_count") {
+            conn.execute(
+                "ALTER TABLE clipboard_items ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("Failed migrating clipboard_items.use_count: {e}"))?;
+        }
+        Ok(())
     }
 
     fn ensure_device_identity(&self) {
@@ -429,6 +484,7 @@ pub struct AppState {
     pub last_capture: Mutex<Option<CaptureSnapshot>>,
     pub capture_snapshots: Mutex<HashMap<String, CaptureSnapshot>>,
     pub last_clipboard_hash: Mutex<String>,
+    pub clipboard_app_icons: Mutex<HashMap<String, Option<String>>>,
     pub last_rename_undo: Mutex<Vec<RenamePair>>,
     pub keep_awake: Mutex<KeepAwakeHandle>,
     pub recorder: Mutex<RecorderHandle>,
@@ -444,6 +500,7 @@ impl AppState {
             last_capture: Mutex::new(None),
             capture_snapshots: Mutex::new(HashMap::new()),
             last_clipboard_hash: Mutex::new(String::new()),
+            clipboard_app_icons: Mutex::new(HashMap::new()),
             last_rename_undo: Mutex::new(Vec::new()),
             keep_awake: Mutex::new(KeepAwakeHandle::default()),
             recorder: Mutex::new(RecorderHandle::default()),
@@ -486,7 +543,7 @@ impl AppState {
 
 pub fn command_exists(bin: &str) -> bool {
     #[cfg(target_os = "windows")]
-    let probe = std::process::Command::new("where").arg(bin).output();
+    let probe = hidden_command("where").arg(bin).output();
     #[cfg(not(target_os = "windows"))]
     let probe = std::process::Command::new("which").arg(bin).output();
     probe.map(|o| o.status.success()).unwrap_or(false)

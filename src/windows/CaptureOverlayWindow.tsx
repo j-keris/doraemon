@@ -1,4 +1,16 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  forwardRef,
+  memo,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import {
   ArrowUpRight,
   Check,
@@ -20,28 +32,41 @@ import {
   X,
 } from "lucide-react";
 import { api, copyImageDataUrl, copyText, isTauri, pickSavePath } from "@/lib/tauri";
+import { useAppStore } from "@/store/useAppStore";
 import type { CaptureRect, CaptureSnapshot, DetectedWindow, ToolId } from "@/types/tools";
 import {
-  ANNOTATION_COLORS,
+  DEVOO_ANNOTATION_COLORS,
+  SCREENSHOT_OVERLAY,
+  TEXT_LINE_HEIGHT,
+  TEXT_SIZES,
+  WHEEL_GESTURE_GAP_MS,
+  annotationAt,
+  annotationBounds,
   clearCanvasSurface,
+  constrainShape,
   drawAnnotation,
   drawAnnotations,
   isMeaningfulAnnotation,
+  isPreciseWheel,
+  moveAnnotation,
   nextAnnotationId,
   nextStepNumber,
-  normalizeRect,
+  normalizeSelectionToPixelGrid,
   nudgeSelectionRect,
+  rectFromDrag,
+  regionHandleAt,
   renderCommittedLayer,
+  textBounds,
+  textFont,
   type Annotation,
   type DrawableTool,
   type Point,
   type Rect,
+  type ResizeHandle,
 } from "@/tools/system/AnnotationCanvas";
 
-type Handle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
-
-const HANDLES: Handle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
-const HANDLE_CURSORS: Record<Handle, string> = {
+const HANDLES: readonly ResizeHandle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
+const HANDLE_CURSORS: Record<ResizeHandle, string> = {
   nw: "nwse-resize",
   n: "ns-resize",
   ne: "nesw-resize",
@@ -52,17 +77,79 @@ const HANDLE_CURSORS: Record<Handle, string> = {
   w: "ew-resize",
 };
 
-const LOUPE_GRID = 11; // 11x11 pixels
-const LOUPE_CELL = 12; // px per magnified cell
-const LOUPE_SIZE = LOUPE_GRID * LOUPE_CELL;
-const CLICK_DRAG_THRESHOLD = 4;
+/** Devoo Magnifier sampling grid (odd so pointer sits centered) and magnification factor. */
+const MAG_SAMPLE = 15;
+const MAG_ZOOM = 8;
+const MAG_VIEW = MAG_SAMPLE * MAG_ZOOM; // 120px
+const MAG_OFFSET = 20;
+
+const MIN_SELECTION = 4;
+const DRAG_THRESHOLD = 3;
+const HANDLE_TOLERANCE = 6;
+const TOOLBAR_GAP = 8;
 const ELEMENT_CACHE_LIMIT = 120;
 const AX_DEBOUNCE_MS = 45;
-const TRACKPAD_GESTURE_GAP_MS = 140;
-const WHEEL_STEP_THRESHOLD = 36;
+const WHEEL_STEP = 60;
 const ARROW_KEYS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
+const LAST_REGION_KEY_PREFIX = "doraemon.capture.lastRegion.";
 
-function rgbToHex(r: number, g: number, b: number): string {
+interface PixelColor {
+  r: number;
+  g: number;
+  b: number;
+}
+
+interface ToolStyle {
+  color: string;
+  size: number;
+}
+
+interface EditingText {
+  id: string | null; // null = new text annotation; string = editing existing annotation
+  at: Point;
+  color: string;
+  size: number;
+  text: string;
+}
+
+const DEFAULT_TOOL_STYLES = (): Record<DrawableTool, ToolStyle> => ({
+  rect: { color: "#FF3B30", size: 1 },
+  ellipse: { color: "#FF3B30", size: 1 },
+  line: { color: "#FF3B30", size: 1 },
+  arrow: { color: "#FF3B30", size: 1 },
+  pen: { color: "#FF3B30", size: 1 },
+  highlighter: { color: "#FFCC00", size: 1 },
+  text: { color: "#FF3B30", size: 1 },
+  mosaic: { color: "#FF3B30", size: 1 },
+  blur: { color: "#FF3B30", size: 1 },
+  step: { color: "#FF3B30", size: 1 },
+});
+
+const OVERLAY_TOOLS: ReadonlyArray<{
+  id: DrawableTool;
+  label: string;
+  key: string;
+  icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
+}> = [
+  { id: "rect", label: "矩形", key: "R", icon: Square },
+  { id: "ellipse", label: "椭圆", key: "E", icon: Circle },
+  { id: "line", label: "直线", key: "L", icon: Minus },
+  { id: "arrow", label: "箭头", key: "A", icon: ArrowUpRight },
+  { id: "pen", label: "画笔", key: "P", icon: Pencil },
+  { id: "highlighter", label: "荧光笔", key: "M", icon: Highlighter },
+  { id: "text", label: "文字", key: "T", icon: Type },
+  { id: "mosaic", label: "马赛克", key: "X", icon: Grid2x2 },
+  { id: "blur", label: "模糊", key: "B", icon: Droplet },
+  { id: "step", label: "序号", key: "N", icon: ListOrdered },
+];
+
+const SIZE_LABELS: Record<"text" | "strength" | "stroke", readonly [string, string, string]> = {
+  text: ["小字号", "中字号", "大字号"],
+  strength: ["弱强度", "中强度", "强强度"],
+  stroke: ["细线条", "中线条", "粗线条"],
+};
+
+function rgbToHex({ r, g, b }: PixelColor): string {
   return (
     "#" +
     [r, g, b]
@@ -72,7 +159,7 @@ function rgbToHex(r: number, g: number, b: number): string {
   );
 }
 
-function rgbToHsl(r: number, g: number, b: number): string {
+function rgbToHsl({ r, g, b }: PixelColor): string {
   const rn = r / 255;
   const gn = g / 255;
   const bn = b / 255;
@@ -91,6 +178,24 @@ function rgbToHsl(r: number, g: number, b: number): string {
   return `hsl(${Math.round(h * 360)}, ${Math.round(s * 100)}%, ${Math.round(l * 100)}%)`;
 }
 
+function samplePixel(
+  data: ImageData | null,
+  viewport: { w: number; h: number },
+  pt: Point,
+): { color: PixelColor; px: number; py: number } | null {
+  if (!data || data.width <= 0 || data.height <= 0 || viewport.w <= 0 || viewport.h <= 0) {
+    return null;
+  }
+  const px = Math.min(data.width - 1, Math.max(0, Math.floor((pt.x * data.width) / viewport.w)));
+  const py = Math.min(data.height - 1, Math.max(0, Math.floor((pt.y * data.height) / viewport.h)));
+  const idx = (py * data.width + px) * 4;
+  return {
+    color: { r: data.data[idx], g: data.data[idx + 1], b: data.data[idx + 2] },
+    px,
+    py,
+  };
+}
+
 function sameRectApprox(a: Rect, b: Rect, tol = 2): boolean {
   return (
     Math.abs(a.x - b.x) <= tol &&
@@ -107,28 +212,39 @@ function clampRectToViewport(r: Rect, vw: number, vh: number): Rect | null {
   const y1 = Math.max(0, Math.min(vh, r.y + r.h));
   const w = x1 - x0;
   const h = y1 - y0;
-  if (w < 4 || h < 4) return null;
+  if (w < MIN_SELECTION || h < MIN_SELECTION) return null;
   return { x: x0, y: y0, w, h };
 }
 
+function rectContains(r: Rect, pt: Point): boolean {
+  return pt.x >= r.x && pt.x <= r.x + r.w && pt.y >= r.y && pt.y <= r.y + r.h;
+}
+
 function mergeSnapCandidates(
+  pt: Point,
   axRects: readonly CaptureRect[],
-  win: DetectedWindow,
+  win: DetectedWindow | null,
   vw: number,
   vh: number,
 ): Rect[] {
   const raw: Rect[] = [];
   for (const r of axRects) {
     const clamped = clampRectToViewport({ x: r.x, y: r.y, w: r.width, h: r.height }, vw, vh);
-    if (clamped) raw.push(clamped);
+    if (clamped && rectContains(clamped, pt)) raw.push(clamped);
   }
-  const winRect = clampRectToViewport(
-    { x: win.x, y: win.y, w: win.width, h: win.height },
-    vw,
-    vh,
-  );
-  if (winRect) raw.push(winRect);
+  if (win) {
+    const winRect = clampRectToViewport(
+      { x: win.x, y: win.y, w: win.width, h: win.height },
+      vw,
+      vh,
+    );
+    if (winRect && rectContains(winRect, pt)) raw.push(winRect);
+  }
   raw.sort((a, b) => a.w * a.h - b.w * b.h);
+  // Append full display as outermost wheel-scroll level (matches devoo snapCandidates)
+  if (vw >= MIN_SELECTION && vh >= MIN_SELECTION) {
+    raw.push({ x: 0, y: 0, w: vw, h: vh });
+  }
 
   const deduped: Rect[] = [];
   for (const item of raw) {
@@ -151,6 +267,72 @@ function findTopWindowAt(windows: readonly DetectedWindow[], pt: Point): Detecte
     }
   }
   return null;
+}
+
+function handlePos(rect: Rect, h: ResizeHandle): Point {
+  return {
+    x: h.includes("w") ? rect.x : h.includes("e") ? rect.x + rect.w : rect.x + rect.w / 2,
+    y: h.includes("n") ? rect.y : h.includes("s") ? rect.y + rect.h : rect.y + rect.h / 2,
+  };
+}
+
+function resizeRectByHandle(
+  start: Rect,
+  handle: ResizeHandle,
+  pt: Point,
+  bounds: { w: number; h: number },
+  square = false,
+): Rect {
+  const cx = Math.max(0, Math.min(bounds.w, pt.x));
+  const cy = Math.max(0, Math.min(bounds.h, pt.y));
+  if (square && handle.length === 2) {
+    const anchor = {
+      x: handle.includes("w") ? start.x + start.w : start.x,
+      y: handle.includes("n") ? start.y + start.h : start.y,
+    };
+    return rectFromDrag(anchor, { x: cx, y: cy }, bounds, true);
+  }
+  let left = start.x;
+  let right = start.x + start.w;
+  let top = start.y;
+  let bottom = start.y + start.h;
+  if (handle.includes("w")) left = cx;
+  if (handle.includes("e")) right = cx;
+  if (handle.includes("n")) top = cy;
+  if (handle.includes("s")) bottom = cy;
+  return {
+    x: Math.min(left, right),
+    y: Math.min(top, bottom),
+    w: Math.max(MIN_SELECTION, Math.abs(right - left)),
+    h: Math.max(MIN_SELECTION, Math.abs(bottom - top)),
+  };
+}
+
+function loadLastRegion(label: string, vw: number, vh: number): Rect | null {
+  try {
+    const raw = localStorage.getItem(`${LAST_REGION_KEY_PREFIX}${label}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<Rect>;
+    if (
+      typeof parsed.x !== "number" ||
+      typeof parsed.y !== "number" ||
+      typeof parsed.w !== "number" ||
+      typeof parsed.h !== "number"
+    ) {
+      return null;
+    }
+    return clampRectToViewport(parsed as Rect, vw, vh);
+  } catch {
+    return null;
+  }
+}
+
+function saveLastRegion(label: string, rect: Rect): void {
+  try {
+    localStorage.setItem(`${LAST_REGION_KEY_PREFIX}${label}`, JSON.stringify(rect));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function makeBrowserDemoSnapshot(displayLabel: string): CaptureSnapshot {
@@ -199,29 +381,26 @@ function makeBrowserDemoSnapshot(displayLabel: string): CaptureSnapshot {
     height: Math.round(h * 0.2),
   };
 
-  // Draw Safari window (back)
   ctx.fillStyle = "#f2f2ed";
   ctx.fillRect(win1.x, win1.y, win1.width, win1.height);
   ctx.fillStyle = "#eaeae4";
   ctx.fillRect(win1.x, win1.y, win1.width, 40);
   ctx.fillStyle = "#18181b";
   ctx.font = "600 18px -apple-system, sans-serif";
-  ctx.fillText("Doraemon 浏览器预览画布（支持悬停吸附 / 滚轮切层级 / 放大镜）", win1.x + 24, win1.y + 92);
+  ctx.fillText("Doraemon 截图预览画布（Devoo 样式 · 吸附 / 滚轮切层级 / 放大镜）", win1.x + 24, win1.y + 92);
   ctx.fillStyle = "#52525b";
   ctx.font = "14px -apple-system, sans-serif";
-  ctx.fillText("按 Alt 临时取消吸附 · 按 C 复制像素色值 · 方向键微调选区", win1.x + 24, win1.y + 124);
+  ctx.fillText("Alt 临时取消吸附 · C 复制色值 · R 重复上次区域 · 方向键微调", win1.x + 24, win1.y + 124);
 
-  // Draw Swatches card (inside Safari)
   ctx.fillStyle = "#fdfdf8";
   ctx.fillRect(win3.x, win3.y, win3.width, win3.height);
-  const colors = ["#FF3B30", "#FF9500", "#FFCC00", "#34C759", "#417CDD", "#AF52DE"];
+  const colors = ["#FF3B30", "#FFCC00", "#34C759", "#007AFF", "#000000", "#FFFFFF"];
   const sw = Math.floor((win3.width - 40) / colors.length) - 8;
   colors.forEach((hex, i) => {
     ctx.fillStyle = hex;
     ctx.fillRect(win3.x + 20 + i * (sw + 8), win3.y + 24, sw, Math.max(36, win3.height - 48));
   });
 
-  // Draw Terminal window (front)
   ctx.fillStyle = "#181818";
   ctx.fillRect(win2.x, win2.y, win2.width, win2.height);
   ctx.fillStyle = "#262626";
@@ -246,7 +425,6 @@ function makeBrowserDemoSnapshot(displayLabel: string): CaptureSnapshot {
     displayWidth: w,
     displayHeight: h,
     scaleFactor: 1,
-    // Front-to-back z-order
     windows: [win2, win3, win1],
   };
 }
@@ -265,9 +443,8 @@ function mockDemoElements(win: DetectedWindow, pt: Point): CaptureRect[] {
     height: Math.max(24, win.height - header.height - 24),
   };
   const out: CaptureRect[] = [];
-  if (pt.y <= header.y + header.height) {
-    out.push(header);
-  } else if (
+  if (pt.y <= header.y + header.height) out.push(header);
+  else if (
     pt.x >= body.x &&
     pt.x <= body.x + body.width &&
     pt.y >= body.y &&
@@ -278,59 +455,257 @@ function mockDemoElements(win: DetectedWindow, pt: Point): CaptureRect[] {
   return out;
 }
 
-function handlePos(rect: Rect, h: Handle): Point {
-  return {
-    x: h.includes("w") ? rect.x : h.includes("e") ? rect.x + rect.w : rect.x + rect.w / 2,
-    y: h.includes("n") ? rect.y : h.includes("s") ? rect.y + rect.h : rect.y + rect.h / 2,
-  };
-}
-
-function resizeRectByHandle(start: Rect, handle: Handle, pt: Point, vw: number, vh: number): Rect {
-  let left = start.x;
-  let right = start.x + start.w;
-  let top = start.y;
-  let bottom = start.y + start.h;
-  const cx = Math.max(0, Math.min(vw, pt.x));
-  const cy = Math.max(0, Math.min(vh, pt.y));
-  if (handle.includes("w")) left = cx;
-  if (handle.includes("e")) right = cx;
-  if (handle.includes("n")) top = cy;
-  if (handle.includes("s")) bottom = cy;
-  return {
-    x: Math.min(left, right),
-    y: Math.min(top, bottom),
-    w: Math.max(4, Math.abs(right - left)),
-    h: Math.max(4, Math.abs(bottom - top)),
-  };
-}
-
-const OVERLAY_TOOLS: Array<{
-  id: DrawableTool;
+/** Custom lightweight CSS tooltip matching devoo ScreenshotToolbar.tsx */
+function CssTooltip({
+  label,
+  isDark,
+  placeBelow = false,
+  children,
+}: {
   label: string;
-  key: string;
-  icon: React.ComponentType<{ className?: string }>;
-}> = [
-  { id: "rect", label: "矩形", key: "R", icon: Square },
-  { id: "ellipse", label: "椭圆", key: "E", icon: Circle },
-  { id: "arrow", label: "箭头", key: "A", icon: ArrowUpRight },
-  { id: "line", label: "直线", key: "L", icon: Minus },
-  { id: "pen", label: "画笔", key: "P", icon: Pencil },
-  { id: "highlighter", label: "高亮笔", key: "H", icon: Highlighter },
-  { id: "text", label: "文字", key: "T", icon: Type },
-  { id: "mosaic", label: "马赛克", key: "M", icon: Grid2x2 },
-  { id: "blur", label: "高斯模糊", key: "B", icon: Droplet },
-  { id: "step", label: "序号", key: "N", icon: ListOrdered },
-];
+  isDark: boolean;
+  placeBelow?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <span className="relative inline-flex [&:hover>[role=tooltip]]:opacity-100 [&:focus-within>[role=tooltip]]:opacity-100">
+      {children}
+      <span
+        role="tooltip"
+        className={`pointer-events-none absolute left-1/2 z-40 -translate-x-1/2 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] leading-[1.35] shadow-md opacity-0 transition-opacity duration-150 delay-200 ${
+          placeBelow ? "top-full mt-1.5" : "bottom-full mb-1.5"
+        } ${
+          isDark
+            ? "border border-white/12 bg-[#141414]/95 text-white/90"
+            : "border border-black/10 bg-[#1F1F1E]/95 text-white/95"
+        }`}
+      >
+        {label}
+      </span>
+    </span>
+  );
+}
+
+function ToolbarIconButton({
+  label,
+  active = false,
+  disabled = false,
+  isDark,
+  placeBelow = false,
+  onClick,
+  children,
+}: {
+  label: string;
+  active?: boolean;
+  disabled?: boolean;
+  isDark: boolean;
+  placeBelow?: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <CssTooltip label={label} isDark={isDark} placeBelow={placeBelow}>
+      <button
+        type="button"
+        aria-label={label}
+        aria-pressed={active || undefined}
+        aria-disabled={disabled || undefined}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={disabled ? undefined : onClick}
+        className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#417CDD] ${
+          active
+            ? isDark
+              ? "bg-white/12 text-[#EEEEEE]"
+              : "bg-black/[0.08] text-[#1F1F1E]"
+            : isDark
+              ? "bg-transparent text-white/55"
+              : "bg-transparent text-black/56"
+        } ${
+          disabled
+            ? "cursor-default opacity-35"
+            : isDark
+              ? "cursor-pointer hover:bg-white/[0.06] hover:text-white/85"
+              : "cursor-pointer hover:bg-black/[0.05] hover:text-black/88"
+        }`}
+      >
+        {children}
+      </button>
+    </CssTooltip>
+  );
+}
+
+const ToolbarDivider = ({ isDark }: { isDark: boolean }) => (
+  <span className={`mx-1 h-4 w-px shrink-0 ${isDark ? "bg-white/10" : "bg-black/[0.08]"}`} />
+);
+
+interface MagnifierTrackerHandle {
+  updatePoint(pt: Point | null): void;
+}
+
+/**
+ * Isolated rAF-coalesced pixel magnifier matching devoo/src/features/screenshot/Magnifier.tsx.
+ * Prevents 60-120Hz pointermove from forcing full overlay React re-renders.
+ */
+const MagnifierTracker = memo(
+  forwardRef<
+    MagnifierTrackerHandle,
+    {
+      active: boolean;
+      isDark: boolean;
+      colorMode: boolean;
+      frame: HTMLCanvasElement | null;
+      frameData: ImageData | null;
+      frameVersion: number;
+      viewport: { w: number; h: number };
+      scaleFactor: number;
+    }
+  >(function MagnifierTracker(
+    { active, isDark, colorMode, frame, frameData, frameVersion, viewport, scaleFactor },
+    ref,
+  ) {
+    const [point, setPoint] = useState<Point | null>(null);
+    const canvasRef = useRef<HTMLCanvasElement>(null);
+    const pendingRef = useRef<Point | null>(null);
+    const rafRef = useRef<number | null>(null);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        updatePoint(next: Point | null) {
+          pendingRef.current = next;
+          if (next === null) {
+            if (rafRef.current !== null) {
+              cancelAnimationFrame(rafRef.current);
+              rafRef.current = null;
+            }
+            setPoint(null);
+            return;
+          }
+          if (rafRef.current !== null) return;
+          rafRef.current = requestAnimationFrame(() => {
+            rafRef.current = null;
+            setPoint(pendingRef.current);
+          });
+        },
+      }),
+      [],
+    );
+
+    useEffect(() => {
+      return () => {
+        if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      };
+    }, []);
+
+    const effectivePoint =
+      point ?? (colorMode ? { x: Math.round(viewport.w / 2), y: Math.round(viewport.h / 2) } : null);
+    const fx =
+      effectivePoint && frame && viewport.w > 0
+        ? Math.floor((effectivePoint.x * frame.width) / viewport.w)
+        : 0;
+    const fy =
+      effectivePoint && frame && viewport.h > 0
+        ? Math.floor((effectivePoint.y * frame.height) / viewport.h)
+        : 0;
+
+    useEffect(() => {
+      if (!active || !effectivePoint || !frame || frame.width === 0 || frame.height === 0) return;
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const dpr = window.devicePixelRatio || 1;
+      const pixels = Math.round(MAG_VIEW * dpr);
+      if (canvas.width !== pixels) canvas.width = pixels;
+      if (canvas.height !== pixels) canvas.height = pixels;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.imageSmoothingEnabled = false;
+      ctx.fillStyle = SCREENSHOT_OVERLAY.backdrop;
+      ctx.fillRect(0, 0, MAG_VIEW, MAG_VIEW);
+      const half = Math.floor(MAG_SAMPLE / 2);
+      ctx.drawImage(frame, fx - half, fy - half, MAG_SAMPLE, MAG_SAMPLE, 0, 0, MAG_VIEW, MAG_VIEW);
+      const center = half * MAG_ZOOM;
+      ctx.fillStyle = SCREENSHOT_OVERLAY.crosshair;
+      ctx.fillRect(0, center, MAG_VIEW, MAG_ZOOM);
+      ctx.fillRect(center, 0, MAG_ZOOM, MAG_VIEW);
+      ctx.strokeStyle = SCREENSHOT_OVERLAY.edge;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(center + 0.5, center + 0.5, MAG_ZOOM - 1, MAG_ZOOM - 1);
+    }, [active, effectivePoint, frame, frameVersion, fx, fy]);
+
+    if (!active || !effectivePoint || !frame || !frameData) return null;
+
+    const sampled = samplePixel(frameData, viewport, effectivePoint);
+    const hex = sampled ? rgbToHex(sampled.color) : "—";
+    const width = MAG_VIEW + 2;
+    const height = colorMode ? MAG_VIEW + 86 : MAG_VIEW + 58;
+    const rawLeft =
+      effectivePoint.x + MAG_OFFSET + width > viewport.w
+        ? effectivePoint.x - MAG_OFFSET - width
+        : effectivePoint.x + MAG_OFFSET;
+    const rawTop =
+      effectivePoint.y + MAG_OFFSET + height > viewport.h
+        ? effectivePoint.y - MAG_OFFSET - height
+        : effectivePoint.y + MAG_OFFSET;
+    const left = Math.max(0, Math.min(rawLeft, Math.max(0, viewport.w - width)));
+    const top = Math.max(0, Math.min(rawTop, Math.max(0, viewport.h - height)));
+
+    return (
+      <div
+        className={`pointer-events-none fixed z-30 overflow-hidden rounded-xl border shadow-lg ${
+          isDark
+            ? "border-white/10 bg-[#1F1F1F]/95 text-white/82"
+            : "border-black/[0.08] bg-[#FDFDF8]/95 text-black/88"
+        }`}
+        style={{ left, top, width }}
+      >
+        <canvas ref={canvasRef} style={{ width: MAG_VIEW, height: MAG_VIEW, display: "block" }} />
+        <div
+          className={`flex flex-col gap-0.5 border-t px-2 py-1.5 font-mono text-[11px] leading-[1.35] tabular-nums ${
+            isDark ? "border-white/10" : "border-black/[0.08]"
+          }`}
+        >
+          <div className={isDark ? "text-white/55" : "text-black/56"}>
+            {Math.floor(effectivePoint.x * scaleFactor)}, {Math.floor(effectivePoint.y * scaleFactor)}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <span
+              className={`inline-block h-3 w-3 shrink-0 rounded-sm border ${
+                isDark ? "border-white/20" : "border-black/15"
+              }`}
+              style={{ background: sampled ? hex : "transparent" }}
+            />
+            <span className="font-semibold">{hex}</span>
+          </div>
+          {colorMode && sampled ? (
+            <>
+              <div className={`truncate text-[9.5px] ${isDark ? "text-white/58" : "text-black/58"}`}>
+                rgb({sampled.color.r},{sampled.color.g},{sampled.color.b})
+              </div>
+              <div className={`truncate text-[9px] ${isDark ? "text-white/40" : "text-black/44"}`}>
+                {rgbToHsl(sampled.color)}
+              </div>
+            </>
+          ) : (
+            <div className={`font-sans text-[10px] ${isDark ? "text-white/40" : "text-black/44"}`}>
+              按 C 复制色值
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }),
+);
 
 type DragMode =
   | { kind: "create"; anchor: Point; moved: boolean; snapTarget: Rect | null }
   | { kind: "move"; start: Rect; origin: Point }
-  | { kind: "resize"; start: Rect; handle: Handle }
-  | { kind: "draw" };
+  | { kind: "resize"; start: Rect; handle: ResizeHandle }
+  | { kind: "draw" }
+  | { kind: "move-annotation"; original: Annotation; origin: Point; moved: boolean };
 
 interface HoverSnapState {
   windowId: number;
-  owner: string;
   candidates: Rect[];
   level: number;
 }
@@ -342,17 +717,25 @@ export default function CaptureOverlayWindow({
   mode: "screenshot" | "color" | "ocr" | "qr";
   displayLabel?: string;
 }) {
+  const isDark = useAppStore((s) => s.resolvedTheme === "dark");
+  const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
+  const modLabel = isMac ? "⌘" : "Ctrl+";
   const resolvedLabel = displayLabel || "capture-0";
 
+  const rootRef = useRef<HTMLDivElement>(null);
   const frameCanvasRef = useRef<HTMLCanvasElement>(null);
   const committedCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const annCanvasRef = useRef<HTMLCanvasElement>(null);
-  const loupeCanvasRef = useRef<HTMLCanvasElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const magnifierRef = useRef<MagnifierTrackerHandle>(null);
   const frameDataRef = useRef<ImageData | null>(null);
   const textAreaRef = useRef<HTMLTextAreaElement>(null);
 
+  const pointerRef = useRef<Point | null>(null);
   const elementCacheRef = useRef<Map<string, CaptureRect[]>>(new Map());
   const axTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hoverRafRef = useRef<number | null>(null);
+  const pendingHoverPtRef = useRef<Point | null>(null);
   const axSeqRef = useRef(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wheelAccumRef = useRef(0);
@@ -362,15 +745,11 @@ export default function CaptureOverlayWindow({
   const [snapshot, setSnapshot] = useState<CaptureSnapshot | null>(null);
   const [frameVersion, setFrameVersion] = useState(0);
   const [activeMode, setActiveMode] = useState(mode);
+  const [activeDisplay, setActiveDisplay] = useState(true);
+  const [overToolbar, setOverToolbar] = useState(false);
   const [viewport, setViewport] = useState({ w: window.innerWidth, h: window.innerHeight });
-  const [cursor, setCursor] = useState<Point>({
-    x: Math.round(window.innerWidth / 2),
-    y: Math.round(window.innerHeight / 2),
-  });
-  const cursorRef = useRef<Point>(cursor);
-  cursorRef.current = cursor;
-  const [pointerSeen, setPointerSeen] = useState(false);
-  const [pixelInfo, setPixelInfo] = useState({ r: 0, g: 0, b: 0, px: 0, py: 0 });
+  const [toolbarSize, setToolbarSize] = useState({ width: 580, height: 38 });
+  const [lastRegion, setLastRegion] = useState<Rect | null>(null);
   const [selection, setSelection] = useState<Rect | null>(null);
   const [hoverSnap, setHoverSnap] = useState<HoverSnapState | null>(null);
   const [altPressed, setAltPressed] = useState(false);
@@ -378,15 +757,15 @@ export default function CaptureOverlayWindow({
   const [busy, setBusy] = useState(false);
   const [statusText, setStatusText] = useState<string | null>(null);
 
-  // Inline annotation state (screenshot mode)
+  // Per-tool annotation styles & state
   const [tool, setTool] = useState<DrawableTool | null>(null);
-  const [color, setColor] = useState<string>("#FF3B30");
-  const [size, setSize] = useState<number>(1);
+  const [styles, setStyles] = useState<Record<DrawableTool, ToolStyle>>(DEFAULT_TOOL_STYLES);
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
+  const [selectedAnnId, setSelectedAnnId] = useState<string | null>(null);
   const [undoStack, setUndoStack] = useState<Annotation[][]>([]);
   const [redoStack, setRedoStack] = useState<Annotation[][]>([]);
   const [draft, setDraft] = useState<Annotation | null>(null);
-  const [editingText, setEditingText] = useState<{ at: Point; value: string } | null>(null);
+  const [editing, setEditing] = useState<EditingText | null>(null);
 
   const flashStatus = useCallback((msg: string, durationMs = 1500) => {
     setStatusText(msg);
@@ -405,26 +784,31 @@ export default function CaptureOverlayWindow({
     }
   }, []);
 
-  const resetOverlay = useCallback(
+  const cancelHoverRaf = useCallback(() => {
+    if (hoverRafRef.current !== null) {
+      cancelAnimationFrame(hoverRafRef.current);
+      hoverRafRef.current = null;
+    }
+  }, []);
+
+  const clearSelectionAndAnnotations = useCallback(
     (clearCache = false) => {
       clearPendingAx();
       setSelection(null);
       setHoverSnap(null);
-      setAltPressed(false);
       setDrag(null);
       setTool(null);
       setAnnotations([]);
+      setSelectedAnnId(null);
       setUndoStack([]);
       setRedoStack([]);
       setDraft(null);
-      setEditingText(null);
+      setEditing(null);
+      setOverToolbar(false);
       setBusy(false);
-      setStatusText(null);
       wheelAccumRef.current = 0;
       wheelGestureRef.current = { lastTs: 0, stepped: false };
-      if (clearCache) {
-        elementCacheRef.current.clear();
-      }
+      if (clearCache) elementCacheRef.current.clear();
     },
     [clearPendingAx],
   );
@@ -434,12 +818,12 @@ export default function CaptureOverlayWindow({
     clearCanvasSurface(frameCanvasRef.current);
     clearCanvasSurface(committedCanvasRef.current);
     clearCanvasSurface(annCanvasRef.current);
-    clearCanvasSurface(loupeCanvasRef.current);
   }, []);
 
   const closeOverlay = useCallback(
     async (restoreMain = true) => {
       if (!isTauri()) {
+        clearSelectionAndAnnotations(false);
         flashStatus("已取消（浏览器预览模式）");
         return;
       }
@@ -449,24 +833,35 @@ export default function CaptureOverlayWindow({
         await api.closeWindowByLabel(resolvedLabel).catch(() => {});
       }
     },
-    [flashStatus, resolvedLabel],
+    [clearSelectionAndAnnotations, flashStatus, resolvedLabel],
   );
 
-  // Cleanup timers & offscreen buffers on unmount
+  const notifySelectionStarted = useCallback(() => {
+    if (!isTauri()) return;
+    void import("@tauri-apps/api/event")
+      .then(({ emit }) => emit("doraemon://capture-selection-started", { label: resolvedLabel }))
+      .catch(() => {});
+  }, [resolvedLabel]);
+
   useEffect(() => {
     return () => {
       clearPendingAx();
+      cancelHoverRaf();
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       releaseCanvases();
       committedCanvasRef.current = null;
     };
-  }, [clearPendingAx, releaseCanvases]);
+  }, [cancelHoverRaf, clearPendingAx, releaseCanvases]);
 
-  // Track viewport resize
   useEffect(() => {
     const onResize = () => setViewport({ w: window.innerWidth, h: window.innerHeight });
+    const onFocus = () => setActiveDisplay(true);
     window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("focus", onFocus);
+    };
   }, []);
 
   // Track Alt key to temporarily disable window/element snapping
@@ -491,18 +886,22 @@ export default function CaptureOverlayWindow({
   // Multi-display & pooled overlay lifecycle
   useEffect(() => {
     let disposed = false;
-    let unlistenReady: (() => void) | undefined;
-    let unlistenCleared: (() => void) | undefined;
+    const unlisteners: Array<() => void> = [];
 
     const applyIncomingSnapshot = (snap: CaptureSnapshot) => {
       if (disposed) return;
-      if (snap.displayLabel && resolvedLabel && snap.displayLabel !== resolvedLabel) {
-        return;
-      }
+      if (snap.displayLabel && resolvedLabel && snap.displayLabel !== resolvedLabel) return;
       snapshotIdRef.current = snap.id;
-      resetOverlay(true);
-      setPointerSeen(false);
+      clearSelectionAndAnnotations(true);
+      setAltPressed(false);
+      setStatusText(null);
+      pointerRef.current = null;
+      magnifierRef.current?.updatePoint(null);
+      setActiveDisplay(document.hasFocus() || !isTauri());
       setSnapshot(snap);
+      const vw = snap.displayWidth || window.innerWidth;
+      const vh = snap.displayHeight || window.innerHeight;
+      setLastRegion(loadLastRegion(resolvedLabel, vw, vh));
       if (
         snap.mode === "screenshot" ||
         snap.mode === "color" ||
@@ -522,29 +921,32 @@ export default function CaptureOverlayWindow({
         .catch(() => {});
 
       void import("@tauri-apps/api/event")
-        .then(({ listen }) => {
-          void listen<CaptureSnapshot>("doraemon://capture-ready", (e) => {
-            if (e.payload) applyIncomingSnapshot(e.payload);
-          })
-            .then((fn) => {
-              if (disposed) fn();
-              else unlistenReady = fn;
-            })
-            .catch(() => {});
-
-          void listen("doraemon://capture-cleared", () => {
-            if (disposed) return;
+        .then(async ({ listen }) => {
+          const bind = async <T,>(ev: string, fn: (p: T) => void) => {
+            const u = await listen<T>(ev, (e) => {
+              if (!disposed) fn(e.payload);
+            });
+            if (disposed) u();
+            else unlisteners.push(u);
+          };
+          await bind<CaptureSnapshot>("doraemon://capture-ready", (p) => {
+            if (p) applyIncomingSnapshot(p);
+          });
+          await bind("doraemon://capture-cleared", () => {
             snapshotIdRef.current = "";
-            resetOverlay(true);
-            setPointerSeen(false);
+            clearSelectionAndAnnotations(true);
+            pointerRef.current = null;
+            magnifierRef.current?.updatePoint(null);
+            setStatusText(null);
             setSnapshot(null);
             releaseCanvases();
-          })
-            .then((fn) => {
-              if (disposed) fn();
-              else unlistenCleared = fn;
-            })
-            .catch(() => {});
+          });
+          await bind<{ label?: string }>("doraemon://capture-selection-started", (p) => {
+            if (p?.label && p.label !== resolvedLabel) {
+              clearSelectionAndAnnotations(false);
+              setActiveDisplay(false);
+            }
+          });
         })
         .catch(() => {});
     } else {
@@ -552,16 +954,16 @@ export default function CaptureOverlayWindow({
       snapshotIdRef.current = demo.id;
       setSnapshot({ ...demo, mode });
       setActiveMode(mode);
+      setLastRegion(loadLastRegion(resolvedLabel, demo.width, demo.height));
     }
 
     return () => {
       disposed = true;
-      unlistenReady?.();
-      unlistenCleared?.();
+      for (const fn of unlisteners) fn();
     };
-  }, [mode, releaseCanvases, resetOverlay, resolvedLabel]);
+  }, [clearSelectionAndAnnotations, mode, releaseCanvases, resolvedLabel]);
 
-  // Draw snapshot image into backing frame canvas
+  // Draw snapshot into backing frame canvas
   useEffect(() => {
     if (!snapshot?.dataUrl) {
       frameDataRef.current = null;
@@ -592,104 +994,6 @@ export default function CaptureOverlayWindow({
     };
   }, [snapshot?.dataUrl]);
 
-  const showLoupe = Boolean(
-    snapshot &&
-      !editingText &&
-      (pointerSeen || activeMode === "color") &&
-      (activeMode === "color" ||
-        (!selection && !drag) ||
-        drag?.kind === "create" ||
-        drag?.kind === "resize"),
-  );
-
-  // Update pixel magnifier loupe & live RGB/coords readout
-  const updateLoupe = useCallback(
-    (pt: Point) => {
-      const frame = frameCanvasRef.current;
-      const data = frameDataRef.current;
-      if (!frame || !frame.width || !frame.height || viewport.w <= 0 || viewport.h <= 0) return;
-
-      const fx = Math.min(
-        frame.width - 1,
-        Math.max(0, Math.floor((pt.x / viewport.w) * frame.width)),
-      );
-      const fy = Math.min(
-        frame.height - 1,
-        Math.max(0, Math.floor((pt.y / viewport.h) * frame.height)),
-      );
-      if (data) {
-        const idx = (fy * data.width + fx) * 4;
-        setPixelInfo({
-          r: data.data[idx],
-          g: data.data[idx + 1],
-          b: data.data[idx + 2],
-          px: fx,
-          py: fy,
-        });
-      }
-
-      const loupe = loupeCanvasRef.current;
-      if (!loupe) return;
-      if (loupe.width !== LOUPE_SIZE || loupe.height !== LOUPE_SIZE) {
-        loupe.width = LOUPE_SIZE;
-        loupe.height = LOUPE_SIZE;
-      }
-      const lctx = loupe.getContext("2d");
-      if (!lctx) return;
-      const half = Math.floor(LOUPE_GRID / 2);
-      lctx.fillStyle = "#111111";
-      lctx.fillRect(0, 0, LOUPE_SIZE, LOUPE_SIZE);
-      lctx.imageSmoothingEnabled = false;
-      lctx.drawImage(
-        frame,
-        fx - half,
-        fy - half,
-        LOUPE_GRID,
-        LOUPE_GRID,
-        0,
-        0,
-        LOUPE_SIZE,
-        LOUPE_SIZE,
-      );
-
-      // Subtle pixel grid
-      lctx.strokeStyle = "rgba(255,255,255,0.16)";
-      lctx.lineWidth = 1;
-      for (let i = 1; i < LOUPE_GRID; i += 1) {
-        const p = i * LOUPE_CELL + 0.5;
-        lctx.beginPath();
-        lctx.moveTo(p, 0);
-        lctx.lineTo(p, LOUPE_SIZE);
-        lctx.moveTo(0, p);
-        lctx.lineTo(LOUPE_SIZE, p);
-        lctx.stroke();
-      }
-
-      // Crosshair guides through center row/col
-      const centerPos = half * LOUPE_CELL;
-      lctx.fillStyle = "rgba(65,124,221,0.16)";
-      lctx.fillRect(centerPos, 0, LOUPE_CELL, centerPos);
-      lctx.fillRect(centerPos, centerPos + LOUPE_CELL, LOUPE_CELL, LOUPE_SIZE - centerPos - LOUPE_CELL);
-      lctx.fillRect(0, centerPos, centerPos, LOUPE_CELL);
-      lctx.fillRect(centerPos + LOUPE_CELL, centerPos, LOUPE_SIZE - centerPos - LOUPE_CELL, LOUPE_CELL);
-
-      // Highlight center pixel
-      lctx.strokeStyle = "#000000";
-      lctx.lineWidth = 2.5;
-      lctx.strokeRect(centerPos, centerPos, LOUPE_CELL, LOUPE_CELL);
-      lctx.strokeStyle = "#FFFFFF";
-      lctx.lineWidth = 1.25;
-      lctx.strokeRect(centerPos, centerPos, LOUPE_CELL, LOUPE_CELL);
-    },
-    [viewport.h, viewport.w],
-  );
-
-  useEffect(() => {
-    if (showLoupe) {
-      updateLoupe(cursor);
-    }
-  }, [cursor, frameVersion, showLoupe, updateLoupe]);
-
   // Update window + debounced AX element auto-snap candidates when hovering before selection
   const updateHoverSnap = useCallback(
     (pt: Point) => {
@@ -700,22 +1004,16 @@ export default function CaptureOverlayWindow({
       }
       const windows = snapshot.windows ?? [];
       const win = findTopWindowAt(windows, pt);
-      if (!win) {
-        clearPendingAx();
-        setHoverSnap(null);
-        return;
-      }
+      const winId = win?.id ?? 0;
 
-      const cacheKey = `${win.pid}:${Math.round(pt.x / 4)}:${Math.round(pt.y / 4)}`;
-      const cached = elementCacheRef.current.get(cacheKey);
       const applyCandidates = (axRects: readonly CaptureRect[]) => {
-        const candidates = mergeSnapCandidates(axRects, win, viewport.w, viewport.h);
+        const candidates = mergeSnapCandidates(pt, axRects, win, viewport.w, viewport.h);
         if (candidates.length === 0) {
           setHoverSnap(null);
           return;
         }
         setHoverSnap((prev) => {
-          if (prev && prev.windowId === win.id) {
+          if (prev && prev.windowId === winId) {
             const prevRect = prev.candidates[prev.level];
             const preservedIdx = prevRect
               ? candidates.findIndex((c) => sameRectApprox(c, prevRect, 2))
@@ -725,28 +1023,29 @@ export default function CaptureOverlayWindow({
               prev.candidates.every((c, idx) => sameRectApprox(c, candidates[idx], 1));
             if (sameList) return prev;
             return {
-              windowId: win.id,
-              owner: win.owner || win.title || "窗口",
+              windowId: winId,
               candidates,
               level: preservedIdx >= 0 ? preservedIdx : 0,
             };
           }
-          return {
-            windowId: win.id,
-            owner: win.owner || win.title || "窗口",
-            candidates,
-            level: 0,
-          };
+          return { windowId: winId, candidates, level: 0 };
         });
       };
 
+      if (!win) {
+        clearPendingAx();
+        applyCandidates([]);
+        return;
+      }
+
+      const cacheKey = `${win.pid}:${Math.round(pt.x / 4)}:${Math.round(pt.y / 4)}`;
+      const cached = elementCacheRef.current.get(cacheKey);
       if (cached) {
         clearPendingAx();
         applyCandidates(cached);
         return;
       }
 
-      // Immediately highlight enclosing window while AX inspection runs
       applyCandidates([]);
 
       if (!isTauri()) {
@@ -793,17 +1092,22 @@ export default function CaptureOverlayWindow({
     [activeMode, altPressed, clearPendingAx, drag, selection, snapshot, viewport.h, viewport.w],
   );
 
-  // Hide snap overlay cleanly when Alt toggles or a selection begins; re-snap when released
   useEffect(() => {
     if (altPressed || selection || drag || activeMode === "color") {
       clearPendingAx();
       if (altPressed || selection || activeMode === "color") setHoverSnap(null);
-    } else if (pointerSeen && snapshot) {
-      updateHoverSnap(cursorRef.current);
+    } else if (pointerRef.current && snapshot) {
+      updateHoverSnap(pointerRef.current);
     }
-  }, [activeMode, altPressed, clearPendingAx, drag, pointerSeen, selection, snapshot, updateHoverSnap]);
+  }, [activeMode, altPressed, clearPendingAx, drag, selection, snapshot, updateHoverSnap]);
 
-  // Rebuild offscreen committed annotation cache ONLY when committed annotations, frame, or viewport change
+  // Visible committed annotations (hides the text item currently being re-edited)
+  const visibleAnnotations = useMemo(
+    () => (editing?.id ? annotations.filter((a) => a.id !== editing.id) : annotations),
+    [annotations, editing?.id],
+  );
+
+  // Offscreen committed annotation cache
   useEffect(() => {
     const frame = frameCanvasRef.current;
     if (!frame || !frame.width || !frame.height || !snapshot || viewport.w <= 0 || viewport.h <= 0) {
@@ -817,7 +1121,7 @@ export default function CaptureOverlayWindow({
     renderCommittedLayer(
       committedCanvasRef.current,
       frame,
-      annotations,
+      visibleAnnotations,
       viewport.w,
       viewport.h,
       {
@@ -828,9 +1132,9 @@ export default function CaptureOverlayWindow({
         sourceScaleY: frame.height / viewport.h,
       },
     );
-  }, [annotations, frameVersion, snapshot, viewport.h, viewport.w]);
+  }, [frameVersion, snapshot, viewport.h, viewport.w, visibleAnnotations]);
 
-  // Fast composite of annotation display layer: blit committed cache + single live draft
+  // Fast composite of display annotation layer
   useEffect(() => {
     const annCanvas = annCanvasRef.current;
     const frame = frameCanvasRef.current;
@@ -849,7 +1153,7 @@ export default function CaptureOverlayWindow({
     if (!ctx) return;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, tw, th);
-    if (!selection || (annotations.length === 0 && !draft)) return;
+    if (!selection || (visibleAnnotations.length === 0 && !draft)) return;
 
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -858,24 +1162,31 @@ export default function CaptureOverlayWindow({
     ctx.clip();
 
     const cache = committedCanvasRef.current;
-    if (cache && cache.width === tw && cache.height === th && annotations.length > 0) {
+    if (cache && cache.width === tw && cache.height === th && visibleAnnotations.length > 0) {
       ctx.save();
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.drawImage(cache, 0, 0);
       ctx.restore();
-    } else if (annotations.length > 0) {
-      drawAnnotations(ctx, annotations, frame, 1, frame.width / viewport.w, frame.height / viewport.h);
+    } else if (visibleAnnotations.length > 0) {
+      drawAnnotations(
+        ctx,
+        visibleAnnotations,
+        frame,
+        1,
+        frame.width / viewport.w,
+        frame.height / viewport.h,
+      );
     }
 
     if (draft) {
       drawAnnotation(ctx, draft, frame, 1, frame.width / viewport.w, frame.height / viewport.h);
     }
     ctx.restore();
-  }, [annotations, draft, frameVersion, selection, snapshot, viewport.h, viewport.w]);
+  }, [draft, frameVersion, selection, snapshot, viewport.h, viewport.w, visibleAnnotations]);
 
   useEffect(() => {
-    if (editingText) requestAnimationFrame(() => textAreaRef.current?.focus());
-  }, [editingText]);
+    if (editing) requestAnimationFrame(() => textAreaRef.current?.focus());
+  }, [editing?.id, editing?.at.x, editing?.at.y]);
 
   const commitAnnotations = useCallback((next: Annotation[]) => {
     setAnnotations((prev) => {
@@ -885,25 +1196,75 @@ export default function CaptureOverlayWindow({
     });
   }, []);
 
-  const commitText = useCallback((): Annotation[] => {
-    if (!editingText) return annotations;
-    const value = editingText.value.replace(/\s+$/, "");
-    const at = editingText.at;
-    setEditingText(null);
-    if (!value) return annotations;
-    const next: Annotation[] = [
-      ...annotations,
-      { id: nextAnnotationId(), kind: "text", at, text: value, color, size },
-    ];
+  const commitEditing = useCallback((): Annotation[] => {
+    if (!editing) return annotations;
+    const trimmed = editing.text.replace(/\s+$/, "");
+    const current = editing;
+    setEditing(null);
+    if (!trimmed) {
+      if (current.id) {
+        const next = annotations.filter((a) => a.id !== current.id);
+        commitAnnotations(next);
+        setSelectedAnnId(null);
+        return next;
+      }
+      return annotations;
+    }
+    if (current.id) {
+      const next = annotations.map((a) =>
+        a.id === current.id
+          ? ({
+              id: current.id,
+              kind: "text",
+              at: current.at,
+              text: trimmed,
+              color: current.color,
+              size: current.size,
+            } as Annotation)
+          : a,
+      );
+      commitAnnotations(next);
+      return next;
+    }
+    const created: Annotation = {
+      id: nextAnnotationId(),
+      kind: "text",
+      at: current.at,
+      text: trimmed,
+      color: current.color,
+      size: current.size,
+    };
+    const next = [...annotations, created];
     commitAnnotations(next);
     return next;
-  }, [annotations, color, commitAnnotations, editingText, size]);
+  }, [annotations, commitAnnotations, editing]);
+
+  const startEditing = useCallback(
+    (at: Point, existing?: Extract<Annotation, { kind: "text" }>) => {
+      if (existing) {
+        setSelectedAnnId(null);
+        setEditing({
+          id: existing.id,
+          at: existing.at,
+          color: existing.color,
+          size: existing.size,
+          text: existing.text,
+        });
+        return;
+      }
+      const st = styles.text;
+      setSelectedAnnId(null);
+      setEditing({ id: null, at, color: st.color, size: st.size, text: "" });
+    },
+    [styles.text],
+  );
 
   const undo = useCallback(() => {
     if (undoStack.length === 0) return;
     setRedoStack((r) => [...r, annotations]);
     setAnnotations(undoStack[undoStack.length - 1]);
     setUndoStack((u) => u.slice(0, -1));
+    setSelectedAnnId(null);
   }, [annotations, undoStack]);
 
   const redo = useCallback(() => {
@@ -911,9 +1272,9 @@ export default function CaptureOverlayWindow({
     setUndoStack((u) => [...u, annotations]);
     setAnnotations(redoStack[redoStack.length - 1]);
     setRedoStack((r) => r.slice(0, -1));
+    setSelectedAnnId(null);
   }, [annotations, redoStack]);
 
-  // Crop selected region (+ inline annotations) at full native display resolution
   const cropSelectionDataUrl = useCallback(
     (rect: Rect, list: Annotation[]): { dataUrl: string; width: number; height: number } | null => {
       const frame = frameCanvasRef.current;
@@ -956,14 +1317,21 @@ export default function CaptureOverlayWindow({
   const runAction = useCallback(
     async (action: "copy" | "save" | "pin" | "ocr" | "qr", rectOverride?: Rect) => {
       const rect = rectOverride ?? selection;
-      if (!rect || rect.w < 4 || rect.h < 4 || busy) return;
-      const list = commitText();
+      if (!rect || rect.w < MIN_SELECTION || rect.h < MIN_SELECTION || busy) return;
+      const list = commitEditing();
       const cropped = cropSelectionDataUrl(rect, list);
       if (!cropped) return;
+      saveLastRegion(resolvedLabel, rect);
+      setLastRegion(rect);
       setBusy(true);
       try {
         if (action === "copy") {
           await copyImageDataUrl(cropped.dataUrl);
+          if (!isTauri()) {
+            flashStatus("已复制截图（浏览器预览模式）");
+            setBusy(false);
+            return;
+          }
           await closeOverlay(true);
         } else if (action === "save") {
           if (isTauri()) {
@@ -1011,15 +1379,28 @@ export default function CaptureOverlayWindow({
         setBusy(false);
       }
     },
-    [busy, closeOverlay, commitText, cropSelectionDataUrl, emitHandoffAndOpen, flashStatus, selection],
+    [
+      busy,
+      closeOverlay,
+      commitEditing,
+      cropSelectionDataUrl,
+      emitHandoffAndOpen,
+      flashStatus,
+      resolvedLabel,
+      selection,
+    ],
   );
 
-  const copyCurrentPixelColor = useCallback(
-    async (opts: { asRgb?: boolean; dismiss: boolean }) => {
+  const copyPointerColor = useCallback(
+    async (opts: { asRgb?: boolean; dismiss: boolean; point?: Point | null }) => {
       if (busy) return;
-      const hex = rgbToHex(pixelInfo.r, pixelInfo.g, pixelInfo.b);
-      const rgb = `rgb(${pixelInfo.r}, ${pixelInfo.g}, ${pixelInfo.b})`;
-      const value = opts.asRgb ? rgb : hex;
+      const pt = opts.point ?? pointerRef.current ?? { x: viewport.w / 2, y: viewport.h / 2 };
+      const sampled = samplePixel(frameDataRef.current, viewport, pt);
+      if (!sampled) return;
+      const hex = rgbToHex(sampled.color);
+      const value = opts.asRgb
+        ? `rgb(${sampled.color.r}, ${sampled.color.g}, ${sampled.color.b})`
+        : hex;
       if (opts.dismiss) setBusy(true);
       try {
         await copyText(value);
@@ -1042,20 +1423,21 @@ export default function CaptureOverlayWindow({
         if (opts.dismiss) setBusy(false);
       }
     },
-    [busy, closeOverlay, flashStatus, pixelInfo],
+    [busy, closeOverlay, flashStatus, viewport],
   );
 
-  const commitSelectionRect = useCallback(
-    (rect: Rect) => {
+  const selectRegion = useCallback(
+    (raw: Rect) => {
+      const normalized =
+        normalizeSelectionToPixelGrid(raw, viewport, snapshot?.scaleFactor || 1) ?? raw;
       setHoverSnap(null);
-      setSelection(rect);
-      if (activeMode === "ocr") {
-        void runAction("ocr", rect);
-      } else if (activeMode === "qr") {
-        void runAction("qr", rect);
-      }
+      setActiveDisplay(true);
+      setSelection(normalized);
+      notifySelectionStarted();
+      if (activeMode === "ocr") void runAction("ocr", normalized);
+      else if (activeMode === "qr") void runAction("qr", normalized);
     },
-    [activeMode, runAction],
+    [activeMode, notifySelectionStarted, runAction, snapshot?.scaleFactor, viewport],
   );
 
   const activeSnapRect =
@@ -1063,68 +1445,121 @@ export default function CaptureOverlayWindow({
       ? (hoverSnap.candidates[hoverSnap.level] ?? null)
       : null;
 
-  // Global keyboard shortcuts inside overlay
+  const selectedAnnotation = useMemo(
+    () => (selectedAnnId ? (annotations.find((a) => a.id === selectedAnnId) ?? null) : null),
+    [annotations, selectedAnnId],
+  );
+
+  const styleTool: DrawableTool | null = editing
+    ? "text"
+    : selectedAnnotation
+      ? selectedAnnotation.kind
+      : tool;
+
+  const activeStyle: ToolStyle | null = editing
+    ? { color: editing.color, size: editing.size }
+    : selectedAnnotation
+      ? { color: selectedAnnotation.color, size: selectedAnnotation.size }
+      : tool
+        ? styles[tool]
+        : null;
+
+  const applyStyle = useCallback(
+    (patch: Partial<ToolStyle>) => {
+      if (!styleTool) return;
+      setStyles((prev) => ({ ...prev, [styleTool]: { ...prev[styleTool], ...patch } }));
+      if (editing) {
+        setEditing((cur) => (cur ? { ...cur, ...patch } : cur));
+        return;
+      }
+      if (selectedAnnotation) {
+        commitAnnotations(
+          annotations.map((a) =>
+            a.id === selectedAnnotation.id ? ({ ...a, ...patch } as Annotation) : a,
+          ),
+        );
+      }
+    },
+    [annotations, commitAnnotations, editing, selectedAnnotation, styleTool],
+  );
+
+  // Dynamic cursor update without triggering React re-renders on every mouse move
+  const syncCursor = useCallback(
+    (pt: Point) => {
+      const el = rootRef.current;
+      if (!el) return;
+      if (activeMode === "color" || !selection) {
+        el.style.cursor = "crosshair";
+        return;
+      }
+      if (activeMode === "screenshot") {
+        const handle = regionHandleAt(selection, pt, HANDLE_TOLERANCE);
+        if (handle) {
+          el.style.cursor = HANDLE_CURSORS[handle];
+          return;
+        }
+      }
+      if (!rectContains(selection, pt)) {
+        el.style.cursor = "default";
+        return;
+      }
+      if (!tool) {
+        el.style.cursor = "move";
+        return;
+      }
+      el.style.cursor = tool === "text" ? "text" : "crosshair";
+    },
+    [activeMode, annotations, selection, tool],
+  );
+
+  // Keyboard shortcuts matching devoo RegionScreenshotOverlay + Doraemon QR/color support
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      const target = e.target as HTMLElement | null;
-      if (target?.tagName === "TEXTAREA" || target?.tagName === "INPUT") {
-        if (e.key === "Escape") {
+      if (!snapshot) {
+        if (e.key === "Escape") void closeOverlay(true);
+        return;
+      }
+      if (busy) return;
+      const mod = isMac ? e.metaKey : e.ctrlKey;
+      const k = e.key.toLowerCase();
+
+      if (editing) {
+        if (e.key === "Escape" || (mod && e.key === "Enter")) {
           e.preventDefault();
-          setEditingText(null);
-        } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-          e.preventDefault();
-          commitText();
+          commitEditing();
         }
         return;
       }
 
       if (e.key === "Escape") {
         e.preventDefault();
-        if (selection && activeMode === "screenshot" && !busy) {
-          resetOverlay(false);
-        } else {
-          void closeOverlay(true);
-        }
+        void closeOverlay(true);
         return;
       }
-
-      const mod = e.metaKey || e.ctrlKey;
-      const k = e.key.toLowerCase();
 
       if (activeMode === "color") {
         if (e.key === "Enter" || (!mod && k === "c")) {
           e.preventDefault();
-          void copyCurrentPixelColor({ asRgb: e.shiftKey, dismiss: true });
+          void copyPointerColor({ asRgb: e.shiftKey, dismiss: true });
         }
-        return;
-      }
-
-      // Quick pixel color copy with bare 'C' (without dismissing screenshot!)
-      if (!mod && !e.altKey && k === "c") {
-        e.preventDefault();
-        void copyCurrentPixelColor({ asRgb: e.shiftKey, dismiss: false });
         return;
       }
 
       if (!selection) {
-        if (e.key === "Enter" && activeSnapRect) {
+        if (e.key === " ") {
           e.preventDefault();
-          commitSelectionRect(activeSnapRect);
-        } else if (e.key === " ") {
+          selectRegion({ x: 0, y: 0, w: viewport.w, h: viewport.h });
+        } else if (k === "r" && !mod && !e.altKey && lastRegion) {
           e.preventDefault();
-          commitSelectionRect({ x: 0, y: 0, w: viewport.w, h: viewport.h });
+          selectRegion(lastRegion);
+        } else if (k === "c" && !mod && !e.altKey) {
+          e.preventDefault();
+          void copyPointerColor({ asRgb: e.shiftKey, dismiss: false });
+        } else if (e.key === "Enter" && activeSnapRect) {
+          e.preventDefault();
+          selectRegion(activeSnapRect);
         }
-        return;
-      }
-
-      // Arrow-key pixel nudge (plain / Shift=10px / Alt=resize right or bottom edge)
-      if (ARROW_KEYS.has(e.key) && !mod) {
-        e.preventDefault();
-        const step = e.shiftKey ? 10 : 1 / (snapshot?.scaleFactor || 1);
-        setSelection((cur) =>
-          cur ? nudgeSelectionRect(cur, e.key, step, viewport, e.altKey) : cur,
-        );
         return;
       }
 
@@ -1132,30 +1567,73 @@ export default function CaptureOverlayWindow({
         e.preventDefault();
         if (e.shiftKey) redo();
         else undo();
-      } else if (mod && k === "y") {
+        return;
+      }
+      if (mod && k === "y") {
         e.preventDefault();
         redo();
-      } else if (e.key === "Enter" || (mod && k === "c")) {
+        return;
+      }
+      if (e.key === "Enter" || (mod && k === "c")) {
         e.preventDefault();
         void runAction("copy");
-      } else if (mod && k === "s") {
+        return;
+      }
+      if (mod && k === "s") {
         e.preventDefault();
         void runAction("save");
-      } else if (mod && k === "t") {
+        return;
+      }
+      if (mod && k === "t") {
         e.preventDefault();
         void runAction("pin");
-      } else if (!mod && !e.altKey && k === "o") {
+        return;
+      }
+      if (!e.altKey && !e.shiftKey && k === "o") {
         e.preventDefault();
         void runAction("ocr");
-      } else if (!mod && !e.altKey && k === "q") {
+        return;
+      }
+      if (!e.altKey && !e.shiftKey && k === "q") {
         e.preventDefault();
         void runAction("qr");
-      } else if (!mod && !e.altKey) {
-        const hit = OVERLAY_TOOLS.find((t) => t.key.toLowerCase() === k);
+        return;
+      }
+      if ((e.key === "Delete" || e.key === "Backspace") && selectedAnnotation) {
+        e.preventDefault();
+        commitAnnotations(annotations.filter((a) => a.id !== selectedAnnotation.id));
+        setSelectedAnnId(null);
+        return;
+      }
+      if (ARROW_KEYS.has(e.key) && !mod) {
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : 1 / (snapshot.scaleFactor || 1);
+        if (selectedAnnotation) {
+          const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+          const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+          const moved = moveAnnotation(selectedAnnotation, dx, dy);
+          commitAnnotations(annotations.map((a) => (a.id === moved.id ? moved : a)));
+          return;
+        }
+        setSelection((cur) =>
+          cur ? nudgeSelectionRect(cur, e.key, step, viewport, e.altKey) : cur,
+        );
+        return;
+      }
+      if (!mod && !e.altKey && e.key.length === 1) {
+        const hit =
+          k === "h"
+            ? OVERLAY_TOOLS.find((t) => t.id === "highlighter")
+            : OVERLAY_TOOLS.find((t) => t.key.toLowerCase() === k);
         if (hit) {
           e.preventDefault();
           setTool((cur) => (cur === hit.id ? null : hit.id));
-          if (hit.id === "highlighter" && color === "#FF3B30") setColor("#FFCC00");
+          setSelectedAnnId(null);
+          return;
+        }
+        if (k === "c") {
+          e.preventDefault();
+          void copyPointerColor({ asRgb: e.shiftKey, dismiss: false });
         }
       }
     };
@@ -1164,17 +1642,21 @@ export default function CaptureOverlayWindow({
   }, [
     activeMode,
     activeSnapRect,
+    annotations,
     busy,
     closeOverlay,
-    color,
-    commitSelectionRect,
-    commitText,
-    copyCurrentPixelColor,
+    commitAnnotations,
+    commitEditing,
+    copyPointerColor,
+    editing,
+    isMac,
+    lastRegion,
     redo,
-    resetOverlay,
     runAction,
+    selectRegion,
+    selectedAnnotation,
     selection,
-    snapshot?.scaleFactor,
+    snapshot,
     undo,
     viewport,
   ]);
@@ -1182,10 +1664,10 @@ export default function CaptureOverlayWindow({
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (activeMode === "color" || selection || drag || altPressed) return;
     if (!hoverSnap || hoverSnap.candidates.length <= 1) return;
-    const isPrecise = e.deltaMode === 0 && Math.abs(e.deltaY) < 40;
+    const precise = isPreciseWheel(e.nativeEvent);
     const gesture = wheelGestureRef.current;
-    if (isPrecise) {
-      if (e.timeStamp - gesture.lastTs > TRACKPAD_GESTURE_GAP_MS) {
+    if (precise) {
+      if (e.timeStamp - gesture.lastTs > WHEEL_GESTURE_GAP_MS) {
         gesture.stepped = false;
         wheelAccumRef.current = 0;
       }
@@ -1193,11 +1675,10 @@ export default function CaptureOverlayWindow({
       if (gesture.stepped) return;
     }
     wheelAccumRef.current += e.deltaY;
-    if (Math.abs(wheelAccumRef.current) < WHEEL_STEP_THRESHOLD) return;
-    // Scroll up expands to enclosing container/window, scroll down drills into tighter control
+    if (Math.abs(wheelAccumRef.current) < WHEEL_STEP) return;
     const delta = wheelAccumRef.current < 0 ? 1 : -1;
     wheelAccumRef.current = 0;
-    if (isPrecise) gesture.stepped = true;
+    if (precise) gesture.stepped = true;
     setHoverSnap((prev) =>
       prev
         ? {
@@ -1208,26 +1689,41 @@ export default function CaptureOverlayWindow({
     );
   };
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button === 2) {
-      e.preventDefault();
-      if (selection) resetOverlay(false);
-      else void closeOverlay(true);
+  const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    if (!snapshot) {
+      void closeOverlay(true);
       return;
     }
+    if (editing) {
+      setEditing(null);
+      return;
+    }
+    if (selection) {
+      clearSelectionAndAnnotations(false);
+      const pt = { x: e.clientX, y: e.clientY };
+      pointerRef.current = pt;
+      magnifierRef.current?.updatePoint(pt);
+      updateHoverSnap(pt);
+      return;
+    }
+    void closeOverlay(true);
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || busy || !snapshot) return;
     const pt = { x: e.clientX, y: e.clientY };
-    setPointerSeen(true);
-    setCursor(pt);
+    setActiveDisplay(true);
+    pointerRef.current = pt;
+    magnifierRef.current?.updatePoint(pt);
 
     if (activeMode === "color") {
-      updateLoupe(pt);
-      void copyCurrentPixelColor({ asRgb: e.shiftKey, dismiss: true });
+      void copyPointerColor({ asRgb: e.shiftKey, dismiss: true, point: pt });
       return;
     }
 
-    if (editingText) {
-      commitText();
+    if (editing) {
+      commitEditing();
       return;
     }
 
@@ -1242,19 +1738,37 @@ export default function CaptureOverlayWindow({
       return;
     }
 
-    const inside =
-      pt.x >= selection.x &&
-      pt.x <= selection.x + selection.w &&
-      pt.y >= selection.y &&
-      pt.y <= selection.y + selection.h;
+    if (activeMode === "screenshot") {
+      const handle = regionHandleAt(selection, pt, HANDLE_TOLERANCE);
+      if (handle) {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setSelectedAnnId(null);
+        setDrag({ kind: "resize", start: selection, handle });
+        return;
+      }
+    }
 
-    if (!inside) return;
+    if (!rectContains(selection, pt)) {
+      setSelectedAnnId(null);
+      return;
+    }
+
+    // Select & move existing annotation when no drawing tool is active, or when clicking active selection
+    const hit = annotationAt(annotations, pt);
+    if (hit && (!tool || hit.id === selectedAnnId)) {
+      setSelectedAnnId(hit.id);
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setDrag({ kind: "move-annotation", original: hit, origin: pt, moved: false });
+      return;
+    }
+    setSelectedAnnId(null);
 
     if (tool === "text") {
-      setEditingText({ at: pt, value: "" });
+      startEditing(pt);
       return;
     }
     if (tool === "step") {
+      const st = styles.step;
       commitAnnotations([
         ...annotations,
         {
@@ -1262,19 +1776,27 @@ export default function CaptureOverlayWindow({
           kind: "step",
           at: pt,
           num: nextStepNumber(annotations),
-          color,
-          size,
+          color: st.color,
+          size: st.size,
         },
       ]);
       return;
     }
     e.currentTarget.setPointerCapture(e.pointerId);
     if (tool) {
+      const st = styles[tool];
       setDrag({ kind: "draw" });
       if (tool === "pen" || tool === "highlighter") {
-        setDraft({ id: nextAnnotationId(), kind: tool, points: [pt], color, size });
+        setDraft({ id: nextAnnotationId(), kind: tool, points: [pt], color: st.color, size: st.size });
       } else {
-        setDraft({ id: nextAnnotationId(), kind: tool, from: pt, to: pt, color, size });
+        setDraft({
+          id: nextAnnotationId(),
+          kind: tool,
+          from: pt,
+          to: pt,
+          color: st.color,
+          size: st.size,
+        });
       }
       return;
     }
@@ -1282,36 +1804,39 @@ export default function CaptureOverlayWindow({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!snapshot) return;
     const pt = {
       x: Math.max(0, Math.min(viewport.w, e.clientX)),
       y: Math.max(0, Math.min(viewport.h, e.clientY)),
     };
-    setPointerSeen(true);
-    setCursor(pt);
+    pointerRef.current = pt;
+    magnifierRef.current?.updatePoint(pt);
 
-    if (activeMode === "color") {
-      updateLoupe(pt);
-      return;
-    }
+    if (activeMode === "color") return;
 
     if (!drag) {
-      if (!selection) {
-        updateHoverSnap(pt);
-        updateLoupe(pt);
+      pendingHoverPtRef.current = pt;
+      if (hoverRafRef.current === null) {
+        hoverRafRef.current = requestAnimationFrame(() => {
+          hoverRafRef.current = null;
+          const latest = pendingHoverPtRef.current;
+          if (!latest) return;
+          syncCursor(latest);
+          if (!selection) updateHoverSnap(latest);
+        });
       }
       return;
     }
 
     if (drag.kind === "create") {
-      const dist = Math.hypot(pt.x - drag.anchor.x, pt.y - drag.anchor.y);
-      if (drag.moved || dist > CLICK_DRAG_THRESHOLD) {
-        if (!drag.moved) {
-          setDrag({ ...drag, moved: true });
-          setHoverSnap(null);
-        }
-        setSelection(normalizeRect(drag.anchor, pt));
+      const moved = drag.moved || Math.hypot(pt.x - drag.anchor.x, pt.y - drag.anchor.y) > DRAG_THRESHOLD;
+      if (!moved) return;
+      if (!drag.moved) {
+        notifySelectionStarted();
+        setDrag({ ...drag, moved: true });
+        setHoverSnap(null);
       }
-      updateLoupe(pt);
+      setSelection(rectFromDrag(drag.anchor, pt, viewport, e.shiftKey));
     } else if (drag.kind === "move") {
       const dx = pt.x - drag.origin.x;
       const dy = pt.y - drag.origin.y;
@@ -1322,14 +1847,23 @@ export default function CaptureOverlayWindow({
         h: drag.start.h,
       });
     } else if (drag.kind === "resize") {
-      setSelection(resizeRectByHandle(drag.start, drag.handle, pt, viewport.w, viewport.h));
-      updateLoupe(pt);
+      setSelection(resizeRectByHandle(drag.start, drag.handle, pt, viewport, e.shiftKey));
     } else if (drag.kind === "draw" && draft) {
       if ("points" in draft) {
+        const last = draft.points[draft.points.length - 1];
+        if (Math.hypot(pt.x - last.x, pt.y - last.y) < 1.5) return;
         setDraft({ ...draft, points: [...draft.points, pt] });
       } else if ("from" in draft) {
-        setDraft({ ...draft, to: pt });
+        const to = e.shiftKey ? constrainShape(draft.kind, draft.from, pt) : pt;
+        setDraft({ ...draft, to });
       }
+    } else if (drag.kind === "move-annotation") {
+      const dx = pt.x - drag.origin.x;
+      const dy = pt.y - drag.origin.y;
+      if (!drag.moved && Math.hypot(dx, dy) < 2) return;
+      if (!drag.moved) setDrag({ ...drag, moved: true });
+      const moved = moveAnnotation(drag.original, dx, dy);
+      setAnnotations((list) => list.map((a) => (a.id === moved.id ? moved : a)));
     }
   };
 
@@ -1338,518 +1872,539 @@ export default function CaptureOverlayWindow({
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     if (!drag) return;
-    const currentDrag = drag;
+    const current = drag;
     setDrag(null);
+    const scale = snapshot?.scaleFactor || 1;
 
-    if (currentDrag.kind === "create") {
-      if (!currentDrag.moved) {
-        if (currentDrag.snapTarget) {
-          commitSelectionRect(currentDrag.snapTarget);
-        }
+    if (current.kind === "create") {
+      if (!current.moved) {
+        if (current.snapTarget) selectRegion(current.snapTarget);
         return;
       }
-      if (!selection || selection.w < 4 || selection.h < 4) {
+      if (!selection || selection.w < MIN_SELECTION || selection.h < MIN_SELECTION) {
         setSelection(null);
+        updateHoverSnap({ x: e.clientX, y: e.clientY });
         return;
       }
-      if (activeMode === "ocr") {
-        void runAction("ocr", selection);
-      } else if (activeMode === "qr") {
-        void runAction("qr", selection);
+      const norm = normalizeSelectionToPixelGrid(selection, viewport, scale) ?? selection;
+      setSelection(norm);
+      if (activeMode === "ocr") void runAction("ocr", norm);
+      else if (activeMode === "qr") void runAction("qr", norm);
+    } else if (current.kind === "move" || current.kind === "resize") {
+      if (selection) {
+        const norm = normalizeSelectionToPixelGrid(selection, viewport, scale);
+        setSelection(norm && norm.w >= 1 && norm.h >= 1 ? norm : current.start);
       }
-    } else if (currentDrag.kind === "draw" && draft) {
+    } else if (current.kind === "draw" && draft) {
       if (isMeaningfulAnnotation(draft)) {
         commitAnnotations([...annotations, draft]);
       }
       setDraft(null);
+    } else if (current.kind === "move-annotation" && current.moved) {
+      const before = annotations.map((a) => (a.id === current.original.id ? current.original : a));
+      setUndoStack((u) => [...u.slice(-49), before]);
+      setRedoStack([]);
     }
   };
 
+  const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (activeMode !== "screenshot" || !selection || editing) return;
+    const pt = { x: e.clientX, y: e.clientY };
+    const hit = annotationAt(annotations, pt);
+    if (hit?.kind === "text") {
+      startEditing(pt, hit);
+      return;
+    }
+    if (!tool && rectContains(selection, pt)) {
+      void runAction("copy");
+    }
+  };
+
+  const isRegionDragging = drag !== null && drag.kind !== "move-annotation" && drag.kind !== "draw";
   const isSelected = Boolean(
-    selection && selection.w >= 4 && selection.h >= 4 && drag?.kind !== "create",
+    selection && selection.w >= MIN_SELECTION && selection.h >= MIN_SELECTION && !isRegionDragging,
   );
-  const hex = rgbToHex(pixelInfo.r, pixelInfo.g, pixelInfo.b);
-  const rgb = `rgb(${pixelInfo.r}, ${pixelInfo.g}, ${pixelInfo.b})`;
-  const hsl = rgbToHsl(pixelInfo.r, pixelInfo.g, pixelInfo.b);
+  const showToolbar = Boolean(activeMode === "screenshot" && isSelected && activeDisplay);
 
-  // Auto-flipping magnifier loupe position so it never clips off-screen edges
-  const loupePos = useMemo(() => {
-    const boxW = LOUPE_SIZE + 18;
-    const boxH = activeMode === "color" ? LOUPE_SIZE + 94 : LOUPE_SIZE + 86;
-    const offset = 22;
-    const left =
-      cursor.x + offset + boxW > viewport.w ? cursor.x - offset - boxW : cursor.x + offset;
-    const top =
-      cursor.y + offset + boxH > viewport.h ? cursor.y - offset - boxH : cursor.y + offset;
-    return { left: Math.max(8, left), top: Math.max(8, top) };
-  }, [activeMode, cursor.x, cursor.y, viewport.h, viewport.w]);
-
-  // Smart floating toolbar position anchored to selection
-  const toolbarPos = useMemo(() => {
-    if (!selection) return { left: 16, top: 16, flipStyleAbove: false };
-    const estW = 640;
-    const estH = tool ? 90 : 44;
-    const left = Math.max(12, Math.min(viewport.w - estW - 12, selection.x + selection.w - estW));
-    const below = selection.y + selection.h + 10;
-    if (below + estH <= viewport.h - 8) {
-      return { left, top: below, flipStyleAbove: false };
-    }
-    const above = selection.y - estH - 10;
-    if (above >= 8) {
-      return { left, top: above, flipStyleAbove: true };
-    }
-    return { left, top: Math.max(12, selection.y + selection.h - estH - 12), flipStyleAbove: true };
-  }, [selection, tool, viewport.h, viewport.w]);
-
-  const rectToPhysicalDims = useCallback(
-    (rect: Rect | null) => {
-      if (!rect) return { w: 0, h: 0 };
-      const f = frameCanvasRef.current;
-      if (!f || !f.width || !viewport.w) {
-        const sf = snapshot?.scaleFactor || 1;
-        return { w: Math.round(rect.w * sf), h: Math.round(rect.h * sf) };
+  useLayoutEffect(() => {
+    if (!showToolbar) return;
+    const el = toolbarRef.current;
+    if (!el) return;
+    const measure = () => {
+      const { offsetWidth: width, offsetHeight: height } = el;
+      if (width > 0 && height > 0) {
+        setToolbarSize((prev) =>
+          prev.width === width && prev.height === height ? prev : { width, height },
+        );
       }
-      return {
-        w: Math.round((rect.w / viewport.w) * f.width),
-        h: Math.round((rect.h / viewport.h) * f.height),
-      };
-    },
-    [snapshot?.scaleFactor, viewport.h, viewport.w],
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [showToolbar]);
+
+  const toolbarPlacement = useMemo<{
+    style: CSSProperties;
+    flipAbove: boolean;
+    tooltipBelow: boolean;
+  } | null>(() => {
+    if (!showToolbar || !selection) return null;
+    const pad = 8;
+    const bottom = selection.y + selection.h;
+    const extra = styleTool ? toolbarSize.height + TOOLBAR_GAP : 0;
+    const totalH = toolbarSize.height + extra;
+    const belowOk = bottom + TOOLBAR_GAP + totalH <= viewport.h - pad;
+    const aboveOk = selection.y - TOOLBAR_GAP - totalH >= pad;
+    const flipAbove = !belowOk && aboveOk;
+    const top = belowOk
+      ? bottom + TOOLBAR_GAP
+      : aboveOk
+        ? selection.y - TOOLBAR_GAP - totalH
+        : Math.max(pad, Math.min(bottom, viewport.h - pad) - TOOLBAR_GAP - totalH);
+    const left = Math.max(
+      pad,
+      Math.min(selection.x + selection.w - toolbarSize.width, viewport.w - pad - toolbarSize.width),
+    );
+    return {
+      style: { left, top },
+      flipAbove,
+      tooltipBelow: top < 40,
+    };
+  }, [selection, showToolbar, styleTool, toolbarSize.height, toolbarSize.width, viewport.h, viewport.w]);
+
+  const highlight = activeMode !== "color" ? (selection ?? activeSnapRect) : null;
+  const scale = snapshot?.scaleFactor || 1;
+  const sizeLabel = useMemo(() => {
+    if (!highlight) return null;
+    const f = frameCanvasRef.current;
+    if (f && f.width > 0 && viewport.w > 0) {
+      const w = Math.round((highlight.w / viewport.w) * f.width);
+      const h = Math.round((highlight.h / viewport.h) * f.height);
+      return `${w} × ${h}`;
+    }
+    return `${Math.round(highlight.w * scale)} × ${Math.round(highlight.h * scale)}`;
+  }, [highlight, scale, viewport.h, viewport.w, frameVersion]);
+
+  const sizeLabelTop = highlight
+    ? highlight.y - 28 >= 8
+      ? highlight.y - 28
+      : Math.max(highlight.y, 8) + 6
+    : 0;
+
+  const editingBounds = editing ? textBounds(editing.text || " ", editing.at, editing.size) : null;
+
+  const showMagnifier = Boolean(
+    snapshot &&
+      !overToolbar &&
+      !editing &&
+      (activeMode === "color" || ((!selection || isRegionDragging) && drag?.kind !== "move")),
   );
 
-  const pixelDims = useMemo(() => rectToPhysicalDims(selection), [rectToPhysicalDims, selection]);
-  const snapDims = useMemo(
-    () => rectToPhysicalDims(activeSnapRect),
-    [activeSnapRect, rectToPhysicalDims],
-  );
+  const sizeKey: "text" | "strength" | "stroke" =
+    styleTool === "text"
+      ? "text"
+      : styleTool === "mosaic" || styleTool === "blur"
+        ? "strength"
+        : "stroke";
+  const showStyleColors = styleTool !== null && styleTool !== "mosaic" && styleTool !== "blur";
 
-  const maskHole = selection && selection.w > 0 && selection.h > 0 ? selection : activeSnapRect;
-  const maskId = `doraemon-capture-mask-${resolvedLabel}`;
-  const showToolbarColors = tool !== null && tool !== "mosaic" && tool !== "blur";
+  const surfaceClass = isDark
+    ? "border-white/10 bg-[#1F1F1F]/95 text-white/82"
+    : "border-black/[0.08] bg-[#FDFDF8]/95 text-black/88";
+  const pillSurfaceClass = isDark
+    ? "border-white/10 bg-[#1F1F1F]/90 text-white/82"
+    : "border-black/[0.08] bg-[#FDFDF8]/90 text-black/88";
 
   return (
     <div
+      ref={rootRef}
+      className="fixed inset-0 overflow-hidden select-none"
+      style={{
+        cursor: "crosshair",
+        visibility: snapshot ? "visible" : "hidden",
+        background: snapshot ? SCREENSHOT_OVERLAY.backdrop : "transparent",
+      }}
+      onPointerEnter={() => {
+        if (!snapshot) return;
+        setActiveDisplay(true);
+        window.focus();
+      }}
+      onPointerLeave={() => {
+        cancelHoverRaf();
+        if (!selection && !drag) {
+          setActiveDisplay(false);
+          pointerRef.current = null;
+          magnifierRef.current?.updatePoint(null);
+          setHoverSnap(null);
+        }
+      }}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
       onWheel={handleWheel}
-      onDoubleClick={() => {
-        if (activeMode === "screenshot" && isSelected && !tool) {
-          void runAction("copy");
-        }
-      }}
-      onContextMenu={(e) => e.preventDefault()}
-      className="fixed inset-0 overflow-hidden bg-black select-none"
-      style={{
-        cursor:
-          activeMode === "color"
-            ? "crosshair"
-            : !selection
-              ? "crosshair"
-              : tool === "text"
-                ? "text"
-                : tool
-                  ? "crosshair"
-                  : "default",
-      }}
+      onDoubleClick={handleDoubleClick}
+      onContextMenu={handleContextMenu}
     >
-      {/* Frozen screen snapshot */}
+      {/* Frozen display frame */}
       <canvas
         ref={frameCanvasRef}
         className="pointer-events-none absolute inset-0 block h-full w-full"
       />
 
-      {/* Composite annotation layer (committed offscreen cache + active draft) */}
+      {/* Annotation layer (committed offscreen cache + live draft) */}
       <canvas
         ref={annCanvasRef}
         className="pointer-events-none absolute inset-0 block h-full w-full"
       />
 
-      {/* Dimmed mask around active selection or hovered snap candidate */}
-      {activeMode !== "color" && snapshot && (
-        <svg className="pointer-events-none absolute inset-0 h-full w-full">
-          <defs>
-            <mask id={maskId}>
-              <rect width="100%" height="100%" fill="white" />
-              {maskHole && maskHole.w > 0 && maskHole.h > 0 && (
-                <rect
-                  x={maskHole.x}
-                  y={maskHole.y}
-                  width={maskHole.w}
-                  height={maskHole.h}
-                  fill="black"
-                />
-              )}
-            </mask>
-          </defs>
-          <rect
-            width="100%"
-            height="100%"
-            fill="rgba(0, 0, 0, 0.45)"
-            mask={`url(#${maskId})`}
-          />
-        </svg>
-      )}
-
-      {/* Auto-snap window / UI element highlight */}
-      {activeMode !== "color" && activeSnapRect && hoverSnap && (
-        <>
+      {/* Devoo single-element cutout mask + crisp white outline & dark outer ring */}
+      {snapshot &&
+        activeMode !== "color" &&
+        (highlight ? (
           <div
             className="pointer-events-none absolute"
             style={{
-              left: activeSnapRect.x,
-              top: activeSnapRect.y,
-              width: activeSnapRect.w,
-              height: activeSnapRect.h,
-              backgroundColor: "rgba(65, 124, 221, 0.10)",
-              boxShadow: "inset 0 0 0 2px #417CDD, 0 0 0 1px rgba(0, 0, 0, 0.45)",
+              left: highlight.x,
+              top: highlight.y,
+              width: highlight.w,
+              height: highlight.h,
+              outline: `${selection ? 1 : 2}px solid ${SCREENSHOT_OVERLAY.edge}`,
+              boxShadow: `0 0 0 1px ${SCREENSHOT_OVERLAY.edgeOuter}, 0 0 0 100000px ${SCREENSHOT_OVERLAY.shade}`,
             }}
           />
+        ) : (
           <div
-            className="pointer-events-none absolute z-20 flex max-w-[calc(100vw-24px)] items-center gap-2 rounded-full border border-white/[0.12] bg-[#1F1F1F]/95 px-2.5 py-1 text-[11px] text-white/90 shadow-xl backdrop-blur-md"
-            style={{
-              left: Math.max(8, Math.min(viewport.w - 300, activeSnapRect.x)),
-              top: activeSnapRect.y >= 34 ? activeSnapRect.y - 30 : activeSnapRect.y + 8,
-            }}
-          >
-            <span className="max-w-[140px] truncate font-medium">{hoverSnap.owner}</span>
-            <span className="font-mono text-white/70 tabular-nums">
-              {snapDims.w} × {snapDims.h}
-            </span>
-            {hoverSnap.candidates.length > 1 && (
-              <span className="rounded-full bg-[#417CDD]/25 px-1.5 py-0.2 font-mono text-[10px] text-[#9CC0FF] tabular-nums">
-                滚轮 {hoverSnap.level + 1}/{hoverSnap.candidates.length}
-              </span>
-            )}
-            <span className="text-[10px] text-white/48">Alt 取消吸附</span>
-          </div>
-        </>
-      )}
-
-      {/* Top instruction pill before selection */}
-      {snapshot && (!selection || activeMode === "color") && (
-        <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 rounded-full border border-white/[0.12] bg-[#1F1F1F]/92 px-4 py-1.5 text-[12px] whitespace-nowrap text-white/88 shadow-xl backdrop-blur-md">
-          {activeMode === "color"
-            ? "移动放大镜取色 · 点击复制 HEX · Shift+点击复制 RGB · Esc 取消"
-            : activeMode === "ocr"
-              ? "单击吸附窗口或拖拽框选识字区域 · 滚轮切层级 · Esc 取消"
-              : activeMode === "qr"
-                ? "单击吸附窗口或拖拽框选二维码 · 滚轮切层级 · Esc 取消"
-                : "单击吸附窗口或拖拽框选 · 滚轮切层级 · C 复制色值 · Alt 自由选区 · Esc 取消"}
-        </div>
-      )}
-
-      {/* Micro-toast status pill (e.g. C key color copy without dismissing) */}
-      {statusText && (
-        <div className="pointer-events-none absolute bottom-6 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-white/[0.14] bg-[#1F1F1F]/95 px-3.5 py-1.5 text-[12px] font-medium text-white shadow-2xl backdrop-blur-md">
-          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-          <span>{statusText}</span>
-        </div>
-      )}
-
-      {/* 11×11 Pixel Magnifier Loupe (all modes while hovering / creating / resizing) */}
-      {showLoupe && (
-        <div
-          style={{ left: loupePos.left, top: loupePos.top }}
-          className="pointer-events-none absolute z-30 flex flex-col overflow-hidden rounded-2xl border border-white/[0.14] bg-[#181818]/94 p-2 shadow-2xl backdrop-blur-md"
-        >
-          <canvas
-            ref={loupeCanvasRef}
-            width={LOUPE_SIZE}
-            height={LOUPE_SIZE}
-            className="block rounded-lg border border-white/15"
+            className="pointer-events-none absolute inset-0"
+            style={{ background: SCREENSHOT_OVERLAY.shade }}
           />
-          <div className="mt-2 flex items-center gap-2 px-0.5">
+        ))}
+
+      {/* 8 sleek 8px resize handles (edge/corner hit-testing handled by regionHandleAt) */}
+      {snapshot &&
+        activeMode === "screenshot" &&
+        isSelected &&
+        selection &&
+        HANDLES.map((h) => {
+          const p = handlePos(selection, h);
+          return (
             <span
-              className="h-7 w-7 shrink-0 rounded-md border border-white/25 shadow-inner"
-              style={{ backgroundColor: hex }}
+              key={h}
+              className="pointer-events-none absolute h-2 w-2 rounded-full"
+              style={{
+                left: p.x - 4,
+                top: p.y - 4,
+                background: SCREENSHOT_OVERLAY.edge,
+                boxShadow: `0 0 0 1px ${SCREENSHOT_OVERLAY.edgeOuter}`,
+              }}
             />
-            <div className="min-w-0 flex-1 font-mono text-[10px] leading-[1.3] text-white/90 tabular-nums">
-              <div className="flex items-center justify-between gap-1.5">
-                <span className="text-[11.5px] font-bold">{hex}</span>
-                <span className="text-[9.5px] text-white/50">
-                  {pixelInfo.px},{pixelInfo.py}
-                </span>
-              </div>
-              <div className="truncate text-white/65">{rgb}</div>
-              {activeMode === "color" ? (
-                <div className="truncate text-white/48">{hsl}</div>
-              ) : (
-                <div className="truncate text-[9.5px] text-white/45">按 C 复制色值</div>
-              )}
-            </div>
-          </div>
+          );
+        })}
+
+      {/* Dashed selection box for selected existing annotation */}
+      {selectedAnnotation &&
+        (() => {
+          const b = annotationBounds(selectedAnnotation);
+          return (
+            <div
+              className="pointer-events-none absolute"
+              style={{
+                left: b.x - 4,
+                top: b.y - 4,
+                width: b.w + 8,
+                height: b.h + 8,
+                outline: `1px dashed ${SCREENSHOT_OVERLAY.edge}`,
+                boxShadow: `0 0 0 1px ${SCREENSHOT_OVERLAY.edgeOuter}`,
+              }}
+            />
+          );
+        })()}
+
+      {/* Compact theme-aware physical dimension badge (matches devoo RegionScreenshotOverlay) */}
+      {snapshot && sizeLabel && highlight && (
+        <div
+          className={`pointer-events-none absolute rounded-lg border px-2 py-0.5 font-mono text-[11px] shadow-md tabular-nums ${pillSurfaceClass}`}
+          style={{
+            left: Math.max(8, Math.min(highlight.x, viewport.w - 120)),
+            top: sizeLabelTop,
+          }}
+        >
+          {sizeLabel}
         </div>
       )}
 
-      {/* Selection border, dimension pill & 8 resize handles */}
-      {activeMode !== "color" && selection && selection.w > 1 && selection.h > 1 && (
-        <>
-          <div
-            className="pointer-events-none absolute"
-            style={{
-              left: selection.x,
-              top: selection.y,
-              width: selection.w,
-              height: selection.h,
-              boxShadow: "0 0 0 1px rgba(0,0,0,0.6), inset 0 0 0 1px #FFFFFF",
-            }}
-          />
-
-          {/* Dimension pill */}
-          <div
-            className="pointer-events-none absolute z-20 flex items-center gap-1.5 rounded-full border border-white/[0.12] bg-[#1F1F1F]/92 px-2.5 py-0.5 font-mono text-[11px] font-medium text-white shadow-lg tabular-nums backdrop-blur-sm"
-            style={{
-              left: selection.x,
-              top: selection.y >= 30 ? selection.y - 26 : selection.y + 6,
-            }}
-          >
-            <span>
-              {pixelDims.w} × {pixelDims.h}
-            </span>
-          </div>
-
-          {/* 8 resize handles */}
-          {activeMode === "screenshot" &&
-            isSelected &&
-            HANDLES.map((h) => {
-              const p = handlePos(selection, h);
-              return (
-                <div
-                  key={h}
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                    if (e.button !== 0) return;
-                    (e.currentTarget.parentElement as HTMLElement)?.setPointerCapture?.(
-                      e.pointerId,
-                    );
-                    setDrag({ kind: "resize", start: selection, handle: h });
-                  }}
-                  style={{
-                    left: p.x - 5,
-                    top: p.y - 5,
-                    cursor: HANDLE_CURSORS[h],
-                  }}
-                  className="absolute z-20 h-2.5 w-2.5 rounded-full border border-zinc-900 bg-white shadow"
-                />
-              );
-            })}
-        </>
+      {/* Minimal top instruction pill */}
+      {snapshot && activeDisplay && (!selection || activeMode === "color") && !drag && (
+        <div
+          style={{ left: viewport.w / 2, top: 24 }}
+          className={`pointer-events-none absolute -translate-x-1/2 rounded-full border px-3.5 py-1.5 text-[12px] whitespace-nowrap shadow-md ${
+            isDark
+              ? "border-white/10 bg-[#1F1F1F]/90 text-white/55"
+              : "border-black/[0.08] bg-[#FDFDF8]/90 text-black/56"
+          }`}
+        >
+          {activeMode === "color"
+            ? "移动放大镜取色 · 点击复制 HEX · Shift+点击复制 RGB · Esc 退出"
+            : activeMode === "ocr"
+              ? "拖拽框选或单击窗口识字 · 滚轮切换层级 · 空格全屏 · Esc 退出"
+              : activeMode === "qr"
+                ? "拖拽框选或单击窗口扫码 · 滚轮切换层级 · 空格全屏 · Esc 退出"
+                : lastRegion
+                  ? "拖拽框选或单击窗口 · 滚轮切换层级 · R 重复上次区域 · 空格全屏 · Esc 退出"
+                  : "拖拽框选或单击窗口 · 滚轮切换层级 · 空格全屏 · Esc 退出"}
+        </div>
       )}
 
-      {/* Inline text editor inside screenshot overlay */}
-      {editingText && (
+      {/* Transient micro-toast (e.g. C key color copy without dismissing) */}
+      {statusText && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`pointer-events-none absolute bottom-6 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] leading-[1.35] shadow-md ${pillSurfaceClass}`}
+        >
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+          <span className="whitespace-nowrap">{statusText}</span>
+        </div>
+      )}
+
+      {/* Borderless WYSIWYG inline text editor matching devoo */}
+      {editing && editingBounds && (
         <textarea
           ref={textAreaRef}
-          value={editingText.value}
-          onChange={(e) => setEditingText({ ...editingText, value: e.target.value })}
-          onBlur={() => commitText()}
+          value={editing.text}
+          spellCheck={false}
+          onChange={(e) => setEditing({ ...editing, text: e.target.value })}
           onPointerDown={(e) => e.stopPropagation()}
-          rows={1}
-          placeholder="输入标注文字…"
-          style={{ left: editingText.at.x, top: editingText.at.y, color }}
-          className="absolute z-30 min-w-[120px] rounded-lg border border-white/40 bg-black/55 px-2 py-1 text-[16px] font-semibold shadow-lg backdrop-blur placeholder:text-white/50 focus:outline-none"
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setEditing(null);
+          }}
+          className="absolute z-20 resize-none overflow-hidden border-0 bg-transparent p-0 outline-none focus:shadow-none"
+          style={{
+            left: editing.at.x,
+            top: editing.at.y,
+            width: Math.max(24, editingBounds.w + TEXT_SIZES[editing.size]),
+            height: editingBounds.h,
+            font: textFont(editing.size),
+            lineHeight: TEXT_LINE_HEIGHT,
+            color: editing.color,
+            caretColor: editing.color,
+            outline: `1px dashed ${SCREENSHOT_OVERLAY.edge}`,
+            outlineOffset: 3,
+            boxShadow: "none",
+          }}
         />
       )}
 
-      {/* Devoo Cindy Dark Floating Capsule Toolbar */}
-      {activeMode === "screenshot" && isSelected && drag?.kind !== "move" && drag?.kind !== "resize" && (
+      {/* Devoo floating ScreenshotToolbar + right-aligned ScreenshotStyleBar */}
+      {toolbarPlacement && (
         <div
-          style={{ left: toolbarPos.left, top: toolbarPos.top }}
-          onPointerDown={(e) => e.stopPropagation()}
-          onDoubleClick={(e) => e.stopPropagation()}
-          onWheel={(e) => e.stopPropagation()}
-          className={`absolute z-30 flex flex-col gap-1.5 ${
-            toolbarPos.flipStyleAbove ? "flex-col-reverse" : ""
+          className={`absolute z-20 flex flex-col items-end gap-2 ${
+            toolbarPlacement.flipAbove ? "flex-col-reverse" : ""
           }`}
+          style={toolbarPlacement.style}
+          onPointerEnter={() => setOverToolbar(true)}
+          onPointerLeave={() => setOverToolbar(false)}
         >
-          <div className="flex items-center gap-0.5 rounded-full border border-white/[0.12] bg-[#1F1F1F]/95 px-1.5 py-1 text-white/75 shadow-2xl backdrop-blur-md">
+          <div
+            ref={toolbarRef}
+            className={`pointer-events-auto relative flex items-center gap-0.5 rounded-xl border p-1 shadow-lg ${surfaceClass}`}
+            onPointerDown={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
+          >
             {OVERLAY_TOOLS.map((t) => {
               const Icon = t.icon;
               const active = tool === t.id;
               return (
-                <button
+                <ToolbarIconButton
                   key={t.id}
-                  type="button"
-                  title={`${t.label} (${t.key})`}
-                  aria-label={t.label}
-                  aria-pressed={active}
-                  onMouseDown={(e) => e.preventDefault()}
+                  isDark={isDark}
+                  placeBelow={toolbarPlacement.tooltipBelow}
+                  label={`${t.label} (${t.key})`}
+                  active={active}
                   onClick={() => {
-                    commitText();
-                    setTool(active ? null : t.id);
-                    if (t.id === "highlighter" && color === "#FF3B30") setColor("#FFCC00");
+                    commitEditing();
+                    setSelectedAnnId(null);
+                    setTool((cur) => (cur === t.id ? null : t.id));
                   }}
-                  className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
-                    active
-                      ? "bg-white/[0.16] text-[#EEEEEE]"
-                      : "hover:bg-white/[0.08] hover:text-white"
-                  }`}
                 >
-                  <Icon className="h-3.5 w-3.5" />
-                </button>
+                  <Icon
+                    className="h-[15px] w-[15px]"
+                    strokeWidth={t.id === "step" ? 2 : 1.75}
+                  />
+                </ToolbarIconButton>
               );
             })}
 
-            <span className="mx-1 h-4 w-px bg-white/[0.12]" />
+            <ToolbarDivider isDark={isDark} />
 
-            <button
-              type="button"
+            <ToolbarIconButton
+              isDark={isDark}
+              placeBelow={toolbarPlacement.tooltipBelow}
+              label={`撤销 (${modLabel}Z)`}
               disabled={undoStack.length === 0}
-              onMouseDown={(e) => e.preventDefault()}
               onClick={undo}
-              title="撤销 (⌘Z)"
-              aria-label="撤销"
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-white/[0.08] hover:text-white disabled:cursor-default disabled:opacity-30"
             >
-              <Undo2 className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
+              <Undo2 className="h-[15px] w-[15px]" strokeWidth={1.75} />
+            </ToolbarIconButton>
+            <ToolbarIconButton
+              isDark={isDark}
+              placeBelow={toolbarPlacement.tooltipBelow}
+              label={`重做 (${modLabel}⇧Z)`}
               disabled={redoStack.length === 0}
-              onMouseDown={(e) => e.preventDefault()}
               onClick={redo}
-              title="重做 (⌘⇧Z)"
-              aria-label="重做"
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-white/[0.08] hover:text-white disabled:cursor-default disabled:opacity-30"
             >
-              <Redo2 className="h-3.5 w-3.5" />
-            </button>
+              <Redo2 className="h-[15px] w-[15px]" strokeWidth={1.75} />
+            </ToolbarIconButton>
 
-            <span className="mx-1 h-4 w-px bg-white/[0.12]" />
+            <ToolbarDivider isDark={isDark} />
 
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
+            <ToolbarIconButton
+              isDark={isDark}
+              placeBelow={toolbarPlacement.tooltipBelow}
+              label="OCR 识字 (O)"
               onClick={() => void runAction("ocr")}
-              title="OCR 识字 (O)"
-              aria-label="OCR 识字"
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-white/[0.08] hover:text-white"
             >
-              <ScanText className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
+              <ScanText className="h-[15px] w-[15px]" strokeWidth={1.75} />
+            </ToolbarIconButton>
+            <ToolbarIconButton
+              isDark={isDark}
+              placeBelow={toolbarPlacement.tooltipBelow}
+              label="识别二维码 (Q)"
               onClick={() => void runAction("qr")}
-              title="识别二维码 (Q)"
-              aria-label="识别二维码"
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-white/[0.08] hover:text-white"
             >
-              <QrCode className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
+              <QrCode className="h-[15px] w-[15px]" strokeWidth={1.75} />
+            </ToolbarIconButton>
+
+            <ToolbarDivider isDark={isDark} />
+
+            <ToolbarIconButton
+              isDark={isDark}
+              placeBelow={toolbarPlacement.tooltipBelow}
+              label={`钉在屏幕上 (${modLabel}T)`}
               onClick={() => void runAction("pin")}
-              title="屏幕贴图 (⌘T)"
-              aria-label="屏幕贴图"
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-white/[0.08] hover:text-white"
             >
-              <Pin className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
+              <Pin className="h-[15px] w-[15px]" strokeWidth={1.75} />
+            </ToolbarIconButton>
+            <ToolbarIconButton
+              isDark={isDark}
+              placeBelow={toolbarPlacement.tooltipBelow}
+              label={`保存图片 (${modLabel}S)`}
               onClick={() => void runAction("save")}
-              title="保存 PNG (⌘S)"
-              aria-label="保存 PNG"
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-white/[0.08] hover:text-white"
             >
-              <Download className="h-3.5 w-3.5" />
-            </button>
+              <Download className="h-[15px] w-[15px]" strokeWidth={1.75} />
+            </ToolbarIconButton>
 
-            <span className="mx-1 h-4 w-px bg-white/[0.12]" />
+            <ToolbarDivider isDark={isDark} />
 
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
+            <ToolbarIconButton
+              isDark={isDark}
+              placeBelow={toolbarPlacement.tooltipBelow}
+              label="取消 (Esc)"
               onClick={() => void closeOverlay(true)}
-              title="取消 (Esc)"
-              aria-label="取消"
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-white/[0.08] hover:text-rose-400"
             >
-              <X className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => void runAction("copy")}
-              title="复制到剪贴板 (Enter)"
-              aria-label="复制到剪贴板"
-              className="ml-0.5 inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-[#EEEEEE] text-[#151515] transition-colors hover:bg-white"
+              <X className="h-[15px] w-[15px]" strokeWidth={1.75} />
+            </ToolbarIconButton>
+
+            <CssTooltip
+              label="复制到剪贴板 (Enter)"
+              isDark={isDark}
+              placeBelow={toolbarPlacement.tooltipBelow}
             >
-              <Check className="h-4 w-4" strokeWidth={2.4} />
-            </button>
+              <button
+                type="button"
+                aria-label="复制到剪贴板"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void runAction("copy")}
+                className={`ml-1 inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#417CDD] ${
+                  isDark
+                    ? "bg-[#EEEEEE] text-[#151515] hover:bg-white"
+                    : "bg-[#3C3F43] text-[#FCFCFC] hover:bg-[#2F3236]"
+                }`}
+              >
+                <Check className="h-4 w-4" strokeWidth={2.2} />
+              </button>
+            </CssTooltip>
           </div>
 
-          {/* Secondary style capsule when an annotation tool is active */}
-          {tool && (
-            <div className="flex w-fit items-center gap-1 rounded-full border border-white/[0.12] bg-[#1F1F1F]/95 px-2 py-1 text-white/75 shadow-xl backdrop-blur-md">
-              {[0, 1, 2].map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  title={
-                    tool === "mosaic" || tool === "blur"
-                      ? s === 0
-                        ? "弱强度"
-                        : s === 1
-                          ? "中强度"
-                          : "强强度"
-                      : tool === "text"
-                        ? s === 0
-                          ? "小字号"
-                          : s === 1
-                            ? "中字号"
-                            : "大字号"
-                        : s === 0
-                          ? "细线条"
-                          : s === 1
-                            ? "中线条"
-                            : "粗线条"
-                  }
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => setSize(s)}
-                  className={`inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full transition-colors ${
-                    size === s ? "bg-white/[0.18] text-white" : "hover:bg-white/[0.08]"
-                  }`}
+          {styleTool && activeStyle && (
+            <div
+              className={`pointer-events-auto flex items-center gap-1 rounded-xl border p-1 shadow-lg ${surfaceClass}`}
+              onPointerDown={(e) => e.stopPropagation()}
+              onContextMenu={(e) => e.stopPropagation()}
+              onWheel={(e) => e.stopPropagation()}
+            >
+              {([0, 1, 2] as const).map((value) => (
+                <ToolbarIconButton
+                  key={value}
+                  isDark={isDark}
+                  placeBelow={toolbarPlacement.tooltipBelow && toolbarPlacement.flipAbove}
+                  label={SIZE_LABELS[sizeKey][value]}
+                  active={activeStyle.size === value}
+                  onClick={() => applyStyle({ size: value })}
                 >
                   <span
                     className="rounded-full bg-current"
-                    style={{ width: 4 + s * 3, height: 4 + s * 3 }}
+                    style={{ width: 4 + value * 3, height: 4 + value * 3 }}
                   />
-                </button>
+                </ToolbarIconButton>
               ))}
-              {showToolbarColors && (
-                <>
-                  <span className="mx-1 h-3.5 w-px bg-white/[0.12]" />
-                  {ANNOTATION_COLORS.map((c) => (
+              {showStyleColors && <ToolbarDivider isDark={isDark} />}
+              {showStyleColors &&
+                DEVOO_ANNOTATION_COLORS.map((c) => (
+                  <CssTooltip
+                    key={c.hex}
+                    label={c.label}
+                    isDark={isDark}
+                    placeBelow={toolbarPlacement.tooltipBelow && toolbarPlacement.flipAbove}
+                  >
                     <button
-                      key={c.hex}
                       type="button"
-                      title={c.label}
-                      aria-label={`颜色 ${c.label}`}
+                      aria-label={c.label}
+                      aria-pressed={activeStyle.color === c.hex || undefined}
                       onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => setColor(c.hex)}
-                      className={`inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-full transition ${
-                        color === c.hex
-                          ? "bg-white/15 ring-1 ring-white/40"
-                          : "opacity-85 hover:opacity-100"
+                      onClick={() => applyStyle({ color: c.hex })}
+                      className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#417CDD] ${
+                        activeStyle.color === c.hex
+                          ? isDark
+                            ? "bg-white/15 ring-1 ring-white/30"
+                            : "bg-black/[0.08] ring-1 ring-black/22"
+                          : isDark
+                            ? "bg-transparent hover:bg-white/10"
+                            : "bg-transparent hover:bg-black/[0.05]"
                       }`}
                     >
                       <span
-                        className="h-3.5 w-3.5 rounded-full border border-white/30"
-                        style={{ backgroundColor: c.hex }}
+                        className={`h-4 w-4 rounded-full border ${
+                          isDark ? "border-white/25" : "border-black/15"
+                        }`}
+                        style={{ background: c.hex }}
                       />
                     </button>
-                  ))}
-                </>
-              )}
+                  </CssTooltip>
+                ))}
             </div>
           )}
         </div>
       )}
+
+      {/* Edge-to-edge 15×15×8 pixel magnifier */}
+      <MagnifierTracker
+        ref={magnifierRef}
+        active={showMagnifier}
+        isDark={isDark}
+        colorMode={activeMode === "color"}
+        frame={frameCanvasRef.current}
+        frameData={frameDataRef.current}
+        frameVersion={frameVersion}
+        viewport={viewport}
+        scaleFactor={scale}
+      />
     </div>
   );
 }

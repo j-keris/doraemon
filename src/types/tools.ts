@@ -69,6 +69,8 @@ export interface MenubarConfig {
   titleShowKeepAwake: boolean;
   titleShowSync: boolean;
   titleShowRecorder: boolean;
+  hiddenBarEnabled: boolean;
+  hiddenBarCollapsed: boolean;
 }
 
 export interface SyncGlobalConfig {
@@ -121,11 +123,31 @@ export interface ClipboardItem {
   imageWidth?: number | null;
   imageHeight?: number | null;
   sourceApp?: string | null;
+  sourceBundle?: string | null;
   hash: string;
   pinned: boolean;
   charCount: number;
+  byteSize?: number;
+  useCount?: number;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface ClipboardPasteResult {
+  success: boolean;
+  copied: boolean;
+  pasted: boolean;
+  trusted: boolean;
+  reason?: string | null;
+  error?: string | null;
+  item?: ClipboardItem | null;
+}
+
+export interface ClipboardWindowOpenedPayload {
+  openedAt: number;
+  accessibilityTrusted: boolean;
+  pinned: boolean;
+  hasTargetApp: boolean;
 }
 
 export interface ScreenRegion {
@@ -686,6 +708,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     titleShowKeepAwake: true,
     titleShowSync: true,
     titleShowRecorder: true,
+    hiddenBarEnabled: false,
+    hiddenBarCollapsed: false,
   },
   sync: {
     enabled: false,

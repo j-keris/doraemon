@@ -31,6 +31,8 @@ pub struct MenubarConfig {
     pub title_show_keep_awake: bool,
     pub title_show_sync: bool,
     pub title_show_recorder: bool,
+    pub hidden_bar_enabled: bool,
+    pub hidden_bar_collapsed: bool,
 }
 
 impl Default for MenubarConfig {
@@ -46,6 +48,8 @@ impl Default for MenubarConfig {
             title_show_keep_awake: true,
             title_show_sync: true,
             title_show_recorder: true,
+            hidden_bar_enabled: false,
+            hidden_bar_collapsed: false,
         }
     }
 }
@@ -167,11 +171,29 @@ pub struct ClipboardItem {
     pub image_width: Option<u32>,
     pub image_height: Option<u32>,
     pub source_app: Option<String>,
+    #[serde(default)]
+    pub source_bundle: Option<String>,
     pub hash: String,
     pub pinned: bool,
     pub char_count: u64,
+    #[serde(default)]
+    pub byte_size: u64,
+    #[serde(default)]
+    pub use_count: u64,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardPasteResult {
+    pub success: bool,
+    pub copied: bool,
+    pub pasted: bool,
+    pub trusted: bool,
+    pub reason: Option<String>,
+    pub error: Option<String>,
+    pub item: Option<ClipboardItem>,
 }
 
 // ── Capture / Pin / Color Picker (#2, #3, #4) ───────────────────────────────

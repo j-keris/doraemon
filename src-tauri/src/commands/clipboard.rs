@@ -1,6 +1,6 @@
 use crate::commands::capture::decode_data_url;
 use crate::db::AppState;
-use crate::models::ClipboardItem;
+use crate::models::{ClipboardItem, ClipboardPasteResult};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use image::codecs::png::PngEncoder;
@@ -9,11 +9,18 @@ use regex::Regex;
 use rusqlite::{params, params_from_iter, types::Value};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
+
+const CLIPBOARD_SELECT_COLS: &str =
+    "id, kind, content, preview, image_path, image_width, image_height,
+     source_app, source_bundle, hash, pinned, char_count, byte_size, use_count, created_at, updated_at";
 
 const MAX_TEXT_BYTES: usize = 1024 * 1024; // 1 MB (matches devoo classifier.js)
 const CODE_HEURISTIC_MAX_BYTES: usize = 16_384;
@@ -470,33 +477,108 @@ fn macos_pasteboard_change_count() -> Option<isize> {
 }
 
 #[cfg(target_os = "macos")]
-fn query_macos_pasteboard_meta() -> PasteboardMeta {
-    // Runs only after a clipboard hash change so idle polling spawns zero subprocesses.
-    let script = r#"
-ObjC.import('AppKit');
-var app = $.NSWorkspace.sharedWorkspace.frontmostApplication;
-var name = app && app.localizedName ? ObjC.unwrap(app.localizedName) : '';
-var bundleId = app && app.bundleIdentifier ? ObjC.unwrap(app.bundleIdentifier) : '';
-var pbTypes = $.NSPasteboard.generalPasteboard.types;
-var types = [];
-if (pbTypes) {
-  var count = pbTypes.count;
-  for (var i = 0; i < count; i++) {
-    types.push(ObjC.unwrap(pbTypes.objectAtIndex(i)));
-  }
+extern "C" {
+    fn doraemon_cb_frontmost_pid() -> i32;
+    fn doraemon_cb_activate_pid(pid: i32) -> bool;
+    fn doraemon_cb_can_post_events(prompt: bool) -> bool;
+    fn doraemon_cb_post_cmd_v(pid: i32) -> bool;
+    fn doraemon_cb_pasteboard_meta_json() -> *mut std::ffi::c_char;
+    fn doraemon_cb_app_icon_png(
+        bundle_id: *const std::ffi::c_char,
+        out_len: *mut usize,
+    ) -> *mut u8;
+    fn doraemon_cb_display_work_area(
+        cx: f64,
+        cy: f64,
+        out_x: *mut f64,
+        out_y: *mut f64,
+        out_w: *mut f64,
+        out_h: *mut f64,
+    ) -> bool;
+    fn doraemon_cb_free(ptr: *mut std::ffi::c_void);
 }
-JSON.stringify({ name: name || '', bundleId: bundleId || '', types: types });
-"#;
-    let Ok(output) = std::process::Command::new("/usr/bin/osascript")
-        .args(["-l", "JavaScript", "-e", script])
-        .output()
-    else {
-        return PasteboardMeta::default();
-    };
-    if !output.status.success() {
+
+#[cfg(target_os = "macos")]
+pub fn macos_frontmost_pid() -> i32 {
+    unsafe { doraemon_cb_frontmost_pid() }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn macos_frontmost_pid() -> i32 {
+    0
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_activate_pid(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    unsafe { doraemon_cb_activate_pid(pid) }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn macos_activate_pid(_pid: i32) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_can_post_events(prompt: bool) -> bool {
+    unsafe { doraemon_cb_can_post_events(prompt) }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn macos_can_post_events(_prompt: bool) -> bool {
+    true
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_display_work_area(cx: f64, cy: f64) -> Option<(f64, f64, f64, f64)> {
+    if !cx.is_finite() || !cy.is_finite() {
+        return None;
+    }
+    let (mut x, mut y, mut w, mut h) = (0.0, 0.0, 0.0, 0.0);
+    let ok = unsafe { doraemon_cb_display_work_area(cx, cy, &mut x, &mut y, &mut w, &mut h) };
+    (ok && [x, y, w, h].iter().all(|v| v.is_finite()) && w > 0.0 && h > 0.0)
+        .then_some((x, y, w, h))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn macos_display_work_area(_cx: f64, _cy: f64) -> Option<(f64, f64, f64, f64)> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn render_macos_app_icon_data_url(bundle_id: &str) -> Option<String> {
+    if bundle_id.is_empty() || bundle_id.len() > 200 || bundle_id.contains('\0') {
+        return None;
+    }
+    let c_bid = std::ffi::CString::new(bundle_id).ok()?;
+    let mut len: usize = 0;
+    let ptr = unsafe { doraemon_cb_app_icon_png(c_bid.as_ptr(), &mut len) };
+    if ptr.is_null() || len == 0 {
+        if !ptr.is_null() {
+            unsafe { doraemon_cb_free(ptr.cast()) };
+        }
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+    unsafe { doraemon_cb_free(ptr.cast()) };
+    Some(format!(
+        "data:image/png;base64,{}",
+        BASE64_STANDARD.encode(&bytes)
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_pasteboard_meta() -> PasteboardMeta {
+    let raw_ptr = unsafe { doraemon_cb_pasteboard_meta_json() };
+    if raw_ptr.is_null() {
         return PasteboardMeta::default();
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = unsafe { std::ffi::CStr::from_ptr(raw_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { doraemon_cb_free(raw_ptr.cast()) };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else {
         return PasteboardMeta::default();
     };
@@ -555,12 +637,14 @@ fn record_text_entry(
     raw_text: &str,
     hash: &str,
     source_app: Option<&str>,
+    source_bundle: Option<&str>,
     max_items: u32,
 ) -> bool {
     let content = truncate_utf8_safe(raw_text, MAX_TEXT_BYTES);
     let kind = classify_text_kind(content);
     let preview = build_preview(content, PREVIEW_MAX_CHARS);
     let char_count = content.chars().count() as i64;
+    let byte_size = content.len() as i64;
     let now = chrono::Utc::now().timestamp_millis();
     let id = Uuid::new_v4().to_string();
 
@@ -570,12 +654,14 @@ fn record_text_entry(
         };
         conn.execute(
             "INSERT INTO clipboard_items
-                (id, kind, content, preview, image_path, image_width, image_height, source_app, hash, pinned, char_count, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, ?5, ?6, 0, ?7, ?8, ?8)
+                (id, kind, content, preview, image_path, image_width, image_height, source_app, source_bundle, hash, pinned, char_count, byte_size, use_count, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, ?5, ?6, ?7, 0, ?8, ?9, 0, ?10, ?10)
              ON CONFLICT(hash) DO UPDATE SET
                 updated_at = excluded.updated_at,
-                source_app = COALESCE(excluded.source_app, clipboard_items.source_app)",
-            params![id, kind, content, preview, source_app, hash, char_count, now],
+                byte_size = excluded.byte_size,
+                source_app = COALESCE(excluded.source_app, clipboard_items.source_app),
+                source_bundle = COALESCE(excluded.source_bundle, clipboard_items.source_bundle)",
+            params![id, kind, content, preview, source_app, source_bundle, hash, char_count, byte_size, now],
         )
         .is_ok()
     };
@@ -593,6 +679,7 @@ fn record_image_entry(
     rgba: &[u8],
     hash: &str,
     source_app: Option<&str>,
+    source_bundle: Option<&str>,
     max_items: u32,
 ) -> bool {
     let now = chrono::Utc::now().timestamp_millis();
@@ -614,17 +701,23 @@ fn record_image_entry(
             .as_deref()
             .map(|p| !Path::new(p).exists())
             .unwrap_or(true);
-        let final_path = if need_write {
+        let (final_path, byte_size) = if need_write {
             let Ok(png) = encode_rgba_to_png(width, height, rgba) else {
                 return false;
             };
+            let len = png.len() as i64;
             let dest = state.db.images_dir.join(format!("{existing_id}.png"));
             if std::fs::write(&dest, &png).is_err() {
                 return false;
             }
-            Some(dest.to_string_lossy().to_string())
+            (Some(dest.to_string_lossy().to_string()), len)
         } else {
-            existing_path
+            let len = existing_path
+                .as_deref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len() as i64)
+                .unwrap_or(0);
+            (existing_path, len)
         };
 
         let Ok(conn) = state.db.conn.lock() else {
@@ -635,9 +728,11 @@ fn record_image_entry(
                 "UPDATE clipboard_items
                  SET updated_at = ?1,
                      image_path = ?2,
-                     source_app = COALESCE(?3, source_app)
-                 WHERE id = ?4",
-                params![now, final_path, source_app, existing_id],
+                     byte_size = CASE WHEN ?3 > 0 THEN ?3 ELSE byte_size END,
+                     source_app = COALESCE(?4, source_app),
+                     source_bundle = COALESCE(?5, source_bundle)
+                 WHERE id = ?6",
+                params![now, final_path, byte_size, source_app, source_bundle, existing_id],
             )
             .is_ok();
     }
@@ -645,6 +740,7 @@ fn record_image_entry(
     let Ok(png) = encode_rgba_to_png(width, height, rgba) else {
         return false;
     };
+    let byte_size = png.len() as i64;
     let id = Uuid::new_v4().to_string();
     let img_path = state.db.images_dir.join(format!("{id}.png"));
     if std::fs::write(&img_path, &png).is_err() {
@@ -660,11 +756,13 @@ fn record_image_entry(
         };
         let res = conn.execute(
             "INSERT INTO clipboard_items
-                (id, kind, content, preview, image_path, image_width, image_height, source_app, hash, pinned, char_count, created_at, updated_at)
-             VALUES (?1, 'image', '', ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8, ?8)
+                (id, kind, content, preview, image_path, image_width, image_height, source_app, source_bundle, hash, pinned, char_count, byte_size, use_count, created_at, updated_at)
+             VALUES (?1, 'image', '', ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, ?9, 0, ?10, ?10)
              ON CONFLICT(hash) DO UPDATE SET
                 updated_at = excluded.updated_at,
-                source_app = COALESCE(excluded.source_app, clipboard_items.source_app)",
+                byte_size = excluded.byte_size,
+                source_app = COALESCE(excluded.source_app, clipboard_items.source_app),
+                source_bundle = COALESCE(excluded.source_bundle, clipboard_items.source_bundle)",
             params![
                 id,
                 preview,
@@ -672,7 +770,9 @@ fn record_image_entry(
                 width as i64,
                 height as i64,
                 source_app,
+                source_bundle,
                 hash,
+                byte_size,
                 now
             ],
         );
@@ -841,11 +941,13 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                         }
 
                         let source = (!meta.app_name.is_empty()).then_some(meta.app_name.as_str());
+                        let bundle = (!meta.bundle_id.is_empty()).then_some(meta.bundle_id.as_str());
                         if record_text_entry(
                             &state,
                             &text,
                             &hash,
                             source,
+                            bundle,
                             settings.clipboard_max_items,
                         ) {
                             let _ = app.emit("doraemon://clipboard-updated", ());
@@ -891,6 +993,7 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                     }
 
                     let source = (!meta.app_name.is_empty()).then_some(meta.app_name.as_str());
+                    let bundle = (!meta.bundle_id.is_empty()).then_some(meta.bundle_id.as_str());
                     if record_image_entry(
                         &state,
                         img.width as u32,
@@ -898,6 +1001,7 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                         &img.bytes,
                         &hash,
                         source,
+                        bundle,
                         settings.clipboard_max_items,
                     ) {
                         let _ = app.emit("doraemon://clipboard-updated", ());
@@ -908,25 +1012,45 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
 }
 
 fn row_to_clipboard_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardItem> {
+    let kind: String = r.get(1)?;
+    let content: String = r.get(2)?;
     let image_width: Option<i64> = r.get(5)?;
     let image_height: Option<i64> = r.get(6)?;
-    let pinned: i64 = r.get(9)?;
-    let char_count: i64 = r.get(10)?;
+    let pinned: i64 = r.get(10)?;
+    let char_count: i64 = r.get(11)?;
+    let raw_byte_size: i64 = r.get(12)?;
+    let use_count: i64 = r.get(13)?;
+    let byte_size = if raw_byte_size > 0 {
+        raw_byte_size as u64
+    } else if kind != "image" {
+        content.len() as u64
+    } else {
+        0
+    };
     Ok(ClipboardItem {
         id: r.get(0)?,
-        kind: r.get(1)?,
-        content: r.get(2)?,
+        kind,
+        content,
         preview: r.get(3)?,
         image_path: r.get(4)?,
         image_width: image_width.and_then(|v| u32::try_from(v).ok()),
         image_height: image_height.and_then(|v| u32::try_from(v).ok()),
         source_app: r.get(7)?,
-        hash: r.get(8)?,
+        source_bundle: r.get(8)?,
+        hash: r.get(9)?,
         pinned: pinned != 0,
         char_count: char_count.max(0) as u64,
-        created_at: r.get(11)?,
-        updated_at: r.get(12)?,
+        byte_size,
+        use_count: use_count.max(0) as u64,
+        created_at: r.get(14)?,
+        updated_at: r.get(15)?,
     })
+}
+
+fn fetch_clipboard_item(conn: &rusqlite::Connection, id: &str) -> Result<ClipboardItem, String> {
+    let sql = format!("SELECT {CLIPBOARD_SELECT_COLS} FROM clipboard_items WHERE id = ?1");
+    conn.query_row(&sql, params![id], row_to_clipboard_item)
+        .map_err(|_| "未找到对应的剪贴板记录".to_string())
 }
 
 #[tauri::command]
@@ -937,19 +1061,20 @@ pub fn list_clipboard(
     limit: Option<u32>,
     pinned_only: Option<bool>,
 ) -> Result<Vec<ClipboardItem>, String> {
-    let mut sql = String::from(
-        "SELECT id, kind, content, preview, image_path, image_width, image_height,
-                source_app, hash, pinned, char_count, created_at, updated_at
-         FROM clipboard_items WHERE 1 = 1",
-    );
+    let mut sql = format!("SELECT {CLIPBOARD_SELECT_COLS} FROM clipboard_items WHERE 1 = 1");
     let mut values: Vec<Value> = Vec::new();
 
     if pinned_only == Some(true) {
         sql.push_str(" AND pinned = 1");
     }
     if let Some(k) = kind.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
-        sql.push_str(" AND kind = ?");
-        values.push(Value::Text(k.to_string()));
+        if k == "text" {
+            // Align with devoo's "文本" pill tab, which groups plain text, link, color, and code.
+            sql.push_str(" AND kind IN ('text', 'code')");
+        } else {
+            sql.push_str(" AND kind = ?");
+            values.push(Value::Text(k.to_string()));
+        }
     }
     if let Some(q) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let pattern = format!("%{}%", escape_like(q));
@@ -995,14 +1120,52 @@ pub fn toggle_clipboard_pin(
     if affected == 0 {
         return Err("未找到对应的剪贴板记录".to_string());
     }
-    conn.query_row(
-        "SELECT id, kind, content, preview, image_path, image_width, image_height,
-                source_app, hash, pinned, char_count, created_at, updated_at
-         FROM clipboard_items WHERE id = ?1",
-        params![id],
-        row_to_clipboard_item,
-    )
-    .map_err(|e| e.to_string())
+    fetch_clipboard_item(&conn, &id)
+}
+
+#[tauri::command]
+pub fn update_clipboard_item_text(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    content: String,
+) -> Result<ClipboardItem, String> {
+    let truncated = truncate_utf8_safe(&content, MAX_TEXT_BYTES);
+    let kind = classify_text_kind(truncated);
+    let preview = build_preview(truncated, PREVIEW_MAX_CHARS);
+    let char_count = truncated.chars().count() as i64;
+    let byte_size = truncated.len() as i64;
+    let new_hash = hash_text(truncated);
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let updated = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        let existing = fetch_clipboard_item(&conn, &id)?;
+        if existing.kind == "image" || existing.kind == "file" {
+            return Err("当前记录类型不支持文本编辑".to_string());
+        }
+        let conflict: Option<String> = conn
+            .query_row(
+                "SELECT id FROM clipboard_items WHERE hash = ?1 AND id != ?2",
+                params![new_hash, id],
+                |r| r.get(0),
+            )
+            .ok();
+        if conflict.is_some() {
+            return Err("剪贴板历史中已存在完全相同的文本内容".to_string());
+        }
+        conn.execute(
+            "UPDATE clipboard_items
+             SET kind = ?1, content = ?2, preview = ?3, hash = ?4, char_count = ?5, byte_size = ?6, updated_at = ?7
+             WHERE id = ?8",
+            params![kind, truncated, preview, new_hash, char_count, byte_size, now, id],
+        )
+        .map_err(|e| format!("更新剪贴板文本失败: {e}"))?;
+        fetch_clipboard_item(&conn, &id)?
+    };
+
+    let _ = app.emit("doraemon://clipboard-updated", ());
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -1091,29 +1254,21 @@ pub async fn copy_image_base64_to_clipboard(
     write_rgba_to_clipboard_async(&state, width, height, raw, new_hash).await
 }
 
-#[tauri::command]
-pub async fn copy_clipboard_item(
-    state: State<'_, AppState>,
-    id: String,
-    plain_text: Option<bool>,
+async fn write_clipboard_item_payload(
+    state: &AppState,
+    item: Option<&ClipboardItem>,
+    plain_text: bool,
+    override_text: Option<String>,
 ) -> Result<(), String> {
-    let item = {
-        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        conn.query_row(
-            "SELECT id, kind, content, preview, image_path, image_width, image_height,
-                    source_app, hash, pinned, char_count, created_at, updated_at
-             FROM clipboard_items WHERE id = ?1",
-            params![id],
-            row_to_clipboard_item,
-        )
-        .map_err(|_| "未找到对应的剪贴板记录".to_string())?
-    };
-
-    let want_plain = plain_text.unwrap_or(false);
-    if item.kind == "image" && (!want_plain || item.content.trim().is_empty()) {
+    if let Some(text) = override_text {
+        return write_text_to_clipboard_async(state, text).await;
+    }
+    let item = item.ok_or_else(|| "未找到对应的剪贴板记录".to_string())?;
+    if item.kind == "image" && (!plain_text || item.content.trim().is_empty()) {
         // Never fall back to item.preview ("图片 W×H") when plain_text is requested on an image without text (per devoo paste.js).
         let img_path = item
             .image_path
+            .clone()
             .ok_or_else(|| "图片记录缺少文件路径".to_string())?;
         let (width, height, raw, new_hash) = tokio::task::spawn_blocking(move || {
             let file_bytes = std::fs::read(&img_path)
@@ -1130,18 +1285,273 @@ pub async fn copy_clipboard_item(
         .await
         .map_err(|e| format!("读取剪贴板图片任务异常中断: {e}"))??;
 
-        return write_rgba_to_clipboard_async(&state, width, height, raw, new_hash).await;
+        return write_rgba_to_clipboard_async(state, width, height, raw, new_hash).await;
     }
 
-    let text = if want_plain {
-        let content = item.content;
+    let content = item.content.clone();
+    let text = if plain_text {
         tokio::task::spawn_blocking(move || strip_to_plain_text(&content))
             .await
             .map_err(|e| format!("纯文本转换任务异常中断: {e}"))?
     } else {
-        item.content
+        content
     };
-    write_text_to_clipboard_async(&state, text).await
+    write_text_to_clipboard_async(state, text).await
+}
+
+#[tauri::command]
+pub async fn copy_clipboard_item(
+    state: State<'_, AppState>,
+    id: String,
+    plain_text: Option<bool>,
+) -> Result<(), String> {
+    let item = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        fetch_clipboard_item(&conn, &id)?
+    };
+    write_clipboard_item_payload(&state, Some(&item), plain_text.unwrap_or(false), None).await
+}
+
+#[tauri::command]
+pub async fn paste_clipboard_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: Option<String>,
+    plain_text: Option<bool>,
+    override_text: Option<String>,
+    keep_panel_open: Option<bool>,
+) -> Result<ClipboardPasteResult, String> {
+    let item = if let Some(ref item_id) = id {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        fetch_clipboard_item(&conn, item_id).ok()
+    } else {
+        None
+    };
+
+    if item.is_none() && override_text.is_none() {
+        return Ok(ClipboardPasteResult {
+            success: false,
+            copied: false,
+            pasted: false,
+            trusted: macos_can_post_events(false),
+            reason: Some("not-found".to_string()),
+            error: Some("剪贴板记录不存在或已删除".to_string()),
+            item: None,
+        });
+    }
+
+    if let Err(err) =
+        write_clipboard_item_payload(&state, item.as_ref(), plain_text.unwrap_or(false), override_text)
+            .await
+    {
+        return Ok(ClipboardPasteResult {
+            success: false,
+            copied: false,
+            pasted: false,
+            trusted: macos_can_post_events(false),
+            reason: Some("write-failed".to_string()),
+            error: Some(err),
+            item: None,
+        });
+    }
+
+    let updated_item = if let Some(ref item_id) = id {
+        let res = {
+            let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+            let _ = conn.execute(
+                "UPDATE clipboard_items SET use_count = use_count + 1 WHERE id = ?1",
+                params![item_id],
+            );
+            fetch_clipboard_item(&conn, item_id).ok()
+        };
+        let _ = app.emit("doraemon://clipboard-updated", ());
+        res
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let keep_open = keep_panel_open.unwrap_or(false);
+        let target_pid = crate::commands::system::get_clipboard_target_pid();
+        let self_pid = std::process::id() as i32;
+        if target_pid <= 0 || target_pid == self_pid {
+            return Ok(ClipboardPasteResult {
+                success: true,
+                copied: true,
+                pasted: false,
+                trusted: macos_can_post_events(false),
+                reason: Some("no-target-app".to_string()),
+                error: None,
+                item: updated_item,
+            });
+        }
+
+        if !macos_can_post_events(false) {
+            return Ok(ClipboardPasteResult {
+                success: true,
+                copied: true,
+                pasted: false,
+                trusted: false,
+                reason: Some("accessibility-denied".to_string()),
+                error: None,
+                item: updated_item,
+            });
+        }
+
+        if keep_open {
+            crate::commands::system::suppress_clipboard_blur(3000);
+        } else {
+            crate::commands::system::hide_clipboard_window_internal(&app, false);
+        }
+
+        let (ok, reason) = tokio::task::spawn_blocking(move || {
+            if !macos_activate_pid(target_pid) {
+                return (false, "target-app-unavailable".to_string());
+            }
+            let deadline = Instant::now() + Duration::from_millis(900);
+            let mut active_since: Option<Instant> = None;
+            while Instant::now() < deadline {
+                if macos_frontmost_pid() == target_pid {
+                    let since = *active_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_millis(60) {
+                        let sent = unsafe { doraemon_cb_post_cmd_v(target_pid) };
+                        return if sent {
+                            (true, String::new())
+                        } else {
+                            (false, "paste-failed".to_string())
+                        };
+                    }
+                } else {
+                    active_since = None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (false, "target-activation-timeout".to_string())
+        })
+        .await
+        .unwrap_or_else(|_| (false, "paste-failed".to_string()));
+
+        if ok {
+            return Ok(ClipboardPasteResult {
+                success: true,
+                copied: true,
+                pasted: true,
+                trusted: true,
+                reason: None,
+                error: None,
+                item: updated_item,
+            });
+        }
+
+        if !keep_open {
+            crate::commands::system::show_clipboard_window_preserve_target(&app);
+        }
+        return Ok(ClipboardPasteResult {
+            success: true,
+            copied: true,
+            pasted: false,
+            trusted: macos_can_post_events(false),
+            reason: Some(reason),
+            error: None,
+            item: updated_item,
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        // shortcut: cross-process simulated Ctrl+V auto-paste is macOS-only (CGEventPostToPid); upgrade with Win32 SendInput / xdotool when shipping Windows/Linux auto-paste.
+        let keep_open = keep_panel_open.unwrap_or(false);
+        if !keep_open {
+            crate::commands::system::hide_clipboard_window_internal(&app, false);
+        }
+        Ok(ClipboardPasteResult {
+            success: true,
+            copied: true,
+            pasted: false,
+            trusted: true,
+            reason: Some("manual-paste-required".to_string()),
+            error: None,
+            item: updated_item,
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn get_clipboard_app_icons(
+    state: State<'_, AppState>,
+    bundle_ids: Vec<String>,
+) -> Result<HashMap<String, String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut result = HashMap::new();
+        let mut missing = Vec::new();
+        {
+            let cache = state
+                .clipboard_app_icons
+                .lock()
+                .map_err(|e| e.to_string())?;
+            for raw in bundle_ids.into_iter().take(64) {
+                let bid = raw.trim().to_string();
+                if bid.is_empty() || bid.len() > 200 || bid.contains('\0') {
+                    continue;
+                }
+                if let Some(cached) = cache.get(&bid) {
+                    if let Some(url) = cached {
+                        result.insert(bid, url.clone());
+                    }
+                } else if !missing.contains(&bid) {
+                    missing.push(bid);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let rendered = tokio::task::spawn_blocking(move || {
+                missing
+                    .into_iter()
+                    .map(|bid| {
+                        let icon = render_macos_app_icon_data_url(&bid);
+                        (bid, icon)
+                    })
+                    .collect::<Vec<(String, Option<String>)>>()
+            })
+            .await
+            .map_err(|e| format!("渲染应用图标失败: {e}"))?;
+
+            if let Ok(mut cache) = state.clipboard_app_icons.lock() {
+                if cache.len() > 256 {
+                    cache.clear();
+                }
+                for (bid, icon) in rendered {
+                    if let Some(ref url) = icon {
+                        result.insert(bid.clone(), url.clone());
+                    }
+                    cache.insert(bid, icon);
+                }
+            }
+        }
+        Ok(result)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (state, bundle_ids);
+        Ok(HashMap::new())
+    }
+}
+
+#[tauri::command]
+pub fn check_clipboard_paste_permission(
+    prompt: Option<bool>,
+    open_settings: Option<bool>,
+) -> Result<bool, String> {
+    let trusted = macos_can_post_events(prompt.unwrap_or(false));
+    #[cfg(target_os = "macos")]
+    if !trusted && open_settings.unwrap_or(false) {
+        let _ = crate::commands::system::open_permission_settings("accessibility".to_string());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = open_settings;
+    Ok(trusted)
 }
 
 #[tauri::command]
