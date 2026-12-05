@@ -6,6 +6,8 @@ import {
   ClipboardList,
   Coffee,
   Command,
+  Eye,
+  EyeOff,
   FolderSync,
   Pause,
   Pin,
@@ -68,6 +70,10 @@ function syncBadgeMeta(ov: SyncOverviewStatus): {
 
 export default function MenubarWindow() {
   const toast = useAppStore((s) => s.toast);
+  const settings = useAppStore((s) => s.settings);
+  const isMac = useAppStore((s) =>
+    s.platformInfo?.os ? s.platformInfo.os === "macos" : /Mac/i.test(navigator.platform),
+  );
   const [tab, setTab] = useState<PopoverTab>("overview");
   const [status, setStatus] = useState<MenubarStatusSnapshot | null>(null);
   const [clips, setClips] = useState<ClipboardItem[]>([]);
@@ -404,7 +410,7 @@ export default function MenubarWindow() {
 
   return (
     <div className="flex h-screen w-screen flex-col p-1.5 select-none">
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[16px] border border-[var(--cindy-border-strong)] bg-[var(--bg-glass)] text-[var(--text-primary)] shadow-[0_18px_48px_rgba(15,23,42,0.18),0_0_0_0.5px_rgba(255,255,255,0.6)_inset] backdrop-blur-2xl dark:shadow-[0_20px_54px_rgba(0,0,0,0.62),0_1px_0_rgba(255,255,255,0.08)_inset]">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[18px] border border-[var(--border-color)] bg-[var(--bg-glass)] text-[var(--text-primary)] shadow-[0_24px_60px_-15px_rgba(0,0,0,0.24),0_6px_20px_rgba(0,0,0,0.08)] backdrop-blur-[32px] backdrop-saturate-[160%] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_24px_60px_-15px_rgba(0,0,0,0.65),0_6px_20px_rgba(0,0,0,0.40)]">
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 px-3.5 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
@@ -420,6 +426,29 @@ export default function MenubarWindow() {
             </button>
           </div>
           <div className="flex shrink-0 items-center gap-1">
+            {isMac && isTauri() && settings.menubar.hiddenBarEnabled && (
+              <button
+                type="button"
+                onClick={() =>
+                  void api.toggleMenubarHiddenIcons().catch((e) => {
+                    toast(`切换菜单栏收纳失败: ${String(e)}`, "error");
+                  })
+                }
+                title={
+                  settings.menubar.hiddenBarCollapsed
+                    ? "展开已隐藏的菜单栏图标"
+                    : "收起分隔线左侧的菜单栏图标"
+                }
+                aria-label="展开或收起隐藏的菜单栏图标"
+                className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
+              >
+                {settings.menubar.hiddenBarCollapsed ? (
+                  <Eye className="h-3.5 w-3.5" />
+                ) : (
+                  <EyeOff className="h-3.5 w-3.5" />
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void openMainTool("settings")}

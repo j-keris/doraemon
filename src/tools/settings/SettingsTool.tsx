@@ -150,19 +150,19 @@ interface MiniWindowProps {
 }
 
 const CINDY_LIGHT_MINI: MiniWindowProps = {
-  bg: "#F7F8FA",
-  sidebar: "#EEF1F5",
-  bar: "#CBD5E1",
-  card: "#FFFFFF",
-  dot: "#94A3B8",
+  bg: "#F2F2ED",
+  sidebar: "#EAEAE4",
+  bar: "#C9C9C2",
+  card: "#FDFDF8",
+  dot: "#B5B5AE",
 };
 
 const CINDY_DARK_MINI: MiniWindowProps = {
-  bg: "#181A1F",
-  sidebar: "#131519",
-  bar: "#3B4252",
-  card: "#20232A",
-  dot: "#525B6E",
+  bg: "#181818",
+  sidebar: "#141414",
+  bar: "#3A3A3A",
+  card: "#1F1F1F",
+  dot: "#4D4D4D",
 };
 
 function MiniWindow({ bg, sidebar, bar, card, dot }: MiniWindowProps) {
@@ -525,8 +525,8 @@ export default function SettingsTool() {
     label: string;
     desc: string;
   }> = [
-    { value: "light", label: "浅色 · 通透冷白", desc: "纯净明亮的 macOS 日间外观" },
-    { value: "dark", label: "深色 · 深空灰", desc: "低眩光细腻层次夜间外观" },
+    { value: "light", label: "浅色 · 暖象牙", desc: "柔和温润的 Cindy 纸白日间外观" },
+    { value: "dark", label: "深色 · 中性炭黑", desc: "低眩光纯中性炭黑夜间外观" },
     { value: "system", label: "跟随系统", desc: "自动同步 macOS 系统外观" },
   ];
 
@@ -537,7 +537,7 @@ export default function SettingsTool() {
     >
       <div className="mx-auto flex max-w-4xl flex-col gap-4">
         {/* Segmented nav */}
-        <div className="flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-[11px] border border-[var(--border-subtle)] bg-[var(--cindy-surface-chip)] p-1">
+        <div className="flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-sidebar)] p-1 dark:bg-white/[0.05]">
           {TABS.map((item) => (
             <button
               key={item.id}
@@ -546,7 +546,7 @@ export default function SettingsTool() {
                 setTab(item.id);
                 setRecordingKey(null);
               }}
-              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-[12px] font-medium transition-all ${
+              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition-all ${
                 tab === item.id
                   ? "bg-[var(--nav-active-bg)] text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
                   : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -681,7 +681,7 @@ export default function SettingsTool() {
         {tab === "menubar" && (
           <div className="space-y-4">
             <SectionCard
-              title="macOS 菜单栏与 Dock 显示"
+              title={isMac ? "macOS 菜单栏与 Dock 显示" : "系统托盘显示"}
               extra={
                 isTauri() ? (
                   <Button
@@ -699,10 +699,12 @@ export default function SettingsTool() {
                 <div className="flex items-center justify-between gap-4 py-3 first:pt-0">
                   <div>
                     <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                      在顶部菜单栏显示图标
+                      {isMac ? "在顶部菜单栏显示图标" : "在系统托盘显示图标"}
                     </div>
                     <div className="text-[11.5px] text-[var(--text-muted)]">
-                      关闭后会自动恢复 Dock 图标，避免应用无法唤起
+                      {isMac
+                        ? "关闭后会自动恢复 Dock 图标，避免应用无法唤起"
+                        : "关闭后点击主窗口关闭按钮将直接退出应用"}
                     </div>
                   </div>
                   <Toggle
@@ -720,41 +722,43 @@ export default function SettingsTool() {
                   />
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-4 py-3">
-                  <div>
-                    <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                      图标样式
+                {isMac && (
+                  <div className="flex flex-wrap items-center justify-between gap-4 py-3">
+                    <div>
+                      <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                        图标样式
+                      </div>
+                      <div className="text-[11.5px] text-[var(--text-muted)]">
+                        单色模板图标会自动适配 macOS 浅色 / 深色菜单栏与壁纸
+                      </div>
                     </div>
-                    <div className="text-[11.5px] text-[var(--text-muted)]">
-                      单色模板图标会自动适配 macOS 浅色 / 深色菜单栏与壁纸
+                    <div className="flex items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
+                      {(
+                        [
+                          { value: "template", label: "单色模板（推荐）" },
+                          { value: "color", label: "彩色图标" },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() =>
+                            void updateSettings({
+                              menubar: { ...settings.menubar, iconStyle: opt.value },
+                            })
+                          }
+                          className={`cursor-pointer rounded-full px-3 py-1 text-[11.5px] font-medium transition ${
+                            settings.menubar.iconStyle === opt.value
+                              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                              : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
-                    {(
-                      [
-                        { value: "template", label: "单色模板（推荐）" },
-                        { value: "color", label: "彩色图标" },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() =>
-                          void updateSettings({
-                            menubar: { ...settings.menubar, iconStyle: opt.value },
-                          })
-                        }
-                        className={`cursor-pointer rounded-full px-3 py-1 text-[11.5px] font-medium transition ${
-                          settings.menubar.iconStyle === opt.value
-                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                            : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                )}
 
                 <div className="flex flex-wrap items-center justify-between gap-4 py-3">
                   <div>
@@ -844,6 +848,57 @@ export default function SettingsTool() {
               </div>
             </SectionCard>
 
+            {isMac && (
+              <SectionCard
+                title="菜单栏图标收纳（Hidden Bar）"
+                extra={
+                  isTauri() && settings.menubar.hiddenBarEnabled ? (
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={() =>
+                        void api.toggleMenubarHiddenIcons().catch((e) => {
+                          toast(`切换失败: ${String(e)}`, "error");
+                        })
+                      }
+                    >
+                      {settings.menubar.hiddenBarCollapsed ? "立即展开" : "立即收起"}
+                    </Button>
+                  ) : null
+                }
+              >
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-primary)]">
+                      <span>启用其他 App 菜单栏图标折叠隐藏</span>
+                      {settings.menubar.hiddenBarEnabled && (
+                        <Badge tone={settings.menubar.hiddenBarCollapsed ? "blue" : "neutral"}>
+                          {settings.menubar.hiddenBarCollapsed ? "已收起" : "已展开"}
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
+                      开启后，按住 ⌘ 将需要隐藏的第三方菜单栏图标拖到顶部「|」分隔线左侧，点击右侧「› / ‹」即可一键收起或展开（无需辅助功能权限）
+                    </div>
+                  </div>
+                  <Toggle
+                    label="启用菜单栏图标收纳"
+                    checked={settings.menubar.hiddenBarEnabled}
+                    onChange={(v) =>
+                      void updateSettings({
+                        menubar: {
+                          ...settings.menubar,
+                          hiddenBarEnabled: v,
+                          hiddenBarCollapsed: false,
+                        },
+                      })
+                    }
+                  />
+                </div>
+              </SectionCard>
+            )}
+
+            {isMac && (
             <SectionCard title="菜单栏实时状态文字">
               <div className="divide-y divide-[var(--border-subtle)]">
                 <div className="flex flex-wrap items-center justify-between gap-4 py-3 first:pt-0">
@@ -944,6 +999,7 @@ export default function SettingsTool() {
                 )}
               </div>
             </SectionCard>
+            )}
           </div>
         )}
 
@@ -1432,10 +1488,16 @@ export default function SettingsTool() {
                   </div>
                 </div>
                 <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--cindy-surface-hover-soft)] p-3">
-                  <div className="text-[11px] text-[var(--text-muted)]">Apple Swift / Vision</div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    {platformInfo?.os === "windows"
+                      ? "Windows.Media.Ocr"
+                      : isMac
+                        ? "Apple Vision OCR"
+                        : "系统原生 OCR"}
+                  </div>
                   <div className="mt-1">
                     <Badge tone={platformInfo?.hasSwift ? "green" : "neutral"}>
-                      {platformInfo?.hasSwift ? "可用" : "未检测到"}
+                      {platformInfo?.hasSwift ? (isMac ? "内置可用" : "可用") : "不可用"}
                     </Badge>
                   </div>
                 </div>
@@ -1511,7 +1573,7 @@ export default function SettingsTool() {
                   }}
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
-                  在访达中显示
+                  {isMac ? "在访达中显示" : "在文件管理器中显示"}
                 </Button>
               </div>
             </SectionCard>

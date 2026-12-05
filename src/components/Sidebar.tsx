@@ -85,7 +85,7 @@ export function Sidebar() {
             onClick={() => setPaletteOpen(true)}
             title={`快速搜索 (${modSymbol}K)`}
             aria-label="快速搜索"
-            className="mx-auto flex h-8 w-8 cursor-pointer items-center justify-center rounded-[9px] border border-[var(--border-color)] bg-[var(--bg-surface)]/85 text-[var(--text-secondary)] shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] dark:bg-white/[0.06] dark:hover:bg-white/[0.1]"
+            className="mx-auto flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-[var(--border-color)] bg-black/[0.035] text-[var(--text-secondary)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] dark:bg-white/[0.05] dark:hover:bg-white/[0.1]"
           >
             <Search className="h-3.5 w-3.5" />
           </button>
@@ -93,13 +93,13 @@ export function Sidebar() {
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
-            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border border-[var(--border-color)] bg-[var(--bg-surface)]/85 px-2.5 py-1.5 text-[12px] text-[var(--text-muted)] shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-secondary)] dark:bg-white/[0.06] dark:hover:bg-white/[0.09]"
+            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-full border border-[var(--border-color)] bg-black/[0.035] px-3 py-1.5 text-[12px] text-[var(--text-muted)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-secondary)] dark:bg-white/[0.05] dark:hover:bg-white/[0.09]"
           >
             <span className="flex items-center gap-2 truncate">
               <Search className="h-3.5 w-3.5 shrink-0 opacity-75" />
               <span className="truncate">搜索工具、剪贴板…</span>
             </span>
-            <kbd className="shrink-0 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] leading-none text-[var(--text-muted)]">
+            <kbd className="shrink-0 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 px-1.5 py-0.5 font-mono text-[10px] leading-none text-[var(--text-muted)] dark:bg-white/[0.06]">
               {modSymbol}K
             </kbd>
           </button>
@@ -154,10 +154,10 @@ export function Sidebar() {
                               onClick={() => setActiveTool(tool.id)}
                               title={collapsed ? `${tool.name} — ${tool.description}` : tool.description}
                               aria-current={active ? "page" : undefined}
-                              className={`group flex w-full cursor-pointer items-center rounded-[9px] transition-all duration-150 ${
+                              className={`group flex w-full cursor-pointer items-center rounded-full transition-all duration-150 ${
                                 collapsed
                                   ? "mx-auto h-8 w-8 justify-center"
-                                  : "gap-2.5 px-2.5 py-[6.5px] text-left"
+                                  : "gap-2.5 px-3 py-[6.5px] text-left"
                               } ${
                                 active
                                   ? "bg-[var(--nav-active-bg)] font-medium text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
@@ -202,8 +202,8 @@ export function Sidebar() {
           title={`偏好设置 (${modSymbol},)`}
           aria-label="偏好设置"
           aria-current={activeTool === "settings" ? "page" : undefined}
-          className={`flex cursor-pointer items-center rounded-[9px] text-[12px] transition-all duration-150 ${
-            collapsed ? "h-8 w-8 justify-center" : "min-w-0 flex-1 gap-2 px-2.5 py-1.5"
+          className={`flex cursor-pointer items-center rounded-full text-[12px] transition-all duration-150 ${
+            collapsed ? "h-8 w-8 justify-center" : "min-w-0 flex-1 gap-2 px-3 py-1.5"
           } ${
             activeTool === "settings"
               ? "bg-[var(--nav-active-bg)] font-medium text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"

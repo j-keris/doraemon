@@ -587,7 +587,7 @@ export function CommandPaletteContent({
   return (
     <div
       onKeyDown={handleKeyDown}
-      className={`flex flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] ${className}`}
+      className={`quick-runner-animate flex flex-col overflow-hidden rounded-[16px] border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] backdrop-blur-2xl [box-shadow:var(--panel-shadow)] ${className}`}
     >
       {/* Search bar */}
       <div
@@ -756,13 +756,13 @@ export function CommandPaletteModal() {
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setOpen(false);
       }}
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/30 px-4 pt-[12vh] backdrop-blur-[2px] dark:bg-black/50"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/32 px-4 pt-[12vh] backdrop-blur-[8px] backdrop-saturate-[115%] dark:bg-black/56"
     >
       <div className="w-full max-w-[640px]">
         <CommandPaletteContent
           mode="modal"
           onClose={() => setOpen(false)}
-          className="shadow-[0_24px_60px_-14px_rgba(0,0,0,0.28)] dark:shadow-[0_28px_68px_-14px_rgba(0,0,0,0.68)]"
+          className="shadow-[0_24px_60px_-20px_rgba(0,0,0,0.18)] dark:shadow-[0_24px_64px_-16px_rgba(0,0,0,0.65)]"
         />
       </div>
     </div>

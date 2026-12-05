@@ -247,7 +247,7 @@ export default function App() {
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-sidebar)] text-[var(--text-primary)]">
       <Sidebar />
       <div className="flex min-w-0 flex-1 overflow-hidden p-2 pl-0">
-        <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-[14px] border border-[var(--border-color)] bg-[var(--bg-app)] [box-shadow:var(--panel-shadow)]">
+        <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-[16px] border border-[var(--border-color)] bg-[var(--bg-app)] [box-shadow:var(--panel-shadow)]">
           {pomodoroMounted && (
             <div
               className={

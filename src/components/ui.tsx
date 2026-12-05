@@ -20,7 +20,7 @@ export function ToolShell({
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-app)]">
       <div
         data-tauri-drag-region
-        className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] bg-[var(--bg-header-glass)] px-6 py-4 backdrop-blur-md"
+        className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--border-color)] bg-[var(--bg-header-glass)] px-6 py-3.5 backdrop-blur-md"
       >
         <div className="min-w-0 select-none" data-tauri-drag-region>
           <h1
@@ -112,13 +112,13 @@ export function CopyButton({
     }
   };
 
-  const pad = size === "xs" ? "px-2.5 py-1 text-[11px]" : "px-3 py-1.5 text-[12px]";
+  const pad = size === "xs" ? "px-2.5 py-1 text-[11px]" : "px-3.5 py-1.5 text-[12px]";
   return (
     <button
       type="button"
       onClick={handleCopy}
       disabled={disabled || !text}
-      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[9px] border border-[var(--border-color)] bg-[var(--bg-surface)] font-medium text-[var(--text-secondary)] shadow-[0_1px_1px_rgba(15,23,42,0.03)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-38 ${pad} ${className}`}
+      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] font-medium text-[var(--text-secondary)] shadow-[0_1px_1px_rgba(0,0,0,0.03)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-38 dark:bg-white/[0.06] dark:hover:bg-white/[0.1] ${pad} ${className}`}
     >
       {copied ? (
         <Check className="h-3.5 w-3.5 text-emerald-500" />
@@ -142,18 +142,18 @@ export function Button({
 }) {
   const styles = {
     primary:
-      "bg-[var(--cta-bg)] text-[var(--cta-fg)] border-transparent hover:bg-[var(--cta-bg-hover)] [box-shadow:var(--cta-shadow)]",
+      "bg-[var(--cta-bg)] text-[var(--cta-fg)] border-transparent hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)] [box-shadow:var(--cta-shadow)]",
     secondary:
-      "bg-[var(--bg-surface)] text-[var(--text-primary)] border-[var(--border-color)] shadow-[0_1px_1.5px_rgba(15,23,42,0.04)] hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover)] dark:bg-white/[0.06] dark:hover:bg-white/[0.1]",
+      "bg-[var(--bg-surface)] text-[var(--text-primary)] border-[var(--border-color)] shadow-[0_1px_1.5px_rgba(0,0,0,0.03)] hover:border-[var(--cindy-border-strong)] hover:bg-[var(--bg-subtle)] dark:bg-white/[0.06] dark:hover:bg-white/[0.1]",
     danger:
-      "bg-rose-500 text-white border-transparent shadow-[0_1px_2px_rgba(244,63,94,0.28),inset_0_1px_0_rgba(255,255,255,0.2)] hover:bg-rose-600 dark:bg-rose-500/90 dark:hover:bg-rose-500",
+      "bg-rose-500 text-white border-transparent shadow-[0_1px_2px_rgba(244,63,94,0.24)] hover:bg-rose-600 dark:bg-rose-500/90 dark:hover:bg-rose-500",
     ghost:
       "bg-transparent text-[var(--text-secondary)] border-transparent hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]",
   }[variant];
   const sizes = {
-    xs: "px-2.5 py-1 text-[11px] gap-1 rounded-[8px]",
-    sm: "px-3.5 py-1.5 text-[12px] gap-1.5 rounded-[9px]",
-    md: "px-4 py-2 text-[13px] gap-2 rounded-[10px]",
+    xs: "px-2.5 py-1 text-[11px] gap-1 rounded-full",
+    sm: "px-3.5 py-1.5 text-[12px] gap-1.5 rounded-full",
+    md: "px-4.5 py-2 text-[13px] gap-2 rounded-full",
   }[size];
 
   return (
@@ -178,7 +178,7 @@ export function Badge({
 }) {
   const tones = {
     neutral: "bg-[var(--cindy-surface-chip)] text-[var(--text-secondary)]",
-    blue: "bg-[var(--accent-soft)] text-[#0066D6] dark:text-[#64B5FF]",
+    blue: "bg-[var(--accent-soft)] text-[var(--accent-text)]",
     green: "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
     amber: "bg-amber-500/12 text-amber-700 dark:text-amber-300",
     red: "bg-rose-500/12 text-rose-700 dark:text-rose-300",
@@ -218,7 +218,7 @@ export function EmptyState({
 export function NativeOnlyNotice({ message }: { message?: string }) {
   if (isTauri()) return null;
   return (
-    <div className="mb-4 flex items-center gap-2.5 rounded-[12px] border border-[var(--accent)]/20 bg-[var(--accent-soft)] px-4 py-2.5 text-[12px] text-[#0066D6] dark:text-[#64B5FF]">
+    <div className="mb-4 flex items-center gap-2.5 rounded-[12px] border border-[var(--accent)]/22 bg-[var(--accent-soft)] px-4 py-2.5 text-[12px] text-[var(--accent-text)]">
       <Info className="h-4 w-4 shrink-0" />
       <span>
         {message ??
@@ -237,14 +237,14 @@ export function ToastHost() {
       {toasts.map((t) => {
         const ring =
           t.tone === "error"
-            ? "border-rose-500/30 bg-rose-950/90 text-rose-100"
+            ? "border-rose-500/35 bg-[#2a181b]/95 text-rose-100"
             : t.tone === "success"
-              ? "border-emerald-500/30 bg-slate-900/88 text-emerald-200 dark:bg-emerald-950/90"
-              : "border-white/12 bg-slate-900/88 text-slate-100 dark:bg-[#252932]/92";
+              ? "border-emerald-500/30 bg-[#1f1f1f]/95 text-emerald-200"
+              : "border-white/12 bg-[#1f1f1f]/95 text-white/90";
         return (
           <div
             key={t.id}
-            className={`pointer-events-auto flex items-center gap-2 rounded-xl border px-3.5 py-2 text-[12px] font-medium shadow-[0_8px_24px_rgba(15,23,42,0.22)] backdrop-blur-xl ${ring}`}
+            className={`pointer-events-auto flex items-center gap-2 rounded-full border px-4 py-2 text-[12px] font-medium shadow-[0_10px_28px_rgba(0,0,0,0.28)] backdrop-blur-xl ${ring}`}
           >
             <span>{t.message}</span>
             <button
