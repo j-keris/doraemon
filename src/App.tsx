@@ -37,6 +37,7 @@ const TOOL_COMPONENTS: Record<ToolId, React.LazyExoticComponent<React.ComponentT
   "text-diff": lazy(() => import("@/tools/dev/TextDiffTool")),
   "regex-tester": lazy(() => import("@/tools/dev/RegexTesterTool")),
   "id-password": lazy(() => import("@/tools/dev/IdPasswordTool")),
+  "two-fa": lazy(() => import("@/tools/dev/TwoFaTool")),
   "cron-parser": lazy(() => import("@/tools/dev/CronParserTool")),
   "color-studio": lazy(() => import("@/tools/dev/ColorStudioTool")),
   "base-unit": lazy(() => import("@/tools/dev/BaseUnitTool")),

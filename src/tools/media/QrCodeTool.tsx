@@ -8,6 +8,7 @@ import {
   Download,
   ExternalLink,
   ImagePlus,
+  KeySquare,
   Languages,
   Loader2,
   QrCode,
@@ -32,6 +33,7 @@ import {
   pickFiles,
   pickSavePath,
 } from "@/lib/tauri";
+import { isOtpUri } from "@/lib/otpUtils";
 import { useAppStore } from "@/store/useAppStore";
 
 type TabMode = "generate" | "decode";
@@ -811,6 +813,7 @@ export default function QrCodeTool() {
                       decodedItems.map((val, idx) => {
                         const urlLike = isHttpUrl(val);
                         const jsonLike = isJsonText(val);
+                        const otpLike = isOtpUri(val);
                         return (
                           <div
                             key={`${idx}-${val.slice(0, 24)}`}
@@ -823,10 +826,21 @@ export default function QrCodeTool() {
                                 </Badge>
                                 {urlLike && <Badge tone="blue">URL</Badge>}
                                 {jsonLike && <Badge tone="blue">JSON</Badge>}
+                                {otpLike && <Badge tone="blue">2FA / OTP</Badge>}
                                 {val.startsWith("WIFI:") && <Badge tone="neutral">Wi-Fi</Badge>}
                               </div>
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <CopyButton text={val} size="xs" />
+                                {otpLike && (
+                                  <Button
+                                    size="xs"
+                                    variant="primary"
+                                    onClick={() => sendHandoff({ target: "two-fa", text: val })}
+                                  >
+                                    <KeySquare className="h-3 w-3" />
+                                    2FA 解析
+                                  </Button>
+                                )}
                                 {urlLike && (
                                   <Button
                                     size="xs"

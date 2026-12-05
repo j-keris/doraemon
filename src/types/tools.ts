@@ -24,6 +24,7 @@ export type ToolId =
   | "text-diff"
   | "regex-tester"
   | "id-password"
+  | "two-fa"
   | "cron-parser"
   | "color-studio"
   | "base-unit"
