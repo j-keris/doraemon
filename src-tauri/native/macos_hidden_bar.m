@@ -810,12 +810,18 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
         __block BOOL hasToggle = NO;
         __block BOOL hasSep = NO;
         __block BOOL hasAlwaysPos = NO;
+        __block double minScreenX = 0.0;
         __block NSMutableArray<NSNumber *> *screenTopYs = [NSMutableArray array];
 
         hb_run_on_main_sync(^{
             NSArray<NSScreen *> *screens = [NSScreen screens];
             CGFloat primaryH = (screens && screens.count > 0) ? screens[0].frame.size.height : 0.0;
+            BOOL initMinX = NO;
             for (NSScreen *scr in screens) {
+                if (!initMinX || scr.frame.origin.x < minScreenX) {
+                    minScreenX = scr.frame.origin.x;
+                    initMinX = YES;
+                }
                 double topY = primaryH - (scr.frame.origin.y + scr.frame.size.height);
                 [screenTopYs addObject:@(topY)];
             }
@@ -964,7 +970,9 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
                 [c[@"height"] doubleValue]
             );
             double midX = bounds.origin.x + bounds.size.width * 0.5;
-            BOOL pushedLeft = bounds.origin.x < 0.0 || (enabled && hasSep && midX < sepX);
+            // Drop off-screen ghost slots (e.g. IME/Control Center placeholders parked at (0,0) with onScreen=NO).
+            if (!onScreen && bounds.origin.x == 0.0 && bounds.origin.y == 0.0) continue;
+            BOOL pushedLeft = bounds.origin.x < minScreenX;
 
             if (hasAnyOnScreen) {
                 if (!onScreen && !pushedLeft) continue;
@@ -1079,7 +1087,7 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
     }
 }
 
-static BOOL hb_query_window_bounds(uint32_t window_id, CGRect *out_bounds) {
+static BOOL hb_query_window_info(uint32_t window_id, CGRect *out_bounds, BOOL *out_onscreen) {
     CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)window_id);
     if (!list) return NO;
     NSArray *arr = (__bridge_transfer NSArray *)list;
@@ -1088,8 +1096,43 @@ static BOOL hb_query_window_bounds(uint32_t window_id, CGRect *out_bounds) {
     CGRect r = CGRectZero;
     BOOL ok = (bd && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bd, &r) &&
                r.size.width > 1.0 && r.size.height > 1.0);
-    if (ok && out_bounds) *out_bounds = r;
+    if (ok) {
+        if (out_bounds) *out_bounds = r;
+        if (out_onscreen) *out_onscreen = [info[(id)kCGWindowIsOnscreen] boolValue];
+    }
     return ok;
+}
+
+static BOOL hb_query_window_bounds(uint32_t window_id, CGRect *out_bounds) {
+    return hb_query_window_info(window_id, out_bounds, NULL);
+}
+
+static uint32_t hb_resolve_unique_pid_status_window(
+    int32_t pid,
+    NSInteger skip1,
+    NSInteger skip2,
+    NSInteger skip3
+) {
+    if (pid <= 0) return 0;
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+    if (!list) return 0;
+    uint32_t found = 0;
+    NSArray *arr = (__bridge_transfer NSArray *)list;
+    for (NSDictionary *info in arr) {
+        if ([info[(id)kCGWindowLayer] integerValue] != 25) continue;
+        if ([info[(id)kCGWindowOwnerPID] intValue] != pid) continue;
+        NSInteger wid = [info[(id)kCGWindowNumber] integerValue];
+        if (wid <= 0 || wid == skip1 || wid == skip2 || wid == skip3) continue;
+        NSDictionary *bd = info[(id)kCGWindowBounds];
+        CGRect r = CGRectZero;
+        if (!bd || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bd, &r)) continue;
+        if (r.size.width < 6.0 || r.size.width > 240.0 || r.size.height < 14.0 || r.size.height > 48.0) continue;
+        BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
+        if (!onScreen && r.origin.x == 0.0 && r.origin.y == 0.0) continue;
+        if (found != 0) return 0; // Ambiguous: app owns multiple status items.
+        found = (uint32_t)wid;
+    }
+    return found;
 }
 
 bool doraemon_hidden_bar_click_item(uint32_t window_id, bool right_click, int32_t recollapse_secs) {
@@ -1184,22 +1227,26 @@ bool doraemon_hidden_bar_click_item(uint32_t window_id, bool right_click, int32_
 // Move a third-party NSStatusItem across '|' via synthetic Cmd-drag.
 // Return codes: 0=ok, 1=no accessibility, 2=ibar disabled/no separator,
 //               3=window not found, 4=menu bar hidden or off-screen, 5=item did not move across separator.
-int32_t doraemon_hidden_bar_set_item_visible(uint32_t window_id, bool visible) {
-    if (window_id == 0) return 3;
+int32_t doraemon_hidden_bar_set_item_visible(uint32_t window_id, int32_t expected_pid, bool visible) {
+    if (window_id == 0 && expected_pid <= 0) return 3;
     if (!CGPreflightPostEventAccess()) return 1;
 
     @autoreleasepool {
         __block BOOL ready = NO;
         __block BOOL isControlItem = NO;
+        __block NSInteger toggleWinNum = -1;
+        __block NSInteger sepWinNum = -1;
+        __block NSInteger alwaysWinNum = -1;
         hb_run_on_main_sync(^{
             DoraHiddenBarController *ctrl = [DoraHiddenBarController shared];
             if (!ctrl.enabled) return;
             [ctrl ensureItemsCreated];
             if (!ctrl.separatorItem) return;
+            toggleWinNum = ctrl.toggleItem.button.window.windowNumber;
+            sepWinNum = ctrl.separatorItem.button.window.windowNumber;
+            alwaysWinNum = ctrl.alwaysSeparatorItem ? ctrl.alwaysSeparatorItem.button.window.windowNumber : -1;
             NSInteger wid = (NSInteger)window_id;
-            if (wid == ctrl.toggleItem.button.window.windowNumber ||
-                wid == ctrl.separatorItem.button.window.windowNumber ||
-                (ctrl.alwaysSeparatorItem && wid == ctrl.alwaysSeparatorItem.button.window.windowNumber)) {
+            if (wid == toggleWinNum || wid == sepWinNum || (alwaysWinNum > 0 && wid == alwaysWinNum)) {
                 isControlItem = YES;
                 return;
             }
@@ -1223,12 +1270,44 @@ int32_t doraemon_hidden_bar_set_item_visible(uint32_t window_id, bool visible) {
             });
         };
 
-        usleep(100 * 1000);
+        void (^readControlRects)(CGRect *, BOOL *, CGRect *, BOOL *, CGRect *, BOOL *) = ^(
+            CGRect *sOut, BOOL *hasS, CGRect *tOut, BOOL *hasT, CGRect *aOut, BOOL *hasA
+        ) {
+            __block CGRect sr = CGRectZero, tr = CGRectZero, ar = CGRectZero;
+            __block BOOL hs = NO, ht = NO, ha = NO;
+            hb_run_on_main_sync(^{
+                DoraHiddenBarController *ctrl = [DoraHiddenBarController shared];
+                if (ctrl.separatorItem.button.window) {
+                    sr = hb_cocoa_rect_to_top_left(ctrl.separatorItem.button.window.frame);
+                    hs = YES;
+                }
+                if (ctrl.toggleItem.button.window) {
+                    tr = hb_cocoa_rect_to_top_left(ctrl.toggleItem.button.window.frame);
+                    ht = YES;
+                }
+                if (ctrl.alwaysSeparatorItem.button.window) {
+                    ar = hb_cocoa_rect_to_top_left(ctrl.alwaysSeparatorItem.button.window.frame);
+                    ha = YES;
+                }
+            });
+            *sOut = sr; *hasS = hs;
+            *tOut = tr; *hasT = ht;
+            *aOut = ar; *hasA = ha;
+        };
+
+        usleep(120 * 1000);
 
         CGRect targetBounds = CGRectZero;
-        if (!hb_query_window_bounds(window_id, &targetBounds)) {
-            restoreBar();
-            return 3;
+        BOOL targetOnScreen = NO;
+        if (window_id == 0 || !hb_query_window_info(window_id, &targetBounds, &targetOnScreen)) {
+            uint32_t fallbackWid = hb_resolve_unique_pid_status_window(
+                expected_pid, toggleWinNum, sepWinNum, alwaysWinNum
+            );
+            if (fallbackWid == 0 || !hb_query_window_info(fallbackWid, &targetBounds, &targetOnScreen)) {
+                restoreBar();
+                return 3;
+            }
+            window_id = fallbackWid;
         }
 
         CGEventRef posEvt = CGEventCreate(NULL);
@@ -1236,10 +1315,16 @@ int32_t doraemon_hidden_bar_set_item_visible(uint32_t window_id, bool visible) {
         CGPoint prevPt = hasPrevPt ? CGEventGetLocation(posEvt) : CGPointZero;
         if (posEvt) CFRelease(posEvt);
 
+        CGRect sepRect = CGRectZero, toggleRect = CGRectZero, alwaysRect = CGRectZero;
+        BOOL hasSep = NO, hasToggle = NO, hasAlways = NO;
+        readControlRects(&sepRect, &hasSep, &toggleRect, &hasToggle, &alwaysRect, &hasAlways);
+
         __block double screenMinX = 0.0;
         __block double screenMaxX = 1440.0;
         __block double screenTopY = 0.0;
-        double probeX = targetBounds.origin.x + targetBounds.size.width * 0.5;
+        double probeX = hasToggle
+            ? (toggleRect.origin.x + toggleRect.size.width * 0.5)
+            : (targetBounds.origin.x + targetBounds.size.width * 0.5);
         hb_run_on_main_sync(^{
             NSArray<NSScreen *> *screens = [NSScreen screens];
             if (!screens || screens.count == 0) return;
@@ -1258,60 +1343,49 @@ int32_t doraemon_hidden_bar_set_item_visible(uint32_t window_id, bool visible) {
 
         CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
 
-        // Reveal auto-hidden menu bar if slid off-screen before dragging.
-        if (targetBounds.origin.y < screenTopY - 2.0) {
-            double revealX = fmin(fmax(probeX, screenMinX + 40.0), screenMaxX - 40.0);
+        // Reveal auto-hidden menu bar near the status area, and wait until '|' truly shrinks and target slides onscreen.
+        BOOL needsReveal = (targetBounds.origin.y < screenTopY - 2.0) || !targetOnScreen;
+        if (needsReveal) {
+            double anchorX = hasToggle ? (toggleRect.origin.x + toggleRect.size.width * 0.5) : (screenMaxX - 180.0);
+            double revealX = fmin(fmax(anchorX, screenMinX + 120.0), screenMaxX - 40.0);
             CGPoint topPt = CGPointMake(revealX, screenTopY);
             CGWarpMouseCursorPosition(topPt);
             CGEventRef mv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, topPt, kCGMouseButtonLeft);
             if (mv) { CGEventPost(kCGHIDEventTap, mv); CFRelease(mv); }
-            for (int i = 0; i < 18; i++) {
-                usleep(50 * 1000);
-                if (hb_query_window_bounds(window_id, &targetBounds) &&
-                    targetBounds.origin.y >= screenTopY - 2.0) {
-                    break;
-                }
-            }
-            usleep(150 * 1000);
-            hb_query_window_bounds(window_id, &targetBounds);
         }
 
-        if (targetBounds.origin.y < screenTopY - 2.0 ||
-            targetBounds.origin.x < screenMinX - 2.0 ||
-            CGRectGetMaxX(targetBounds) > screenMaxX + 2.0) {
-            if (src) CFRelease(src);
-            if (hasPrevPt) CGWarpMouseCursorPosition(prevPt);
-            restoreBar();
-            return 4;
+        for (int i = 0; i < 18; i++) {
+            readControlRects(&sepRect, &hasSep, &toggleRect, &hasToggle, &alwaysRect, &hasAlways);
+            BOOL got = hb_query_window_info(window_id, &targetBounds, &targetOnScreen);
+            if (got && hasSep && sepRect.size.width <= 100.0 && targetOnScreen &&
+                targetBounds.origin.y >= screenTopY - 2.0 &&
+                targetBounds.origin.x >= screenMinX - 2.0 &&
+                CGRectGetMaxX(targetBounds) <= screenMaxX + 2.0) {
+                break;
+            }
+            usleep(50 * 1000);
         }
-
-        __block CGRect sepRect = CGRectZero;
-        __block CGRect toggleRect = CGRectZero;
-        __block CGRect alwaysRect = CGRectZero;
-        __block BOOL hasSep = NO;
-        __block BOOL hasToggle = NO;
-        __block BOOL hasAlways = NO;
-        hb_run_on_main_sync(^{
-            DoraHiddenBarController *ctrl = [DoraHiddenBarController shared];
-            if (ctrl.separatorItem.button.window) {
-                sepRect = hb_cocoa_rect_to_top_left(ctrl.separatorItem.button.window.frame);
-                hasSep = YES;
-            }
-            if (ctrl.toggleItem.button.window) {
-                toggleRect = hb_cocoa_rect_to_top_left(ctrl.toggleItem.button.window.frame);
-                hasToggle = YES;
-            }
-            if (ctrl.alwaysSeparatorItem.button.window) {
-                alwaysRect = hb_cocoa_rect_to_top_left(ctrl.alwaysSeparatorItem.button.window.frame);
-                hasAlways = YES;
-            }
-        });
+        if (needsReveal) {
+            usleep(140 * 1000);
+            readControlRects(&sepRect, &hasSep, &toggleRect, &hasToggle, &alwaysRect, &hasAlways);
+            hb_query_window_info(window_id, &targetBounds, &targetOnScreen);
+        }
 
         if (!hasSep) {
             if (src) CFRelease(src);
             if (hasPrevPt) CGWarpMouseCursorPosition(prevPt);
             restoreBar();
             return 2;
+        }
+
+        if (!targetOnScreen || sepRect.size.width > 100.0 ||
+            targetBounds.origin.y < screenTopY - 2.0 ||
+            targetBounds.origin.x < screenMinX - 2.0 ||
+            CGRectGetMaxX(targetBounds) > screenMaxX + 2.0) {
+            if (src) CFRelease(src);
+            if (hasPrevPt) CGWarpMouseCursorPosition(prevPt);
+            restoreBar();
+            return 4;
         }
 
         double startMidX = targetBounds.origin.x + targetBounds.size.width * 0.5;

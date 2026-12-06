@@ -208,7 +208,6 @@ fn trigger_shortcut_action(app: &AppHandle, action: &str) {
             });
         }
         "screenshot" => {
-            let _ = app.emit("doraemon://navigate", "screenshot");
             let _ = app.emit("doraemon://trigger-action", "screenshot");
         }
         "color_picker" => {

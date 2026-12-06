@@ -111,7 +111,7 @@ export default function MenubarTool() {
     if (!native || movingId !== null) return;
     setMovingId(item.windowId);
     try {
-      const next = await api.setIbarItemVisible(item.windowId, nextVisible);
+      const next = await api.setIbarItemVisible(item.windowId, nextVisible, item.pid);
       setScan(next);
       toast(
         nextVisible
@@ -121,6 +121,7 @@ export default function MenubarTool() {
       );
     } catch (e) {
       toast(String(e), "error");
+      void handleScan(mb.hiddenBarEnabled, false);
     } finally {
       setMovingId(null);
     }

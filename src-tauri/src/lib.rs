@@ -107,8 +107,8 @@ pub fn run() {
                     .compare_exchange(1, 3, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
                 {
-                    let _ = webview.show();
-                    let _ = webview.set_focus();
+                    // Webview::show() only unhides the WKWebView subview; show the outer NSWindow.
+                    let _ = commands::system::show_main_window_internal(webview.app_handle(), None);
                 } else {
                     let _ = load_launch_state.compare_exchange(
                         0,
@@ -220,6 +220,7 @@ pub fn run() {
             commands::capture::close_pin_window,
             commands::capture::set_pin_click_through,
             commands::capture::create_screen_translate_window,
+            commands::capture::quick_screen_translate,
             commands::capture::get_screen_translate_item,
             commands::capture::close_screen_translate_window,
             commands::capture::list_color_history,

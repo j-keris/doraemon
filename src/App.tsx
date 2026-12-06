@@ -192,8 +192,14 @@ export default function App() {
         });
         await bind<string>("doraemon://trigger-action", (payload) => {
           if (payload === "screen-translate") {
-            void api.openCaptureWindow("translate").catch((e) => {
+            void api.quickScreenTranslate().catch((e) => {
               toast(`打开整页翻译失败: ${String(e)}`, "error");
+            });
+            return;
+          }
+          if (payload === "screenshot") {
+            void api.openCaptureWindow("screenshot").catch((e) => {
+              toast(`启动选区截图失败: ${String(e)}`, "error");
             });
             return;
           }

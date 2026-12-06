@@ -174,7 +174,11 @@ export default function MenubarWindow() {
     if (!isTauri()) return;
     // Let open_capture_window hide the popover after suppressing main-window focus promotion on macOS.
     try {
-      await api.openCaptureWindow(mode);
+      if (mode === "translate") {
+        await api.quickScreenTranslate();
+      } else {
+        await api.openCaptureWindow(mode);
+      }
     } catch (e) {
       toast(`启动失败: ${String(e)}`, "error");
     }

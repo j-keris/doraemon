@@ -208,6 +208,49 @@ fn elevate_mac_capture_window(win: &tauri::WebviewWindow) {
 #[cfg(not(target_os = "macos"))]
 fn elevate_mac_capture_window(_win: &tauri::WebviewWindow) {}
 
+/// Keep full-screen transparent translation windows aligned at y=0 over the menu bar and fullscreen Spaces.
+#[cfg(target_os = "macos")]
+pub(crate) fn elevate_mac_translate_window(win: &tauri::WebviewWindow, x: f64, y: f64, w: f64, h: f64, has_pos: bool) {
+    use std::ffi::c_void;
+    const NS_STATUS_WINDOW_LEVEL: isize = 25;
+    // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | FullScreenAuxiliary (1<<8)
+    const COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 8);
+
+    let win_main = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        if let Ok(ns_win) = win_main.ns_window() {
+            if !ns_win.is_null() {
+                unsafe {
+                    let pool = objc_autoreleasePoolPush();
+                    let sel_level = sel_registerName(c"setLevel:".as_ptr());
+                    let send_level: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    send_level(ns_win, sel_level, NS_STATUS_WINDOW_LEVEL);
+
+                    let sel_behavior = sel_registerName(c"setCollectionBehavior:".as_ptr());
+                    let send_behavior: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    send_behavior(ns_win, sel_behavior, COLLECTION_BEHAVIOR);
+
+                    let sel_shadow = sel_registerName(c"setHasShadow:".as_ptr());
+                    let send_shadow: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    send_shadow(ns_win, sel_shadow, 0);
+                    objc_autoreleasePoolPop(pool);
+                }
+            }
+        }
+        // Re-apply frame after raising level so AppKit does not clamp y=0 below the menu bar.
+        if has_pos {
+            let _ = win_main.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
+        }
+        let _ = win_main.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn elevate_mac_translate_window(_win: &tauri::WebviewWindow, _x: f64, _y: f64, _w: f64, _h: f64, _has_pos: bool) {}
+
 /// Keep the macOS menu bar popover floating above normal and fullscreen Spaces without switching desktops.
 #[cfg(target_os = "macos")]
 fn configure_mac_menubar_window(win: &tauri::WebviewWindow) {
@@ -1421,9 +1464,11 @@ pub async fn set_ibar_item_visible(
     app: AppHandle,
     window_id: u32,
     visible: bool,
+    pid: Option<i32>,
 ) -> Result<crate::models::IBarScanSnapshot, String> {
+    let expected_pid = pid.unwrap_or(0);
     tauri::async_runtime::spawn_blocking(move || {
-        crate::tray::set_ibar_item_visible_internal(&app, window_id, visible)
+        crate::tray::set_ibar_item_visible_internal(&app, window_id, expected_pid, visible)
     })
     .await
     .map_err(|e| format!("切换菜单栏图标显示状态失败: {e}"))?

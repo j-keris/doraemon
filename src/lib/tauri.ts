@@ -305,6 +305,7 @@ export const api = {
       width: params.width ?? null,
       height: params.height ?? null,
     }),
+  quickScreenTranslate: () => invoke<string>("quick_screen_translate"),
   getScreenTranslateItem: (id: string) =>
     invoke<ScreenTranslateItem | null>("get_screen_translate_item", { id }),
   closeScreenTranslateWindow: (id: string) =>
@@ -515,8 +516,12 @@ export const api = {
   setIbarPinned: (pinned: boolean) => invoke<boolean>("set_ibar_pinned", { pinned }),
   clickIbarItem: (windowId: number, rightClick = false) =>
     invoke<boolean>("click_ibar_item", { windowId, rightClick }),
-  setIbarItemVisible: (windowId: number, visible: boolean) =>
-    invoke<IBarScanSnapshot>("set_ibar_item_visible", { windowId, visible }),
+  setIbarItemVisible: (windowId: number, visible: boolean, pid?: number) =>
+    invoke<IBarScanSnapshot>("set_ibar_item_visible", {
+      windowId,
+      visible,
+      pid: pid ?? null,
+    }),
   expandIbarForReorder: (seconds = 20) =>
     invoke<void>("expand_ibar_for_reorder", { seconds }),
   openMenubarSettings: () => invoke<void>("open_menubar_settings"),

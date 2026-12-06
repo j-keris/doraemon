@@ -571,7 +571,7 @@ export default function AiPopupWindow() {
     }
     await stopActiveStream();
     try {
-      await api.openCaptureWindow("translate");
+      await api.quickScreenTranslate();
     } catch (err) {
       flashToast(`打开整页翻译失败: ${String(err)}`);
     }

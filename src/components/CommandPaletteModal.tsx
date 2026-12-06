@@ -302,7 +302,7 @@ export function CommandPaletteContent({
           if (isTauri()) {
             if (!isWindow) onClose?.();
             try {
-              await api.openCaptureWindow("translate");
+              await api.quickScreenTranslate();
             } catch (e) {
               toast(`打开整页翻译失败: ${String(e)}`, "error");
             }

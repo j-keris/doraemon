@@ -496,7 +496,7 @@ export default function TranslatorTool() {
             <Button
               variant="secondary"
               onClick={() =>
-                void api.openCaptureWindow("translate").catch((e) => {
+                void api.quickScreenTranslate().catch((e) => {
                   toast(`打开整页翻译失败: ${String(e)}`, "error");
                 })
               }

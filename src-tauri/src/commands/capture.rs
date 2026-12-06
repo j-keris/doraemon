@@ -1546,6 +1546,7 @@ pub async fn create_screen_translate_window(
     }
     let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(win_w, win_h)));
     let _ = win.set_visible_on_all_workspaces(true);
+    crate::commands::system::elevate_mac_translate_window(&win, win_x, win_y, win_w, win_h, has_pos);
     let _ = win.set_focus();
 
     let app_for_event = app.clone();
@@ -1566,6 +1567,91 @@ pub async fn create_screen_translate_window(
     });
 
     Ok(id)
+}
+
+#[tauri::command]
+pub async fn quick_screen_translate(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    crate::commands::ai::cancel_pending_mouse_selection();
+
+    let mut dismissed_any = false;
+    for label in ["palette", "menubar"] {
+        if let Some(win) = app.get_webview_window(label) {
+            if win.is_visible().unwrap_or(false) {
+                let _ = win.hide();
+                dismissed_any = true;
+            }
+        }
+    }
+    if app
+        .get_webview_window("ai-popup")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+    {
+        crate::commands::ai::hide_ai_popup_internal(&app, false);
+        dismissed_any = true;
+    }
+
+    let existing_overlays: Vec<(String, tauri::WebviewWindow)> = app
+        .webview_windows()
+        .into_iter()
+        .filter(|(label, _)| {
+            label == "capture" || label.starts_with("capture-") || label.starts_with("translate-")
+        })
+        .collect();
+    for (label, win) in existing_overlays {
+        if win.is_visible().unwrap_or(false) {
+            dismissed_any = true;
+        }
+        if label.starts_with("translate-") {
+            let _ = win.close();
+        } else {
+            let _ = win.hide();
+        }
+    }
+    if let Ok(mut map) = state.screen_translations.lock() {
+        map.clear();
+    }
+
+    if dismissed_any {
+        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+    }
+
+    let data_dir = state.db.data_dir.clone();
+    let snapshots = tokio::task::spawn_blocking(move || {
+        capture_all_displays_sync(&data_dir, "translate")
+    })
+    .await
+    .map_err(|e| format!("整页翻译截屏任务异常: {e}"))??;
+
+    let cursor = current_cursor_global_dip();
+    let chosen = cursor
+        .and_then(|(cx, cy)| {
+            snapshots.iter().position(|s| {
+                s.display_width > 0.0
+                    && s.display_height > 0.0
+                    && cx >= s.display_x
+                    && cx < s.display_x + s.display_width
+                    && cy >= s.display_y
+                    && cy < s.display_y + s.display_height
+            })
+        })
+        .unwrap_or(0);
+    let snap = snapshots
+        .into_iter()
+        .nth(chosen)
+        .ok_or_else(|| "未采集到有效的显示器截图".to_string())?;
+
+    let w = (snap.display_width > 0.0).then_some(snap.display_width);
+    let h = (snap.display_height > 0.0).then_some(snap.display_height);
+    let (x, y) = if w.is_some() && h.is_some() {
+        (Some(snap.display_x), Some(snap.display_y))
+    } else {
+        (None, None)
+    };
+    create_screen_translate_window(app, state, snap.data_url, x, y, w, h).await
 }
 
 #[tauri::command]
