@@ -1038,6 +1038,7 @@ fn show_ai_popup_internal(
     .resizable(false)
     .shadow(false)
     .focused(is_panel)
+    .accept_first_mouse(true)
     .visible(false)
     .build()
     .map_err(|e| format!("创建 AI 划词浮窗失败: {e}"))?;

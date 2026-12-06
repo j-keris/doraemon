@@ -26,6 +26,40 @@ import type { IBarScanSnapshot, IBarStatusItem } from "@/types/tools";
 
 type ZoneFilter = "all" | "visible" | "hidden";
 
+// Keep row order fixed across show/hide toggles, refreshes, and tab switches within the session.
+const savedRowOrder: number[] = [];
+
+function applyStableRowOrder(
+  snapshot: IBarScanSnapshot,
+  movedItem?: { windowId: number; pid: number },
+): IBarScanSnapshot {
+  const present = new Set(snapshot.items.map((i) => i.windowId));
+  if (movedItem && !present.has(movedItem.windowId)) {
+    const oldIdx = savedRowOrder.indexOf(movedItem.windowId);
+    if (oldIdx !== -1) {
+      const known = new Set(savedRowOrder);
+      const candidates = snapshot.items.filter(
+        (i) => i.pid === movedItem.pid && !known.has(i.windowId),
+      );
+      if (candidates.length === 1) {
+        savedRowOrder[oldIdx] = candidates[0].windowId;
+      }
+    }
+  }
+  const rank = new Map<number, number>();
+  savedRowOrder.forEach((id, idx) => rank.set(id, idx));
+  for (const item of snapshot.items) {
+    if (!rank.has(item.windowId)) {
+      rank.set(item.windowId, savedRowOrder.length);
+      savedRowOrder.push(item.windowId);
+    }
+  }
+  const items = [...snapshot.items].sort(
+    (a, b) => (rank.get(a.windowId) ?? 0) - (rank.get(b.windowId) ?? 0),
+  );
+  return { ...snapshot, items };
+}
+
 function isSelfAppItem(item: IBarStatusItem): boolean {
   return (
     item.bundleId === "com.doraemon.toolbox" ||
@@ -59,7 +93,7 @@ export default function MenubarTool() {
       setScanning(true);
       try {
         const res = await api.scanIbarItems(true, temporaryExpand);
-        setScan(res);
+        setScan(applyStableRowOrder(res));
         if (notify) {
           toast(`已刷新，共读取到 ${res.items.length} 个菜单栏图标`, "info");
         }
@@ -112,7 +146,7 @@ export default function MenubarTool() {
     setMovingId(item.windowId);
     try {
       const next = await api.setIbarItemVisible(item.windowId, nextVisible, item.pid);
-      setScan(next);
+      setScan(applyStableRowOrder(next, { windowId: item.windowId, pid: item.pid }));
       toast(
         nextVisible
           ? `「${item.ownerName}」已移至常显区`
@@ -296,7 +330,7 @@ export default function MenubarTool() {
                       type="text"
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
-                      placeholder="搜索应用名、标题或 Bundle ID…"
+                      placeholder="搜索应用名或图标名称…"
                       className="w-full rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] py-1.5 pr-7 pl-8 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                     />
                     {query && (
@@ -342,8 +376,11 @@ export default function MenubarTool() {
                       const isSelf = isSelfAppItem(item);
                       const isVisible = mb.hiddenBarEnabled ? item.zone === "visible" : true;
                       const isMoving = movingId === item.windowId;
+                      const rawTitle = item.title.trim();
                       const subTitle =
-                        item.title && item.title !== item.ownerName ? item.title : "";
+                        rawTitle && rawTitle !== item.ownerName && !/^item-\d+$/i.test(rawTitle)
+                          ? rawTitle
+                          : "";
                       const toggleDisabled =
                         !mb.hiddenBarEnabled || !axGranted || movingId !== null;
                       const toggleTitle = !mb.hiddenBarEnabled
@@ -357,7 +394,7 @@ export default function MenubarTool() {
                       return (
                         <div
                           key={item.windowId}
-                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-[var(--cindy-surface-hover)]"
+                          className="flex items-center justify-between gap-3 px-3.5 py-2 transition-colors hover:bg-[var(--cindy-surface-hover)]"
                         >
                           <button
                             type="button"
@@ -414,11 +451,6 @@ export default function MenubarTool() {
                                   </span>
                                 )}
                               </div>
-                              {item.bundleId && (
-                                <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
-                                  {item.bundleId}
-                                </div>
-                              )}
                             </div>
                           </button>
 

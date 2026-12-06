@@ -111,6 +111,7 @@ mod hidden_bar {
             window_id: u32,
             expected_pid: i32,
             visible: bool,
+            out_scan_json: *mut *mut std::ffi::c_char,
         ) -> i32;
         fn doraemon_sel_order_front_inactive(ns_win_ptr: *mut std::ffi::c_void);
     }
@@ -274,8 +275,21 @@ mod hidden_bar {
         unsafe { doraemon_hidden_bar_click_item(window_id, right_click, recollapse_secs) }
     }
 
-    pub fn set_item_visible(window_id: u32, expected_pid: i32, visible: bool) -> i32 {
-        unsafe { doraemon_hidden_bar_set_item_visible(window_id, expected_pid, visible) }
+    pub fn set_item_visible(
+        window_id: u32,
+        expected_pid: i32,
+        visible: bool,
+    ) -> (i32, Option<IBarScanSnapshot>) {
+        let mut raw_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let code = unsafe {
+            doraemon_hidden_bar_set_item_visible(window_id, expected_pid, visible, &mut raw_ptr)
+        };
+        let snap = take_str(raw_ptr).and_then(|s| {
+            serde_json::from_str::<IBarScanSnapshot>(&s)
+                .map_err(|e| eprintln!("[ibar] failed to parse set_item_visible JSON: {e}"))
+                .ok()
+        });
+        (code, snap)
     }
 
     pub fn order_front_inactive(win: &tauri::WebviewWindow) {
@@ -370,11 +384,12 @@ pub fn set_ibar_item_visible_internal(
             .map_err(|_| "菜单栏移动锁异常，请重试".to_string())?;
         hide_ibar_window_internal(app);
         match hidden_bar::set_item_visible(window_id, expected_pid, visible) {
-            0 => Ok(hidden_bar::scan_items(true, true)),
-            1 => Err("移动菜单栏图标需要 macOS「辅助功能」权限".to_string()),
-            2 => Err("请先开启下方「iBar 菜单栏图标收纳」".to_string()),
-            3 => Err("未找到该菜单栏图标，已自动刷新列表".to_string()),
-            4 => Err("顶部菜单栏当前隐藏、未展开或空间不足，请先显示顶栏后重试".to_string()),
+            (0, Some(snap)) => Ok(snap),
+            (0, None) => Ok(hidden_bar::scan_items(true, false)),
+            (1, _) => Err("移动菜单栏图标需要 macOS「辅助功能」权限".to_string()),
+            (2, _) => Err("请先开启下方「iBar 菜单栏图标收纳」".to_string()),
+            (3, _) => Err("未找到该菜单栏图标，已自动刷新列表".to_string()),
+            (4, _) => Err("顶部菜单栏当前隐藏、未展开或空间不足，请先显示顶栏后重试".to_string()),
             _ => Err("无法移动该图标（可能是系统固定图标不支持 ⌘ 拖拽，或拖拽时鼠标被移动）".to_string()),
         }
     }
@@ -450,9 +465,20 @@ pub fn show_ibar_window_internal(
         let (mx, my, mw, mh) = commands::clipboard::macos_display_work_area(ax + aw * 0.5, ay + 4.0)
             .unwrap_or((0.0, 0.0, 1440.0, 900.0));
         // Menu bar lives above `visibleFrame.y`, so allow clamping right under the status bar.
-        let top_y = my.min(ay);
+        // When the menu bar is auto-hidden / slid off-top (e.g. y = -68), dock below the visible top edge.
+        let effective_ay = if ay + ah < my - 28.0 { my - ah } else { ay };
+        let top_y = my.min(effective_ay);
         let (x, y, w, h) = compute_ibar_subbar_bounds(
-            ax, ay, aw, ah, item_count, compact, mx, top_y, mw, mh + (my - top_y),
+            ax,
+            effective_ay,
+            aw,
+            ah,
+            item_count,
+            compact,
+            mx,
+            top_y,
+            mw,
+            mh + (my - top_y),
         );
 
         let frame_slot = IBAR_LAST_FRAME.get_or_init(|| Mutex::new((0.0, 0.0, 0.0, 0.0)));
@@ -487,6 +513,7 @@ pub fn show_ibar_window_internal(
             .resizable(false)
             .shadow(false)
             .focused(false)
+            .accept_first_mouse(true)
             .visible(false)
             .build()
             {

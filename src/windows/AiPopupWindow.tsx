@@ -660,7 +660,7 @@ export default function AiPopupWindow() {
           <button
             type="button"
             onClick={() => void handleScreenTranslate()}
-            title="整页截屏原位翻译（选窗 / 框选 / 空格全屏）"
+            title="自动截取当前屏并透明原位翻译"
             className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-emerald-500/14 px-2.5 text-[11.5px] font-medium whitespace-nowrap text-emerald-700 transition-colors hover:bg-emerald-500/22 dark:bg-emerald-500/22 dark:text-emerald-300 dark:hover:bg-emerald-500/32"
           >
             <Languages className="h-3 w-3" />

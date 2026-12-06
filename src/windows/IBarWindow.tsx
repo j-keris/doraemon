@@ -246,7 +246,13 @@ export default function IBarWindow() {
               </span>
             ) : (
               data.items.map((item) => {
-                const label = item.title ? `${item.ownerName} — ${item.title}` : item.ownerName;
+                const cleanTitle = item.title.trim();
+                const label =
+                  cleanTitle &&
+                  cleanTitle !== item.ownerName &&
+                  !/^item-\d+$/i.test(cleanTitle)
+                    ? `${item.ownerName} — ${cleanTitle}`
+                    : item.ownerName;
                 return (
                   <button
                     key={item.windowId}
