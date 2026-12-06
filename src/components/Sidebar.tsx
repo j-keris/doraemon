@@ -11,7 +11,7 @@ import {
   Sun,
 } from "lucide-react";
 import { ToolIcon } from "@/components/ToolIcon";
-import { api, isTauri } from "@/lib/tauri";
+import { isTauri } from "@/lib/tauri";
 import { CATEGORY_LABELS, CATEGORY_ORDER, TOOL_REGISTRY } from "@/lib/toolRegistry";
 import { useAppStore } from "@/store/useAppStore";
 import type { AppSettings, ToolCategory } from "@/types/tools";
@@ -32,7 +32,6 @@ export function Sidebar() {
   const setPaletteOpen = useAppStore((s) => s.setPaletteOpen);
   const collapsed = useAppStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
-  const toast = useAppStore((s) => s.toast);
 
   const [collapsedCats, setCollapsedCats] = useState<Partial<Record<ToolCategory, boolean>>>({});
 
@@ -152,15 +151,7 @@ export function Sidebar() {
                           <li key={tool.id}>
                             <button
                               type="button"
-                              onClick={() => {
-                                if (tool.id === "screenshot" && isTauri()) {
-                                  void api.openCaptureWindow("screenshot").catch((e) => {
-                                    toast(`启动选区截图失败: ${String(e)}`, "error");
-                                  });
-                                  return;
-                                }
-                                setActiveTool(tool.id);
-                              }}
+                              onClick={() => setActiveTool(tool.id)}
                               title={collapsed ? `${tool.name} — ${tool.description}` : tool.description}
                               aria-current={active ? "page" : undefined}
                               className={`group flex w-full cursor-pointer items-center rounded-full transition-colors duration-150 ${

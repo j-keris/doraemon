@@ -12,7 +12,7 @@
     "test:watch": "vitest",
     "preview": "vite preview",
     "tauri": "tauri",
-    "build:mac": "APPLE_SIGNING_IDENTITY=\"${APPLE_SIGNING_IDENTITY:-DevDeck Code Signing}\" tauri build --config '{\"bundle\":{\"macOS\":{\"hardenedRuntime\":false}}}'",
+    "build:mac": "APPLE_SIGNING_IDENTITY=\"${APPLE_SIGNING_IDENTITY:-DevDeck Code Signing}\" CARGO_BUILD_JOBS=\"${CARGO_BUILD_JOBS:-2}\" CARGO_PROFILE_RELEASE_INCREMENTAL=\"${CARGO_PROFILE_RELEASE_INCREMENTAL:-true}\" RAYON_NUM_THREADS=\"${RAYON_NUM_THREADS:-2}\" nice -n 15 tauri build --config '{\"bundle\":{\"macOS\":{\"hardenedRuntime\":false}}}'",
     "install:mac": "pnpm build:mac --bundles app && rm -rf /Applications/Doraemon.app && ditto src-tauri/target/release/bundle/macos/Doraemon.app /Applications/Doraemon.app"
   },
   "dependencies": {

@@ -188,6 +188,7 @@ pub fn run() {
             commands::system::open_menubar_settings,
             commands::system::get_menubar_status,
             commands::system::open_capture_window,
+            commands::system::reveal_capture_window,
             commands::system::get_last_capture,
             commands::system::get_capture_snapshot,
             commands::system::close_all_capture_windows,

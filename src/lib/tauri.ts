@@ -197,6 +197,7 @@ export const api = {
   getMenubarStatus: () => invoke<MenubarStatusSnapshot>("get_menubar_status"),
   openCaptureWindow: (mode: "screenshot" | "color" | "ocr" | "translate" | "qr") =>
     invoke<CaptureSnapshot>("open_capture_window", { mode }),
+  revealCaptureWindow: (label: string) => invoke<void>("reveal_capture_window", { label }),
   getLastCapture: () => invoke<CaptureSnapshot | null>("get_last_capture"),
   getCaptureSnapshot: (label?: string | null) =>
     invoke<CaptureSnapshot | null>("get_capture_snapshot", { label: label ?? null }),

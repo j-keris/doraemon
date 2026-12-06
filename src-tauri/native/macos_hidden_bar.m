@@ -491,19 +491,40 @@ static NSString *hb_app_icon_data_url_for_pid_on_main(pid_t pid) {
     }
 }
 
+static BOOL hb_is_item_left_of_atomic(NSStatusItem *leftItem, NSStatusItem *rightItem) {
+    NSWindow *leftWin = leftItem.button.window;
+    NSWindow *rightWin = rightItem.button.window;
+    if (!leftWin || !rightWin) return YES;
+    NSInteger leftWid = leftWin.windowNumber;
+    NSInteger rightWid = rightWin.windowNumber;
+    if (leftWid > 0 && rightWid > 0) {
+        CFArrayRef raw = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+        if (raw) {
+            NSArray *list = (__bridge_transfer NSArray *)raw;
+            BOOL gotL = NO, gotR = NO;
+            double lx = 0.0, rx = 0.0;
+            for (NSDictionary *info in list) {
+                NSInteger wid = [info[(id)kCGWindowNumber] integerValue];
+                if (wid != leftWid && wid != rightWid) continue;
+                NSDictionary *bd = info[(id)kCGWindowBounds];
+                CGRect r = CGRectZero;
+                if (!bd || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bd, &r)) continue;
+                if (wid == leftWid) { lx = r.origin.x; gotL = YES; }
+                else { rx = r.origin.x; gotR = YES; }
+                if (gotL && gotR) return lx <= rx;
+            }
+        }
+    }
+    return leftWin.frame.origin.x <= rightWin.frame.origin.x;
+}
+
 - (BOOL)isSeparatorSafelyLeftOfToggle {
-    NSWindow *sepWin = self.separatorItem.button.window;
-    NSWindow *togWin = self.toggleItem.button.window;
-    if (!sepWin || !togWin) return YES;
-    return sepWin.frame.origin.x <= togWin.frame.origin.x;
+    return hb_is_item_left_of_atomic(self.separatorItem, self.toggleItem);
 }
 
 - (BOOL)isAlwaysSepSafelyLeftOfSeparator {
     if (!self.alwaysSeparatorItem) return NO;
-    NSWindow *aWin = self.alwaysSeparatorItem.button.window;
-    NSWindow *sepWin = self.separatorItem.button.window;
-    if (!aWin || !sepWin) return YES;
-    return aWin.frame.origin.x <= sepWin.frame.origin.x;
+    return hb_is_item_left_of_atomic(self.alwaysSeparatorItem, self.separatorItem);
 }
 
 - (void)scheduleAutoCollapseIfNeeded {
@@ -544,9 +565,11 @@ static NSString *hb_app_icon_data_url_for_pid_on_main(pid_t pid) {
     [self ensureItemsCreated];
 
     BOOL effectiveCollapsed = self.collapsed;
+    BOOL rolledBack = NO;
     if (effectiveCollapsed && ![self isSeparatorSafelyLeftOfToggle]) {
         effectiveCollapsed = NO;
         self.collapsed = NO;
+        rolledBack = YES;
     }
 
     if (effectiveCollapsed) {
@@ -594,7 +617,7 @@ static NSString *hb_app_icon_data_url_for_pid_on_main(pid_t pid) {
     self.separatorItem.visible = YES;
     [self scheduleAutoCollapseIfNeeded];
 
-    if (notify) {
+    if (notify || rolledBack) {
         [self emitEvent:3 optionHeld:NO];
     }
 }
@@ -1121,10 +1144,13 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
 
         // Re-collapse before batched main-thread AppKit lookups/drawing to minimize bar flash time.
         hb_run_on_main_sync(^{
-            if (temporary_expand && (wasCollapsed || wasAlwaysCollapsed)) {
+            if (temporary_expand) {
                 DoraHiddenBarController *ctrl = [DoraHiddenBarController shared];
                 if (ctrl.enabled) {
-                    if (wasCollapsed && [ctrl isSeparatorSafelyLeftOfToggle]) {
+                    BOOL shouldCollapse = wasCollapsed || (ctrl.collapsed && ctrl.subbarMode);
+                    if (shouldCollapse && [ctrl isSeparatorSafelyLeftOfToggle]) {
+                        ctrl.separatorItem.button.image = nil;
+                        ctrl.separatorItem.button.alphaValue = 0.0;
                         ctrl.separatorItem.length = kDoraSeparatorCollapsedLen;
                     }
                     if (wasAlwaysCollapsed && ctrl.alwaysSeparatorItem && [ctrl isAlwaysSepSafelyLeftOfSeparator]) {
@@ -1572,7 +1598,7 @@ int32_t doraemon_hidden_bar_set_item_visible(
             if (src) CFRelease(src);
             hb_cursor_end(&cursorGuard, hasPrevPt && cursorMoved, prevPt);
             if (out_scan_json) {
-                *out_scan_json = doraemon_hidden_bar_scan_items_json(true, false);
+                *out_scan_json = doraemon_hidden_bar_scan_items_json(false, false);
             }
             restoreBar();
             return 0;
@@ -1708,8 +1734,8 @@ int32_t doraemon_hidden_bar_set_item_visible(
         hb_cursor_end(&cursorGuard, hasPrevPt, prevPt);
 
         if (movedOk && out_scan_json) {
-            // Capture fresh snapshot while still expanded to avoid a second visible expand/collapse bounce.
-            *out_scan_json = doraemon_hidden_bar_scan_items_json(true, false);
+            // Capture metadata-only snapshot (skip PNG encoding) so the expanded menu bar collapses ~200ms sooner.
+            *out_scan_json = doraemon_hidden_bar_scan_items_json(false, false);
         }
 
         restoreBar();

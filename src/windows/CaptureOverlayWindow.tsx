@@ -2052,6 +2052,32 @@ export default function CaptureOverlayWindow({
 
   const frameReady = Boolean(snapshot && (!snapshot.dataUrl || frameReadyUrl === snapshot.dataUrl));
 
+  // Reveal the native NSWindow only after the frozen frame canvas has been committed by WebKit.
+  // Race double-rAF with a 60ms timer because hidden macOS WKWebViews can pause rAF while occluded.
+  useEffect(() => {
+    if (!isTauri() || !frameReady) return;
+    let done = false;
+    let raf2 = 0;
+    const reveal = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      void api.revealCaptureWindow(resolvedLabel).catch(() => {});
+    };
+    const timer = window.setTimeout(reveal, 60);
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(reveal);
+    });
+    return () => {
+      done = true;
+      window.clearTimeout(timer);
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+    };
+  }, [frameReady, frameVersion, resolvedLabel, snapshot?.dataUrl]);
+
   return (
     <div
       ref={rootRef}

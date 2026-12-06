@@ -31,9 +31,11 @@ const savedRowOrder: number[] = [];
 
 function applyStableRowOrder(
   snapshot: IBarScanSnapshot,
+  prevItems?: IBarStatusItem[],
   movedItem?: { windowId: number; pid: number },
 ): IBarScanSnapshot {
   const present = new Set(snapshot.items.map((i) => i.windowId));
+  let replacedNewId: number | null = null;
   if (movedItem && !present.has(movedItem.windowId)) {
     const oldIdx = savedRowOrder.indexOf(movedItem.windowId);
     if (oldIdx !== -1) {
@@ -42,19 +44,31 @@ function applyStableRowOrder(
         (i) => i.pid === movedItem.pid && !known.has(i.windowId),
       );
       if (candidates.length === 1) {
-        savedRowOrder[oldIdx] = candidates[0].windowId;
+        replacedNewId = candidates[0].windowId;
+        savedRowOrder[oldIdx] = replacedNewId;
       }
     }
   }
+  const prevById = new Map<number, IBarStatusItem>();
+  for (const prev of prevItems ?? []) {
+    if (prev.iconDataUrl) prevById.set(prev.windowId, prev);
+  }
   const rank = new Map<number, number>();
   savedRowOrder.forEach((id, idx) => rank.set(id, idx));
-  for (const item of snapshot.items) {
+  const merged = snapshot.items.map((item) => {
     if (!rank.has(item.windowId)) {
       rank.set(item.windowId, savedRowOrder.length);
       savedRowOrder.push(item.windowId);
     }
-  }
-  const items = [...snapshot.items].sort(
+    if (item.iconDataUrl) return item;
+    const cached =
+      prevById.get(item.windowId) ??
+      (movedItem && item.windowId === replacedNewId ? prevById.get(movedItem.windowId) : undefined);
+    return cached
+      ? { ...item, iconDataUrl: cached.iconDataUrl, isNativeIcon: cached.isNativeIcon }
+      : item;
+  });
+  const items = merged.sort(
     (a, b) => (rank.get(a.windowId) ?? 0) - (rank.get(b.windowId) ?? 0),
   );
   return { ...snapshot, items };
@@ -93,7 +107,7 @@ export default function MenubarTool() {
       setScanning(true);
       try {
         const res = await api.scanIbarItems(true, temporaryExpand);
-        setScan(applyStableRowOrder(res));
+        setScan((prev) => applyStableRowOrder(res, prev?.items));
         if (notify) {
           toast(`已刷新，共读取到 ${res.items.length} 个菜单栏图标`, "info");
         }
@@ -146,7 +160,9 @@ export default function MenubarTool() {
     setMovingId(item.windowId);
     try {
       const next = await api.setIbarItemVisible(item.windowId, nextVisible, item.pid);
-      setScan(applyStableRowOrder(next, { windowId: item.windowId, pid: item.pid }));
+      setScan((prev) =>
+        applyStableRowOrder(next, prev?.items, { windowId: item.windowId, pid: item.pid }),
+      );
       toast(
         nextVisible
           ? `「${item.ownerName}」已移至常显区`

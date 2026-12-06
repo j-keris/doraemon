@@ -42,6 +42,9 @@ const MENUBAR_HEIGHT: f64 = 368.0;
 const MENUBAR_BLUR_DEBOUNCE_MS: i64 = 240;
 const MENUBAR_REOPEN_GUARD_MS: i64 = 180;
 static CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CAPTURE_FOCUS_LABEL: std::sync::OnceLock<std::sync::Mutex<String>> =
+    std::sync::OnceLock::new();
 static CAPTURE_DESTROYING: AtomicBool = AtomicBool::new(false);
 static CAPTURE_POOL_GEN: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "macos")]
@@ -290,6 +293,7 @@ fn configure_mac_menubar_window(_win: &tauri::WebviewWindow) {}
 /// capture (without promoting `main` on macOS), drop cached base64 snapshots, and schedule
 /// automatic pool destruction after 5 minutes of inactivity.
 pub fn hide_all_capture_windows_internal(app: &AppHandle, restore_focus: bool) {
+    CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
     let pool_gen = CAPTURE_POOL_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
     #[cfg(target_os = "macos")]
@@ -1712,11 +1716,21 @@ pub async fn open_capture_window(
                 .unwrap_or_else(|| "capture-0".to_string())
         });
 
+    CAPTURE_ACTIVE.store(true, Ordering::SeqCst);
+    if let Ok(mut guard) = CAPTURE_FOCUS_LABEL
+        .get_or_init(|| std::sync::Mutex::new(String::new()))
+        .lock()
+    {
+        *guard = focus_label.clone();
+    }
+
+    let mut pending_labels = Vec::with_capacity(snapshots.len());
     for (idx, snap) in snapshots.iter().enumerate() {
         let label = snap
             .display_label
             .clone()
             .unwrap_or_else(|| format!("capture-{idx}"));
+        pending_labels.push(label.clone());
 
         if let Some(win) = app.get_webview_window(&label) {
             if snap.display_width > 0.0 && snap.display_height > 0.0 {
@@ -1729,10 +1743,8 @@ pub async fn open_capture_window(
                     snap.display_height,
                 )));
             }
+            // Keep hidden until CaptureOverlayWindow commits the new frame into its canvas.
             let _ = app.emit_to(&label, "doraemon://capture-ready", snap);
-            let _ = win.show();
-            let _ = win.set_visible_on_all_workspaces(true);
-            elevate_mac_capture_window(&win);
             continue;
         }
 
@@ -1750,7 +1762,8 @@ pub async fn open_capture_window(
             .skip_taskbar(true)
             .resizable(false)
             .shadow(false)
-            .focused(label == focus_label);
+            .visible(false)
+            .focused(false);
 
         if snap.display_width > 0.0 && snap.display_height > 0.0 {
             builder = builder
@@ -1769,15 +1782,46 @@ pub async fn open_capture_window(
         };
 
         let _ = win.set_visible_on_all_workspaces(true);
-        elevate_mac_capture_window(&win);
         let _ = app.emit_to(&label, "doraemon://capture-ready", snap);
     }
 
-    if let Some(target_win) = app.get_webview_window(&focus_label) {
-        let _ = target_win.set_focus();
-    }
+    // Safety fallback: ensure capture overlay is never stuck hidden if WebKit delays rAF.
+    let app_fallback = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        if CAPTURE_GEN.load(Ordering::SeqCst) != gen || !CAPTURE_ACTIVE.load(Ordering::SeqCst) {
+            return;
+        }
+        for label in pending_labels {
+            reveal_capture_window_internal(&app_fallback, &label);
+        }
+    });
 
     Ok(snapshots[0].clone())
+}
+
+fn reveal_capture_window_internal(app: &AppHandle, label: &str) {
+    if !is_capture_label(label) || !CAPTURE_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(win) = app.get_webview_window(label) else {
+        return;
+    };
+    let should_focus = CAPTURE_FOCUS_LABEL
+        .get()
+        .and_then(|m| m.lock().ok().map(|g| g.as_str() == label))
+        .unwrap_or(false);
+    let _ = win.show();
+    let _ = win.set_visible_on_all_workspaces(true);
+    elevate_mac_capture_window(&win);
+    if should_focus {
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
+pub fn reveal_capture_window(app: AppHandle, label: String) {
+    reveal_capture_window_internal(&app, label.trim());
 }
 
 #[tauri::command]

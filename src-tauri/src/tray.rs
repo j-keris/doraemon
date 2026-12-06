@@ -42,8 +42,8 @@ pub fn compute_ibar_subbar_bounds(
     let desired_w = if item_count == 0 {
         326.0
     } else {
-        let slot = if compact { 32.0 } else { 38.0 };
-        let controls_and_pad = 136.0;
+        let slot = if compact { 42.0 } else { 50.0 };
+        let controls_and_pad = 148.0;
         (item_count as f64 * slot + controls_and_pad).max(220.0)
     };
     let w = desired_w.min(max_w).round();
