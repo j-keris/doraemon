@@ -515,6 +515,8 @@ export const api = {
   setIbarPinned: (pinned: boolean) => invoke<boolean>("set_ibar_pinned", { pinned }),
   clickIbarItem: (windowId: number, rightClick = false) =>
     invoke<boolean>("click_ibar_item", { windowId, rightClick }),
+  setIbarItemVisible: (windowId: number, visible: boolean) =>
+    invoke<IBarScanSnapshot>("set_ibar_item_visible", { windowId, visible }),
   expandIbarForReorder: (seconds = 20) =>
     invoke<void>("expand_ibar_for_reorder", { seconds }),
   openMenubarSettings: () => invoke<void>("open_menubar_settings"),

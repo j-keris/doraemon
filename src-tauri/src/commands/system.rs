@@ -1209,6 +1209,11 @@ pub fn save_settings(
     let warnings = crate::shortcuts::apply_shortcuts(&app, &cleaned.shortcuts);
     sync_autostart_best_effort(&app, cleaned.launch_at_login);
     crate::tray::apply_menubar_config(&app, &cleaned.menubar);
+    if prev.theme != cleaned.theme {
+        if let Some(win) = app.get_webview_window("main") {
+            crate::apply_main_window_theme(&win, &cleaned.theme);
+        }
+    }
     if prev.sync.enabled != cleaned.sync.enabled
         || prev.sync.listen_port != cleaned.sync.listen_port
     {
@@ -1412,6 +1417,19 @@ pub async fn click_ibar_item(
 }
 
 #[tauri::command]
+pub async fn set_ibar_item_visible(
+    app: AppHandle,
+    window_id: u32,
+    visible: bool,
+) -> Result<crate::models::IBarScanSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::tray::set_ibar_item_visible_internal(&app, window_id, visible)
+    })
+    .await
+    .map_err(|e| format!("切换菜单栏图标显示状态失败: {e}"))?
+}
+
+#[tauri::command]
 pub fn expand_ibar_for_reorder(app: AppHandle, seconds: Option<u32>) -> Result<(), String> {
     crate::tray::expand_ibar_for_reorder_internal(&app, seconds.unwrap_or(20))
 }
@@ -1550,6 +1568,7 @@ pub async fn open_capture_window(
     if ai_popup_was_visible {
         crate::commands::ai::hide_ai_popup_internal(&app, false);
     }
+    crate::commands::ai::cancel_pending_mouse_selection();
 
     // Wait briefly only when dismissing stale overlays/popovers so macOS compositor settles.
     if capture_was_visible || palette_was_visible || menubar_was_visible || ai_popup_was_visible {
@@ -1679,6 +1698,9 @@ pub async fn open_capture_window(
             .title("Doraemon Capture")
             .decorations(false)
             .transparent(true)
+            .initialization_script(
+                "if(document.documentElement)document.documentElement.classList.add('window-transparent');",
+            )
             .always_on_top(true)
             .skip_taskbar(true)
             .resizable(false)

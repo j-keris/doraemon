@@ -1507,6 +1507,8 @@ pub async fn create_screen_translate_window(
         map.insert(id.clone(), item);
     }
 
+    crate::commands::ai::cancel_pending_mouse_selection();
+
     let url = WebviewUrl::App(format!("index.html?window=screen-translate&id={id}").into());
     let mut builder = WebviewWindowBuilder::new(&app, &window_label, url)
         .title("整页翻译")
@@ -1514,10 +1516,13 @@ pub async fn create_screen_translate_window(
         .min_inner_size(240.0, 96.0)
         .decorations(false)
         .transparent(true)
+        .initialization_script(
+            "if(document.documentElement)document.documentElement.classList.add('window-transparent');",
+        )
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(true)
-        .shadow(true);
+        .shadow(false);
     builder = if has_pos {
         builder.position(win_x, win_y)
     } else {

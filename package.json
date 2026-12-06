@@ -11,7 +11,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:mac": "APPLE_SIGNING_IDENTITY=\"${APPLE_SIGNING_IDENTITY:-DevDeck Code Signing}\" tauri build --config '{\"bundle\":{\"macOS\":{\"hardenedRuntime\":false}}}'",
+    "install:mac": "pnpm build:mac --bundles app && rm -rf /Applications/Doraemon.app && ditto src-tauri/target/release/bundle/macos/Doraemon.app /Applications/Doraemon.app"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",

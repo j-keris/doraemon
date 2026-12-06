@@ -10,135 +10,26 @@ import {
   ShieldAlert,
   X,
 } from "lucide-react";
-import { Badge, Button, EmptyState, NativeOnlyNotice, SectionCard, ToolShell } from "@/components/ui";
+import {
+  Badge,
+  Button,
+  EmptyState,
+  NativeOnlyNotice,
+  SectionCard,
+  Toggle,
+  ToolShell,
+} from "@/components/ui";
 import { api, isTauri } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import { IBarSettingsSection } from "@/tools/settings/IBarSettingsSection";
 import type { IBarScanSnapshot, IBarStatusItem } from "@/types/tools";
 
+type ZoneFilter = "all" | "visible" | "hidden";
+
 function isSelfAppItem(item: IBarStatusItem): boolean {
   return (
     item.bundleId === "com.doraemon.toolbox" ||
     item.ownerName.trim().toLowerCase() === "doraemon"
-  );
-}
-
-function MenuBarIconChip({
-  item,
-  canClick,
-  onTrigger,
-}: {
-  item: IBarStatusItem;
-  canClick: boolean;
-  onTrigger: (item: IBarStatusItem, rightClick: boolean) => void;
-}) {
-  const isSelf = isSelfAppItem(item);
-  const subTitle = item.title && item.title !== item.ownerName ? item.title : "";
-  const tooltip = [
-    subTitle ? `${item.ownerName} — ${subTitle}` : item.ownerName,
-    item.bundleId || undefined,
-    `位置 x=${Math.round(item.x)} · 宽 ${Math.round(item.width)}px`,
-    canClick ? "左键/右键点击可转发触发原菜单栏图标" : "需「辅助功能」权限才可转发点击",
-  ]
-    .filter(Boolean)
-    .join("\n");
-
-  return (
-    <button
-      type="button"
-      title={tooltip}
-      onClick={() => onTrigger(item, false)}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        onTrigger(item, true);
-      }}
-      className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1 text-left text-[11.5px] font-medium text-[var(--text-primary)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover)] active:scale-[0.98]"
-    >
-      {item.iconDataUrl ? (
-        item.isNativeIcon ? (
-          <span className="inline-flex h-5 shrink-0 items-center justify-center rounded-md bg-zinc-500/20 px-1 dark:bg-zinc-400/22">
-            <img
-              src={item.iconDataUrl}
-              alt=""
-              draggable={false}
-              className="h-3.5 max-w-[32px] object-contain"
-            />
-          </span>
-        ) : (
-          <img
-            src={item.iconDataUrl}
-            alt=""
-            draggable={false}
-            className="h-4 w-4 shrink-0 rounded-[4px] object-contain"
-          />
-        )
-      ) : (
-        <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--cindy-surface-chip)] text-[9.5px] text-[var(--text-muted)]">
-          {Array.from(item.ownerName.trim())[0]?.toUpperCase() ?? "•"}
-        </span>
-      )}
-      <span className="truncate">{item.ownerName}</span>
-      {subTitle && (
-        <span className="max-w-[96px] truncate text-[10.5px] font-normal text-[var(--text-muted)]">
-          {subTitle}
-        </span>
-      )}
-      {isSelf && (
-        <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-[1px] text-[9.5px] font-medium text-[var(--accent-text)]">
-          本应用
-        </span>
-      )}
-    </button>
-  );
-}
-
-function ZoneLane({
-  title,
-  dotClass,
-  items,
-  canClick,
-  onTrigger,
-  highlight = false,
-  emptyHint,
-}: {
-  title: string;
-  dotClass: string;
-  items: IBarStatusItem[];
-  canClick: boolean;
-  onTrigger: (item: IBarStatusItem, rightClick: boolean) => void;
-  highlight?: boolean;
-  emptyHint: string;
-}) {
-  return (
-    <div
-      className={`rounded-2xl border bg-[var(--bg-subtle)] p-3 ${
-        highlight ? "border-[var(--accent)]/40" : "border-[var(--border-subtle)]"
-      }`}
-    >
-      <div className="mb-2 flex items-center justify-between gap-2 text-[11.5px]">
-        <span className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
-          <span className={`h-2 w-2 rounded-full ${dotClass}`} />
-          {title}
-        </span>
-        <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-          {items.length}
-        </span>
-      </div>
-      {items.length === 0 ? (
-        <p className="py-3 text-[11px] text-[var(--text-muted)]">{emptyHint}</p>
-      ) : (
-        <div className="flex flex-wrap gap-1.5">
-          {items.map((item) => (
-            <MenuBarIconChip
-              key={item.windowId}
-              item={item}
-              canClick={canClick}
-              onTrigger={onTrigger}
-            />
-          ))}
-        </div>
-      )}
-    </div>
   );
 }
 
@@ -158,7 +49,9 @@ export default function MenubarTool() {
 
   const [scan, setScan] = useState<IBarScanSnapshot | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [movingId, setMovingId] = useState<number | null>(null);
   const [query, setQuery] = useState("");
+  const [zoneFilter, setZoneFilter] = useState<ZoneFilter>("all");
 
   const handleScan = useCallback(
     async (temporaryExpand: boolean, notify = false) => {
@@ -186,11 +79,17 @@ export default function MenubarTool() {
     }
   }, [native, isMac, mb.hiddenBarEnabled, mb.hiddenBarAlwaysHiddenEnabled, handleScan]);
 
+  useEffect(() => {
+    if (!mb.hiddenBarEnabled && zoneFilter !== "all") {
+      setZoneFilter("all");
+    }
+  }, [mb.hiddenBarEnabled, zoneFilter]);
+
   const handleExpandReorder = async () => {
     if (!native) return;
     try {
       await api.expandIbarForReorder(20);
-      toast("已临时展开顶部菜单栏 20 秒，请按住 ⌘ 拖动图标到「|」或「||」左侧", "info");
+      toast("已临时展开顶部菜单栏 20 秒，请按住 ⌘ 拖动图标调整顺序", "info");
     } catch (e) {
       toast(`展开失败: ${String(e)}`, "error");
     }
@@ -208,21 +107,47 @@ export default function MenubarTool() {
     }
   };
 
+  const handleToggleVisible = async (item: IBarStatusItem, nextVisible: boolean) => {
+    if (!native || movingId !== null) return;
+    setMovingId(item.windowId);
+    try {
+      const next = await api.setIbarItemVisible(item.windowId, nextVisible);
+      setScan(next);
+      toast(
+        nextVisible
+          ? `「${item.ownerName}」已移至常显区`
+          : `「${item.ownerName}」已移入折叠区`,
+        "info",
+      );
+    } catch (e) {
+      toast(String(e), "error");
+    } finally {
+      setMovingId(null);
+    }
+  };
+
   const allItems = scan?.items ?? [];
+  const visibleCount = useMemo(
+    () => allItems.filter((i) => i.zone === "visible").length,
+    [allItems],
+  );
+  const collapsedCount = allItems.length - visibleCount;
+
   const filteredItems = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return allItems;
-    return allItems.filter(
-      (i) =>
+    return allItems.filter((i) => {
+      if (mb.hiddenBarEnabled) {
+        if (zoneFilter === "visible" && i.zone !== "visible") return false;
+        if (zoneFilter === "hidden" && i.zone === "visible") return false;
+      }
+      if (!q) return true;
+      return (
         i.ownerName.toLowerCase().includes(q) ||
         i.title.toLowerCase().includes(q) ||
-        i.bundleId.toLowerCase().includes(q),
-    );
-  }, [allItems, query]);
-
-  const visibleItems = filteredItems.filter((i) => i.zone === "visible");
-  const hiddenItems = filteredItems.filter((i) => i.zone === "hidden");
-  const alwaysHiddenItems = filteredItems.filter((i) => i.zone === "always_hidden");
+        i.bundleId.toLowerCase().includes(q)
+      );
+    });
+  }, [allItems, mb.hiddenBarEnabled, query, zoneFilter]);
 
   const screenGranted = scan
     ? scan.screenRecording
@@ -236,7 +161,7 @@ export default function MenubarTool() {
   return (
     <ToolShell
       title="菜单栏管理"
-      description="读取并管理顶部菜单栏的全部应用图标（含本应用），支持 iBar 分区收纳、悬浮副栏与点击转发"
+      description="直接通过开关控制顶部菜单栏图标的常显与折叠，支持悬浮副栏与点击转发"
       actions={
         <>
           <Button size="sm" variant="ghost" onClick={openAppMenubarPrefs}>
@@ -266,7 +191,7 @@ export default function MenubarTool() {
             <Button
               size="sm"
               variant="primary"
-              disabled={scanning}
+              disabled={scanning || movingId !== null}
               onClick={() => void handleScan(mb.hiddenBarEnabled, true)}
             >
               {scanning ? (
@@ -303,7 +228,7 @@ export default function MenubarTool() {
                   <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
                   <span className="leading-snug">
                     {!screenGranted && "未授「屏幕录制」权限，原生菜单栏图标将以 App 图标兜底；"}
-                    {!axGranted && "未授「辅助功能」权限，无法转发左/右键点击触发原状态栏菜单。"}
+                    {!axGranted && "未授「辅助功能」权限，无法切换展示开关或转发左/右键点击。"}
                   </span>
                 </span>
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -331,23 +256,35 @@ export default function MenubarTool() {
               </div>
             )}
 
-            {/* Live overview of ALL menu bar icons */}
             <SectionCard
-              title={`当前菜单栏全部图标 (${allItems.length})`}
+              title={`菜单栏图标列表 (${allItems.length})`}
               extra={
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {mb.hiddenBarEnabled ? (
-                    <>
-                      <Badge tone="green">常显 {visibleItems.length}</Badge>
-                      <Badge tone="blue">折叠 {hiddenItems.length}</Badge>
-                      {mb.hiddenBarAlwaysHiddenEnabled && (
-                        <Badge tone="neutral">永久隐藏 {alwaysHiddenItems.length}</Badge>
-                      )}
-                    </>
-                  ) : (
-                    <Badge tone="neutral">按顶栏从左到右排列</Badge>
-                  )}
-                </div>
+                mb.hiddenBarEnabled ? (
+                  <div className="inline-flex items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-sidebar)] p-0.5 dark:bg-white/[0.05]">
+                    {(
+                      [
+                        { value: "all", label: `全部 ${allItems.length}` },
+                        { value: "visible", label: `常显 ${visibleCount}` },
+                        { value: "hidden", label: `折叠 ${collapsedCount}` },
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.value}
+                        type="button"
+                        onClick={() => setZoneFilter(tab.value)}
+                        className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-medium tabular-nums transition ${
+                          zoneFilter === tab.value
+                            ? "bg-[var(--nav-active-bg)] text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
+                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <Badge tone="neutral">未开启收纳</Badge>
+                )
               }
             >
               <div className="space-y-3">
@@ -374,70 +311,149 @@ export default function MenubarTool() {
                   </div>
                   <p className="text-[11.5px] text-[var(--text-muted)]">
                     {mb.hiddenBarEnabled
-                      ? "点右上角「展开排序」后在顶栏按住 ⌘ 拖图标到「|」或「||」左侧，再刷新；单击/右键可直接触发原图标。"
-                      : "单击或右键任意图标可转发触发原菜单；开启下方 iBar 后可分区隐藏与收纳。"}
+                      ? "开启 = 留在顶栏常显，关闭 = 自动移入折叠区（系统固定图标如时钟不支持移动）；点击左侧可触发原菜单。"
+                      : "开启下方「iBar 图标收纳」后即可通过右侧开关控制常显 / 折叠。"}
                   </p>
                 </div>
 
                 {!native ? (
                   <div className="rounded-2xl border border-dashed border-[var(--border-color)] bg-[var(--bg-subtle)] px-4 py-8 text-center text-[12px] text-[var(--text-muted)]">
-                    桌面端将在此实时读取 macOS 顶部菜单栏的所有应用图标（包含 Doraemon 本应用与其他第三方 / 系统状态图标）。
+                    桌面端将在此实时读取 macOS 顶部菜单栏的所有应用图标，并通过开关切换常显或折叠。
                   </div>
                 ) : scanning && !scan ? (
                   <div className="flex items-center justify-center gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] py-10 text-[12px] text-[var(--text-muted)]">
                     <Loader2 className="h-4 w-4 animate-spin" />
                     正在读取当前菜单栏图标…
                   </div>
-                ) : mb.hiddenBarEnabled ? (
-                  <div
-                    className={`grid gap-2.5 ${
-                      mb.hiddenBarAlwaysHiddenEnabled ? "md:grid-cols-3" : "md:grid-cols-2"
-                    }`}
-                  >
-                    <ZoneLane
-                      title="常显区（留在顶栏）"
-                      dotClass="bg-emerald-500"
-                      items={visibleItems}
-                      canClick={axGranted}
-                      onTrigger={(item, right) => void handleTriggerItem(item, right)}
-                      emptyHint={query ? "无匹配图标" : "点击「刷新图标」读取当前顶栏"}
-                    />
-                    <ZoneLane
-                      title="折叠隐藏（副栏展开）"
-                      dotClass="bg-[#417CDD]"
-                      highlight
-                      items={hiddenItems}
-                      canClick={axGranted}
-                      onTrigger={(item, right) => void handleTriggerItem(item, right)}
-                      emptyHint={query ? "无匹配图标" : "暂无 · 按住 ⌘ 拖图标到「|」左侧"}
-                    />
-                    {mb.hiddenBarAlwaysHiddenEnabled && (
-                      <ZoneLane
-                        title="永久隐藏（按住 ⌥ 查看）"
-                        dotClass="bg-zinc-400"
-                        items={alwaysHiddenItems}
-                        canClick={axGranted}
-                        onTrigger={(item, right) => void handleTriggerItem(item, right)}
-                        emptyHint={query ? "无匹配图标" : "暂无 · 按住 ⌘ 拖图标到「||」左侧"}
-                      />
-                    )}
-                  </div>
                 ) : filteredItems.length === 0 ? (
                   <div className="rounded-2xl border border-dashed border-[var(--border-color)] bg-[var(--bg-subtle)] px-4 py-8 text-center text-[12px] text-[var(--text-muted)]">
                     {query
                       ? `未找到匹配「${query}」的菜单栏图标`
-                      : "暂未读取到菜单栏图标，请点击右上角「刷新图标」重试。"}
+                      : zoneFilter === "hidden"
+                        ? "折叠区暂无图标，关闭任意图标右侧开关即可收纳"
+                        : zoneFilter === "visible"
+                          ? "常显区暂无图标"
+                          : "暂未读取到菜单栏图标，请点击右上角「刷新图标」重试。"}
                   </div>
                 ) : (
-                  <div className="flex flex-wrap gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
-                    {filteredItems.map((item) => (
-                      <MenuBarIconChip
-                        key={item.windowId}
-                        item={item}
-                        canClick={axGranted}
-                        onTrigger={(target, right) => void handleTriggerItem(target, right)}
-                      />
-                    ))}
+                  <div className="divide-y divide-[var(--border-subtle)] overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]">
+                    {filteredItems.map((item) => {
+                      const isSelf = isSelfAppItem(item);
+                      const isVisible = mb.hiddenBarEnabled ? item.zone === "visible" : true;
+                      const isMoving = movingId === item.windowId;
+                      const subTitle =
+                        item.title && item.title !== item.ownerName ? item.title : "";
+                      const toggleDisabled =
+                        !mb.hiddenBarEnabled || !axGranted || movingId !== null;
+                      const toggleTitle = !mb.hiddenBarEnabled
+                        ? "请先开启下方 iBar 图标收纳"
+                        : !axGranted
+                          ? "需要「辅助功能」权限"
+                          : isVisible
+                            ? "关闭后移入折叠区"
+                            : "开启后移回顶栏常显";
+
+                      return (
+                        <div
+                          key={item.windowId}
+                          className="flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-[var(--cindy-surface-hover)]"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => void handleTriggerItem(item, false)}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              void handleTriggerItem(item, true);
+                            }}
+                            title={
+                              axGranted
+                                ? "左键/右键点击可转发触发原菜单栏图标"
+                                : "需「辅助功能」权限才可转发点击"
+                            }
+                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left"
+                          >
+                            {item.iconDataUrl ? (
+                              item.isNativeIcon ? (
+                                <span className="inline-flex h-7 w-10 shrink-0 items-center justify-center rounded-lg bg-zinc-500/20 px-1.5 dark:bg-zinc-400/22">
+                                  <img
+                                    src={item.iconDataUrl}
+                                    alt=""
+                                    draggable={false}
+                                    className="h-4 max-w-[32px] object-contain"
+                                  />
+                                </span>
+                              ) : (
+                                <span className="inline-flex h-7 w-10 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-surface)]">
+                                  <img
+                                    src={item.iconDataUrl}
+                                    alt=""
+                                    draggable={false}
+                                    className="h-5 w-5 rounded-[5px] object-contain"
+                                  />
+                                </span>
+                              )
+                            ) : (
+                              <span className="inline-flex h-7 w-10 shrink-0 items-center justify-center rounded-lg bg-[var(--cindy-surface-chip)] text-[11px] font-semibold text-[var(--text-muted)]">
+                                {Array.from(item.ownerName.trim())[0]?.toUpperCase() ?? "•"}
+                              </span>
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                                  {item.ownerName}
+                                </span>
+                                {subTitle && (
+                                  <span className="truncate text-[11.5px] text-[var(--text-muted)]">
+                                    · {subTitle}
+                                  </span>
+                                )}
+                                {isSelf && (
+                                  <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-[1px] text-[9.5px] font-medium text-[var(--accent-text)]">
+                                    本应用
+                                  </span>
+                                )}
+                              </div>
+                              {item.bundleId && (
+                                <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                                  {item.bundleId}
+                                </div>
+                              )}
+                            </div>
+                          </button>
+
+                          <div className="flex shrink-0 items-center gap-2.5" title={toggleTitle}>
+                            {isMoving ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--text-muted)]" />
+                            ) : (
+                              mb.hiddenBarEnabled && (
+                                <Badge
+                                  tone={
+                                    item.zone === "visible"
+                                      ? "green"
+                                      : item.zone === "always_hidden"
+                                        ? "neutral"
+                                        : "blue"
+                                  }
+                                >
+                                  {item.zone === "visible"
+                                    ? "常显"
+                                    : item.zone === "always_hidden"
+                                      ? "永久隐藏"
+                                      : "折叠"}
+                                </Badge>
+                              )
+                            )}
+                            <Toggle
+                              size="sm"
+                              label={`${item.ownerName} 在顶栏展示`}
+                              checked={isVisible}
+                              disabled={toggleDisabled}
+                              onChange={(next) => void handleToggleVisible(item, next)}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>

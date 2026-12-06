@@ -744,6 +744,7 @@ export default function CaptureOverlayWindow({
   const snapshotIdRef = useRef<string>("");
 
   const [snapshot, setSnapshot] = useState<CaptureSnapshot | null>(null);
+  const [frameReadyUrl, setFrameReadyUrl] = useState("");
   const [frameVersion, setFrameVersion] = useState(0);
   const [activeMode, setActiveMode] = useState(mode);
   const [activeDisplay, setActiveDisplay] = useState(true);
@@ -940,6 +941,7 @@ export default function CaptureOverlayWindow({
             pointerRef.current = null;
             magnifierRef.current?.updatePoint(null);
             setStatusText(null);
+            setFrameReadyUrl("");
             setSnapshot(null);
             releaseCanvases();
           });
@@ -965,10 +967,12 @@ export default function CaptureOverlayWindow({
     };
   }, [clearSelectionAndAnnotations, mode, releaseCanvases, resolvedLabel]);
 
-  // Draw snapshot into backing frame canvas
+  // Draw snapshot into backing frame canvas before revealing overlay to prevent a black flash.
   useEffect(() => {
-    if (!snapshot?.dataUrl) {
+    const dataUrl = snapshot?.dataUrl;
+    if (!dataUrl) {
       frameDataRef.current = null;
+      setFrameReadyUrl("");
       clearCanvasSurface(frameCanvasRef.current);
       return;
     }
@@ -988,9 +992,13 @@ export default function CaptureOverlayWindow({
       } catch {
         frameDataRef.current = null;
       }
+      setFrameReadyUrl(dataUrl);
       setFrameVersion((v) => v + 1);
     };
-    img.src = snapshot.dataUrl;
+    img.onerror = () => {
+      if (!cancelled) setFrameReadyUrl(dataUrl);
+    };
+    img.src = dataUrl;
     return () => {
       cancelled = true;
     };
@@ -2042,14 +2050,16 @@ export default function CaptureOverlayWindow({
     ? "border-white/10 bg-[#1F1F1F]/90 text-white/82"
     : "border-black/[0.08] bg-[#FDFDF8]/90 text-black/88";
 
+  const frameReady = Boolean(snapshot && (!snapshot.dataUrl || frameReadyUrl === snapshot.dataUrl));
+
   return (
     <div
       ref={rootRef}
       className="fixed inset-0 overflow-hidden select-none"
       style={{
         cursor: "crosshair",
-        visibility: snapshot ? "visible" : "hidden",
-        background: snapshot ? SCREENSHOT_OVERLAY.backdrop : "transparent",
+        visibility: frameReady ? "visible" : "hidden",
+        background: "transparent",
       }}
       onPointerEnter={() => {
         if (!snapshot) return;

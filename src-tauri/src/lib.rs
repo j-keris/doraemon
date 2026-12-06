@@ -7,11 +7,39 @@ pub mod tray;
 pub mod vpn;
 
 use db::{AppState, Database};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
+pub fn apply_main_window_theme(win: &tauri::WebviewWindow, theme: &str) {
+    let target_theme = match theme {
+        "dark" => Some(tauri::Theme::Dark),
+        "light" => Some(tauri::Theme::Light),
+        _ => None,
+    };
+    let _ = win.set_theme(target_theme);
+    let is_dark = match target_theme {
+        Some(tauri::Theme::Dark) => true,
+        Some(_) => false,
+        None => matches!(win.theme(), Ok(tauri::Theme::Dark)),
+    };
+    let bg = if is_dark {
+        tauri::window::Color(0x18, 0x18, 0x18, 0xFF)
+    } else {
+        tauri::window::Color(0xF2, 0xF2, 0xED, 0xFF)
+    };
+    let _ = win.set_background_color(Some(bg));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 0=booting, 1=show_when_loaded, 2=loaded_before_setup, 3=done
+    let main_launch_state = Arc::new(AtomicU8::new(0));
+    let setup_launch_state = main_launch_state.clone();
+    let load_launch_state = main_launch_state;
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -21,7 +49,7 @@ pub fn run() {
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
-        .setup(|app| {
+        .setup(move |app| {
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -44,13 +72,52 @@ pub fn run() {
             commands::sync::init_sync_background(app.handle().clone());
             commands::vpn::init_vpn_auto_connect(app.handle().clone());
 
-            if settings.start_minimized || std::env::args().any(|a| a == "--minimized") {
-                if let Some(win) = app.get_webview_window("main") {
+            let start_minimized =
+                settings.start_minimized || std::env::args().any(|a| a == "--minimized");
+            if let Some(win) = app.get_webview_window("main") {
+                apply_main_window_theme(&win, &settings.theme);
+                if start_minimized {
+                    setup_launch_state.store(3, Ordering::SeqCst);
                     let _ = win.hide();
                     tray::sync_macos_activation_policy(app.handle(), &settings.menubar);
+                } else if setup_launch_state.swap(1, Ordering::SeqCst) == 2 {
+                    setup_launch_state.store(3, Ordering::SeqCst);
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                } else {
+                    let fallback_state = setup_launch_state.clone();
+                    let fallback_win = win.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                        if fallback_state
+                            .compare_exchange(1, 3, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            let _ = fallback_win.show();
+                            let _ = fallback_win.set_focus();
+                        }
+                    });
                 }
             }
             Ok(())
+        })
+        .on_page_load(move |webview, payload| {
+            if webview.label() == "main" && matches!(payload.event(), PageLoadEvent::Finished) {
+                if load_launch_state
+                    .compare_exchange(1, 3, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    let _ = webview.show();
+                    let _ = webview.set_focus();
+                } else {
+                    let _ = load_launch_state.compare_exchange(
+                        0,
+                        2,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                }
+            }
         })
         .on_window_event(|window, event| {
             if let WindowEvent::Focused(true) = event {
@@ -116,6 +183,7 @@ pub fn run() {
             commands::system::hide_ibar_window,
             commands::system::set_ibar_pinned,
             commands::system::click_ibar_item,
+            commands::system::set_ibar_item_visible,
             commands::system::expand_ibar_for_reorder,
             commands::system::open_menubar_settings,
             commands::system::get_menubar_status,

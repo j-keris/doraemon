@@ -655,18 +655,12 @@ export default function ScreenTranslateWindow({ itemId }: { itemId: string }) {
     : "rounded-lg p-1.5 text-black/68 transition hover:bg-black/[0.07] hover:text-black disabled:opacity-35";
 
   return (
-    <div
-      className={`relative flex h-screen w-screen select-none items-center justify-center overflow-hidden rounded-[6px] border ${
-        isDark
-          ? "border-[#417CDD]/65 bg-[#121212]/95"
-          : "border-[#417CDD]/65 bg-[#F5F5F2]/95"
-      }`}
-    >
-      {/* Exact aspect-preserving screenshot frame so normalized boxes never drift */}
+    <div className="relative flex h-screen w-screen select-none items-center justify-center overflow-hidden bg-transparent">
+      {/* Keep screenshot hidden (opacity-0) so only translated overlays float over the live page; img stays mounted for color sampling & PNG export */}
       {item && (
         <div
           ref={frameRef}
-          className="relative max-h-full max-w-full overflow-hidden"
+          className="relative max-h-full max-w-full overflow-hidden bg-transparent"
           style={
             imgSize
               ? {
@@ -679,7 +673,7 @@ export default function ScreenTranslateWindow({ itemId }: { itemId: string }) {
               : { width: "100%", height: "100%" }
           }
           onPointerDown={(e) => {
-            if (e.target === e.currentTarget || e.target === imgRef.current) {
+            if (e.target === e.currentTarget) {
               startWindowDrag(e);
             }
           }}
@@ -687,10 +681,11 @@ export default function ScreenTranslateWindow({ itemId }: { itemId: string }) {
           <img
             ref={imgRef}
             src={item.dataUrl}
-            alt="翻译截图"
+            alt=""
+            aria-hidden="true"
             draggable={false}
             onLoad={handleImageLoad}
-            className="block h-full w-full object-contain"
+            className="pointer-events-none block h-full w-full object-contain opacity-0"
           />
 
           {/* In-place translated block overlays */}
@@ -808,8 +803,10 @@ export default function ScreenTranslateWindow({ itemId }: { itemId: string }) {
       {/* Bilingual comparison list view (manual toggle or fallback when OCR lacks bounding boxes) */}
       {viewMode === "list" && (
         <div
-          className={`absolute inset-0 z-20 overflow-y-auto px-5 pb-8 pt-16 backdrop-blur-md ${
-            isDark ? "bg-[#161616]/92 text-white/90" : "bg-[#FBFBF8]/94 text-black/88"
+          className={`absolute inset-0 z-20 overflow-y-auto rounded-2xl border px-5 pb-8 pt-16 backdrop-blur-xl ${
+            isDark
+              ? "border-white/12 bg-[#161616]/82 text-white/90"
+              : "border-black/10 bg-[#FBFBF8]/86 text-black/88"
           }`}
         >
           <div className="mx-auto flex max-w-3xl flex-col gap-2.5">
@@ -949,7 +946,7 @@ export default function ScreenTranslateWindow({ itemId }: { itemId: string }) {
         {hasBoxes && (
           <button
             type="button"
-            title="切换原图对比（也可按住 Space 瞬切）"
+            title="显示 / 隐藏译文（也可按住 Space 瞬切）"
             onClick={() => setShowOriginalToggle((v) => !v)}
             className={`${iconBtn} ${showOriginal ? "bg-[#417CDD]/20 text-[#417CDD]" : ""}`}
           >
@@ -1030,7 +1027,7 @@ export default function ScreenTranslateWindow({ itemId }: { itemId: string }) {
         <div
           className={`pointer-events-none absolute bottom-3 right-3 z-40 rounded-full border px-2.5 py-0.5 text-[11px] shadow-md backdrop-blur-md ${barSurface}`}
         >
-          原图预览 · 松开恢复译文
+          已隐藏译文 · 松开恢复译文
         </div>
       )}
 

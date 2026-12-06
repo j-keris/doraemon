@@ -1363,6 +1363,10 @@ pub fn trigger_ai_selection_shortcut_internal(app: &AppHandle) -> Result<(), Str
     }
 }
 
+pub fn cancel_pending_mouse_selection() {
+    MOUSE_TRIGGER_SEQ.fetch_add(1, Ordering::SeqCst);
+}
+
 #[cfg(target_os = "macos")]
 extern "C" fn on_native_mouse_selection(x: f64, y: f64, pid: i32, click_count: i32) {
     let seq = MOUSE_TRIGGER_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1385,6 +1389,14 @@ extern "C" fn on_native_mouse_selection(x: f64, y: f64, pid: i32, click_count: i
                     return;
                 }
             }
+        }
+
+        // Do not send synthetic Cmd+C into underlying apps while capture/translate overlays are active.
+        if app.webview_windows().iter().any(|(label, win)| {
+            (label == "capture" || label.starts_with("capture-") || label.starts_with("translate-"))
+                && win.is_visible().unwrap_or(false)
+        }) {
+            return;
         }
 
         let state = app.state::<AppState>();

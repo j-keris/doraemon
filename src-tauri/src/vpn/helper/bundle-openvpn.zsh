@@ -23,9 +23,16 @@ fi
 xcrun --find install_name_tool >/dev/null 2>&1 || { print -u2 '缺少 Xcode Command Line Tools，请先运行 xcode-select --install'; exit 1 }
 
 assert_not_group_other_writable() {
-  local target=$1 perm
-  perm=$(/usr/bin/stat -f '%Lp' -- "$target") || { print -u2 "无法读取权限: $target"; exit 1 }
-  (( (8#$perm & 8#022) == 0 )) || { print -u2 "拒绝 group/other 可写路径: $target (mode $perm)"; exit 1 }
+  local target=$1 info perm gid
+  info=$(/usr/bin/stat -f '%Lp %g' -- "$target") || { print -u2 "无法读取权限: $target"; exit 1 }
+  perm=${info%% *}
+  gid=${info##* }
+  # Homebrew on macOS sets prefix dirs (e.g. /usr/local/Cellar) to 775 owned by <user>:admin (gid 80).
+  (( (8#$perm & 8#002) == 0 )) || { print -u2 "拒绝 other 可写路径: $target (mode $perm)"; exit 1 }
+  if (( (8#$perm & 8#020) != 0 )) && [[ $gid != 0 && $gid != 80 ]]; then
+    print -u2 "拒绝非管理员组可写路径: $target (mode $perm, gid $gid)"
+    exit 1
+  fi
 }
 
 assert_allowed_prefix() {

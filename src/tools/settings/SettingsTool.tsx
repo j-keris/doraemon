@@ -103,7 +103,10 @@ type TapRecordState =
   | { stage: "up1"; mod: string; upAt: number }
   | { stage: "down2"; mod: string; downAt: number };
 
-function soloModifierFromEvent(e: React.KeyboardEvent, isMac: boolean): string | null {
+function soloModifierFromEvent(
+  e: Pick<KeyboardEvent, "code" | "key">,
+  isMac: boolean,
+): string | null {
   if (e.code === "ControlLeft" || e.code === "ControlRight" || e.key === "Control") return "Ctrl";
   if (e.code === "ShiftLeft" || e.code === "ShiftRight" || e.key === "Shift") return "Shift";
   if (e.code === "AltLeft" || e.code === "AltRight" || e.key === "Alt") return "Alt";
@@ -113,14 +116,20 @@ function soloModifierFromEvent(e: React.KeyboardEvent, isMac: boolean): string |
   return null;
 }
 
-function hasOtherModifier(e: React.KeyboardEvent, mod: string): boolean {
+function hasOtherModifier(
+  e: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "shiftKey">,
+  mod: string,
+): boolean {
   if (mod === "Ctrl") return e.metaKey || e.altKey || e.shiftKey;
   if (mod === "Shift") return e.metaKey || e.ctrlKey || e.altKey;
   if (mod === "Alt") return e.metaKey || e.ctrlKey || e.shiftKey;
   return e.ctrlKey || e.altKey || e.shiftKey;
 }
 
-function eventToAccelerator(e: React.KeyboardEvent, isMac: boolean): string | null {
+function eventToAccelerator(
+  e: Pick<KeyboardEvent, "key" | "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">,
+  isMac: boolean,
+): string | null {
   if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return null;
   if (
     [
@@ -345,6 +354,127 @@ export default function SettingsTool() {
   }, []);
 
   useEffect(() => clearPendingTap, [clearPendingTap]);
+
+  const isMac =
+    platformInfo?.os === "macos" ||
+    (typeof navigator !== "undefined" && navigator.platform.includes("Mac"));
+
+  useEffect(() => {
+    if (tab !== "shortcuts" && recordingKey !== null) {
+      clearPendingTap();
+      setRecordingKey(null);
+    }
+  }, [tab, recordingKey, clearPendingTap]);
+
+  // Listen on window in capture phase: macOS WKWebView does not focus <button> on click by default.
+  useEffect(() => {
+    if (!recordingKey) return;
+    const activeItem = SHORTCUT_ITEMS.find((i) => i.key === recordingKey);
+    if (!activeItem) return;
+
+    const finishCombo = (combo: string) => {
+      const next = { ...settings.shortcuts, [activeItem.key]: combo };
+      void updateSettings({ shortcuts: next });
+      setRecordingKey(null);
+      toast(`已更新「${activeItem.label}」为 ${combo}`, "success");
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        clearPendingTap();
+        setRecordingKey(null);
+        return;
+      }
+      if (e.key === "Backspace") {
+        clearPendingTap();
+        void updateSettings({ shortcuts: { ...settings.shortcuts, [activeItem.key]: "" } });
+        setRecordingKey(null);
+        return;
+      }
+      const solo = soloModifierFromEvent(e, isMac);
+      if (solo) {
+        if (e.repeat) return;
+        if (hasOtherModifier(e, solo)) {
+          clearPendingTap();
+          return;
+        }
+        const now = Date.now();
+        const cur = tapStateRef.current;
+        if (tapTimerRef.current !== null) {
+          window.clearTimeout(tapTimerRef.current);
+          tapTimerRef.current = null;
+        }
+        if (
+          cur?.stage === "up1" &&
+          cur.mod === solo &&
+          now - cur.upAt <= DOUBLE_TAP_GAP_MS
+        ) {
+          tapStateRef.current = { stage: "down2", mod: solo, downAt: now };
+        } else {
+          tapStateRef.current = { stage: "down1", mod: solo, downAt: now };
+          setPendingTapMod(null);
+        }
+        return;
+      }
+      clearPendingTap();
+      const combo = eventToAccelerator(e, isMac);
+      if (combo) finishCombo(combo);
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      const solo = soloModifierFromEvent(e, isMac);
+      if (!solo) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const cur = tapStateRef.current;
+      if (!cur || cur.mod !== solo) {
+        clearPendingTap();
+        return;
+      }
+      const now = Date.now();
+      if (cur.stage === "down1") {
+        if (now - cur.downAt <= DOUBLE_TAP_HOLD_MS && !hasOtherModifier(e, solo)) {
+          tapStateRef.current = { stage: "up1", mod: solo, upAt: now };
+          setPendingTapMod(solo);
+          tapTimerRef.current = window.setTimeout(clearPendingTap, DOUBLE_TAP_GAP_MS);
+        } else {
+          clearPendingTap();
+        }
+      } else if (cur.stage === "down2") {
+        clearPendingTap();
+        if (now - cur.downAt <= DOUBLE_TAP_HOLD_MS && !hasOtherModifier(e, solo)) {
+          finishCombo(`${solo}+${solo}`);
+        }
+      }
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("[data-shortcut-recorder]")) return;
+      clearPendingTap();
+      setRecordingKey(null);
+    };
+
+    const onWindowBlur = () => {
+      clearPendingTap();
+      setRecordingKey(null);
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("blur", onWindowBlur);
+    };
+  }, [recordingKey, settings.shortcuts, isMac, clearPendingTap, updateSettings, toast]);
+
   const [newAppTag, setNewAppTag] = useState("");
   const [maxItemsDraft, setMaxItemsDraft] = useState(String(settings.clipboardMaxItems));
   const [pollMsDraft, setPollMsDraft] = useState(String(settings.clipboardPollMs));
@@ -354,9 +484,6 @@ export default function SettingsTool() {
   const [refreshingPerms, setRefreshingPerms] = useState(false);
   const importInputRef = useRef<HTMLInputElement>(null);
 
-  const isMac =
-    platformInfo?.os === "macos" ||
-    (typeof navigator !== "undefined" && navigator.platform.includes("Mac"));
   const isDark = resolvedTheme === "dark";
 
   useEffect(() => {
@@ -1222,102 +1349,14 @@ export default function SettingsTool() {
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => {
+                        data-shortcut-recorder={item.key}
+                        onClick={(e) => {
                           clearPendingTap();
-                          setRecordingKey(recording ? null : item.key);
-                        }}
-                        onBlur={() => {
                           if (recording) {
-                            clearPendingTap();
                             setRecordingKey(null);
-                          }
-                        }}
-                        onKeyDown={(e) => {
-                          if (!recording) return;
-                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                          e.preventDefault();
-                          e.stopPropagation();
-                          if (e.key === "Escape") {
-                            clearPendingTap();
-                            setRecordingKey(null);
-                            return;
-                          }
-                          if (e.key === "Backspace") {
-                            clearPendingTap();
-                            const next = { ...settings.shortcuts, [item.key]: "" };
-                            void updateSettings({ shortcuts: next });
-                            setRecordingKey(null);
-                            return;
-                          }
-                          const solo = soloModifierFromEvent(e, isMac);
-                          if (solo) {
-                            if (e.repeat) return;
-                            if (hasOtherModifier(e, solo)) {
-                              clearPendingTap();
-                              return;
-                            }
-                            const now = Date.now();
-                            const cur = tapStateRef.current;
-                            if (tapTimerRef.current !== null) {
-                              window.clearTimeout(tapTimerRef.current);
-                              tapTimerRef.current = null;
-                            }
-                            if (
-                              cur?.stage === "up1" &&
-                              cur.mod === solo &&
-                              now - cur.upAt <= DOUBLE_TAP_GAP_MS
-                            ) {
-                              tapStateRef.current = { stage: "down2", mod: solo, downAt: now };
-                            } else {
-                              tapStateRef.current = { stage: "down1", mod: solo, downAt: now };
-                              setPendingTapMod(null);
-                            }
-                            return;
-                          }
-                          clearPendingTap();
-                          const combo = eventToAccelerator(e, isMac);
-                          if (!combo) return;
-                          const next = { ...settings.shortcuts, [item.key]: combo };
-                          void updateSettings({ shortcuts: next });
-                          setRecordingKey(null);
-                          toast(`已更新「${item.label}」为 ${combo}`, "success");
-                        }}
-                        onKeyUp={(e) => {
-                          if (!recording) return;
-                          const solo = soloModifierFromEvent(e, isMac);
-                          if (!solo) return;
-                          const cur = tapStateRef.current;
-                          if (!cur || cur.mod !== solo) {
-                            clearPendingTap();
-                            return;
-                          }
-                          const now = Date.now();
-                          if (cur.stage === "down1") {
-                            if (
-                              now - cur.downAt <= DOUBLE_TAP_HOLD_MS &&
-                              !hasOtherModifier(e, solo)
-                            ) {
-                              tapStateRef.current = { stage: "up1", mod: solo, upAt: now };
-                              setPendingTapMod(solo);
-                              tapTimerRef.current = window.setTimeout(
-                                clearPendingTap,
-                                DOUBLE_TAP_GAP_MS,
-                              );
-                            } else {
-                              clearPendingTap();
-                            }
-                          } else if (cur.stage === "down2") {
-                            clearPendingTap();
-                            if (
-                              now - cur.downAt <= DOUBLE_TAP_HOLD_MS &&
-                              !hasOtherModifier(e, solo)
-                            ) {
-                              const combo = `${solo}+${solo}`;
-                              const next = { ...settings.shortcuts, [item.key]: combo };
-                              void updateSettings({ shortcuts: next });
-                              setRecordingKey(null);
-                              toast(`已更新「${item.label}」为 ${combo}`, "success");
-                            }
+                          } else {
+                            e.currentTarget.focus();
+                            setRecordingKey(item.key);
                           }
                         }}
                         className={`inline-flex min-w-[196px] cursor-pointer items-center justify-center gap-1.5 rounded-full border px-3.5 py-1.5 font-mono text-[11.5px] transition focus:outline-none ${

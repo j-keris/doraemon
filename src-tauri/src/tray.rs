@@ -107,6 +107,7 @@ mod hidden_bar {
             right_click: bool,
             recollapse_secs: i32,
         ) -> bool;
+        fn doraemon_hidden_bar_set_item_visible(window_id: u32, visible: bool) -> i32;
         fn doraemon_sel_order_front_inactive(ns_win_ptr: *mut std::ffi::c_void);
     }
 
@@ -269,6 +270,10 @@ mod hidden_bar {
         unsafe { doraemon_hidden_bar_click_item(window_id, right_click, recollapse_secs) }
     }
 
+    pub fn set_item_visible(window_id: u32, visible: bool) -> i32 {
+        unsafe { doraemon_hidden_bar_set_item_visible(window_id, visible) }
+    }
+
     pub fn order_front_inactive(win: &tauri::WebviewWindow) {
         let win_main = win.clone();
         let _ = win.run_on_main_thread(move || {
@@ -343,6 +348,35 @@ pub fn click_ibar_item_internal(
     {
         let _ = (app, window_id, right_click);
         Ok(false)
+    }
+}
+
+pub fn set_ibar_item_visible_internal(
+    app: &AppHandle,
+    window_id: u32,
+    visible: bool,
+) -> Result<IBarScanSnapshot, String> {
+    #[cfg(target_os = "macos")]
+    {
+        static MOVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = MOVE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .map_err(|_| "菜单栏移动锁异常，请重试".to_string())?;
+        hide_ibar_window_internal(app);
+        match hidden_bar::set_item_visible(window_id, visible) {
+            0 => Ok(hidden_bar::scan_items(true, true)),
+            1 => Err("移动菜单栏图标需要 macOS「辅助功能」权限".to_string()),
+            2 => Err("请先开启下方「iBar 菜单栏图标收纳」".to_string()),
+            3 => Err("未找到该菜单栏图标，请先点击「刷新图标」".to_string()),
+            4 => Err("顶部菜单栏当前隐藏或空间不足，请先显示顶栏后重试".to_string()),
+            _ => Err("无法移动该图标（可能是系统固定图标不支持 ⌘ 拖拽，或拖拽时鼠标被移动）".to_string()),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, window_id, visible);
+        Err("菜单栏图标收纳仅支持 macOS".to_string())
     }
 }
 
