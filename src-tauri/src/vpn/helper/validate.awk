@@ -397,6 +397,7 @@ BEGIN {
 {
   line = $0
   sub(/\r$/, "", line)
+  if (length(line) > 254) fail("单行长度超过 254 字节上限")
   if (line ~ /[\001-\010\013-\037\177]/) fail("不允许控制字符")
   gsub(/^[ \t]+|[ \t]+$/, "", line)
   if (block != "") {

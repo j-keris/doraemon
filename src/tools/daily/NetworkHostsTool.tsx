@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -83,6 +83,10 @@ export default function NetworkHostsTool() {
   const [confirmApplyOpen, setConfirmApplyOpen] = useState(false);
   const [applyingHosts, setApplyingHosts] = useState(false);
   const [confirmDeleteProfileId, setConfirmDeleteProfileId] = useState<string | null>(null);
+  const selectedProfileIdRef = useRef(selectedProfileId);
+  selectedProfileIdRef.current = selectedProfileId;
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
 
   // Network info state
   const [netInfo, setNetInfo] = useState<NetworkInfo | null>(null);
@@ -110,16 +114,16 @@ export default function NetworkHostsTool() {
       setHostsPath(payload.hostsPath || "/etc/hosts");
       setSystemHosts(payload.systemContent);
       setProfiles(payload.profiles);
-      setSelectedProfileId((prev) => {
-        const match = payload.profiles.find((p) => p.id === prev) ?? payload.profiles[0] ?? null;
-        if (match) {
-          setProfileNameDraft(match.name);
-          setProfileContentDraft(match.content);
-          setProfileEnabledDraft(match.enabled);
-          return match.id;
-        }
-        return null;
-      });
+      const match =
+        payload.profiles.find((p) => p.id === selectedProfileIdRef.current) ??
+        payload.profiles[0] ??
+        null;
+      setSelectedProfileId(match?.id ?? null);
+      if (match) {
+        setProfileNameDraft(match.name);
+        setProfileContentDraft(match.content);
+        setProfileEnabledDraft(match.enabled);
+      }
     } catch (e) {
       toast(`读取 Hosts 失败: ${String(e)}`, "error");
     } finally {
@@ -284,17 +288,16 @@ export default function NetworkHostsTool() {
       if (isTauri()) {
         await api.deleteHostsProfile(id);
       }
-      setProfiles((prev) => {
-        const next = prev.filter((p) => p.id !== id);
-        if (selectedProfileId === id) {
-          const fallback = next[0] ?? null;
-          setSelectedProfileId(fallback?.id ?? null);
-          setProfileNameDraft(fallback?.name ?? "");
-          setProfileContentDraft(fallback?.content ?? "");
-          setProfileEnabledDraft(fallback?.enabled ?? true);
-        }
-        return next;
-      });
+      const next = profilesRef.current.filter((p) => p.id !== id);
+      profilesRef.current = next;
+      setProfiles(next);
+      if (selectedProfileIdRef.current === id) {
+        const fallback = next[0] ?? null;
+        setSelectedProfileId(fallback?.id ?? null);
+        setProfileNameDraft(fallback?.name ?? "");
+        setProfileContentDraft(fallback?.content ?? "");
+        setProfileEnabledDraft(fallback?.enabled ?? true);
+      }
       setConfirmDeleteProfileId(null);
       toast("已删除方案", "success");
     } catch (e) {

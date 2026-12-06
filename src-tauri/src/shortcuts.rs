@@ -249,7 +249,9 @@ mod double_tap_platform {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc, Mutex, OnceLock};
+    use std::thread::JoinHandle;
     use std::time::Instant;
     use tauri::AppHandle;
 
@@ -299,6 +301,21 @@ mod double_tap_platform {
         fn CGEventGetFlags(event: *mut c_void) -> u64;
     }
 
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct CFRunLoopSourceContext {
+        version: isize,
+        info: *mut c_void,
+        retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
+        release: Option<extern "C" fn(*const c_void)>,
+        copy_description: Option<extern "C" fn(*const c_void) -> *const c_void>,
+        equal: Option<extern "C" fn(*const c_void, *const c_void) -> u8>,
+        hash: Option<extern "C" fn(*const c_void) -> usize>,
+        schedule: Option<extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
+        cancel: Option<extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
+        perform: Option<extern "C" fn(*mut c_void)>,
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         static kCFRunLoopCommonModes: *const c_void;
@@ -308,10 +325,17 @@ mod double_tap_platform {
             order: isize,
         ) -> *mut c_void;
         fn CFMachPortInvalidate(port: *mut c_void);
+        fn CFRunLoopSourceCreate(
+            allocator: *const c_void,
+            order: isize,
+            context: *mut CFRunLoopSourceContext,
+        ) -> *mut c_void;
+        fn CFRunLoopSourceSignal(source: *mut c_void);
         fn CFRunLoopGetCurrent() -> *mut c_void;
         fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
         fn CFRunLoopRun();
         fn CFRunLoopStop(rl: *mut c_void);
+        fn CFRunLoopWakeUp(rl: *mut c_void);
         fn CFRunLoopSourceInvalidate(source: *mut c_void);
         fn CFRetain(cf: *const c_void) -> *const c_void;
         fn CFRelease(cf: *const c_void);
@@ -325,23 +349,71 @@ mod double_tap_platform {
         bindings: Arc<Mutex<HashMap<DoubleTapMod, String>>>,
         detector: DoubleTapDetector,
         tap: *mut c_void,
+        stopped: Arc<AtomicBool>,
         started_at: Instant,
+    }
+
+    struct ReadySignal {
+        tx: Option<mpsc::SyncSender<Result<SendPtr, String>>>,
+        rl: *mut c_void,
+        source: *mut c_void,
+        stopped: Arc<AtomicBool>,
+    }
+
+    struct WorkerHandle {
+        run_loop: SendPtr,
+        stopped: Arc<AtomicBool>,
+        join: Option<JoinHandle<()>>,
     }
 
     struct Manager {
         bindings: Arc<Mutex<HashMap<DoubleTapMod, String>>>,
-        run_loop: Option<SendPtr>,
+        worker: Option<WorkerHandle>,
+        prev_join: Option<JoinHandle<()>>,
     }
 
     static MANAGER: OnceLock<Mutex<Manager>> = OnceLock::new();
+    static SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
     fn manager() -> &'static Mutex<Manager> {
         MANAGER.get_or_init(|| {
             Mutex::new(Manager {
                 bindings: Arc::new(Mutex::new(HashMap::new())),
-                run_loop: None,
+                worker: None,
+                prev_join: None,
             })
         })
+    }
+
+    fn stop_worker_handle(mut worker: WorkerHandle) -> Option<JoinHandle<()>> {
+        worker.stopped.store(true, Ordering::SeqCst);
+        unsafe {
+            CFRunLoopStop(worker.run_loop.0);
+            CFRunLoopWakeUp(worker.run_loop.0);
+            CFRelease(worker.run_loop.0);
+        }
+        worker.join.take()
+    }
+
+    extern "C" fn ready_source_perform(info: *mut c_void) {
+        if info.is_null() {
+            return;
+        }
+        unsafe {
+            let state = &mut *(info as *mut ReadySignal);
+            if let Some(tx) = state.tx.take() {
+                CFRetain(state.rl);
+                if tx.send(Ok(SendPtr(state.rl))).is_err() {
+                    CFRelease(state.rl);
+                }
+            }
+            if !state.source.is_null() {
+                CFRunLoopSourceInvalidate(state.source);
+            }
+            if state.stopped.load(Ordering::SeqCst) {
+                CFRunLoopStop(state.rl);
+            }
+        }
     }
 
     fn flags_to_mod_bits(flags: u64) -> (u8, bool) {
@@ -372,6 +444,10 @@ mod double_tap_platform {
             return event;
         }
         let ctx = unsafe { &mut *(user_info as *mut TapContext) };
+        if ctx.stopped.load(Ordering::SeqCst) {
+            unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
+            return event;
+        }
 
         match event_type {
             K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT | K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT => {
@@ -414,26 +490,55 @@ mod double_tap_platform {
         app: &AppHandle,
         next: HashMap<DoubleTapMod, String>,
     ) -> Result<(), String> {
-        let mut guard = manager()
+        let _sync_guard = SYNC_LOCK
+            .get_or_init(|| Mutex::new(()))
             .lock()
             .map_err(|_| "双击快捷键管理器锁异常".to_string())?;
-        if let Ok(mut map) = guard.bindings.lock() {
-            *map = next.clone();
-        }
 
-        if next.is_empty() {
-            if let Some(SendPtr(rl)) = guard.run_loop.take() {
-                unsafe {
-                    CFRunLoopStop(rl);
-                    CFRelease(rl);
-                }
+        let mut to_join: Vec<JoinHandle<()>> = Vec::new();
+        let bindings = {
+            let mut guard = manager()
+                .lock()
+                .map_err(|_| "双击快捷键管理器锁异常".to_string())?;
+            if let Ok(mut map) = guard.bindings.lock() {
+                *map = next.clone();
             }
-            return Ok(());
+            if let Some(prev) = guard.prev_join.take() {
+                to_join.push(prev);
+            }
+            if next.is_empty() {
+                if let Some(w) = guard.worker.take() {
+                    if let Some(j) = stop_worker_handle(w) {
+                        to_join.push(j);
+                    }
+                }
+                None
+            } else if guard
+                .worker
+                .as_ref()
+                .is_some_and(|w| w.join.as_ref().is_some_and(JoinHandle::is_finished))
+            {
+                if let Some(w) = guard.worker.take() {
+                    if let Some(j) = stop_worker_handle(w) {
+                        to_join.push(j);
+                    }
+                }
+                Some(Arc::clone(&guard.bindings))
+            } else if guard.worker.is_some() {
+                None
+            } else {
+                Some(Arc::clone(&guard.bindings))
+            }
+        };
+
+        // Join outside MANAGER lock so exiting workers can clear their run_loop slot without deadlock.
+        for handle in to_join {
+            let _ = handle.join();
         }
 
-        if guard.run_loop.is_some() {
+        let Some(bindings) = bindings else {
             return Ok(());
-        }
+        };
 
         let can_listen = unsafe { CGPreflightListenEventAccess() };
         let can_ax = unsafe { AXIsProcessTrusted() != 0 };
@@ -444,11 +549,12 @@ mod double_tap_platform {
             );
         }
 
-        let bindings = Arc::clone(&guard.bindings);
         let app_handle = app.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let worker_stopped = Arc::clone(&stopped);
         let (tx, rx) = mpsc::sync_channel::<Result<SendPtr, String>>(1);
 
-        std::thread::Builder::new()
+        let join_handle = std::thread::Builder::new()
             .name("doraemon-double-tap".to_string())
             .spawn(move || unsafe {
                 let ctx = Box::new(TapContext {
@@ -456,6 +562,7 @@ mod double_tap_platform {
                     bindings,
                     detector: DoubleTapDetector::default(),
                     tap: ptr::null_mut(),
+                    stopped: Arc::clone(&worker_stopped),
                     started_at: Instant::now(),
                 });
                 let ctx_ptr = Box::into_raw(ctx);
@@ -512,10 +619,50 @@ mod double_tap_platform {
                 CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
                 CGEventTapEnable(tap, true);
 
-                CFRetain(rl);
-                let _ = tx.send(Ok(SendPtr(rl)));
+                // Publish `rl` from a one-shot source0 inside CFRunLoopRun() so CFRunLoopStop never fires pre-run.
+                let ready_ptr = Box::into_raw(Box::new(ReadySignal {
+                    tx: Some(tx),
+                    rl,
+                    source: ptr::null_mut(),
+                    stopped: Arc::clone(&worker_stopped),
+                }));
+                let mut ready_ctx = CFRunLoopSourceContext {
+                    version: 0,
+                    info: ready_ptr.cast(),
+                    retain: None,
+                    release: None,
+                    copy_description: None,
+                    equal: None,
+                    hash: None,
+                    schedule: None,
+                    cancel: None,
+                    perform: Some(ready_source_perform),
+                };
+                let ready_source = CFRunLoopSourceCreate(ptr::null(), 0, &mut ready_ctx);
+                if ready_source.is_null() {
+                    CGEventTapEnable(tap, false);
+                    CFRunLoopSourceInvalidate(source);
+                    CFMachPortInvalidate(tap);
+                    CFRelease(source);
+                    CFRelease(tap);
+                    drop(Box::from_raw(ctx_ptr));
+                    let mut ready_box = Box::from_raw(ready_ptr);
+                    if let Some(tx) = ready_box.tx.take() {
+                        let _ = tx.send(Err("无法创建键盘监听就绪信号 Source".to_string()));
+                    }
+                    return;
+                }
+                (*ready_ptr).source = ready_source;
+                CFRunLoopAddSource(rl, ready_source, kCFRunLoopCommonModes);
+                CFRunLoopSourceSignal(ready_source);
 
-                CFRunLoopRun();
+                if !worker_stopped.load(Ordering::SeqCst) {
+                    CFRunLoopRun();
+                }
+
+                CFRunLoopSourceInvalidate(ready_source);
+                CFRelease(ready_source);
+                drop(Box::from_raw(ready_ptr));
 
                 CGEventTapEnable(tap, false);
                 CFRunLoopSourceInvalidate(source);
@@ -523,16 +670,49 @@ mod double_tap_platform {
                 CFRelease(source);
                 CFRelease(tap);
                 drop(Box::from_raw(ctx_ptr));
+
+                if let Ok(mut guard) = manager().lock() {
+                    let is_current = guard.worker.as_ref().is_some_and(|w| w.run_loop.0 == rl);
+                    if is_current {
+                        if let Some(mut w) = guard.worker.take() {
+                            CFRelease(w.run_loop.0);
+                            if let Some(j) = w.join.take() {
+                                guard.prev_join = Some(j);
+                            }
+                        }
+                    }
+                }
             })
             .map_err(|e| format!("无法启动双击快捷键监听线程: {e}"))?;
 
         match rx.recv() {
             Ok(Ok(rl)) => {
-                guard.run_loop = Some(rl);
-                Ok(())
+                if let Ok(mut guard) = manager().lock() {
+                    guard.worker = Some(WorkerHandle {
+                        run_loop: rl,
+                        stopped,
+                        join: Some(join_handle),
+                    });
+                    Ok(())
+                } else {
+                    stopped.store(true, Ordering::SeqCst);
+                    unsafe {
+                        CFRunLoopStop(rl.0);
+                        CFRunLoopWakeUp(rl.0);
+                        CFRelease(rl.0);
+                    }
+                    let _ = join_handle.join();
+                    Err("双击快捷键管理器锁异常".to_string())
+                }
             }
-            Ok(Err(err)) => Err(err),
-            Err(_) => Err("双击快捷键监听线程意外退出".to_string()),
+            Ok(Err(err)) => {
+                let _ = join_handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = join_handle.join();
+                Err("双击快捷键监听线程意外退出".to_string())
+            }
         }
     }
 }

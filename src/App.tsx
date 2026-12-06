@@ -4,7 +4,7 @@ import { CommandPaletteModal } from "@/components/CommandPaletteModal";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { ToastHost } from "@/components/ui";
 import { api, isTauri } from "@/lib/tauri";
-import { applyThemeClass, useAppStore } from "@/store/useAppStore";
+import { useAppStore } from "@/store/useAppStore";
 import type { AppSettings, ToolId } from "@/types/tools";
 
 const MenubarWindow = lazy(() => import("@/windows/MenubarWindow"));
@@ -81,6 +81,7 @@ export default function App() {
   const triggerAction = useAppStore((s) => s.triggerAction);
   const sendHandoff = useAppStore((s) => s.sendHandoff);
   const syncSettingsFromEvent = useAppStore((s) => s.syncSettingsFromEvent);
+  const syncResolvedTheme = useAppStore((s) => s.syncResolvedTheme);
   const setShortcutWarnings = useAppStore((s) => s.setShortcutWarnings);
   const toast = useAppStore((s) => s.toast);
 
@@ -114,13 +115,13 @@ export default function App() {
   }, [windowKind]);
 
   useEffect(() => {
-    applyThemeClass(theme);
+    syncResolvedTheme();
     if (theme !== "system") return;
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const listener = () => applyThemeClass("system");
+    const listener = () => syncResolvedTheme();
     mq.addEventListener("change", listener);
     return () => mq.removeEventListener("change", listener);
-  }, [theme]);
+  }, [syncResolvedTheme, theme]);
 
   useEffect(() => {
     if (windowKind) return;
@@ -186,7 +187,7 @@ export default function App() {
           }
         });
         await bind<string>("doraemon://navigate", (payload) => {
-          if (payload && payload in TOOL_COMPONENTS) {
+          if (payload && Object.hasOwn(TOOL_COMPONENTS, payload)) {
             setActiveTool(payload as ToolId);
           }
         });

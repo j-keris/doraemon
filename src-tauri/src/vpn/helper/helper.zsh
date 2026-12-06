@@ -30,11 +30,13 @@ payload=${request#CONNECT }
 (( ${#payload} <= 8388608 )) || fail '配置过大'
 [[ $payload =~ '^[A-Za-z0-9+/]+={0,2}$' ]] || fail '配置编码无效'
 print -rn -- "$payload" | /usr/bin/base64 -D > "$work/c" 2>/dev/null || fail '配置解码失败'
+nul_count=$(LC_ALL=C /usr/bin/tr -cd '\0' < "$work/c" | /usr/bin/wc -c) || fail '配置校验失败'
+(( nul_count == 0 )) || fail '配置包含非法空字节'
 
-message=$(/usr/bin/awk -f "$here/validate.awk" "$work/c" 2>&1) || fail "${message:-配置未通过校验}"
+message=$(LC_ALL=C /usr/bin/awk -f "$here/validate.awk" "$work/c" 2>&1) || fail "${message:-配置未通过校验}"
 
 # Verify management Unix socket path and parent directory (reject symlinks, wrong owner, or unsafe permissions).
-mgmt_path=$(/usr/bin/awk '
+mgmt_path=$(LC_ALL=C /usr/bin/awk '
   {
     line = $0
     sub(/\r$/, "", line)

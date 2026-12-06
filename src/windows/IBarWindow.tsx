@@ -69,12 +69,23 @@ export default function IBarWindow() {
   const hoveredRef = useRef(false);
   const pinnedRef = useRef(false);
   const secsRef = useRef(0);
+  const noticeTimerRef = useRef<number | null>(null);
   hoveredRef.current = hovered;
   pinnedRef.current = pinned;
+
+  const clearNoticeTimer = useCallback(() => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+  }, []);
 
   const applyPayload = useCallback((next: IBarWindowPayload) => {
     if (next.seq <= lastSeqRef.current) return;
     lastSeqRef.current = next.seq;
+    clearNoticeTimer();
+    hoveredRef.current = false;
+    setHovered(false);
     setPayload(next);
     setPinned(next.pinned);
     pinnedRef.current = next.pinned;
@@ -88,7 +99,7 @@ export default function IBarWindow() {
       deadlineRef.current = null;
       setProgress(1);
     }
-  }, []);
+  }, [clearNoticeTimer]);
 
   useEffect(() => {
     if (!native) return;
@@ -157,12 +168,23 @@ export default function IBarWindow() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && native) {
         e.preventDefault();
+        hoveredRef.current = false;
+        setHovered(false);
         void api.hideIbarWindow().catch(() => {});
       }
     };
+    const onBlur = () => {
+      hoveredRef.current = false;
+      setHovered(false);
+    };
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [native]);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", onBlur);
+      clearNoticeTimer();
+    };
+  }, [clearNoticeTimer, native]);
 
   const handleTogglePin = async () => {
     const next = !pinned;
@@ -179,11 +201,19 @@ export default function IBarWindow() {
       const ok = await api.clickIbarItem(item.windowId, rightClick);
       if (!ok) {
         setNotice({ text: "需「辅助功能」权限才能转发点击", needsAccessibility: true });
-        window.setTimeout(() => setNotice(null), 3500);
+        clearNoticeTimer();
+        noticeTimerRef.current = window.setTimeout(() => {
+          noticeTimerRef.current = null;
+          setNotice(null);
+        }, 3500);
       }
     } catch {
       setNotice({ text: "触发失败，可点右侧展开顶栏直接点击" });
-      window.setTimeout(() => setNotice(null), 1800);
+      clearNoticeTimer();
+      noticeTimerRef.current = window.setTimeout(() => {
+        noticeTimerRef.current = null;
+        setNotice(null);
+      }, 1800);
     }
   };
 

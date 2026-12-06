@@ -238,6 +238,9 @@ describe("devUtils - Codecs & JWT", () => {
     expect(enc).toBe("&lt;div class=&quot;x&quot; data-a=&#39;1&#39;&gt;A &amp; B&lt;/div&gt;");
     expect(htmlEntitiesDecode(enc)).toBe(raw);
     expect(htmlEntitiesDecode("&copy; &#65; &#x1F600; &#x9999999;")).toBe("© A 😀 &#x9999999;");
+    expect(htmlEntitiesDecode("&constructor; &toString; &valueOf;")).toBe(
+      "&constructor; &toString; &valueOf;",
+    );
   });
 
   it("decodes JWT claims and verifies HS256 signature via Web Crypto", async () => {
@@ -457,6 +460,10 @@ describe("colorUtils", () => {
 
     expect(parseColor("oklch(62.8% 0.258 29.2)")).not.toBeNull();
     expect(parseColor("rgba(10, 20, 30, 0.5)")).toEqual({ r: 10, g: 20, b: 30, a: 0.5 });
+    expect(parseColor("rgb(., ., .)")).toBeNull();
+    expect(parseColor("rgba(10, 20, 30, .)")).toBeNull();
+    expect(parseColor("hsl(., 50%, 50%)")).toBeNull();
+    expect(parseColor("oklch(. 0.1 20)")).toBeNull();
     expect(hexToRgba("#0071E380")?.a).toBeCloseTo(128 / 255, 2);
   });
 

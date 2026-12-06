@@ -302,11 +302,18 @@ export function oklchToRgba({ l, c, h, a = 1 }: OklchColor): RgbaColor {
 
 // --- Universal Color String Parser ---
 
+function parseFiniteNum(raw: string): number {
+  const s = raw.trim();
+  const n = Number(s.endsWith("%") ? s.slice(0, -1) : s);
+  return Number.isFinite(n) ? n : Number.NaN;
+}
+
 function parseAlpha(raw?: string): number {
   if (!raw) return 1;
   const s = raw.trim();
-  if (s.endsWith("%")) return clamp(parseFloat(s) / 100, 0, 1);
-  return clamp(parseFloat(s), 0, 1);
+  const n = parseFiniteNum(s);
+  if (!Number.isFinite(n)) return Number.NaN;
+  return s.endsWith("%") ? clamp(n / 100, 0, 1) : clamp(n, 0, 1);
 }
 
 export function parseColor(input: string): RgbaColor | null {
@@ -323,14 +330,19 @@ export function parseColor(input: string): RgbaColor | null {
     /^rgba?\(\s*([\d.]+%?)\s*[,\s]\s*([\d.]+%?)\s*[,\s]\s*([\d.]+%?)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i,
   );
   if (rgbMatch) {
-    const ch = (token: string) =>
-      token.endsWith("%") ? Math.round(clamp(parseFloat(token), 0, 100) * 2.55) : Math.round(clamp(parseFloat(token), 0, 255));
-    return {
-      r: ch(rgbMatch[1]),
-      g: ch(rgbMatch[2]),
-      b: ch(rgbMatch[3]),
-      a: parseAlpha(rgbMatch[4]),
+    const ch = (token: string) => {
+      const n = parseFiniteNum(token);
+      if (!Number.isFinite(n)) return Number.NaN;
+      return token.endsWith("%") ? Math.round(clamp(n, 0, 100) * 2.55) : Math.round(clamp(n, 0, 255));
     };
+    const r = ch(rgbMatch[1]);
+    const g = ch(rgbMatch[2]);
+    const b = ch(rgbMatch[3]);
+    const a = parseAlpha(rgbMatch[4]);
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a)) {
+      return null;
+    }
+    return { r, g, b, a };
   }
 
   // hsl(...) / hsla(...)
@@ -338,12 +350,14 @@ export function parseColor(input: string): RgbaColor | null {
     /^hsla?\(\s*(-?[\d.]+)(?:deg)?\s*[,\s]\s*([\d.]+)%\s*[,\s]\s*([\d.]+)%(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i,
   );
   if (hslMatch) {
-    return hslToRgba({
-      h: parseFloat(hslMatch[1]),
-      s: parseFloat(hslMatch[2]),
-      l: parseFloat(hslMatch[3]),
-      a: parseAlpha(hslMatch[4]),
-    });
+    const h = parseFiniteNum(hslMatch[1]);
+    const sat = parseFiniteNum(hslMatch[2]);
+    const l = parseFiniteNum(hslMatch[3]);
+    const a = parseAlpha(hslMatch[4]);
+    if (!Number.isFinite(h) || !Number.isFinite(sat) || !Number.isFinite(l) || !Number.isFinite(a)) {
+      return null;
+    }
+    return hslToRgba({ h, s: sat, l, a });
   }
 
   // hsv(...) / hsb(...)
@@ -351,12 +365,14 @@ export function parseColor(input: string): RgbaColor | null {
     /^hs[vb]\(\s*(-?[\d.]+)(?:deg)?\s*[,\s]\s*([\d.]+)%\s*[,\s]\s*([\d.]+)%(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i,
   );
   if (hsvMatch) {
-    return hsvToRgba({
-      h: parseFloat(hsvMatch[1]),
-      s: parseFloat(hsvMatch[2]),
-      v: parseFloat(hsvMatch[3]),
-      a: parseAlpha(hsvMatch[4]),
-    });
+    const h = parseFiniteNum(hsvMatch[1]);
+    const sat = parseFiniteNum(hsvMatch[2]);
+    const v = parseFiniteNum(hsvMatch[3]);
+    const a = parseAlpha(hsvMatch[4]);
+    if (!Number.isFinite(h) || !Number.isFinite(sat) || !Number.isFinite(v) || !Number.isFinite(a)) {
+      return null;
+    }
+    return hsvToRgba({ h, s: sat, v, a });
   }
 
   // cmyk(...)
@@ -364,12 +380,14 @@ export function parseColor(input: string): RgbaColor | null {
     /^cmyk\(\s*([\d.]+)%?\s*[,\s]\s*([\d.]+)%?\s*[,\s]\s*([\d.]+)%?\s*[,\s]\s*([\d.]+)%?\s*\)$/i,
   );
   if (cmykMatch) {
-    return cmykToRgba({
-      c: parseFloat(cmykMatch[1]),
-      m: parseFloat(cmykMatch[2]),
-      y: parseFloat(cmykMatch[3]),
-      k: parseFloat(cmykMatch[4]),
-    });
+    const c = parseFiniteNum(cmykMatch[1]);
+    const m = parseFiniteNum(cmykMatch[2]);
+    const y = parseFiniteNum(cmykMatch[3]);
+    const k = parseFiniteNum(cmykMatch[4]);
+    if (!Number.isFinite(c) || !Number.isFinite(m) || !Number.isFinite(y) || !Number.isFinite(k)) {
+      return null;
+    }
+    return cmykToRgba({ c, m, y, k });
   }
 
   // oklch(L C H [/ a])
@@ -378,13 +396,15 @@ export function parseColor(input: string): RgbaColor | null {
   );
   if (oklchMatch) {
     const lRaw = oklchMatch[1];
-    const l = lRaw.endsWith("%") ? parseFloat(lRaw) / 100 : parseFloat(lRaw);
-    return oklchToRgba({
-      l,
-      c: parseFloat(oklchMatch[2]),
-      h: parseFloat(oklchMatch[3]),
-      a: parseAlpha(oklchMatch[4]),
-    });
+    const lNum = parseFiniteNum(lRaw);
+    const l = lRaw.endsWith("%") ? lNum / 100 : lNum;
+    const c = parseFiniteNum(oklchMatch[2]);
+    const h = parseFiniteNum(oklchMatch[3]);
+    const a = parseAlpha(oklchMatch[4]);
+    if (!Number.isFinite(l) || !Number.isFinite(c) || !Number.isFinite(h) || !Number.isFinite(a)) {
+      return null;
+    }
+    return oklchToRgba({ l, c, h, a });
   }
 
   return null;

@@ -15,7 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { Badge, Button, SectionCard } from "@/components/ui";
-import { AI_ENDPOINT_PRESETS } from "@/lib/aiPresets";
+import { AI_ENDPOINT_PRESETS, isLocalEndpointUrl } from "@/lib/aiPresets";
 import { api, isTauri } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type { AiKeyStatus, AiTestResult } from "@/types/tools";
@@ -285,8 +285,7 @@ export function AiSettingsSection({
   const hasTranslatorOpenAi = native
     ? hasTranslatorOpenAiKey
     : Boolean(settings.translator.apiKey?.trim());
-  const isLocal =
-    /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(baseUrl.trim());
+  const isLocal = isLocalEndpointUrl(baseUrl);
   const shortcutText = settings.shortcuts.ai_analyze || "CmdOrCtrl+Shift+E";
 
   return (

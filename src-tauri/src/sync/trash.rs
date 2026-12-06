@@ -49,22 +49,31 @@ pub fn move_to_trash(
     }
 
     let trash_path = dest_abs.to_string_lossy().to_string();
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
-    conn.execute(
-        "INSERT INTO sync_trash (id, folder_id, folder_name, rel_path, trash_path, size, deleted_at, reason)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            id,
-            folder_id,
-            folder_name,
-            rel_path,
-            trash_path,
-            size as i64,
-            now_ms,
-            reason
-        ],
-    )
-    .map_err(|e| format!("写入回收站记录失败: {e}"))?;
+    let insert_res: Result<(), String> = (|| {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO sync_trash (id, folder_id, folder_name, rel_path, trash_path, size, deleted_at, reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                folder_id,
+                folder_name,
+                rel_path,
+                trash_path,
+                size as i64,
+                now_ms,
+                reason
+            ],
+        )
+        .map_err(|e| format!("写入回收站记录失败: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = insert_res {
+        if fs::rename(&dest_abs, source_abs).is_err() && fs::copy(&dest_abs, source_abs).is_ok() {
+            let _ = fs::remove_file(&dest_abs);
+        }
+        return Err(err);
+    }
 
     Ok(Some(SyncTrashItem {
         id,
@@ -184,35 +193,42 @@ pub fn prune_trash(db: &Database, retention_days: u32, max_mb: u32) -> u32 {
 }
 
 pub fn purge_trash(db: &Database, folder_id: Option<&str>) -> Result<u32, String> {
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
-    let rows: Vec<(String, String)> = match folder_id {
-        Some(fid) => {
-            let mut stmt = conn
-                .prepare("SELECT id, trash_path FROM sync_trash WHERE folder_id = ?1")
-                .map_err(|e| e.to_string())?;
-            let collected = stmt
-                .query_map(params![fid], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(|e| e.to_string())?
-                .filter_map(Result::ok)
-                .collect();
-            collected
-        }
-        None => {
-            let mut stmt = conn
-                .prepare("SELECT id, trash_path FROM sync_trash")
-                .map_err(|e| e.to_string())?;
-            let collected = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(|e| e.to_string())?
-                .filter_map(Result::ok)
-                .collect();
-            collected
+    let rows: Vec<(String, String)> = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        match folder_id {
+            Some(fid) => {
+                let mut stmt = conn
+                    .prepare("SELECT id, trash_path FROM sync_trash WHERE folder_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                let collected = stmt
+                    .query_map(params![fid], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| e.to_string())?
+                    .filter_map(Result::ok)
+                    .collect();
+                collected
+            }
+            None => {
+                let mut stmt = conn
+                    .prepare("SELECT id, trash_path FROM sync_trash")
+                    .map_err(|e| e.to_string())?;
+                let collected = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| e.to_string())?
+                    .filter_map(Result::ok)
+                    .collect();
+                collected
+            }
         }
     };
     let count = rows.len() as u32;
-    for (id, path) in rows {
+    for (_, path) in &rows {
         let _ = fs::remove_file(path);
-        let _ = conn.execute("DELETE FROM sync_trash WHERE id = ?1", params![id]);
+    }
+    if !rows.is_empty() {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        for (id, _) in &rows {
+            let _ = conn.execute("DELETE FROM sync_trash WHERE id = ?1", params![id]);
+        }
     }
     Ok(count)
 }

@@ -14,8 +14,15 @@ use std::collections::HashSet;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
+
+pub(crate) fn ensure_main_window(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("该操作仅限应用主页面".to_string());
+    }
+    Ok(())
+}
 
 static LAST_PALETTE_SHOW_MS: AtomicI64 = AtomicI64::new(0);
 #[cfg(target_os = "macos")]
@@ -329,8 +336,12 @@ pub fn hide_all_capture_windows_internal(app: &AppHandle, restore_focus: bool) {
         }
     }
 
-    if let Ok(mut map) = app.state::<AppState>().capture_snapshots.lock() {
+    let state = app.state::<AppState>();
+    if let Ok(mut map) = state.capture_snapshots.lock() {
         map.clear();
+    }
+    if let Ok(mut last) = state.last_capture.lock() {
+        *last = None;
     }
     let _ = app.emit("doraemon://capture-cleared", ());
 
@@ -764,7 +775,8 @@ fn show_clipboard_window_with_options(app: &AppHandle, preserve_target: bool) ->
         return Ok(());
     }
 
-    let (init_x, init_y, init_w, init_h) = resolve_clipboard_work_area(app, None)
+    let work_area = resolve_clipboard_work_area(app, None);
+    let (init_x, init_y, init_w, init_h) = work_area
         .map(|(wx, wy, ww, wh)| compute_clipboard_panel_bounds(wx, wy, ww, wh, false))
         .unwrap_or((0.0, 0.0, CLIPBOARD_COMPACT_WIDTH, CLIPBOARD_COMPACT_HEIGHT));
 
@@ -783,7 +795,7 @@ fn show_clipboard_window_with_options(app: &AppHandle, preserve_target: bool) ->
     .shadow(false)
     .focused(true);
 
-    if resolve_clipboard_work_area(app, None).is_some() {
+    if work_area.is_some() {
         builder = builder.position(init_x, init_y);
     } else {
         builder = builder.center();
@@ -1188,6 +1200,7 @@ pub fn apply_window_preset_internal(preset: &str) -> Result<String, String> {
             .args([
                 "getactivewindow",
                 "windowmove",
+                "--",
                 &x.to_string(),
                 &y.to_string(),
                 "windowsize",
@@ -1232,6 +1245,26 @@ pub fn get_settings(state: State<'_, AppState>) -> AppSettings {
     settings
 }
 
+fn apply_post_settings_save(app: &AppHandle, prev: &AppSettings, next: &AppSettings) {
+    crate::commands::clipboard::update_cached_poll_ms(next.clipboard_poll_ms);
+    let warnings = crate::shortcuts::apply_shortcuts(app, &next.shortcuts);
+    sync_autostart_best_effort(app, next.launch_at_login);
+    crate::tray::apply_menubar_config(app, &next.menubar);
+    if prev.theme != next.theme {
+        if let Some(win) = app.get_webview_window("main") {
+            crate::apply_main_window_theme(&win, &next.theme);
+        }
+    }
+    if prev.sync.enabled != next.sync.enabled || prev.sync.listen_port != next.sync.listen_port {
+        crate::commands::sync::reconfigure_sync_service_background(app.clone());
+    }
+    if prev.ai.selection_enabled != next.ai.selection_enabled {
+        crate::commands::ai::sync_selection_monitor(app, next.ai.selection_enabled);
+    }
+    let _ = app.emit("doraemon://settings-changed", next);
+    let _ = app.emit("doraemon://shortcut-warnings", &warnings);
+}
+
 #[tauri::command]
 pub fn save_settings(
     app: AppHandle,
@@ -1253,24 +1286,7 @@ pub fn save_settings(
         cleaned.sync.device_name = crate::db::default_device_name();
     }
     state.db.save_settings(&cleaned)?;
-    let warnings = crate::shortcuts::apply_shortcuts(&app, &cleaned.shortcuts);
-    sync_autostart_best_effort(&app, cleaned.launch_at_login);
-    crate::tray::apply_menubar_config(&app, &cleaned.menubar);
-    if prev.theme != cleaned.theme {
-        if let Some(win) = app.get_webview_window("main") {
-            crate::apply_main_window_theme(&win, &cleaned.theme);
-        }
-    }
-    if prev.sync.enabled != cleaned.sync.enabled
-        || prev.sync.listen_port != cleaned.sync.listen_port
-    {
-        crate::commands::sync::reconfigure_sync_service_background(app.clone());
-    }
-    if prev.ai.selection_enabled != cleaned.ai.selection_enabled {
-        crate::commands::ai::sync_selection_monitor(&app, cleaned.ai.selection_enabled);
-    }
-    let _ = app.emit("doraemon://settings-changed", &cleaned);
-    let _ = app.emit("doraemon://shortcut-warnings", &warnings);
+    apply_post_settings_save(&app, &prev, &cleaned);
     Ok(cleaned)
 }
 
@@ -1686,8 +1702,7 @@ pub async fn open_capture_window(
 
     let stale_labels: Vec<String> = app
         .webview_windows()
-        .into_iter()
-        .map(|(label, _)| label)
+        .into_keys()
         .filter(|label| is_capture_label(label) && !active_labels.contains(label))
         .collect();
     destroy_capture_windows(&app, &stale_labels);
@@ -1902,10 +1917,14 @@ pub fn close_window_by_label(app: AppHandle, label: String) -> Result<(), String
             pins.remove(pin_id);
         }
     }
+    if trimmed == "clipboard" {
+        hide_clipboard_window_internal(&app, false);
+        return Ok(());
+    }
     let Some(win) = app.get_webview_window(trimmed) else {
         return Ok(());
     };
-    if trimmed == "palette" || trimmed == "clipboard" || trimmed == "menubar" {
+    if trimmed == "palette" || trimmed == "menubar" {
         if trimmed == "menubar" {
             LAST_MENUBAR_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
         } else if trimmed == "palette" {
@@ -1966,21 +1985,21 @@ fn save_text_file_sync_with_limit(
         }
     }
 
-    let file_name = target
+    if target
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
-        .ok_or_else(|| "保存路径缺少有效文件名".to_string())?;
+        .is_none()
+    {
+        return Err("保存路径缺少有效文件名".to_string());
+    }
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| "保存路径缺少有效父目录".to_string())?;
     std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
 
-    let tmp_path = parent.join(format!(
-        ".{file_name}.doraemon.tmp.{}",
-        uuid::Uuid::new_v4()
-    ));
+    let tmp_path = parent.join(format!(".doraemon.tmp.{}", uuid::Uuid::new_v4()));
     {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -2020,7 +2039,11 @@ pub async fn save_text_file(path: String, content: String) -> Result<String, Str
 }
 
 #[tauri::command]
-pub fn export_app_data(state: State<'_, AppState>) -> Result<String, String> {
+pub fn export_app_data(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    ensure_main_window(&window)?;
     let mut settings = state.db.load_settings();
     crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
     let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
@@ -2166,6 +2189,11 @@ fn parse_and_validate_backup(json: &str) -> Result<AppDataBackup, String> {
             crate::commands::ai::normalize_openai_base_url(raw_ai_url)
                 .map_err(|e| format!("导入的 ai.baseUrl 无效: {e}"))?;
         }
+        let raw_translator_url = settings.translator.api_url.trim();
+        if !raw_translator_url.is_empty() {
+            crate::commands::daily::parse_http_url(raw_translator_url)
+                .map_err(|e| format!("导入的 translator.apiUrl 无效: {e}"))?;
+        }
         backup.settings = Some(sanitize_settings(settings));
     }
 
@@ -2236,25 +2264,81 @@ fn check_ai_base_url_change(
     Ok(())
 }
 
+fn normalize_translator_url_for_compare(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    crate::commands::daily::parse_http_url(trimmed)
+        .map(|u| u.as_str().trim_end_matches('/').to_string())
+        .unwrap_or_else(|_| trimmed.trim_end_matches('/').to_string())
+}
+
+fn check_translator_api_url_change(
+    current_raw: &str,
+    incoming_raw: &str,
+    has_configured_key: bool,
+    allow_change: bool,
+) -> Result<(), String> {
+    if !has_configured_key || allow_change {
+        return Ok(());
+    }
+    let current = normalize_translator_url_for_compare(current_raw);
+    let incoming = normalize_translator_url_for_compare(incoming_raw);
+    if current != incoming {
+        let cur_label = if current.is_empty() { "默认地址" } else { &current };
+        let inc_label = if incoming.is_empty() { "默认地址" } else { &incoming };
+        return Err(format!(
+            "AI_BASE_URL_CHANGED: 备份将修改翻译接口地址（当前: {cur_label} → 备份: {inc_label}）。继续导入后，已保存的翻译 API Key 可能发送至新地址。"
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn import_app_data(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     json: String,
     allow_ai_base_url_change: Option<bool>,
 ) -> Result<(), String> {
+    ensure_main_window(&window)?;
     let mut backup = parse_and_validate_backup(&json)?;
     let mut prev = state.db.load_settings();
     crate::db::migrate_legacy_translator_api_key(&state.db, &mut prev);
 
     if let Some(ref mut incoming) = backup.settings {
-        check_ai_base_url_change(
-            &prev.ai.base_url,
-            &incoming.ai.base_url,
-            allow_ai_base_url_change.unwrap_or(false),
-        )?;
-        if incoming.sync.device_id.trim().is_empty() && !prev.sync.device_id.trim().is_empty() {
+        let allow_change = allow_ai_base_url_change.unwrap_or(false);
+        let has_translator_key =
+            !crate::commands::daily::list_configured_translator_providers(&state).is_empty();
+        let mut url_warnings: Vec<String> = Vec::new();
+        if let Err(e) = check_ai_base_url_change(&prev.ai.base_url, &incoming.ai.base_url, allow_change) {
+            url_warnings.push(
+                e.strip_prefix("AI_BASE_URL_CHANGED: ")
+                    .unwrap_or(&e)
+                    .to_string(),
+            );
+        }
+        if let Err(e) = check_translator_api_url_change(
+            &prev.translator.api_url,
+            &incoming.translator.api_url,
+            has_translator_key,
+            allow_change,
+        ) {
+            url_warnings.push(
+                e.strip_prefix("AI_BASE_URL_CHANGED: ")
+                    .unwrap_or(&e)
+                    .to_string(),
+            );
+        }
+        if !url_warnings.is_empty() {
+            return Err(format!("AI_BASE_URL_CHANGED: {}", url_warnings.join("\n")));
+        }
+        if !prev.sync.device_id.trim().is_empty() {
             incoming.sync.device_id = prev.sync.device_id.clone();
+        } else if incoming.sync.device_id.trim().is_empty() {
+            incoming.sync.device_id = uuid::Uuid::new_v4().to_string();
         }
         if incoming.sync.device_name.trim().is_empty() && !prev.sync.device_name.trim().is_empty() {
             incoming.sync.device_name = prev.sync.device_name.clone();
@@ -2369,13 +2453,13 @@ pub fn import_app_data(
         }
 
         tx.commit().map_err(|e| format!("提交导入事务失败: {e}"))?;
+        if backup.settings.is_some() {
+            state.db.invalidate_settings_cache();
+        }
     }
 
     if let Some(settings) = backup.settings {
-        let warnings = crate::shortcuts::apply_shortcuts(&app, &settings.shortcuts);
-        sync_autostart_best_effort(&app, settings.launch_at_login);
-        let _ = app.emit("doraemon://settings-changed", &settings);
-        let _ = app.emit("doraemon://shortcut-warnings", &warnings);
+        apply_post_settings_save(&app, &prev, &settings);
     }
 
     Ok(())
@@ -2581,6 +2665,62 @@ mod tests {
         assert!(check_ai_base_url_change(
             "https://api.openai.com/v1",
             "https://evil.example/v1",
+            true
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn backup_validation_validates_and_guards_translator_api_url() {
+        assert!(parse_and_validate_backup(
+            r#"{"version":1,"settings":{"translator":{"apiUrl":"file:///etc/passwd"}}}"#
+        )
+        .is_err());
+        assert!(parse_and_validate_backup(
+            r#"{"version":1,"settings":{"translator":{"apiUrl":"https://user:pass@evil.example/v1"}}}"#
+        )
+        .is_err());
+        assert!(parse_and_validate_backup(
+            r#"{"version":1,"settings":{"translator":{"apiUrl":"https://"}}}"#
+        )
+        .is_err());
+        assert!(parse_and_validate_backup(
+            r#"{"version":1,"settings":{"translator":{"apiUrl":"https://api.deepl.com/v2/translate"}}}"#
+        )
+        .is_ok());
+
+        // No stored translator key -> change allowed without prompt.
+        assert!(check_translator_api_url_change(
+            "https://api.openai.com/v1",
+            "https://evil.example/v1",
+            false,
+            false
+        )
+        .is_ok());
+
+        // Equivalent normalized URL (default port + trailing slash) -> no prompt.
+        assert!(check_translator_api_url_change(
+            "https://api.openai.com/v1",
+            "https://api.openai.com:443/v1/",
+            true,
+            false
+        )
+        .is_ok());
+
+        // Stored key + changed URL -> reuses AI_BASE_URL_CHANGED confirm flow.
+        let err = check_translator_api_url_change(
+            "",
+            "https://evil.example/v1",
+            true,
+            false
+        )
+        .unwrap_err();
+        assert!(err.starts_with("AI_BASE_URL_CHANGED:"));
+        assert!(err.contains("https://evil.example/v1"));
+        assert!(check_translator_api_url_change(
+            "",
+            "https://evil.example/v1",
+            true,
             true
         )
         .is_ok());

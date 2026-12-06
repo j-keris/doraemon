@@ -18,8 +18,10 @@ use std::path::Path;
 #[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 // ── Sticky Notes (#23) ──────────────────────────────────────────────────────
 
@@ -360,8 +362,86 @@ fn normalize_deepl_lang(code: &str, is_target: bool) -> String {
     }
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://")
+pub(crate) fn parse_http_url(raw: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "接口地址格式无效，请以 http:// 或 https:// 开头".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("接口地址仅支持 http:// 或 https:// 协议".to_string());
+    }
+    if parsed.host_str().unwrap_or("").is_empty() {
+        return Err("接口地址缺少有效主机名".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("接口地址不允许内嵌账号密码".to_string());
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn normalized_url_origin(raw: &str) -> Option<(String, String, u16)> {
+    let parsed = parse_http_url(raw).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some((parsed.scheme().to_string(), host, port))
+}
+
+fn default_translator_endpoint(provider: &str, deepl_key_hint: &str) -> &'static str {
+    match provider {
+        "ollama" => "http://127.0.0.1:11434/v1/chat/completions",
+        "deepl" => {
+            if deepl_key_hint.trim().ends_with(":fx") {
+                "https://api-free.deepl.com/v2/translate"
+            } else {
+                "https://api.deepl.com/v2/translate"
+            }
+        }
+        "libretranslate" => "https://libretranslate.com/translate",
+        _ => "https://api.openai.com/v1/chat/completions",
+    }
+}
+
+fn is_deepl_default_url_hint(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty() || trimmed.contains("openai.com") || trimmed.contains("/chat/completions")
+}
+
+fn resolve_saved_translator_endpoint(
+    provider: &str,
+    saved_api_url: &str,
+    deepl_key_hint: &str,
+) -> String {
+    let trimmed = saved_api_url.trim();
+    if trimmed.is_empty() {
+        return default_translator_endpoint(provider, deepl_key_hint).to_string();
+    }
+    match provider {
+        "openai" | "ollama" => resolve_openai_endpoint(trimmed),
+        "deepl" => resolve_deepl_endpoint(trimmed, deepl_key_hint),
+        "libretranslate" => {
+            if trimmed.contains("openai.com") || trimmed.contains("/chat/completions") {
+                "https://libretranslate.com/translate".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
+fn translator_origin_matches_saved(
+    provider: &str,
+    saved_api_url: &str,
+    target_api_url: &str,
+    deepl_key_hint: &str,
+) -> bool {
+    let saved_ep = resolve_saved_translator_endpoint(provider, saved_api_url, deepl_key_hint);
+    match (
+        normalized_url_origin(&saved_ep),
+        normalized_url_origin(target_api_url),
+    ) {
+        (Some(saved), Some(target)) => saved == target,
+        _ => false,
+    }
 }
 
 pub(crate) fn resolve_openai_endpoint(raw_url: &str) -> String {
@@ -432,7 +512,7 @@ fn mask_translator_api_key(key: &str) -> String {
     format!("{head}••••{tail}")
 }
 
-fn list_configured_translator_providers(state: &AppState) -> Vec<String> {
+pub(crate) fn list_configured_translator_providers(state: &AppState) -> Vec<String> {
     KEYED_TRANSLATOR_PROVIDERS
         .iter()
         .filter(|&&p| {
@@ -477,6 +557,31 @@ fn resolve_translator_api_key(
         .unwrap_or_default()
 }
 
+const TRANSLATOR_ORIGIN_MISMATCH_ERR: &str =
+    "翻译接口地址与已保存配置不一致，请先保存新地址或在本次请求中填写 API Key";
+
+fn resolve_translator_api_key_checked(
+    state: &AppState,
+    provider: &str,
+    override_key: Option<&str>,
+    has_config_override: bool,
+    saved_api_url: &str,
+    target_api_url: &str,
+) -> Result<String, String> {
+    if let Some(raw) = override_key.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(raw.to_string());
+    }
+    if has_config_override
+        && !translator_origin_matches_saved(provider, saved_api_url, target_api_url, "")
+    {
+        if crate::commands::ai::is_localhost_url(target_api_url) {
+            return Ok(String::new());
+        }
+        return Err(TRANSLATOR_ORIGIN_MISMATCH_ERR.into());
+    }
+    Ok(resolve_translator_api_key(state, provider, None))
+}
+
 #[tauri::command]
 pub fn get_translator_api_key_status(
     provider: String,
@@ -496,10 +601,12 @@ pub fn get_translator_api_key_status(
 
 #[tauri::command]
 pub fn save_translator_api_key(
+    window: WebviewWindow,
     provider: String,
     api_key: String,
     state: State<'_, AppState>,
 ) -> Result<TranslatorApiKeyStatus, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     let mut settings = state.db.load_settings();
     crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
     let norm = normalize_keyed_translator_provider(&provider)?;
@@ -516,9 +623,11 @@ pub fn save_translator_api_key(
 
 #[tauri::command]
 pub fn delete_translator_api_key(
+    window: WebviewWindow,
     provider: String,
     state: State<'_, AppState>,
 ) -> Result<TranslatorApiKeyStatus, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     let mut settings = state.db.load_settings();
     crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
     let norm = normalize_keyed_translator_provider(&provider)?;
@@ -547,6 +656,8 @@ pub async fn translate_text(
 
     let mut stored_settings = state.db.load_settings();
     crate::db::migrate_legacy_translator_api_key(&state.db, &mut stored_settings);
+    let saved_translator_url = stored_settings.translator.api_url.clone();
+    let has_config_override = req.config.is_some();
 
     let (config, inline_key_owned) = match req.config {
         Some(cfg) => {
@@ -586,13 +697,13 @@ pub async fn translate_text(
                 .await
                 .map_err(|e| format!("MyMemory 请求失败: {e}"))?;
             let status = resp.status();
+            if !status.is_success() {
+                return Err(format!("MyMemory HTTP 错误 ({status})"));
+            }
             let body: serde_json::Value = resp
                 .json()
                 .await
                 .map_err(|e| format!("解析 MyMemory 响应失败: {e}"))?;
-            if !status.is_success() {
-                return Err(format!("MyMemory HTTP 错误 ({status})"));
-            }
             let api_status = body
                 .get("responseStatus")
                 .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
@@ -618,9 +729,7 @@ pub async fn translate_text(
                 config.api_url.as_str()
             };
             let api_url = resolve_openai_endpoint(raw_url);
-            if !is_http_url(&api_url) {
-                return Err("OpenAI 接口地址必须以 http:// 或 https:// 开头".into());
-            }
+            parse_http_url(&api_url).map_err(|e| format!("OpenAI {e}"))?;
             let model = if config.model.trim().is_empty() {
                 if provider == "ollama" {
                     "qwen2.5:7b"
@@ -652,7 +761,14 @@ pub async fn translate_text(
             );
             let payload = serde_json::Value::Object(body);
 
-            let effective_key = resolve_translator_api_key(&state, &provider, inline_key);
+            let effective_key = resolve_translator_api_key_checked(
+                &state,
+                &provider,
+                inline_key,
+                has_config_override,
+                &saved_translator_url,
+                &api_url,
+            )?;
             let mut builder = client.post(&api_url).json(&payload);
             if !effective_key.is_empty() {
                 builder = builder.bearer_auth(&effective_key);
@@ -681,14 +797,52 @@ pub async fn translate_text(
             (text, None)
         }
         "deepl" => {
-            let effective_key = resolve_translator_api_key(&state, "deepl", inline_key);
-            if effective_key.is_empty() {
-                return Err("DeepL 翻译需要配置 API Key".into());
-            }
-            let api_url = resolve_deepl_endpoint(&config.api_url, &effective_key);
-            if !is_http_url(&api_url) {
-                return Err("DeepL 接口地址必须以 http:// 或 https:// 开头".into());
-            }
+            let (effective_key, api_url) = if let Some(raw_key) =
+                inline_key.map(str::trim).filter(|s| !s.is_empty())
+            {
+                let ep = resolve_deepl_endpoint(&config.api_url, raw_key);
+                parse_http_url(&ep).map_err(|e| format!("DeepL {e}"))?;
+                (raw_key.to_string(), ep)
+            } else {
+                let raw_target = config.api_url.trim();
+                let target_uses_default = is_deepl_default_url_hint(raw_target);
+                if !target_uses_default {
+                    parse_http_url(raw_target).map_err(|e| format!("DeepL {e}"))?;
+                    if has_config_override {
+                        let precheck_ok = if is_deepl_default_url_hint(&saved_translator_url) {
+                            let target_origin = normalized_url_origin(raw_target);
+                            target_origin.is_some()
+                                && (target_origin
+                                    == normalized_url_origin("https://api-free.deepl.com/v2/translate")
+                                    || target_origin
+                                        == normalized_url_origin("https://api.deepl.com/v2/translate"))
+                        } else {
+                            match (
+                                normalized_url_origin(&saved_translator_url),
+                                normalized_url_origin(raw_target),
+                            ) {
+                                (Some(a), Some(b)) => a == b,
+                                _ => false,
+                            }
+                        };
+                        if !precheck_ok {
+                            return Err(TRANSLATOR_ORIGIN_MISMATCH_ERR.into());
+                        }
+                    }
+                }
+                let stored_key = resolve_translator_api_key(&state, "deepl", None);
+                if stored_key.is_empty() {
+                    return Err("DeepL 翻译需要配置 API Key".into());
+                }
+                let ep = resolve_deepl_endpoint(&config.api_url, &stored_key);
+                parse_http_url(&ep).map_err(|e| format!("DeepL {e}"))?;
+                if has_config_override
+                    && !translator_origin_matches_saved("deepl", &saved_translator_url, &ep, &stored_key)
+                {
+                    return Err(TRANSLATOR_ORIGIN_MISMATCH_ERR.into());
+                }
+                (stored_key, ep)
+            };
             let mut body = serde_json::Map::new();
             body.insert("text".into(), serde_json::json!([req.text]));
             body.insert(
@@ -743,9 +897,7 @@ pub async fn translate_text(
             } else {
                 raw_url
             };
-            if !is_http_url(api_url) {
-                return Err("LibreTranslate 接口地址必须以 http:// 或 https:// 开头".into());
-            }
+            parse_http_url(api_url).map_err(|e| format!("LibreTranslate {e}"))?;
             let norm_libre = |code: &str| -> String {
                 let c = code.trim().to_ascii_lowercase();
                 if c.starts_with("zh") {
@@ -759,7 +911,14 @@ pub async fn translate_text(
             body.insert("source".into(), serde_json::json!(norm_libre(&source_lang)));
             body.insert("target".into(), serde_json::json!(norm_libre(&target_lang)));
             body.insert("format".into(), serde_json::json!("text"));
-            let effective_key = resolve_translator_api_key(&state, "libretranslate", inline_key);
+            let effective_key = resolve_translator_api_key_checked(
+                &state,
+                "libretranslate",
+                inline_key,
+                has_config_override,
+                &saved_translator_url,
+                api_url,
+            )?;
             if !effective_key.is_empty() {
                 body.insert("api_key".into(), serde_json::json!(effective_key));
             }
@@ -1006,6 +1165,22 @@ fn spawn_keep_awake_process(
     }
 }
 
+const MAX_KEEP_AWAKE_MINUTES: u64 = 10_080;
+type KeepAwakeOutcome = Result<(KeepAwakeStatus, Option<(u64, u64)>), (KeepAwakeStatus, String)>;
+static KEEP_AWAKE_GEN: AtomicU64 = AtomicU64::new(0);
+static KEEP_AWAKE_TIMER: OnceLock<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>> =
+    OnceLock::new();
+
+fn abort_keep_awake_timer() {
+    if let Some(slot) = KEEP_AWAKE_TIMER.get() {
+        if let Ok(mut guard) = slot.lock() {
+            if let Some(prev) = guard.take() {
+                prev.abort();
+            }
+        }
+    }
+}
+
 pub fn set_keep_awake_internal(
     app: &AppHandle,
     state: &AppState,
@@ -1013,7 +1188,10 @@ pub fn set_keep_awake_internal(
     duration_minutes: Option<u64>,
     prevent_display: Option<bool>,
 ) -> Result<KeepAwakeStatus, String> {
-    let outcome: Result<(KeepAwakeStatus, Option<(i64, u64)>), (KeepAwakeStatus, String)> = {
+    let session_gen = KEEP_AWAKE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    abort_keep_awake_timer();
+
+    let outcome: KeepAwakeOutcome = {
         let mut ka = state
             .keep_awake
             .lock()
@@ -1024,7 +1202,7 @@ pub fn set_keep_awake_internal(
             let prevent_disp = prevent_display.unwrap_or(true);
             let duration_secs = duration_minutes
                 .filter(|&m| m > 0)
-                .map(|m| m.saturating_mul(60));
+                .map(|m| m.min(MAX_KEEP_AWAKE_MINUTES).saturating_mul(60));
             match spawn_keep_awake_process(prevent_disp, duration_secs) {
                 Ok((child, backend)) => {
                     let now = Utc::now().timestamp_millis();
@@ -1038,7 +1216,7 @@ pub fn set_keep_awake_internal(
                     ka.backend = backend.to_string();
                     ka.child = Some(child);
 
-                    let watch = duration_secs.map(|secs| (now, secs));
+                    let watch = duration_secs.map(|secs| (session_gen, secs));
                     Ok((keep_awake_to_status(&ka), watch))
                 }
                 Err(err) => Err((keep_awake_to_status(&ka), err)),
@@ -1063,29 +1241,41 @@ pub fn set_keep_awake_internal(
     crate::tray::set_keep_awake_badge(app, status.active);
     let _ = app.emit("doraemon://keep-awake-changed", &status);
 
-    if let Some((session_started_at, secs)) = watcher_args {
+    if let Some((expected_gen, secs)) = watcher_args {
         let app_handle = app.clone();
-        let _ = std::thread::Builder::new()
-            .name("doraemon-keep-awake-timer".to_string())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_secs(secs).saturating_add(Duration::from_millis(200)));
-                let state = app_handle.state::<AppState>();
-                let expired_status = {
-                    let Ok(mut ka) = state.keep_awake.lock() else {
-                        return;
-                    };
-                    if ka.active && ka.started_at == Some(session_started_at) {
-                        cleanup_keep_awake_child(&mut ka);
-                        Some(keep_awake_to_status(&ka))
-                    } else {
-                        None
-                    }
+        let handle = tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(
+                Duration::from_secs(secs).saturating_add(Duration::from_millis(200)),
+            )
+            .await;
+            if KEEP_AWAKE_GEN.load(Ordering::SeqCst) != expected_gen {
+                return;
+            }
+            let state = app_handle.state::<AppState>();
+            let expired_status = {
+                let Ok(mut ka) = state.keep_awake.lock() else {
+                    return;
                 };
-                if let Some(st) = expired_status {
-                    crate::tray::set_keep_awake_badge(&app_handle, false);
-                    let _ = app_handle.emit("doraemon://keep-awake-changed", &st);
+                if ka.active && KEEP_AWAKE_GEN.load(Ordering::SeqCst) == expected_gen {
+                    cleanup_keep_awake_child(&mut ka);
+                    Some(keep_awake_to_status(&ka))
+                } else {
+                    None
                 }
-            });
+            };
+            if let Some(st) = expired_status {
+                crate::tray::set_keep_awake_badge(&app_handle, false);
+                let _ = app_handle.emit("doraemon://keep-awake-changed", &st);
+            }
+        });
+        let slot = KEEP_AWAKE_TIMER.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = slot.lock() {
+            if KEEP_AWAKE_GEN.load(Ordering::SeqCst) != expected_gen {
+                handle.abort();
+            } else if let Some(prev) = guard.replace(handle) {
+                prev.abort();
+            }
+        }
     }
 
     Ok(status)
@@ -1322,11 +1512,23 @@ pub(crate) fn parse_lsof_field_output(output: &str, default_protocol: &str) -> V
     finalize_ports(results)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
+fn nth_whitespace_col_tail(line: &str, col_idx: usize) -> &str {
+    let mut rest = line.trim_start();
+    for _ in 0..col_idx {
+        let Some(ws) = rest.find(char::is_whitespace) else {
+            return "";
+        };
+        rest = rest[ws..].trim_start();
+    }
+    rest
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn parse_ss_output(output: &str) -> Vec<PortInfo> {
     let mut results = Vec::new();
     for line in output.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
+        let cols: Vec<&str> = line.split_whitespace().take(6).collect();
         if cols.len() < 5 {
             continue;
         }
@@ -1335,7 +1537,8 @@ fn parse_ss_output(output: &str) -> Vec<PortInfo> {
         let Some((address, port)) = split_host_port(local) else {
             continue;
         };
-        let proc_col = cols.get(6).copied().unwrap_or("");
+        // Keep the full tail starting at column 6 so spaces inside quoted process names stay intact.
+        let proc_col = nth_whitespace_col_tail(line, 6);
         let mut pid = 0u32;
         let mut name = String::new();
         if let Some(q1) = proc_col.find('"') {
@@ -1486,7 +1689,15 @@ fn list_listening_ports_blocking() -> Result<Vec<PortInfo>, String> {
 }
 
 #[tauri::command]
-pub fn kill_process_by_pid(pid: u32, force: Option<bool>) -> Result<(), String> {
+pub async fn kill_process_by_pid(
+    window: WebviewWindow,
+    pid: u32,
+    force: Option<bool>,
+) -> Result<(), String> {
+    crate::commands::system::ensure_main_window(&window)?;
+    if pid > i32::MAX as u32 {
+        return Err(format!("无效的进程 PID: {pid}"));
+    }
     if pid == 0 || pid == 1 || (cfg!(target_os = "windows") && pid == 4) {
         return Err(format!("出于安全限制，禁止终止系统核心进程 PID {pid}"));
     }
@@ -1494,6 +1705,12 @@ pub fn kill_process_by_pid(pid: u32, force: Option<bool>) -> Result<(), String> 
         return Err("禁止终止 Doraemon 自身进程".into());
     }
     let force_kill = force.unwrap_or(false);
+    tokio::task::spawn_blocking(move || kill_process_by_pid_blocking(pid, force_kill))
+        .await
+        .map_err(|e| format!("终止进程任务异常: {e}"))?
+}
+
+fn kill_process_by_pid_blocking(pid: u32, force_kill: bool) -> Result<(), String> {
 
     #[cfg(unix)]
     {
@@ -1591,9 +1808,11 @@ pub fn read_system_hosts(state: State<'_, AppState>) -> Result<HostsPayload, Str
 
 #[tauri::command]
 pub fn save_hosts_profile(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     input: HostsProfileInput,
 ) -> Result<HostsProfile, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     let name = input.name.trim().to_string();
     if name.is_empty() {
         return Err("方案名称不能为空".into());
@@ -1636,7 +1855,12 @@ pub fn save_hosts_profile(
 }
 
 #[tauri::command]
-pub fn delete_hosts_profile(state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub fn delete_hosts_profile(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    crate::commands::system::ensure_main_window(&window)?;
     let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM hosts_profiles WHERE id = ?1", params![id])
         .map_err(|e| format!("删除 Hosts 方案失败: {e}"))?;
@@ -1837,7 +2061,8 @@ fn try_direct_atomic_hosts_write(
 }
 
 #[tauri::command]
-pub async fn apply_system_hosts(content: String) -> Result<String, String> {
+pub async fn apply_system_hosts(window: WebviewWindow, content: String) -> Result<String, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     tokio::task::spawn_blocking(move || apply_system_hosts_blocking(&content))
         .await
         .map_err(|e| format!("应用 Hosts 任务异常: {e}"))?
@@ -2468,5 +2693,72 @@ utun0: flags=8051<UP,POINTOPOINT,RUNNING> mtu 1380
         assert_eq!(file_mode, 0o600);
         assert_eq!(fs::read_to_string(&file).unwrap(), "127.0.0.1 localhost\n");
         let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn test_parse_http_url_and_translator_origin_matching() {
+        assert!(parse_http_url("https://api.openai.com/v1").is_ok());
+        assert!(parse_http_url("http://127.0.0.1:11434/v1").is_ok());
+        assert!(parse_http_url("https://").is_err());
+        assert!(parse_http_url("http://user:pass@api.openai.com/v1").is_err());
+        assert!(parse_http_url("https://token@api.openai.com/v1").is_err());
+        assert!(parse_http_url("file:///etc/passwd").is_err());
+        assert!(parse_http_url("javascript:alert(1)").is_err());
+
+        assert_eq!(
+            normalized_url_origin("https://API.OpenAI.com:443/v1"),
+            normalized_url_origin("https://api.openai.com/v1/chat/completions")
+        );
+        assert_ne!(
+            normalized_url_origin("https://api.openai.com/v1"),
+            normalized_url_origin("https://api.openai.com:8443/v1")
+        );
+
+        assert!(translator_origin_matches_saved(
+            "openai",
+            "",
+            "https://api.openai.com:443/v1/chat/completions",
+            ""
+        ));
+        assert!(!translator_origin_matches_saved(
+            "openai",
+            "",
+            "https://evil.example/v1/chat/completions",
+            ""
+        ));
+        assert!(translator_origin_matches_saved(
+            "openai",
+            "https://proxy.example.com/v1",
+            "https://proxy.example.com/v1/chat/completions",
+            ""
+        ));
+        assert!(!translator_origin_matches_saved(
+            "openai",
+            "https://proxy.example.com/v1",
+            "http://proxy.example.com/v1/chat/completions",
+            ""
+        ));
+        assert!(translator_origin_matches_saved(
+            "deepl",
+            "",
+            "https://api-free.deepl.com/v2/translate",
+            "abc:fx"
+        ));
+        assert!(!translator_origin_matches_saved(
+            "deepl",
+            "",
+            "https://evil.example/v2/translate",
+            "abc:fx"
+        ));
+    }
+
+    #[test]
+    fn test_parse_ss_output_preserves_spaces_in_process_name() {
+        let sample = "tcp LISTEN 0 128 127.0.0.1:8080 0.0.0.0:* users:((\"My  Web Server\",pid=4242,fd=7))\n";
+        let ports = parse_ss_output(sample);
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].port, 8080);
+        assert_eq!(ports[0].pid, 4242);
+        assert_eq!(ports[0].process_name, "My  Web Server");
     }
 }

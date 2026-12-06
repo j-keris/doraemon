@@ -273,6 +273,10 @@ export default function IconGeneratorTool() {
               onDrop={(e) => {
                 e.preventDefault();
                 setDragOver(false);
+                if (native) {
+                  toast("桌面端请点击「选择源图」使用系统文件选择器导入图片", "info");
+                  return;
+                }
                 const file = e.dataTransfer.files?.[0];
                 if (file) loadBrowserFile(file);
               }}

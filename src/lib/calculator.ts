@@ -222,7 +222,7 @@ function normalizeTempUnit(u: string): "c" | "f" | "k" | null {
 
 function isKnownUnit(u: string): boolean {
   const low = u.toLowerCase();
-  return low in LINEAR_UNITS || normalizeTempUnit(low) !== null;
+  return Object.hasOwn(LINEAR_UNITS, low) || normalizeTempUnit(low) !== null;
 }
 
 function convertUnit(value: number, fromRaw: string, toRaw: string): { value: number; label: string } {
@@ -242,8 +242,10 @@ function convertUnit(value: number, fromRaw: string, toRaw: string): { value: nu
     return { value: out, label: TEMP_LABELS[toTemp] };
   }
 
-  const fromLin = LINEAR_UNITS[fromRaw.toLowerCase()];
-  const toLin = LINEAR_UNITS[toRaw.toLowerCase()];
+  const fromKey = fromRaw.toLowerCase();
+  const toKey = toRaw.toLowerCase();
+  const fromLin = Object.hasOwn(LINEAR_UNITS, fromKey) ? LINEAR_UNITS[fromKey] : undefined;
+  const toLin = Object.hasOwn(LINEAR_UNITS, toKey) ? LINEAR_UNITS[toKey] : undefined;
   if (fromLin && toLin) {
     if (fromLin.category !== toLin.category) {
       throw new Error(`单位类型不兼容：${fromRaw} 与 ${toRaw}`);

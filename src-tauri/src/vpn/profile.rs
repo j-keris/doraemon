@@ -149,7 +149,7 @@ pub fn overlaps(a: &CidrRange, b: &CidrRange) -> bool {
     a.start <= b.end && b.start <= a.end
 }
 
-fn is_rfc1918(range: &CidrRange) -> bool {
+fn is_rfc1918_bounds(start: u32, end: u32) -> bool {
     const PRIVATE: &[(u32, u32)] = &[
         (0x0a00_0000, 0x0aff_ffff), // 10.0.0.0/8
         (0xac10_0000, 0xac1f_ffff), // 172.16.0.0/12
@@ -157,7 +157,47 @@ fn is_rfc1918(range: &CidrRange) -> bool {
     ];
     PRIVATE
         .iter()
-        .any(|&(p_start, p_end)| range.start >= p_start && range.end <= p_end)
+        .any(|&(p_start, p_end)| start >= p_start && end <= p_end)
+}
+
+fn is_rfc1918(range: &CidrRange) -> bool {
+    is_rfc1918_bounds(range.start, range.end)
+}
+
+fn is_uint_no_leading_zero(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && !(s.len() > 1 && s.starts_with('0'))
+}
+
+fn parse_contiguous_mask_bits(mask_str: &str) -> Option<u32> {
+    let mask_u32 = parse_ipv4_u32(mask_str)?;
+    if mask_u32 == 0 {
+        return Some(0);
+    }
+    let inv = !mask_u32;
+    if (inv & inv.wrapping_add(1)) != 0 {
+        return None;
+    }
+    Some(mask_u32.leading_ones())
+}
+
+fn ipv4_subnet_in_rfc1918(ip: u32, bits: u32) -> bool {
+    if !(8..=32).contains(&bits) {
+        return false;
+    }
+    let mask = if bits == 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - bits)
+    };
+    let start = ip & mask;
+    let end = start | !mask;
+    is_rfc1918_bounds(start, end)
+}
+
+fn is_private_ipv6_prefix(addr: Ipv6Addr, bits: u32) -> bool {
+    let g0 = addr.segments()[0];
+    // ULA fc00::/7 or link-local fe80::/10.
+    (bits >= 7 && (g0 & 0xfe00) == 0xfc00) || (bits >= 10 && (g0 & 0xffc0) == 0xfe80)
 }
 
 pub fn routes(input: &[String]) -> Result<Vec<String>, String> {
@@ -317,7 +357,65 @@ fn validate_ipv6_route_args(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn unwrap_effective_directive<'a>(tokens: &'a [String]) -> Result<(&'a str, &'a [String]), String> {
+fn validate_ipv4_ifconfig_args(args: &[String]) -> Result<(), String> {
+    if args.len() != 2 {
+        return Err("VPN ifconfig 指令参数数量无效".to_string());
+    }
+    let ip1 = parse_ipv4_u32(&args[0])
+        .ok_or_else(|| format!("VPN ifconfig 本地 IPv4 地址无效: {}", args[0]))?;
+    if !is_rfc1918_bounds(ip1, ip1) {
+        return Err("VPN ifconfig 本地地址仅允许 RFC1918 私有 IPv4".to_string());
+    }
+    if let Some(bits) = parse_contiguous_mask_bits(&args[1]) {
+        if bits == 0 || !ipv4_subnet_in_rfc1918(ip1, bits) {
+            return Err("VPN ifconfig 子网掩码超出 RFC1918 私有网段范围".to_string());
+        }
+        return Ok(());
+    }
+    let ip2 = parse_ipv4_u32(&args[1])
+        .ok_or_else(|| format!("VPN ifconfig 子网掩码或对端地址无效: {}", args[1]))?;
+    if !is_rfc1918_bounds(ip2, ip2) {
+        return Err("VPN ifconfig 对端地址仅允许 RFC1918 私有 IPv4".to_string());
+    }
+    Ok(())
+}
+
+fn validate_ipv6_ifconfig_args(args: &[String]) -> Result<(), String> {
+    if args.len() != 2 {
+        return Err("VPN ifconfig-ipv6 指令参数数量无效".to_string());
+    }
+    let (ip_str, bits) = if let Some((ip_part, bits_str)) = args[0].split_once('/') {
+        if !is_uint_no_leading_zero(bits_str) {
+            return Err(format!("VPN ifconfig-ipv6 前缀长度无效: {}", args[0]));
+        }
+        let b: u32 = bits_str
+            .parse()
+            .map_err(|_| format!("VPN ifconfig-ipv6 前缀长度无效: {}", args[0]))?;
+        if b > 128 {
+            return Err(format!("VPN ifconfig-ipv6 前缀长度无效: {}", args[0]));
+        }
+        (ip_part, b)
+    } else {
+        (args[0].as_str(), 64)
+    };
+    let local = Ipv6Addr::from_str(ip_str)
+        .map_err(|_| format!("VPN ifconfig-ipv6 本地地址无效: {}", args[0]))?;
+    if !is_private_ipv6_prefix(local, bits) {
+        return Err(
+            "VPN ifconfig-ipv6 本地网段仅允许 ULA (fc00::/7) 或 link-local (fe80::/10)".to_string(),
+        );
+    }
+    let peer = Ipv6Addr::from_str(&args[1])
+        .map_err(|_| format!("VPN ifconfig-ipv6 对端地址无效: {}", args[1]))?;
+    if !is_private_ipv6_prefix(peer, 128) {
+        return Err(
+            "VPN ifconfig-ipv6 对端地址仅允许 ULA (fc00::/7) 或 link-local (fe80::/10)".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn unwrap_effective_directive(tokens: &[String]) -> Result<(&str, &[String]), String> {
     let opt = tokens
         .first()
         .map(String::as_str)
@@ -388,6 +486,10 @@ pub fn prepare_profile(bundle: &VpnBundle) -> Result<PreparedProfile, String> {
             }
         } else if eff_opt == "route-ipv6" {
             validate_ipv6_route_args(eff_args)?;
+        } else if eff_opt == "ifconfig" {
+            validate_ipv4_ifconfig_args(eff_args)?;
+        } else if eff_opt == "ifconfig-ipv6" {
+            validate_ipv6_ifconfig_args(eff_args)?;
         }
         if option == "auth-user-pass" {
             output.push("auth-user-pass".to_string());
@@ -545,4 +647,88 @@ pub fn pushed_routes(line: &str) -> Vec<String> {
         }
     }
     found
+}
+
+/// Checks whether a raw `PUSH_REPLY` option segment is guaranteed to be dropped by
+/// the prepended `SAFEGUARD_PREFIXES` `pull-filter ignore "<prefix>"` directives.
+/// Matches strictly on the un-trimmed segment without leading whitespace/quotes so
+/// evasion variants (` redirect-gateway`, `route  0.0.0.0 ...`, `setenv opt ...`) are never skipped.
+fn ignored_by_safeguard_pull_filter(raw_segment: &str) -> bool {
+    SAFEGUARD_PREFIXES.iter().any(|prefix| {
+        raw_segment == *prefix
+            || raw_segment
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(' '))
+    })
+}
+
+/// Validates server-pushed routing/tunnel options in a `PUSH_REPLY` log line.
+/// Allows options already stripped verbatim by prepended `SAFEGUARD_PREFIXES` `pull-filter ignore`
+/// rules (preserving compatibility with corporate servers that push `redirect-gateway def1`),
+/// plus RFC1918 IPv4, IPv6 ULA routes, and IPv6 ULA/link-local `ifconfig-ipv6`;
+/// rejects evasion variants, split public routes, malformed entries, and Tailscale (`100.64.0.0/10`).
+pub fn validate_push_reply(line: &str) -> Result<(), String> {
+    let Some(idx) = line.find("PUSH_REPLY,") else {
+        return Ok(());
+    };
+    let raw_tail = &line[idx + "PUSH_REPLY,".len()..];
+    let tail = if idx > 0 && line.as_bytes()[idx - 1] == b'\'' {
+        raw_tail.rsplit_once('\'').map(|(s, _)| s).unwrap_or(raw_tail)
+    } else {
+        raw_tail.trim_end_matches('\'')
+    };
+    for segment in tail.split(',') {
+        if ignored_by_safeguard_pull_filter(segment) {
+            continue;
+        }
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let tokens: Vec<String> = match tokenize_line(seg) {
+            Ok(t) => t,
+            Err(_) => seg
+                .split_whitespace()
+                .map(|s| s.trim_matches(['\'', '"']).to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        };
+        if tokens.is_empty() {
+            continue;
+        }
+        let opt = tokens[0].strip_prefix("--").unwrap_or(&tokens[0]);
+        let args = &tokens[1..];
+        let (eff_opt, eff_args) =
+            if opt == "setenv" && args.first().map(String::as_str) == Some("opt") {
+                match args.get(1).map(String::as_str) {
+                    Some(nested) => (nested, &args[2..]),
+                    None => continue,
+                }
+            } else {
+                (opt, args)
+            };
+        match eff_opt {
+            "redirect-gateway" | "redirect-private" => {
+                return Err(format!("服务端推送了禁止的默认路由指令: {eff_opt}"));
+            }
+            "route" => {
+                validate_ipv4_route_args(eff_args)
+                    .map_err(|e| format!("服务端推送了异常路由 ({seg}): {e}"))?;
+            }
+            "route-ipv6" => {
+                validate_ipv6_route_args(eff_args)
+                    .map_err(|e| format!("服务端推送了异常 IPv6 路由 ({seg}): {e}"))?;
+            }
+            "ifconfig" => {
+                validate_ipv4_ifconfig_args(eff_args)
+                    .map_err(|e| format!("服务端推送了异常隧道地址 ({seg}): {e}"))?;
+            }
+            "ifconfig-ipv6" => {
+                validate_ipv6_ifconfig_args(eff_args)
+                    .map_err(|e| format!("服务端推送了异常 IPv6 隧道地址 ({seg}): {e}"))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }

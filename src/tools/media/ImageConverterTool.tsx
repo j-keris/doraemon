@@ -212,13 +212,16 @@ export default function ImageConverterTool() {
   const [running, setRunning] = useState(false);
 
   // Clean up object URLs on unmount
+  const mountedRef = useRef(true);
   const browserFilesRef = useRef(browserFiles);
   browserFilesRef.current = browserFiles;
   const browserResultsRef = useRef(browserResults);
   browserResultsRef.current = browserResults;
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       for (const f of browserFilesRef.current) URL.revokeObjectURL(f.previewUrl);
       for (const r of browserResultsRef.current) {
         if (r.downloadUrl) URL.revokeObjectURL(r.downloadUrl);
@@ -334,18 +337,24 @@ export default function ImageConverterTool() {
         }
         const results: BrowserConvertResult[] = [];
         for (const item of browserFiles) {
-          results.push(
-            await convertBrowserFile(item, {
-              format,
-              quality,
-              resizeMode,
-              resizeWidth: parsedW,
-              resizeHeight: parsedH,
-              scalePercent,
-              keepAspect,
-              suffix: suffix.trim(),
-            }),
-          );
+          const converted = await convertBrowserFile(item, {
+            format,
+            quality,
+            resizeMode,
+            resizeWidth: parsedW,
+            resizeHeight: parsedH,
+            scalePercent,
+            keepAspect,
+            suffix: suffix.trim(),
+          });
+          if (!mountedRef.current) {
+            if (converted.downloadUrl) URL.revokeObjectURL(converted.downloadUrl);
+            for (const r of results) {
+              if (r.downloadUrl) URL.revokeObjectURL(r.downloadUrl);
+            }
+            return;
+          }
+          results.push(converted);
         }
         setBrowserResults(results);
         const failCount = results.filter((r) => Boolean(r.error)).length;
@@ -357,9 +366,11 @@ export default function ImageConverterTool() {
         );
       }
     } catch (err) {
-      toast(`批量转换失败: ${String(err)}`, "error");
+      if (mountedRef.current) {
+        toast(`批量转换失败: ${String(err)}`, "error");
+      }
     } finally {
-      setRunning(false);
+      if (mountedRef.current) setRunning(false);
     }
   };
 

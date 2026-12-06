@@ -34,6 +34,21 @@ fn row_to_snippet(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnippetItem> {
     })
 }
 
+fn template_uses_clipboard(tpl: &str) -> bool {
+    let mut rest = tpl;
+    while let Some(start) = rest.find("{{") {
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            return false;
+        };
+        if after_open[..end].trim().eq_ignore_ascii_case("clipboard") {
+            return true;
+        }
+        rest = &after_open[end + 2..];
+    }
+    false
+}
+
 /// Single-pass template renderer substituting `{{date}}`, `{{time}}`, `{{datetime}}`,
 /// `{{uuid}}`, and `{{clipboard}}` without recursively expanding substituted values.
 pub fn render_snippet_template(tpl: &str, clipboard_text: &str) -> String {
@@ -243,9 +258,13 @@ pub fn render_and_copy_snippet(state: State<'_, AppState>, id: String) -> Result
         .map_err(|_| "未找到对应的短语模板".to_string())?
     };
 
-    let clipboard_text = arboard::Clipboard::new()
-        .and_then(|mut cb| cb.get_text())
-        .unwrap_or_default();
+    let clipboard_text = if template_uses_clipboard(&content) {
+        arboard::Clipboard::new()
+            .and_then(|mut cb| cb.get_text())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let rendered = render_snippet_template(&content, &clipboard_text);
 
     write_text_to_clipboard(&state, &rendered)?;
@@ -302,5 +321,15 @@ mod tests {
     fn public_render_snippet_template_handles_unclosed_braces() {
         let rendered = render_snippet_template("feat({{clipboard}}): {{unclosed", "ocr");
         assert_eq!(rendered, "feat(ocr): {{unclosed");
+    }
+
+    #[test]
+    fn detects_clipboard_placeholder_lazily() {
+        assert!(template_uses_clipboard("hello {{clipboard}}"));
+        assert!(template_uses_clipboard("hello {{  clipboard }}"));
+        assert!(template_uses_clipboard("hello {{ CLIPBOARD }}"));
+        assert!(!template_uses_clipboard("today is {{date}}"));
+        assert!(!template_uses_clipboard("plain clipboard text"));
+        assert!(!template_uses_clipboard("unclosed {{clipboard"));
     }
 }

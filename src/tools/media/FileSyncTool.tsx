@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { diffLines } from "diff";
 import {
   AlertTriangle,
@@ -267,18 +267,18 @@ export default function FileSyncTool() {
     if (withTailscale) setLoadingTs(true);
     try {
       const [peerList, folderList, conflictList, trashList, logList, ts] = await Promise.all([
-        api.listSyncPeers().catch(() => [] as SyncPeer[]),
-        api.listSyncFolders().catch(() => [] as SyncFolder[]),
-        api.listSyncConflicts().catch(() => [] as SyncConflictItem[]),
-        api.listSyncTrash(null, 150).catch(() => [] as SyncTrashItem[]),
-        api.listSyncLogs(null, 150).catch(() => [] as SyncLogItem[]),
+        api.listSyncPeers().catch(() => null),
+        api.listSyncFolders().catch(() => null),
+        api.listSyncConflicts().catch(() => null),
+        api.listSyncTrash(null, 150).catch(() => null),
+        api.listSyncLogs(null, 150).catch(() => null),
         withTailscale ? api.getTailscaleStatus().catch(() => null) : Promise.resolve(null),
       ]);
-      setPeers(peerList);
-      setFolders(folderList);
-      setConflicts(conflictList);
-      setTrashItems(trashList);
-      setLogs(logList);
+      if (peerList) setPeers(peerList);
+      if (folderList) setFolders(folderList);
+      if (conflictList) setConflicts(conflictList);
+      if (trashList) setTrashItems(trashList);
+      if (logList) setLogs(logList);
       if (ts) setTsStatus(ts);
     } finally {
       if (withTailscale) setLoadingTs(false);
@@ -312,13 +312,24 @@ export default function FileSyncTool() {
     void refreshData(true);
   }, [refreshData]);
 
+  const peersRef = useRef(peers);
+  peersRef.current = peers;
+  const peerIdsKey = useMemo(
+    () =>
+      peers
+        .map((p) => p.id)
+        .sort()
+        .join(","),
+    [peers],
+  );
+
   useEffect(() => {
-    if (settings.sync.enabled && peers.length > 0) {
-      void discoverRemoteOffers(peers);
+    if (settings.sync.enabled && peerIdsKey) {
+      void discoverRemoteOffers(peersRef.current);
     } else {
       setRemoteOffers([]);
     }
-  }, [settings.sync.enabled, peers, folders.length, discoverRemoteOffers]);
+  }, [settings.sync.enabled, peerIdsKey, folders.length, discoverRemoteOffers]);
 
   useEffect(() => {
     if (!isTauri()) return;

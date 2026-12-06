@@ -3,8 +3,8 @@ use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, AtomicIsize};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub struct Database {
     pub conn: Mutex<Connection>,
@@ -12,6 +12,22 @@ pub struct Database {
     pub images_dir: PathBuf,
     pub sync_trash_dir: PathBuf,
     pub sync_partial_dir: PathBuf,
+    settings_cache: RwLock<Option<AppSettings>>,
+    settings_corrupt: AtomicBool,
+}
+
+#[cfg(unix)]
+fn set_unix_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.mode() & 0o777 != mode {
+            perms.set_mode(mode);
+            if let Err(e) = std::fs::set_permissions(path, perms) {
+                eprintln!("[doraemon][db] failed to set permissions on {}: {e}", path.display());
+            }
+        }
+    }
 }
 
 /// Builds a `std::process::Command` that suppresses console window flashes on Windows GUI builds.
@@ -75,13 +91,20 @@ impl Database {
         std::fs::create_dir_all(&sync_partial_dir)
             .map_err(|e| format!("Failed to create sync partial dir: {e}"))?;
 
+        #[cfg(unix)]
+        for dir in [&data_dir, &images_dir, &sync_trash_dir, &sync_partial_dir] {
+            set_unix_mode(dir, 0o700);
+        }
+
         let db_path = data_dir.join("doraemon.db");
         let conn = Connection::open(&db_path)
             .map_err(|e| format!("Failed to open SQLite database: {e}"))?;
 
         conn.execute_batch(
             "
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS settings (
@@ -254,10 +277,20 @@ impl Database {
             images_dir,
             sync_trash_dir,
             sync_partial_dir,
+            settings_cache: RwLock::new(None),
+            settings_corrupt: AtomicBool::new(false),
         };
         db.migrate_clipboard_columns()?;
         db.seed_defaults()?;
         db.ensure_device_identity();
+        #[cfg(unix)]
+        for file in [
+            db_path,
+            db.data_dir.join("doraemon.db-wal"),
+            db.data_dir.join("doraemon.db-shm"),
+        ] {
+            set_unix_mode(&file, 0o600);
+        }
         Ok(db)
     }
 
@@ -296,6 +329,9 @@ impl Database {
 
     fn ensure_device_identity(&self) {
         let mut settings = self.load_settings();
+        if self.settings_corrupt.load(Ordering::SeqCst) {
+            return;
+        }
         let mut changed = false;
         if settings.sync.device_id.trim().is_empty() {
             settings.sync.device_id = uuid::Uuid::new_v4().to_string();
@@ -366,29 +402,80 @@ impl Database {
         Ok(())
     }
 
+    fn read_settings_from_conn(
+        &self,
+        conn: &Connection,
+    ) -> Result<(AppSettings, Option<String>), String> {
+        let raw = match conn.query_row(
+            "SELECT value FROM settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(s) => Some(s),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        match raw {
+            Some(s) => match serde_json::from_str::<AppSettings>(&s) {
+                Ok(mut settings) => {
+                    // Backfill newly introduced shortcut keys for existing configs without overriding explicitly cleared ("") bindings.
+                    for (k, v) in AppSettings::default().shortcuts {
+                        settings.shortcuts.entry(k).or_insert(v);
+                    }
+                    self.settings_corrupt.store(false, Ordering::SeqCst);
+                    Ok((settings, Some(s)))
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[doraemon][db] failed to parse app_settings JSON ({e}); preserving raw value in app_settings_corrupt_backup"
+                    );
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO settings (key, value) VALUES ('app_settings_corrupt_backup', ?1)",
+                        params![s],
+                    );
+                    self.settings_corrupt.store(true, Ordering::SeqCst);
+                    Ok((AppSettings::default(), Some(s)))
+                }
+            },
+            None => {
+                self.settings_corrupt.store(false, Ordering::SeqCst);
+                Ok((AppSettings::default(), None))
+            }
+        }
+    }
+
+    pub fn invalidate_settings_cache(&self) {
+        if let Ok(mut cache) = self.settings_cache.write() {
+            *cache = None;
+        }
+    }
+
     pub fn load_settings(&self) -> AppSettings {
+        if let Ok(cache) = self.settings_cache.read() {
+            if let Some(cached) = cache.as_ref() {
+                return cached.clone();
+            }
+        }
         let conn = match self.conn.lock() {
             Ok(c) => c,
             Err(_) => return AppSettings::default(),
         };
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'app_settings'",
-                [],
-                |r| r.get(0),
-            )
-            .ok();
-        match raw {
-            Some(s) => {
-                let mut settings = serde_json::from_str::<AppSettings>(&s).unwrap_or_default();
-                // Backfill newly introduced shortcut keys for existing configs without overriding explicitly cleared ("") bindings.
-                for (k, v) in AppSettings::default().shortcuts {
-                    settings.shortcuts.entry(k).or_insert(v);
-                }
-                settings
+        if let Ok(cache) = self.settings_cache.read() {
+            if let Some(cached) = cache.as_ref() {
+                return cached.clone();
             }
-            None => AppSettings::default(),
         }
+        let (settings, _) = match self.read_settings_from_conn(&conn) {
+            Ok(res) => res,
+            Err(e) => {
+                eprintln!("[doraemon][db] failed to read app_settings: {e}");
+                return AppSettings::default();
+            }
+        };
+        if let Ok(mut cache) = self.settings_cache.write() {
+            *cache = Some(settings.clone());
+        }
+        settings
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
@@ -400,7 +487,36 @@ impl Database {
             params![json],
         )
         .map_err(|e| e.to_string())?;
+        self.settings_corrupt.store(false, Ordering::SeqCst);
+        if let Ok(mut cache) = self.settings_cache.write() {
+            *cache = Some(settings.clone());
+        }
         Ok(())
+    }
+
+    pub fn update_settings<F>(&self, mutate: F) -> Result<AppSettings, String>
+    where
+        F: FnOnce(&mut AppSettings),
+    {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let (mut settings, raw) = self.read_settings_from_conn(&conn)?;
+        if self.settings_corrupt.load(Ordering::SeqCst) {
+            return Err("当前配置 JSON 已损坏并已备份，为避免覆盖原配置已跳过自动写入".to_string());
+        }
+        mutate(&mut settings);
+        let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
+        if raw.as_deref() != Some(json.as_str()) {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![json],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Ok(mut cache) = self.settings_cache.write() {
+            *cache = Some(settings.clone());
+        }
+        Ok(settings)
     }
 }
 
@@ -579,6 +695,16 @@ extern "C" {
         service: *const std::ffi::c_char,
         account: *const std::ffi::c_char,
     ) -> *mut std::ffi::c_char;
+    fn doraemon_keychain_get_status(
+        service: *const std::ffi::c_char,
+        account: *const std::ffi::c_char,
+        out_status: *mut i32,
+    ) -> *mut std::ffi::c_char;
+    fn doraemon_keychain_add_new(
+        service: *const std::ffi::c_char,
+        account: *const std::ffi::c_char,
+        secret: *const std::ffi::c_char,
+    ) -> i32;
     fn doraemon_keychain_delete(
         service: *const std::ffi::c_char,
         account: *const std::ffi::c_char,
@@ -593,6 +719,62 @@ pub fn secret_storage_kind() -> &'static str {
     #[cfg(not(target_os = "macos"))]
     {
         "local"
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeychainLookup {
+    Found(String),
+    NotFound,
+    Error(i32),
+}
+
+#[cfg(target_os = "macos")]
+pub fn keychain_get_checked(service: &str, account: &str) -> KeychainLookup {
+    const ERR_SEC_PARAM: i32 = -50;
+    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+    let Ok(svc) = std::ffi::CString::new(service) else {
+        return KeychainLookup::Error(ERR_SEC_PARAM);
+    };
+    let Ok(acct) = std::ffi::CString::new(account) else {
+        return KeychainLookup::Error(ERR_SEC_PARAM);
+    };
+    let mut status: i32 = 0;
+    unsafe {
+        let ptr = doraemon_keychain_get_status(svc.as_ptr(), acct.as_ptr(), &mut status);
+        if !ptr.is_null() {
+            let s = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            doraemon_sel_free_str(ptr);
+            if status == 0 {
+                return KeychainLookup::Found(s);
+            }
+        }
+    }
+    if status == ERR_SEC_ITEM_NOT_FOUND {
+        KeychainLookup::NotFound
+    } else {
+        KeychainLookup::Error(status)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn keychain_add_new(service: &str, account: &str, secret: &str) -> Result<(), i32> {
+    const ERR_SEC_PARAM: i32 = -50;
+    let Ok(svc) = std::ffi::CString::new(service) else {
+        return Err(ERR_SEC_PARAM);
+    };
+    let Ok(acct) = std::ffi::CString::new(account) else {
+        return Err(ERR_SEC_PARAM);
+    };
+    let Ok(sec) = std::ffi::CString::new(secret) else {
+        return Err(ERR_SEC_PARAM);
+    };
+    let status = unsafe { doraemon_keychain_add_new(svc.as_ptr(), acct.as_ptr(), sec.as_ptr()) };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(status)
     }
 }
 
@@ -937,5 +1119,92 @@ mod tests {
             assert_eq!(resolve_command_path("/bin/sh"), Some(PathBuf::from("/bin/sh")));
             assert!(command_exists("sh"));
         }
+    }
+
+    #[test]
+    fn update_settings_persists_atomically_and_updates_cache() {
+        let dir = std::env::temp_dir().join(format!("doraemon-db-upd-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(dir.clone()).expect("open db");
+        let initial = db.load_settings();
+        assert!(!initial.sync.device_id.trim().is_empty());
+
+        let updated = db
+            .update_settings(|s| {
+                s.theme = "dark".to_string();
+                s.menubar.hidden_bar_collapsed = true;
+            })
+            .expect("update_settings");
+        assert_eq!(updated.theme, "dark");
+        assert!(updated.menubar.hidden_bar_collapsed);
+
+        let cached = db.load_settings();
+        assert_eq!(cached.theme, "dark");
+        assert!(cached.menubar.hidden_bar_collapsed);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let db_mode = std::fs::metadata(dir.join("doraemon.db"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(db_mode, 0o600);
+        }
+
+        drop(db);
+        let reopened = Database::open(dir.clone()).expect("reopen db");
+        let loaded = reopened.load_settings();
+        assert_eq!(loaded.theme, "dark");
+        assert!(loaded.menubar.hidden_bar_collapsed);
+        assert_eq!(loaded.sync.device_id, initial.sync.device_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_app_settings_is_backed_up_and_preserved() {
+        let dir = std::env::temp_dir().join(format!("doraemon-db-corrupt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let raw_corrupt = "{corrupt-json";
+        {
+            let conn = Connection::open(dir.join("doraemon.db")).expect("open seed conn");
+            conn.execute_batch(
+                "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            )
+            .expect("create settings table");
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)",
+                params![raw_corrupt],
+            )
+            .expect("seed corrupt app_settings");
+        }
+
+        let db = Database::open(dir.clone()).expect("open db with corrupt settings");
+        assert_eq!(db.load_settings().theme, AppSettings::default().theme);
+        assert!(db.update_settings(|s| s.theme = "dark".to_string()).is_err());
+
+        {
+            let conn = db.conn.lock().expect("lock conn");
+            let current: String = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'app_settings'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("read app_settings");
+            let backup: String = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'app_settings_corrupt_backup'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("read app_settings_corrupt_backup");
+            assert_eq!(current, raw_corrupt);
+            assert_eq!(backup, raw_corrupt);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

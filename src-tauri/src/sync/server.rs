@@ -1,9 +1,9 @@
 use crate::db::Database;
 use crate::sync::diff::{
-    compile_ignore_matcher, compute_file_sha256, has_exact_case_entry, is_same_file_identity,
-    metadata_is_executable, metadata_mtime_ms, move_distinct_file, normalize_and_validate_rel_path,
-    resolve_safe_path, scan_local_folder, set_file_mtime_and_exec, strip_sync_conflict_suffix,
-    two_stage_case_rename, FileEntry,
+    compile_ignore_matcher, compute_file_sha256, has_exact_case_entry, is_protected_ignore_file,
+    is_same_file_identity, metadata_is_executable, metadata_mtime_ms, move_distinct_file,
+    normalize_and_validate_rel_path, resolve_safe_path, scan_local_folder, set_file_mtime_and_exec,
+    strip_sync_conflict_suffix, two_stage_case_rename, FileEntry,
 };
 use crate::sync::tailscale::{
     is_tailscale_ip, normalize_and_validate_tailnet_address, whois_peer_node_id,
@@ -30,9 +30,12 @@ use std::path::Path;
 use std::sync::Arc;
 use tauri::AppHandle;
 
-const MAX_HTTP_CHUNK_BYTES: usize = 8 * 1024 * 1024; // 8 MiB hard cap (client sends 4 MiB chunks)
+pub const MAX_HTTP_CHUNK_BYTES: usize = 8 * 1024 * 1024; // 8 MiB hard cap (client sends 4 MiB chunks)
 const MAX_PAIR_ATTEMPTS: u32 = 5;
 const LEASE_TTL_MS: i64 = 60_000;
+const MAX_ACK_ENTRIES: usize = 50_000;
+const MAX_ACTIVE_UPLOADS: usize = 256;
+const UPLOAD_SESSION_TTL_MS: i64 = 6 * 3_600_000;
 pub const SYNC_SESSION_HEADER: &str = "x-sync-session";
 
 #[derive(Clone)]
@@ -295,12 +298,15 @@ fn is_path_blocked_by_matcher(
     rel: &str,
     allow_conflict_copy: bool,
 ) -> bool {
+    if is_protected_ignore_file(rel) {
+        return true;
+    }
     if !matcher.is_match(rel) {
         return false;
     }
     if allow_conflict_copy {
         if let Some(base_rel) = strip_sync_conflict_suffix(rel) {
-            return matcher.is_match(&base_rel);
+            return is_protected_ignore_file(&base_rel) || matcher.is_match(&base_rel);
         }
     }
     true
@@ -780,32 +786,41 @@ async fn handle_lock(
         ));
     }
 
-    if let Some(existing) = locks.get(&folder_id) {
-        if existing.expires_at > now {
-            let same_session = existing.device_id == peer.id
-                && req
-                    .session_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|sid| {
-                        constant_time_eq(sid.as_bytes(), existing.session_id.as_bytes())
-                    });
-            if !same_session {
+    let requested_sid = match req.session_id.as_deref() {
+        Some(raw) => {
+            let sid = raw.trim();
+            let valid_renewal = !sid.is_empty()
+                && locks.get(&folder_id).is_some_and(|existing| {
+                    existing.expires_at > now
+                        && existing.device_id == peer.id
+                        && constant_time_eq(sid.as_bytes(), existing.session_id.as_bytes())
+                });
+            if !valid_renewal {
+                if locks.get(&folder_id).is_some_and(|e| e.expires_at <= now) {
+                    locks.remove(&folder_id);
+                }
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
-                    format!("目录正被 {} 锁定同步中", existing.device_id),
+                    "同步租约已过期或已被其他会话占用，无法续租",
                 ));
             }
+            Some(sid.to_string())
         }
-    }
+        None => {
+            if let Some(existing) = locks.get(&folder_id) {
+                if existing.expires_at > now {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        format!("目录正被 {} 锁定同步中", existing.device_id),
+                    ));
+                }
+            }
+            None
+        }
+    };
 
     let _ = req.device_id;
-    let session_id = req
-        .session_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let session_id = requested_sid.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let expires_at = now + LEASE_TTL_MS;
     locks.insert(
         folder_id,
@@ -844,10 +859,9 @@ async fn handle_unlock(
         .lock()
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if let Some(existing) = locks.get(&folder_id) {
-        if existing.expires_at <= now {
-            locks.remove(&folder_id);
-        } else if existing.device_id == peer.id
-            && constant_time_eq(sid.as_bytes(), existing.session_id.as_bytes())
+        if existing.expires_at <= now
+            || (existing.device_id == peer.id
+                && constant_time_eq(sid.as_bytes(), existing.session_id.as_bytes()))
         {
             locks.remove(&folder_id);
         } else {
@@ -1134,8 +1148,44 @@ async fn handle_init_upload(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "SHA-256 格式无效"));
     }
 
+    fs::create_dir_all(&ctx.db.sync_partial_dir)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     ensure_disk_space(Path::new(&folder.local_path), req.total_size)
         .map_err(|e| ApiError::new(StatusCode::INSUFFICIENT_STORAGE, e))?;
+    ensure_disk_space(&ctx.db.sync_partial_dir, req.total_size)
+        .map_err(|e| ApiError::new(StatusCode::INSUFFICIENT_STORAGE, e))?;
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let stale_parts: Vec<std::path::PathBuf> = {
+        let mut map = ctx
+            .runtime
+            .uploads
+            .lock()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let mut expired = Vec::new();
+        // Evict stale upload sessions older than 6 hours and prune unreferenced `.part` files.
+        map.retain(|_, u| {
+            if now - u.updated_at < UPLOAD_SESSION_TTL_MS {
+                true
+            } else {
+                expired.push(u.part_path.clone());
+                false
+            }
+        });
+        let active_paths: std::collections::HashSet<&Path> =
+            map.values().map(|u| u.part_path.as_path()).collect();
+        expired.retain(|p| !active_paths.contains(p.as_path()));
+        if map.len() >= MAX_ACTIVE_UPLOADS {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "活跃上传会话数已达上限，请稍后重试",
+            ));
+        }
+        expired
+    };
+    for stale in stale_parts {
+        let _ = fs::remove_file(stale);
+    }
 
     // Deterministic partial filename enables automatic resumable uploads across disconnects.
     let safe_fid: String = folder_id
@@ -1146,8 +1196,6 @@ async fn handle_init_upload(
         .db
         .sync_partial_dir
         .join(format!("{safe_fid}-{expected_sha}.part"));
-    fs::create_dir_all(&ctx.db.sync_partial_dir)
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
     let received_bytes = if existing_len <= req.total_size {
@@ -1158,10 +1206,18 @@ async fn handle_init_upload(
     };
 
     let upload_id = uuid::Uuid::new_v4().to_string();
-    let now = chrono::Utc::now().timestamp_millis();
-    if let Ok(mut map) = ctx.runtime.uploads.lock() {
-        // Evict stale upload sessions older than 6 hours.
-        map.retain(|_, u| now - u.updated_at < 6 * 3_600_000);
+    {
+        let mut map = ctx
+            .runtime
+            .uploads
+            .lock()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if map.len() >= MAX_ACTIVE_UPLOADS {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "活跃上传会话数已达上限，请稍后重试",
+            ));
+        }
         map.insert(
             upload_id.clone(),
             ActiveUpload {
@@ -1222,6 +1278,7 @@ async fn handle_put_upload_chunk(
         let mut f = OpenOptions::new()
             .create(true)
             .write(true)
+            .truncate(false)
             .open(&part_path)
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         f.seek(SeekFrom::Start(q.offset))
@@ -1612,8 +1669,19 @@ async fn handle_ack(
 ) -> Result<StatusCode, ApiError> {
     let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
-    ensure_folder_writable(&folder)?;
+    if folder.paused {
+        return Err(ApiError::new(
+            StatusCode::LOCKED,
+            format!("对端目录「{}」已暂停同步", folder.name),
+        ));
+    }
     ensure_valid_lease(&ctx, &folder_id, &peer, &headers)?;
+    if req.entries.len() > MAX_ACK_ENTRIES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("单次 ack 条目数超过上限 ({MAX_ACK_ENTRIES})"),
+        ));
+    }
     let matcher =
         compile_ignore_matcher(Some(Path::new(&folder.local_path)), &folder.ignore_patterns);
     let mut normalized_entries: Vec<(String, AckEntry)> = Vec::with_capacity(req.entries.len());
@@ -1630,46 +1698,69 @@ async fn handle_ack(
     }
 
     let now = chrono::Utc::now().timestamp_millis();
-    let conn = ctx
-        .db
-        .conn
-        .lock()
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    for (rel, e) in normalized_entries {
-        if e.deleted {
-            let _ = conn.execute(
-                "DELETE FROM sync_manifest WHERE folder_id = ?1 AND rel_path = ?2",
-                params![folder_id, rel],
-            );
-        } else {
-            let _ = conn.execute(
-                "INSERT INTO sync_manifest (folder_id, rel_path, entry_type, size, mtime_ms, sha256, executable, synced_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(folder_id, rel_path) DO UPDATE SET
-                   entry_type = excluded.entry_type,
-                   size = excluded.size,
-                   mtime_ms = excluded.mtime_ms,
-                   sha256 = excluded.sha256,
-                   executable = excluded.executable,
-                   synced_at = excluded.synced_at",
-                params![
-                    folder_id,
-                    rel,
-                    e.entry_type,
-                    e.size as i64,
-                    e.mtime_ms,
-                    e.sha256,
-                    if e.executable { 1 } else { 0 },
-                    now
-                ],
-            );
+    let db = Arc::clone(&ctx.db);
+    let fid = folder_id.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let mut conn = db
+            .conn
+            .lock()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        {
+            let mut del_stmt = tx
+                .prepare("DELETE FROM sync_manifest WHERE folder_id = ?1 AND rel_path = ?2")
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let mut upsert_stmt = tx
+                .prepare(
+                    "INSERT INTO sync_manifest (folder_id, rel_path, entry_type, size, mtime_ms, sha256, executable, synced_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(folder_id, rel_path) DO UPDATE SET
+                       entry_type = excluded.entry_type,
+                       size = excluded.size,
+                       mtime_ms = excluded.mtime_ms,
+                       sha256 = excluded.sha256,
+                       executable = excluded.executable,
+                       synced_at = excluded.synced_at",
+                )
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            for (rel, e) in normalized_entries {
+                if e.deleted {
+                    del_stmt
+                        .execute(params![fid, rel])
+                        .map_err(|err| {
+                            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+                        })?;
+                } else {
+                    upsert_stmt
+                        .execute(params![
+                            fid,
+                            rel,
+                            e.entry_type,
+                            e.size as i64,
+                            e.mtime_ms,
+                            e.sha256,
+                            if e.executable { 1 } else { 0 },
+                            now
+                        ])
+                        .map_err(|err| {
+                            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+                        })?;
+                }
+            }
         }
-    }
-    let _ = conn.execute(
-        "UPDATE sync_folders SET last_sync_at = ?1, last_status = CASE WHEN last_status = 'error' THEN 'ok' ELSE last_status END WHERE id = ?2",
-        params![now, folder_id],
-    );
-    drop(conn);
+        tx.execute(
+            "UPDATE sync_folders SET last_sync_at = ?1, last_status = CASE WHEN last_status = 'error' THEN 'ok' ELSE last_status END WHERE id = ?2",
+            params![now, fid],
+        )
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        tx.commit()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     if let Some(app) = &ctx.app {
         crate::sync::refresh_sync_tray_badge(app);
     }
@@ -1705,5 +1796,26 @@ mod tests {
         let unavailable =
             verify_expected_node_id(Some("nNodeA"), Err("timeout".to_string())).unwrap_err();
         assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn blocks_doraemonignore_case_insensitively_even_for_conflict_copies() {
+        let m = compile_ignore_matcher(None, &[]);
+        for p in [
+            ".doraemonignore",
+            ".DoraemonIgnore",
+            "sub/.DORAEMONIGNORE",
+            ".doraemonignore.sync-conflict-20261205-201500-mac",
+            "sub/.DoraemonIgnore.sync-conflict-20261205-201500-mac",
+        ] {
+            assert!(is_path_blocked_by_matcher(&m, p, false), "should block {p}");
+            assert!(is_path_blocked_by_matcher(&m, p, true), "should block conflict {p}");
+        }
+        assert!(!is_path_blocked_by_matcher(&m, "notes/readme.md", false));
+        assert!(!is_path_blocked_by_matcher(
+            &m,
+            "notes/readme.sync-conflict-20261205-201500-mac.md",
+            true
+        ));
     }
 }

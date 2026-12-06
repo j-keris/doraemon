@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 #[cfg(target_os = "macos")]
@@ -27,6 +28,11 @@ const CODE_HEURISTIC_MAX_BYTES: usize = 16_384;
 const PREVIEW_MAX_CHARS: usize = 300;
 const MAX_IMAGE_PIXELS: u64 = 8192 * 8192;
 const MAX_IMAGE_RAW_BYTES: usize = 64 * 1024 * 1024;
+static CACHED_POLL_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn update_cached_poll_ms(ms: u64) {
+    CACHED_POLL_MS.store(ms.clamp(250, 10_000), Ordering::Relaxed);
+}
 
 /// Concealed/transient pasteboard UTI markers borrowed from devoo privacy.js & macos-clipboard.m.
 const CONCEALED_EXACT_TYPES: &[&str] = &[
@@ -392,11 +398,11 @@ pub fn strip_to_plain_text(raw: &str) -> String {
     let without_tags = tag_re.replace_all(raw, " ");
     let unescaped = without_tags
         .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
-        .replace("&#39;", "'");
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
     let lines: Vec<String> = unescaped
         .replace("\r\n", "\n")
         .lines()
@@ -673,6 +679,7 @@ fn record_text_entry(
     saved
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_image_entry(
     state: &AppState,
     width: u32,
@@ -809,15 +816,17 @@ fn write_text_with_hash_suppression<F>(
 where
     F: FnOnce(&str) -> Result<(), String>,
 {
-    let new_hash = hash_text(text);
+    let new_hash = hash_text(truncate_utf8_safe(text, MAX_TEXT_BYTES));
     let prev_hash = {
         let mut guard = last_hash.lock().map_err(|e| e.to_string())?;
-        std::mem::replace(&mut *guard, new_hash)
+        std::mem::replace(&mut *guard, new_hash.clone())
     };
     let res = writer(text);
     if res.is_err() {
         if let Ok(mut guard) = last_hash.lock() {
-            *guard = prev_hash;
+            if *guard == new_hash {
+                *guard = prev_hash;
+            }
         }
     }
     res
@@ -854,10 +863,10 @@ pub fn write_sensitive_text_to_clipboard(state: &AppState, text: &str) -> Result
 
 /// Write plain text to the system clipboard with echo suppression on `last_clipboard_hash`.
 pub fn write_text_to_clipboard(state: &AppState, text: &str) -> Result<(), String> {
-    let new_hash = hash_text(text);
+    let new_hash = hash_text(truncate_utf8_safe(text, MAX_TEXT_BYTES));
     let prev_hash = {
         let mut guard = state.last_clipboard_hash.lock().map_err(|e| e.to_string())?;
-        std::mem::replace(&mut *guard, new_hash)
+        std::mem::replace(&mut *guard, new_hash.clone())
     };
     let res = arboard::Clipboard::new()
         .map_err(|e| format!("无法访问系统剪贴板: {e}"))
@@ -867,17 +876,19 @@ pub fn write_text_to_clipboard(state: &AppState, text: &str) -> Result<(), Strin
         });
     if res.is_err() {
         if let Ok(mut guard) = state.last_clipboard_hash.lock() {
-            *guard = prev_hash;
+            if *guard == new_hash {
+                *guard = prev_hash;
+            }
         }
     }
     res
 }
 
 async fn write_text_to_clipboard_async(state: &AppState, text: String) -> Result<(), String> {
-    let new_hash = hash_text(&text);
+    let new_hash = hash_text(truncate_utf8_safe(&text, MAX_TEXT_BYTES));
     let prev_hash = {
         let mut guard = state.last_clipboard_hash.lock().map_err(|e| e.to_string())?;
-        std::mem::replace(&mut *guard, new_hash)
+        std::mem::replace(&mut *guard, new_hash.clone())
     };
     let res = tokio::task::spawn_blocking(move || {
         arboard::Clipboard::new()
@@ -892,7 +903,9 @@ async fn write_text_to_clipboard_async(state: &AppState, text: String) -> Result
     .and_then(|r| r);
     if res.is_err() {
         if let Ok(mut guard) = state.last_clipboard_hash.lock() {
-            *guard = prev_hash;
+            if *guard == new_hash {
+                *guard = prev_hash;
+            }
         }
     }
     res
@@ -907,7 +920,7 @@ async fn write_rgba_to_clipboard_async(
 ) -> Result<(), String> {
     let prev_hash = {
         let mut guard = state.last_clipboard_hash.lock().map_err(|e| e.to_string())?;
-        std::mem::replace(&mut *guard, new_hash)
+        std::mem::replace(&mut *guard, new_hash.clone())
     };
     let res = tokio::task::spawn_blocking(move || {
         arboard::Clipboard::new()
@@ -926,7 +939,9 @@ async fn write_rgba_to_clipboard_async(
     .and_then(|r| r);
     if res.is_err() {
         if let Ok(mut guard) = state.last_clipboard_hash.lock() {
-            *guard = prev_hash;
+            if *guard == new_hash {
+                *guard = prev_hash;
+            }
         }
     }
     res
@@ -943,15 +958,32 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
 
             loop {
                 let state = app.state::<AppState>();
-                let settings = state.db.load_settings();
-                let poll_ms = settings.clipboard_poll_ms.clamp(250, 10_000);
+                let mut poll_ms = CACHED_POLL_MS.load(Ordering::Relaxed);
+                if poll_ms == 0 {
+                    poll_ms = state.db.load_settings().clipboard_poll_ms.clamp(250, 10_000);
+                    CACHED_POLL_MS.store(poll_ms, Ordering::Relaxed);
+                }
                 std::thread::sleep(Duration::from_millis(poll_ms));
 
-                if state
-                    .clipboard_capture_suppressed
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                {
+                if state.clipboard_capture_suppressed.load(Ordering::SeqCst) {
                     continue;
+                }
+
+                #[cfg(target_os = "macos")]
+                if let Some(count) = macos_pasteboard_change_count() {
+                    let suppressed_count =
+                        state.clipboard_suppressed_change_count.load(Ordering::SeqCst);
+                    if suppressed_count >= 0 && count == suppressed_count {
+                        last_change_count = Some(count);
+                        state
+                            .clipboard_suppressed_change_count
+                            .store(-1, Ordering::SeqCst);
+                        continue;
+                    }
+                    if last_change_count == Some(count) {
+                        continue;
+                    }
+                    last_change_count = Some(count);
                 }
 
                 if clipboard.is_none() {
@@ -961,28 +993,11 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                     continue;
                 };
 
-                #[cfg(target_os = "macos")]
-                if let Some(count) = macos_pasteboard_change_count() {
-                    let suppressed_count = state
-                        .clipboard_suppressed_change_count
-                        .load(std::sync::atomic::Ordering::SeqCst);
-                    if suppressed_count >= 0 && count == suppressed_count {
-                        last_change_count = Some(count);
-                        state
-                            .clipboard_suppressed_change_count
-                            .store(-1, std::sync::atomic::Ordering::SeqCst);
-                        continue;
-                    }
-                    if last_change_count == Some(count) {
-                        continue;
-                    }
-                    last_change_count = Some(count);
-                }
-
                 // Prefer non-empty text over preview bitmap (Excel/Word/Keynote copy both, per devoo classifier.js).
                 if let Ok(text) = cb.get_text() {
                     if !text.trim().is_empty() {
-                        let hash = hash_text(&text);
+                        let content = truncate_utf8_safe(&text, MAX_TEXT_BYTES);
+                        let hash = hash_text(content);
                         let changed = {
                             let Ok(mut last) = state.last_clipboard_hash.lock() else {
                                 continue;
@@ -998,6 +1013,8 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                             continue;
                         }
 
+                        let settings = state.db.load_settings();
+                        update_cached_poll_ms(settings.clipboard_poll_ms);
                         let meta = query_macos_pasteboard_meta();
                         if has_concealed_pasteboard_marker(&meta.types)
                             || is_ignored_app(
@@ -1008,12 +1025,15 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                         {
                             continue;
                         }
+                        if state.clipboard_capture_suppressed.load(Ordering::SeqCst) {
+                            continue;
+                        }
 
                         let source = (!meta.app_name.is_empty()).then_some(meta.app_name.as_str());
                         let bundle = (!meta.bundle_id.is_empty()).then_some(meta.bundle_id.as_str());
                         if record_text_entry(
                             &state,
-                            &text,
+                            content,
                             &hash,
                             source,
                             bundle,
@@ -1050,6 +1070,8 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                         continue;
                     }
 
+                    let settings = state.db.load_settings();
+                    update_cached_poll_ms(settings.clipboard_poll_ms);
                     let meta = query_macos_pasteboard_meta();
                     if has_concealed_pasteboard_marker(&meta.types)
                         || is_ignored_app(
@@ -1058,6 +1080,9 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                             &settings.clipboard_ignored_apps,
                         )
                     {
+                        continue;
+                    }
+                    if state.clipboard_capture_suppressed.load(Ordering::SeqCst) {
                         continue;
                     }
 
@@ -1521,7 +1546,7 @@ pub async fn paste_clipboard_item(
         if !keep_open {
             crate::commands::system::show_clipboard_window_preserve_target(&app);
         }
-        return Ok(ClipboardPasteResult {
+        Ok(ClipboardPasteResult {
             success: true,
             copied: true,
             pasted: false,
@@ -1529,7 +1554,7 @@ pub async fn paste_clipboard_item(
             reason: Some(reason),
             error: None,
             item: updated_item,
-        });
+        })
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1658,8 +1683,12 @@ pub async fn get_current_clipboard_image() -> Result<Option<String>, String> {
             Ok(img) => img,
             Err(_) => return Ok(None),
         };
+        let pixels = (img.width as u64).saturating_mul(img.height as u64);
         if img.width == 0 || img.height == 0 {
             return Ok(None);
+        }
+        if pixels > MAX_IMAGE_PIXELS || img.bytes.len() > MAX_IMAGE_RAW_BYTES {
+            return Err("剪贴板图片尺寸或体积过大（超过安全限制）".to_string());
         }
         let png = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes)?;
         Ok(Some(format!(
@@ -1728,6 +1757,10 @@ mod tests {
             "Hello & world"
         );
         assert_eq!(
+            strip_to_plain_text("<p>&amp;lt;script&amp;gt;</p>"),
+            "&lt;script&gt;"
+        );
+        assert_eq!(
             strip_to_plain_text("<p>Hello&nbsp; <b>world</b></p>\r\n<div>  foo &amp; bar  </div>"),
             "Hello world\nfoo & bar"
         );
@@ -1772,5 +1805,14 @@ mod tests {
         });
         assert!(err.is_err());
         assert_eq!(*last_hash.lock().unwrap(), expected);
+
+        // Concurrent newer hash must not be overwritten when an older write fails.
+        let newer = hash_text("concurrent-newer");
+        let err2 = write_text_with_hash_suppression(&last_hash, "stale-secret", |_| {
+            *last_hash.lock().unwrap() = newer.clone();
+            Err("stale write failed".to_string())
+        });
+        assert!(err2.is_err());
+        assert_eq!(*last_hash.lock().unwrap(), newer);
     }
 }

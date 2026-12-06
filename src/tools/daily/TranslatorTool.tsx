@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeftRight,
   ChevronDown,
@@ -173,6 +173,7 @@ export default function TranslatorTool() {
   const [result, setResult] = useState<TranslateResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const translateSeqRef = useRef(0);
 
   const [configOpen, setConfigOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -283,6 +284,7 @@ export default function TranslatorTool() {
         return;
       }
 
+      const seq = ++translateSeqRef.current;
       setLoading(true);
       setError(null);
       try {
@@ -300,6 +302,7 @@ export default function TranslatorTool() {
             })
           : await translateInBrowserPreview(text, src, tgt, requestConfig);
 
+        if (seq !== translateSeqRef.current) return;
         setResult(res);
         if (isTauri()) {
           void loadHistory();
@@ -320,9 +323,12 @@ export default function TranslatorTool() {
           });
         }
       } catch (e) {
+        if (seq !== translateSeqRef.current) return;
         setError(e instanceof Error ? e.message : String(e));
       } finally {
-        setLoading(false);
+        if (seq === translateSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [apiKeyDraft, draftConfig, loadHistory, sourceLang, sourceText, targetLang, toast],

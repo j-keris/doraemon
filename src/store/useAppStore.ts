@@ -36,6 +36,7 @@ interface AppStore {
   toggleSidebar: () => void;
   setPerformanceMode: (enabled: boolean) => void;
   setShortcutWarnings: (warnings: string[]) => void;
+  syncResolvedTheme: () => void;
   syncSettingsFromEvent: (settings: AppSettings) => void;
   loadBootstrap: (options?: { skipPlatformInfo?: boolean }) => Promise<void>;
   updateSettings: (partial: Partial<AppSettings>) => Promise<void>;
@@ -133,6 +134,7 @@ export function applyThemeClass(theme: AppSettings["theme"]): "light" | "dark" {
 }
 
 const initialSettings = loadLocalSettings();
+let settingsRevision = 0;
 
 export const useAppStore = create<AppStore>((set, get) => ({
   activeTool: "clipboard",
@@ -163,7 +165,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   setShortcutWarnings: (warnings) => set({ shortcutWarnings: warnings }),
 
+  syncResolvedTheme: () => {
+    const resolvedTheme = applyThemeClass(get().settings.theme);
+    if (get().resolvedTheme !== resolvedTheme) {
+      set({ resolvedTheme });
+    }
+  },
+
   syncSettingsFromEvent: (rawSettings) => {
+    settingsRevision += 1;
     const settings = stripSensitiveSettings(normalizeSettings(rawSettings));
     const resolvedTheme = applyThemeClass(settings.theme);
     set({ settings, resolvedTheme });
@@ -171,6 +181,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   loadBootstrap: async (options) => {
+    const startRev = settingsRevision;
     const perf = loadPerformanceMode();
     applyPerformanceClass(perf);
 
@@ -179,7 +190,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (isTauri()) {
       try {
         settings = stripSensitiveSettings(normalizeSettings(await api.getSettings()));
-        persistLocalSettings(settings);
       } catch (e) {
         console.warn("Failed to load settings from backend:", e);
       }
@@ -205,8 +215,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
         dataDir: "browser://localStorage",
       };
     }
-    const resolvedTheme = applyThemeClass(settings.theme);
-    set({ settings, platformInfo, resolvedTheme, performanceMode: perf });
+    if (settingsRevision === startRev) {
+      persistLocalSettings(settings);
+      const resolvedTheme = applyThemeClass(settings.theme);
+      set({ settings, platformInfo, resolvedTheme, performanceMode: perf });
+    } else {
+      set({ platformInfo, performanceMode: perf });
+    }
   },
 
   refreshPlatformInfo: async () => {
@@ -220,6 +235,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   updateSettings: async (partial) => {
+    settingsRevision += 1;
     const next: AppSettings = stripSensitiveSettings({
       ...get().settings,
       ...partial,
@@ -278,6 +294,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
     const transition = doc.startViewTransition(() => {
       flushSync(() => {
+        settingsRevision += 1;
         applyThemeClass(nextPref);
         set((s) => ({
           settings: { ...s.settings, theme: nextPref },

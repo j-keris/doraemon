@@ -584,7 +584,8 @@ export function htmlEntitiesDecode(text: string): string {
       const cp = parseInt(body.slice(1), 10);
       return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
     }
-    return HTML_NAMED_ENTITIES[body.toLowerCase()] ?? match;
+    const key = body.toLowerCase();
+    return Object.hasOwn(HTML_NAMED_ENTITIES, key) ? HTML_NAMED_ENTITIES[key] : match;
   });
 }
 

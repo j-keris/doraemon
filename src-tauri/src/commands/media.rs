@@ -15,18 +15,112 @@ use image::{
 use qrcode::{render::svg, EcLevel, QrCode};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufWriter, Write as _};
-use std::path::{Path, PathBuf};
+use std::io::{BufWriter, Read as _, Write as _};
+use std::path::{Component, Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::State;
+use tauri::{State, WebviewWindow};
 
 const MAX_RESIZE_PIXELS: u64 = 200_000_000;
+const MAX_QR_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ICON_SIZES: usize = 32;
 static FFMPEG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+fn validate_no_traversal(raw: &str, label: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() {
+        return Err(format!("{label}不能为空"));
+    }
+    if raw.contains('\0') {
+        return Err(format!("{label}包含非法 NUL 字节"));
+    }
+    let path = PathBuf::from(raw);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("{label}不允许包含 `..` 上级目录跳转"));
+    }
+    Ok(path)
+}
+
+fn reject_symlink(path: &Path, label: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("{label}不允许为符号链接"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_recording_output_path(raw: &str) -> Result<String, String> {
+    let expanded = expand_tilde(raw);
+    if expanded.starts_with('-') {
+        return Err("输出文件路径不能以 `-` 开头".into());
+    }
+    let path = validate_no_traversal(&expanded, "输出文件路径")?;
+    if !path.is_absolute() {
+        return Err("输出文件路径必须是绝对路径".into());
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| "输出文件路径缺少有效文件名".to_string())?;
+    if file_name.starts_with('-') || file_name.contains(':') {
+        return Err("输出文件名包含非法字符（不能以 `-` 开头或包含 `:`）".into());
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "mp4" && ext != "gif" {
+        return Err("录屏输出文件扩展名仅支持 .mp4 或 .gif".into());
+    }
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err("拒绝覆盖符号链接目标文件".into());
+        }
+        if meta.is_dir() {
+            return Err("输出文件路径不能是目录".into());
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "输出文件路径缺少有效父目录".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("无法创建输出目录: {e}"))?;
+    let parent_meta = fs::metadata(parent).map_err(|e| format!("无法读取输出目录信息: {e}"))?;
+    if !parent_meta.is_dir() {
+        return Err("输出路径的父级不是目录".into());
+    }
+    let canon_parent =
+        fs::canonicalize(parent).map_err(|e| format!("无法解析输出目录规范路径: {e}"))?;
+    #[cfg(target_os = "windows")]
+    let clean_parent = {
+        let s = canon_parent.to_string_lossy();
+        let stripped = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        };
+        PathBuf::from(stripped)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let clean_parent = canon_parent;
+
+    let final_path = clean_parent.join(file_name);
+    if let Ok(meta) = fs::symlink_metadata(&final_path) {
+        if meta.file_type().is_symlink() {
+            return Err("拒绝覆盖符号链接目标文件".into());
+        }
+        if meta.is_dir() {
+            return Err("输出文件路径不能是目录".into());
+        }
+    }
+    Ok(final_path.to_string_lossy().to_string())
+}
 
 /// Resolve absolute path to `ffmpeg`. Caches only verified existing binaries so installing
 /// `ffmpeg` after app startup is detected without requiring a restart.
@@ -48,7 +142,11 @@ fn has_ffmpeg_available() -> bool {
 // ── Image Converter (#8) ────────────────────────────────────────────────────
 
 #[tauri::command]
-pub async fn convert_images(req: ImageConvertRequest) -> Result<Vec<ImageConvertResult>, String> {
+pub async fn convert_images(
+    window: WebviewWindow,
+    req: ImageConvertRequest,
+) -> Result<Vec<ImageConvertResult>, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     tokio::task::spawn_blocking(move || convert_images_blocking(req))
         .await
         .map_err(|e| format!("图片转换任务异常: {e}"))?
@@ -67,16 +165,14 @@ fn expand_tilde(raw: &str) -> String {
 fn convert_images_blocking(req: ImageConvertRequest) -> Result<Vec<ImageConvertResult>, String> {
     let (norm_fmt, ext) = normalize_image_format(&req.format)?;
     let out_dir_str = expand_tilde(&req.output_dir);
-    if out_dir_str.is_empty() {
-        return Err("输出目录不能为空".into());
-    }
+    let output_dir = validate_no_traversal(&out_dir_str, "输出目录")?;
+    reject_symlink(&output_dir, "输出目录")?;
     let suffix = req.suffix.as_deref().unwrap_or("");
     if suffix.contains('/') || suffix.contains('\\') || suffix.contains('\0') || suffix.contains("..")
     {
         return Err("文件名后缀包含非法路径字符".into());
     }
 
-    let output_dir = PathBuf::from(out_dir_str);
     fs::create_dir_all(&output_dir).map_err(|e| format!("无法创建输出目录: {e}"))?;
 
     let mut claimed_outputs: HashSet<String> = HashSet::new();
@@ -174,9 +270,47 @@ fn convert_single_image(
     req: &ImageConvertRequest,
     claimed: &mut HashSet<String>,
 ) -> ImageConvertResult {
-    let src = Path::new(input_path);
-    let original_bytes = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-    let out_path = resolve_unique_output_path(src, output_dir, suffix, ext, claimed);
+    let src = match validate_no_traversal(input_path.trim(), "输入图片路径") {
+        Ok(p) => p,
+        Err(msg) => {
+            return ImageConvertResult {
+                input_path: input_path.to_string(),
+                output_path: String::new(),
+                original_bytes: 0,
+                output_bytes: 0,
+                width: 0,
+                height: 0,
+                error: Some(msg),
+            };
+        }
+    };
+    let original_bytes = match fs::symlink_metadata(&src) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return ImageConvertResult {
+                input_path: input_path.to_string(),
+                output_path: String::new(),
+                original_bytes: 0,
+                output_bytes: 0,
+                width: 0,
+                height: 0,
+                error: Some("输入图片路径不允许为符号链接".into()),
+            };
+        }
+        Ok(meta) if !meta.is_file() => {
+            return ImageConvertResult {
+                input_path: input_path.to_string(),
+                output_path: String::new(),
+                original_bytes: 0,
+                output_bytes: 0,
+                width: 0,
+                height: 0,
+                error: Some("输入路径不是普通文件".into()),
+            };
+        }
+        Ok(meta) => meta.len(),
+        Err(_) => 0,
+    };
+    let out_path = resolve_unique_output_path(&src, output_dir, suffix, ext, claimed);
     let out_path_str = out_path.to_string_lossy().to_string();
 
     let fail = |msg: String| ImageConvertResult {
@@ -189,7 +323,11 @@ fn convert_single_image(
         error: Some(msg),
     };
 
-    let img = match image::open(src) {
+    if let Err(msg) = reject_symlink(&out_path, "输出图片路径") {
+        return fail(msg);
+    }
+
+    let img = match image::open(&src) {
         Ok(i) => i,
         Err(e) => return fail(format!("无法解码图片: {e}")),
     };
@@ -431,13 +569,41 @@ fn decode_qr_image_blocking(
         } else {
             trimmed
         };
+        let max_b64_len = (MAX_QR_IMAGE_BYTES / 3 + 1) * 4;
+        let non_ws_len = b64.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+        if non_ws_len > max_b64_len {
+            return Err("二维码图片数据过大（上限 32 MB）".into());
+        }
         let cleaned: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(cleaned)
             .map_err(|e| format!("无法解码 Base64 图片数据: {e}"))?;
+        if bytes.len() > MAX_QR_IMAGE_BYTES {
+            return Err("二维码图片数据过大（上限 32 MB）".into());
+        }
         image::load_from_memory(&bytes).map_err(|e| format!("无法解析图片内容: {e}"))?
     } else if let Some(path) = image_path.filter(|s| !s.trim().is_empty()) {
-        image::open(expand_tilde(&path)).map_err(|e| format!("无法打开图片文件: {e}"))?
+        let expanded = expand_tilde(&path);
+        let p = validate_no_traversal(&expanded, "图片路径")?;
+        let meta = fs::symlink_metadata(&p).map_err(|e| format!("无法读取图片文件信息: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("图片路径不允许为符号链接".into());
+        }
+        if !meta.is_file() {
+            return Err("图片路径不是普通文件".into());
+        }
+        if meta.len() > MAX_QR_IMAGE_BYTES as u64 {
+            return Err("二维码图片文件过大（上限 32 MB）".into());
+        }
+        let file = File::open(&p).map_err(|e| format!("无法打开图片文件: {e}"))?;
+        let mut bytes = Vec::with_capacity(meta.len().min(MAX_QR_IMAGE_BYTES as u64) as usize);
+        file.take(MAX_QR_IMAGE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("无法读取图片文件: {e}"))?;
+        if bytes.len() > MAX_QR_IMAGE_BYTES {
+            return Err("二维码图片文件过大（上限 32 MB）".into());
+        }
+        image::load_from_memory(&bytes).map_err(|e| format!("无法解析图片内容: {e}"))?
     } else {
         return Err("请提供图片 Data URL 或图片路径".into());
     };
@@ -462,19 +628,31 @@ fn decode_qr_image_blocking(
 // ── App Icon Generator (#10) ────────────────────────────────────────────────
 
 #[tauri::command]
-pub async fn generate_app_icons(req: IconGenRequest) -> Result<IconGenResult, String> {
+pub async fn generate_app_icons(
+    window: WebviewWindow,
+    req: IconGenRequest,
+) -> Result<IconGenResult, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     tokio::task::spawn_blocking(move || generate_app_icons_blocking(req))
         .await
         .map_err(|e| format!("图标生成任务异常: {e}"))?
 }
 
 fn generate_app_icons_blocking(req: IconGenRequest) -> Result<IconGenResult, String> {
-    if req.input_path.trim().is_empty() {
-        return Err("源图片路径不能为空".into());
+    let input_expanded = expand_tilde(&req.input_path);
+    let input_path = validate_no_traversal(&input_expanded, "源图片路径")?;
+    let input_meta =
+        fs::symlink_metadata(&input_path).map_err(|e| format!("无法读取源图片信息: {e}"))?;
+    if input_meta.file_type().is_symlink() {
+        return Err("源图片路径不允许为符号链接".into());
     }
-    if req.output_dir.trim().is_empty() {
-        return Err("输出目录不能为空".into());
+    if !input_meta.is_file() {
+        return Err("源图片路径不是普通文件".into());
     }
+
+    let output_expanded = expand_tilde(&req.output_dir);
+    let output_dir = validate_no_traversal(&output_expanded, "输出目录")?;
+    reject_symlink(&output_dir, "输出目录")?;
 
     let mut sizes: Vec<u32> = req
         .sizes
@@ -483,15 +661,33 @@ fn generate_app_icons_blocking(req: IconGenRequest) -> Result<IconGenResult, Str
         .collect();
     sizes.sort_unstable();
     sizes.dedup();
+    if sizes.len() > MAX_ICON_SIZES {
+        return Err(format!("输出尺寸数量超过上限（最多 {MAX_ICON_SIZES} 种）"));
+    }
 
     if sizes.is_empty() && !req.generate_ico && !req.generate_icns && !req.generate_manifest {
         return Err("请至少选择一种输出尺寸或图标格式".into());
     }
 
-    let source = image::open(expand_tilde(&req.input_path))
-        .map_err(|e| format!("无法打开源图片: {e}"))?;
-    let output_dir = PathBuf::from(expand_tilde(&req.output_dir));
+    const ICO_SIZES: &[u32] = &[16, 32, 48, 64, 128, 256];
+    const ICNS_SPEC: &[([u8; 4], u32)] = &[
+        (*b"ic07", 128),
+        (*b"ic08", 256),
+        (*b"ic09", 512),
+        (*b"ic10", 1024),
+        (*b"ic11", 32),
+        (*b"ic12", 64),
+        (*b"ic13", 256),
+        (*b"ic14", 512),
+    ];
+
+    let source = image::open(&input_path).map_err(|e| format!("无法打开源图片: {e}"))?;
     fs::create_dir_all(&output_dir).map_err(|e| format!("无法创建输出目录: {e}"))?;
+
+    let should_cache = |size: u32| -> bool {
+        (req.generate_ico && ICO_SIZES.contains(&size))
+            || (req.generate_icns && ICNS_SPEC.iter().any(|&(_, s)| s == size))
+    };
 
     let mut png_cache: HashMap<u32, Vec<u8>> = HashMap::new();
     let mut get_png = |size: u32| -> Result<Vec<u8>, String> {
@@ -500,7 +696,9 @@ fn generate_app_icons_blocking(req: IconGenRequest) -> Result<IconGenResult, Str
         }
         let canvas = render_square_icon(&source, size);
         let bytes = encode_rgba_png(&canvas)?;
-        png_cache.insert(size, bytes.clone());
+        if should_cache(size) {
+            png_cache.insert(size, bytes.clone());
+        }
         Ok(bytes)
     };
 
@@ -508,39 +706,31 @@ fn generate_app_icons_blocking(req: IconGenRequest) -> Result<IconGenResult, Str
     for &size in &sizes {
         let bytes = get_png(size)?;
         let out_path = output_dir.join(format!("icon_{size}x{size}.png"));
+        reject_symlink(&out_path, "输出图标文件")?;
         fs::write(&out_path, &bytes).map_err(|e| format!("写入 {} 失败: {e}", out_path.display()))?;
         generated_files.push(out_path.to_string_lossy().to_string());
     }
 
     if req.generate_ico {
-        const ICO_SIZES: &[u32] = &[16, 32, 48, 64, 128, 256];
         let mut entries = Vec::with_capacity(ICO_SIZES.len());
         for &s in ICO_SIZES {
             entries.push((s, get_png(s)?));
         }
         let ico_bytes = build_ico_bytes(&entries)?;
         let ico_path = output_dir.join("favicon.ico");
+        reject_symlink(&ico_path, "favicon.ico")?;
         fs::write(&ico_path, ico_bytes).map_err(|e| format!("写入 favicon.ico 失败: {e}"))?;
         generated_files.push(ico_path.to_string_lossy().to_string());
     }
 
     if req.generate_icns {
-        const ICNS_SPEC: &[([u8; 4], u32)] = &[
-            (*b"ic07", 128),
-            (*b"ic08", 256),
-            (*b"ic09", 512),
-            (*b"ic10", 1024),
-            (*b"ic11", 32),
-            (*b"ic12", 64),
-            (*b"ic13", 256),
-            (*b"ic14", 512),
-        ];
         let mut chunks = Vec::with_capacity(ICNS_SPEC.len());
         for &(tag, size) in ICNS_SPEC {
             chunks.push((tag, get_png(size)?));
         }
         let icns_bytes = build_icns_bytes(&chunks)?;
         let icns_path = output_dir.join("AppIcon.icns");
+        reject_symlink(&icns_path, "AppIcon.icns")?;
         fs::write(&icns_path, icns_bytes).map_err(|e| format!("写入 AppIcon.icns 失败: {e}"))?;
         generated_files.push(icns_path.to_string_lossy().to_string());
     }
@@ -562,6 +752,7 @@ fn generate_app_icons_blocking(req: IconGenRequest) -> Result<IconGenResult, Str
         let pretty =
             serde_json::to_string_pretty(&manifest).map_err(|e| format!("序列化 manifest 失败: {e}"))?;
         let manifest_path = output_dir.join("manifest.json");
+        reject_symlink(&manifest_path, "manifest.json")?;
         fs::write(&manifest_path, &pretty).map_err(|e| format!("写入 manifest.json 失败: {e}"))?;
         generated_files.push(manifest_path.to_string_lossy().to_string());
         Some(pretty)
@@ -678,68 +869,72 @@ pub(crate) fn build_icns_bytes(chunks: &[([u8; 4], Vec<u8>)]) -> Result<Vec<u8>,
 #[tauri::command]
 pub fn get_recorder_status(app: tauri::AppHandle, state: State<'_, AppState>) -> RecorderStatus {
     let has_ffmpeg = has_ffmpeg_available();
-    let Ok(mut rec) = state.recorder.lock() else {
-        return RecorderStatus {
-            recording: false,
-            format: None,
-            output_path: None,
-            started_at: None,
-            frame_count: 0,
-            has_ffmpeg,
-            engine: "idle".to_string(),
+    let (status, clear_badge) = {
+        let Ok(mut rec) = state.recorder.lock() else {
+            return RecorderStatus {
+                recording: false,
+                format: None,
+                output_path: None,
+                started_at: None,
+                frame_count: 0,
+                has_ffmpeg,
+                engine: "idle".to_string(),
+            };
         };
-    };
 
-    if rec.recording {
-        let child_exited = rec
-            .child
-            .as_mut()
-            .and_then(|c| c.try_wait().ok())
-            .flatten()
-            .is_some();
-        let worker_exited = rec.worker.as_ref().is_some_and(|w| w.is_finished());
-        if child_exited || worker_exited {
-            rec.recording = false;
-            crate::tray::set_recording_badge(&app, false);
+        let mut exited = false;
+        if rec.recording {
+            let child_exited = rec
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok())
+                .flatten()
+                .is_some();
+            let worker_exited = rec.worker.as_ref().is_some_and(|w| w.is_finished());
+            if child_exited || worker_exited {
+                rec.recording = false;
+                exited = true;
+            }
         }
-    }
 
-    let frames = rec.frame_count.lock().map(|g| *g).unwrap_or(0);
-    RecorderStatus {
-        recording: rec.recording,
-        format: rec.format.clone(),
-        output_path: rec.output_path.clone(),
-        started_at: rec.started_at,
-        frame_count: frames,
-        has_ffmpeg,
-        engine: rec.engine.clone(),
+        let frames = rec.frame_count.lock().map(|g| *g).unwrap_or(0);
+        (
+            RecorderStatus {
+                recording: rec.recording,
+                format: rec.format.clone(),
+                output_path: rec.output_path.clone(),
+                started_at: rec.started_at,
+                frame_count: frames,
+                has_ffmpeg,
+                engine: rec.engine.clone(),
+            },
+            exited,
+        )
+    };
+    if clear_badge {
+        crate::tray::set_recording_badge(&app, false);
     }
+    status
 }
 
 #[tauri::command]
 pub fn start_screen_recording(
+    window: WebviewWindow,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     req: StartRecordingRequest,
 ) -> Result<RecorderStatus, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     let format = req.format.trim().to_ascii_lowercase();
     if format != "mp4" && format != "gif" {
         return Err(format!("不支持的录制格式: {}（仅支持 mp4/gif）", req.format));
-    }
-    let output_path = expand_tilde(&req.output_path);
-    if output_path.is_empty() {
-        return Err("输出文件路径不能为空".into());
     }
     if let Some(region) = &req.region {
         if region.width == 0 || region.height == 0 {
             return Err("录制区域宽高必须大于 0".into());
         }
     }
-    if let Some(parent) = Path::new(&output_path).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("无法创建输出目录: {e}"))?;
-        }
-    }
+    let output_path = validate_recording_output_path(&req.output_path)?;
 
     let mut rec = state
         .recorder
@@ -828,8 +1023,7 @@ pub fn start_screen_recording(
         rec.engine = engine.to_string();
     }
 
-    crate::tray::set_recording_badge(&app, true);
-    Ok(RecorderStatus {
+    let status = RecorderStatus {
         recording: rec.recording,
         format: rec.format.clone(),
         output_path: rec.output_path.clone(),
@@ -837,7 +1031,10 @@ pub fn start_screen_recording(
         frame_count: 0,
         has_ffmpeg,
         engine: rec.engine.clone(),
-    })
+    };
+    drop(rec);
+    crate::tray::set_recording_badge(&app, true);
+    Ok(status)
 }
 
 #[tauri::command]
@@ -871,7 +1068,6 @@ pub async fn stop_screen_recording(
         let worker = rec.worker.take();
         rec.recording = false;
         rec.engine = "idle".to_string();
-        crate::tray::set_recording_badge(&app, false);
 
         (
             format,
@@ -883,6 +1079,7 @@ pub async fn stop_screen_recording(
             worker,
         )
     };
+    crate::tray::set_recording_badge(&app, false);
 
     tokio::task::spawn_blocking(move || {
         stop_flag.store(true, Ordering::SeqCst);
@@ -980,6 +1177,8 @@ fn spawn_mp4_recorder(
             "ultrafast",
             "-pix_fmt",
             "yuv420p",
+            "-f",
+            "mp4",
             output_path,
         ])
         .stdin(Stdio::piped())
@@ -1002,7 +1201,10 @@ fn spawn_mp4_recorder(
         let mut cmd = Command::new(ffmpeg_path);
         cmd.args(["-y", "-f", "x11grab", "-framerate", &fps.to_string()]);
         let input = if let Some(r) = &req.region {
-            cmd.args(["-video_size", &format!("{}x{}", r.width, r.height)]);
+            // libx264 + yuv420p requires even dimensions; round down to >= 2.
+            let w = (r.width & !1).max(2);
+            let h = (r.height & !1).max(2);
+            cmd.args(["-video_size", &format!("{w}x{h}")]);
             format!("{display}+{},{}", r.x, r.y)
         } else {
             display
@@ -1018,6 +1220,8 @@ fn spawn_mp4_recorder(
             "ultrafast",
             "-pix_fmt",
             "yuv420p",
+            "-f",
+            "mp4",
             output_path,
         ])
         .stdin(Stdio::null())
@@ -1438,5 +1642,70 @@ mod tests {
     fn test_check_pixel_limit() {
         assert!(check_pixel_limit(10_000, 20_000).is_ok());
         assert!(check_pixel_limit(20_000, 20_000).is_err());
+    }
+
+    #[test]
+    fn test_validate_recording_output_path() {
+        let dir = std::env::temp_dir().join(format!("doraemon-rec-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let ok_mp4 = dir.join("clip.mp4");
+        let ok_gif = dir.join("CLIP.GIF");
+        assert!(validate_recording_output_path(ok_mp4.to_str().unwrap()).is_ok());
+        assert!(validate_recording_output_path(ok_gif.to_str().unwrap()).is_ok());
+
+        // Reject relative, traversal, NUL, leading dash, colon in filename, wrong extension, directory.
+        assert!(validate_recording_output_path("relative.mp4").is_err());
+        assert!(validate_recording_output_path("-flag.mp4").is_err());
+        assert!(validate_recording_output_path(dir.join("-bad.mp4").to_str().unwrap()).is_err());
+        assert!(validate_recording_output_path(dir.join("bad:name.mp4").to_str().unwrap()).is_err());
+        assert!(validate_recording_output_path(
+            &format!("{}/../escape.mp4", dir.display())
+        )
+        .is_err());
+        assert!(validate_recording_output_path(
+            &format!("{}/bad\0.mp4", dir.display())
+        )
+        .is_err());
+        assert!(validate_recording_output_path(dir.join("out.sh").to_str().unwrap()).is_err());
+        assert!(validate_recording_output_path(dir.join("out.mkv").to_str().unwrap()).is_err());
+        let sub = dir.join("subdir.mp4");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(validate_recording_output_path(sub.to_str().unwrap()).is_err());
+
+        #[cfg(unix)]
+        {
+            let real = dir.join("real.mp4");
+            let link = dir.join("link.mp4");
+            fs::write(&real, b"x").unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(validate_recording_output_path(link.to_str().unwrap()).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_generate_app_icons_rejects_excess_sizes_and_qr_size_cap() {
+        let dir = std::env::temp_dir().join(format!("doraemon-icon-cap-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.png");
+        let img = RgbaImage::new(2, 2);
+        fs::write(&src, encode_rgba_png(&img).unwrap()).unwrap();
+
+        let err = generate_app_icons_blocking(IconGenRequest {
+            input_path: src.to_string_lossy().to_string(),
+            output_dir: dir.to_string_lossy().to_string(),
+            sizes: (1..=40).collect(),
+            generate_ico: false,
+            generate_icns: false,
+            generate_manifest: false,
+        });
+        assert!(err.is_err());
+
+        let huge_b64 = "A".repeat((MAX_QR_IMAGE_BYTES / 3 + 2) * 4);
+        assert!(decode_qr_image_blocking(Some(huge_b64), None).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

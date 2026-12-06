@@ -7,7 +7,7 @@ use crate::models::{
 use rusqlite::params;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 pub fn init_sync_background(app: AppHandle) {
     crate::sync::spawn_scheduler(app.clone());
@@ -73,9 +73,11 @@ pub fn get_sync_overview(state: State<'_, AppState>) -> SyncOverviewStatus {
 
 #[tauri::command]
 pub async fn restart_sync_server(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<String>, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     let res = crate::sync::start_or_reconfigure_server(
         Arc::clone(&state.db),
         Arc::clone(&state.sync_runtime),
@@ -88,12 +90,17 @@ pub async fn restart_sync_server(
 }
 
 #[tauri::command]
-pub fn start_sync_pairing(state: State<'_, AppState>) -> Result<SyncPairingCode, String> {
+pub fn start_sync_pairing(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<SyncPairingCode, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     crate::sync::create_pairing_code(&state.db, &state.sync_runtime)
 }
 
 #[tauri::command]
 pub async fn pair_with_peer(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     address: String,
@@ -101,6 +108,7 @@ pub async fn pair_with_peer(
     code: String,
     tailscale_node_id: Option<String>,
 ) -> Result<SyncPeer, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     let peer = crate::sync::pair_with_peer(
         &state.db,
         &state.sync_runtime,
@@ -125,10 +133,31 @@ pub fn list_sync_peers(state: State<'_, AppState>) -> Result<Vec<SyncPeer>, Stri
 
 #[tauri::command]
 pub fn remove_sync_peer(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     peer_id: String,
 ) -> Result<(), String> {
+    crate::commands::system::ensure_main_window(&window)?;
+    let folder_ids: Vec<String> = {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT id FROM sync_folders WHERE peer_id = ?1")
+            .map_err(|e| format!("查询设备关联同步目录失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![&peer_id], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("读取设备关联同步目录失败: {e}"))?;
+        rows.filter_map(Result::ok).collect()
+    };
+    if !folder_ids.is_empty() {
+        if let Ok(map) = state.sync_runtime.active_syncs.lock() {
+            for fid in &folder_ids {
+                if let Some(flag) = map.get(fid) {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    }
     let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM sync_peers WHERE id = ?1", params![peer_id])
         .map_err(|e| format!("移除配对设备失败: {e}"))?;
@@ -161,10 +190,12 @@ pub fn list_sync_folders(state: State<'_, AppState>) -> Result<Vec<SyncFolder>, 
 
 #[tauri::command]
 pub fn upsert_sync_folder(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     input: SyncFolderInput,
 ) -> Result<SyncFolder, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     let folder = crate::sync::upsert_folder(&state.db, input)?;
     crate::sync::rebuild_watchers(&app);
     crate::sync::refresh_sync_tray_badge(&app);
@@ -173,10 +204,12 @@ pub fn upsert_sync_folder(
 
 #[tauri::command]
 pub fn delete_sync_folder(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     folder_id: String,
 ) -> Result<(), String> {
+    crate::commands::system::ensure_main_window(&window)?;
     if let Ok(map) = state.sync_runtime.active_syncs.lock() {
         if let Some(flag) = map.get(&folder_id) {
             flag.store(true, Ordering::SeqCst);
@@ -307,11 +340,13 @@ pub fn get_sync_conflict_diff(
 
 #[tauri::command]
 pub fn resolve_sync_conflict(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     conflict_id: String,
     choice: String,
 ) -> Result<String, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     let fid = crate::sync::resolve_conflict(&state.db, &conflict_id, &choice)?;
     crate::sync::refresh_sync_tray_badge(&app);
     Ok(fid)
@@ -328,17 +363,21 @@ pub fn list_sync_trash(
 
 #[tauri::command]
 pub fn restore_sync_trash_item(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     trash_id: String,
 ) -> Result<String, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     crate::sync::trash::restore_trash_item(&state.db, &trash_id)
 }
 
 #[tauri::command]
 pub fn purge_sync_trash(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     folder_id: Option<String>,
 ) -> Result<u32, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     crate::sync::trash::purge_trash(&state.db, folder_id.as_deref())
 }
 

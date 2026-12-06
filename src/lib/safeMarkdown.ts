@@ -1,4 +1,4 @@
-import { Marked, type RendererObject } from "marked";
+import { Marked, type RendererObject, type TokenizerObject } from "marked";
 
 function escapeHtml(text: string): string {
   return text
@@ -38,6 +38,27 @@ function isRemoteHttpUrl(rawUrl: string): boolean {
   return /^https?:/i.test(cleaned);
 }
 
+function isMailtoUrl(rawUrl: string): boolean {
+  const cleaned = rawUrl.replace(/[\u0000-\u0020\u007f]+/g, "").trim();
+  return /^mailto:/i.test(cleaned);
+}
+
+const safeTokenizer: TokenizerObject = {
+  tag(src) {
+    const cap = this.rules.inline.tag.exec(src);
+    if (!cap) return undefined;
+    // Never mutate this.lexer.state.inRawBlock so following inline text stays escaped.
+    return {
+      type: "html",
+      raw: cap[0],
+      inLink: this.lexer.state.inLink,
+      inRawBlock: false,
+      block: false,
+      text: cap[0],
+    };
+  },
+};
+
 export interface RenderSafeMarkdownOptions {
   blockRemoteImages?: boolean;
 }
@@ -59,7 +80,7 @@ function createSafeRenderer(options?: RenderSafeMarkdownOptions): RendererObject
     },
     image({ href, title, text }) {
       const alt = escapeHtml(text || "");
-      if (!href || !isSafeMarkdownUrl(href)) {
+      if (!href || !isSafeMarkdownUrl(href) || isMailtoUrl(href)) {
         return `<span class="text-[11px] opacity-60">[已拦截图片: ${alt || "不安全地址"}]</span>`;
       }
       const safeHref = escapeHtml(href);
@@ -79,12 +100,14 @@ function createSafeRenderer(options?: RenderSafeMarkdownOptions): RendererObject
 const safeMarked = new Marked({
   gfm: true,
   breaks: true,
+  tokenizer: safeTokenizer,
   renderer: createSafeRenderer(),
 });
 
 const safeMarkedNoRemoteImages = new Marked({
   gfm: true,
   breaks: true,
+  tokenizer: safeTokenizer,
   renderer: createSafeRenderer({ blockRemoteImages: true }),
 });
 

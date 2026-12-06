@@ -23,6 +23,18 @@ const EVENT_VPN_TRAFFIC: &str = "doraemon://vpn-traffic";
 pub const EVENT_VPN_LOG_LINE: &str = "doraemon://vpn-log-line";
 const MAX_LOG_LINES: usize = 500;
 const MAX_LOG_LINE_CHARS: usize = 3000;
+#[cfg(target_os = "macos")]
+const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
+
+#[cfg(target_os = "macos")]
+async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    reader.take((max_bytes + 1) as u64).read_until(b'\n', buf).await
+}
 
 #[cfg(target_os = "macos")]
 const SOURCE_BINARIES: &[&str] = &[
@@ -64,6 +76,7 @@ fn is_trusted_mgmt_peer_uid(uid: u32) -> bool {
     uid == 0
 }
 
+// shortcut: 未安装 root helper 时直接以管理员权限执行 Homebrew OpenVPN，源二进制在校验后存在 TOCTOU 窗口且会加载用户可写的 Homebrew dylib；正式发布或高安全环境应要求安装 root helper（独立复制并重签 OpenVPN 与 dylib）后再连接。
 #[cfg(target_os = "macos")]
 fn build_privileged_openvpn_command(
     user_cfg: &std::path::Path,
@@ -652,7 +665,7 @@ impl VpnRuntime {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
         use std::process::Stdio;
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::UnixListener;
 
         let profile_rec = load_profile_by_id(db, id)?
@@ -690,6 +703,7 @@ impl VpnRuntime {
             generation: u64,
             ready_tx: watch::Sender<bool>,
             done_tx: Option<watch::Sender<bool>>,
+            kill_tx: watch::Sender<bool>,
             spawned: bool,
             temp_dir: Option<std::path::PathBuf>,
         }
@@ -707,10 +721,12 @@ impl VpnRuntime {
                                         "disconnected".to_string()
                                     };
                                 }
+                                s.kill_tx = None;
                                 s.temp_dir = None;
                             }
                         }
                     }
+                    let _ = self.kill_tx.send(true);
                     if let Some(dir) = self.temp_dir.take() {
                         let _ = std::fs::remove_dir_all(dir);
                     }
@@ -731,6 +747,7 @@ impl VpnRuntime {
             generation: session_gen,
             ready_tx,
             done_tx: Some(done_tx),
+            kill_tx: kill_tx.clone(),
             spawned: false,
             temp_dir: None,
         };
@@ -908,11 +925,11 @@ impl VpnRuntime {
                 let mut buf = Vec::new();
                 loop {
                     buf.clear();
-                    let read_res = reader.read_until(b'\n', &mut buf).await;
+                    let read_res = read_line_capped(&mut reader, &mut buf, MAX_IPC_LINE_BYTES).await;
                     match read_res {
                         Ok(0) => break,
                         Ok(_) => {
-                            if buf.len() > 1024 * 1024 {
+                            if buf.len() > MAX_IPC_LINE_BYTES {
                                 break;
                             }
                             let line_cow = String::from_utf8_lossy(&buf);
@@ -924,7 +941,12 @@ impl VpnRuntime {
                             let mut stop_now = false;
 
                             let now_ms = chrono::Utc::now().timestamp_millis();
-                            let received_routes = profile::pushed_routes(line);
+                            let push_err = profile::validate_push_reply(line).err();
+                            let received_routes = if push_err.is_none() {
+                                profile::pushed_routes(line)
+                            } else {
+                                Vec::new()
+                            };
 
                             let route_table_snapshot = {
                                 let Ok(mut map) = mgmt_rt.sessions.lock() else {
@@ -975,7 +997,7 @@ impl VpnRuntime {
                                     log_this = true;
                                 }
                                 if let Some(fatal) = line.strip_prefix(">FATAL:") {
-                                    s.error = fatal.to_string();
+                                    s.error = sanitize_error_text(fatal);
                                     should_emit = true;
                                 }
                                 if !mgmt_auto_reconnect && s.metrics.phase == "RECONNECTING" {
@@ -995,7 +1017,10 @@ impl VpnRuntime {
                                 }
                             };
 
-                            if let Some(table) = route_table_snapshot {
+                            if let Some(err) = push_err {
+                                conflict_msg = Some(err);
+                                stop_now = true;
+                            } else if let Some(table) = route_table_snapshot {
                                 if let Err(err) = mgmt_rt.assert_routes_against(
                                     &mgmt_db,
                                     &mgmt_id,
@@ -1008,10 +1033,11 @@ impl VpnRuntime {
                             }
 
                             if let Some(msg) = conflict_msg {
+                                let safe_msg = sanitize_error_text(&msg);
                                 if let Ok(mut map) = mgmt_rt.sessions.lock() {
                                     if let Some(s) = map.get_mut(&mgmt_id) {
                                         if s.generation == session_gen {
-                                            s.error = msg.clone();
+                                            s.error = safe_msg.clone();
                                             s.route_conflict = true;
                                         }
                                     }
@@ -1020,7 +1046,7 @@ impl VpnRuntime {
                                     &mgmt_app,
                                     &mgmt_id,
                                     session_gen,
-                                    &format!("路由冲突，断开 VPN：{msg}"),
+                                    &format!("路由策略校验失败，断开 VPN：{safe_msg}"),
                                 );
                                 let _ = tx.send("signal SIGTERM\n".to_string());
                                 mgmt_rt.emit_state(&mgmt_app, &mgmt_db, false);
@@ -1042,7 +1068,7 @@ impl VpnRuntime {
                                 if let Ok(mut map) = mgmt_rt.sessions.lock() {
                                     if let Some(s) = map.get_mut(&mgmt_id) {
                                         if s.generation == session_gen && s.error.is_empty() {
-                                            s.error = e.to_string();
+                                            s.error = sanitize_error_text(&e.to_string());
                                         }
                                     }
                                 }
@@ -1223,25 +1249,23 @@ impl VpnRuntime {
                 if let Ok(mut map) = run_rt.sessions.lock() {
                     if let Some(s) = map.get_mut(&run_id) {
                         if s.generation == session_gen {
-                            if (!s.cancel || s.failed_stop) && (exit_code != 0 || !s.error.is_empty())
+                            if (!s.cancel || s.failed_stop) && exit_code != 0 && s.error.is_empty()
                             {
-                                if s.error.is_empty() {
-                                    let trimmed = output.trim();
-                                    s.error = if let Some(err) = run_err {
-                                        err
-                                    } else if !trimmed.is_empty() {
-                                        if trimmed.contains("-128")
-                                            || trimmed.contains("User canceled")
-                                            || trimmed.contains("用户已取消")
-                                        {
-                                            "已取消管理员授权".to_string()
-                                        } else {
-                                            take_tail_chars(trimmed, 3000)
-                                        }
+                                let trimmed = output.trim();
+                                s.error = if let Some(err) = run_err {
+                                    sanitize_error_text(&err)
+                                } else if !trimmed.is_empty() {
+                                    if trimmed.contains("-128")
+                                        || trimmed.contains("User canceled")
+                                        || trimmed.contains("用户已取消")
+                                    {
+                                        "已取消管理员授权".to_string()
                                     } else {
-                                        "OpenVPN 意外退出".to_string()
-                                    };
-                                }
+                                        sanitize_error_text(trimmed)
+                                    }
+                                } else {
+                                    "OpenVPN 意外退出".to_string()
+                                };
                             }
                             s.disconnected_at = Some(now_ms);
                             s.active = false;
@@ -1302,7 +1326,7 @@ impl VpnRuntime {
             if let Ok(mut map) = self.sessions.lock() {
                 if let Some(s) = map.get_mut(id) {
                     if s.generation == session_gen {
-                        s.error = e.clone();
+                        s.error = sanitize_error_text(e);
                         s.metrics.status = "error".to_string();
                     }
                 }
@@ -1573,7 +1597,7 @@ async fn run_via_helper(
 ) -> (i32, Option<String>, String) {
     use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
     if *kill_rx.borrow() || *force_kill_rx.borrow() {
@@ -1616,7 +1640,7 @@ async fn run_via_helper(
     loop {
         line_buf.clear();
         let read_res = tokio::select! {
-            res = reader.read_until(b'\n', &mut line_buf) => res,
+            res = read_line_capped(&mut reader, &mut line_buf, MAX_IPC_LINE_BYTES) => res,
             _ = wait_watch_true(&mut kill_rx), if !graceful_sent => {
                 graceful_sent = true;
                 let _ = write_half.shutdown().await;
@@ -1630,7 +1654,7 @@ async fn run_via_helper(
         match read_res {
             Ok(0) => break,
             Ok(_) => {
-                if line_buf.len() > 1024 * 1024 {
+                if line_buf.len() > MAX_IPC_LINE_BYTES {
                     break;
                 }
                 let raw = String::from_utf8_lossy(&line_buf);
@@ -1696,7 +1720,10 @@ async fn binary_info(candidates: &[&str]) -> Result<FoundBinary, String> {
 
 #[cfg(target_os = "macos")]
 async fn run_cmd_stdout(program: &str, args: &[&str]) -> Result<String, String> {
-    let fut = tokio::process::Command::new(program).args(args).output();
+    let fut = tokio::process::Command::new(program)
+        .args(args)
+        .kill_on_drop(true)
+        .output();
     let output = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
         .await
         .map_err(|_| format!("执行 {program} 超时"))?
@@ -1740,13 +1767,32 @@ fn take_tail_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-pub fn format_sanitized_log_line(raw_line: &str) -> Option<String> {
+fn is_sensitive_vpn_line(raw_line: &str) -> bool {
     static SENSITIVE_RE: OnceLock<Regex> = OnceLock::new();
     let re = SENSITIVE_RE.get_or_init(|| {
         Regex::new(r"(?i)MANAGEMENT: CMD|auth-token|PASSWORD:|username |password ")
             .expect("valid sensitive log regex")
     });
-    if re.is_match(raw_line) {
+    re.is_match(raw_line)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn sanitize_error_text(raw: &str) -> String {
+    let kept: Vec<&str> = raw
+        .lines()
+        .filter(|line| !is_sensitive_vpn_line(line))
+        .collect();
+    let joined = kept.join("\n");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        "OpenVPN 返回错误（敏感详情已脱敏）".to_string()
+    } else {
+        take_tail_chars(trimmed, MAX_LOG_LINE_CHARS)
+    }
+}
+
+pub fn format_sanitized_log_line(raw_line: &str) -> Option<String> {
+    if is_sensitive_vpn_line(raw_line) {
         return None;
     }
     let truncated: String = raw_line.chars().take(MAX_LOG_LINE_CHARS).collect();
@@ -2051,6 +2097,18 @@ mod tests {
             "route-ipv6 fd00::/6",
             "route-ipv6 fe80::/10",
             "route-ipv6 2606:4700::/32",
+            "ifconfig 1.2.3.4 255.255.255.0",
+            "ifconfig 10.8.0.2 8.8.8.8",
+            "ifconfig 100.64.0.2 255.255.255.0",
+            "ifconfig 10.8.0.2 254.0.0.0",
+            "ifconfig 10.8.0.2 255.0.255.0",
+            "ifconfig 10.8.0.2",
+            "setenv opt ifconfig 1.2.3.4 255.255.255.0",
+            "ifconfig-ipv6 2001:db8::1/64 2001:db8::2",
+            "ifconfig-ipv6 fd00::1/64 2001:db8::2",
+            "ifconfig-ipv6 fd00::1/6 fd00::2",
+            "ifconfig-ipv6 fe80::1/9 fe80::2",
+            "setenv opt ifconfig-ipv6 2001:db8::1/64 2001:db8::2",
         ] {
             assert!(
                 prepare_profile(&make_bundle(bad_opt, vec![])).is_err(),
@@ -2059,7 +2117,7 @@ mod tests {
         }
 
         let nested_private = prepare_profile(&make_bundle(
-            "setenv opt route 10.30.0.0 255.255.0.0\nroute-ipv6 fd12:3456::/48\n",
+            "setenv opt route 10.30.0.0 255.255.0.0\nroute-ipv6 fd12:3456::/48\nifconfig 10.8.0.2 255.255.255.0\nifconfig 10.8.0.2 10.8.0.1\nsetenv opt ifconfig 192.168.10.2 255.255.255.252\nifconfig-ipv6 fd12::1/64 fd12::2\nifconfig-ipv6 fe80::1/64 fe80::2\nsetenv opt ifconfig-ipv6 fd12::1/64 fd12::2\n",
             vec![],
         ))
         .unwrap();
@@ -2131,6 +2189,54 @@ mod tests {
         assert!(routes(&["8.8.8.0/24".to_string()]).is_err());
         assert!(overlaps(&cidr("10.0.0.0/8").unwrap(), &cidr("10.10.0.0/24").unwrap()));
         assert!(!overlaps(&cidr("10.0.0.0/24").unwrap(), &cidr("10.10.0.0/24").unwrap()));
+    }
+
+    #[test]
+    fn validate_push_reply_allows_private_and_rejects_abnormal() {
+        let good = ">LOG:1,I,PUSH: Received control message: 'PUSH_REPLY,route 10.20.0.0 255.255.0.0 vpn_gateway,route 172.16.4.0 255.255.252.0,route 192.168.9.0 255.255.255.0,route-ipv6 fd12:3456::/48,ifconfig 10.8.0.2 255.255.255.0,ifconfig 10.8.0.6 10.8.0.5,ifconfig-ipv6 fd12::2/64 fd12::1,ifconfig-ipv6 fe80::2/64 fe80::1,topology subnet,ping 10,dhcp-option DNS 10.0.0.1'";
+        assert!(profile::validate_push_reply(good).is_ok());
+        assert!(profile::validate_push_reply(">LOG:1,I,Initialization Sequence Completed").is_ok());
+
+        // Literal prefixes guaranteed to be dropped by prepended `pull-filter ignore` remain compatible.
+        for filtered in [
+            ">LOG:1,I,PUSH: Received control message: 'PUSH_REPLY,redirect-gateway def1,route 10.20.0.0 255.255.0.0'",
+            "PUSH_REPLY,redirect-private",
+            "PUSH_REPLY,route default",
+            "PUSH_REPLY,route 0.0.0.0 0.0.0.0",
+            "PUSH_REPLY,route 0.0.0.0 128.0.0.0",
+            "PUSH_REPLY,route-ipv6 ::/0",
+            "PUSH_REPLY,route-ipv6 2000::/3",
+        ] {
+            assert!(
+                profile::validate_push_reply(filtered).is_ok(),
+                "expected safeguard-filtered option to stay compatible: {filtered}"
+            );
+        }
+
+        // Evasion variants, split /3+ default routes, public/Tailscale routes, and public ifconfig must reject.
+        for bad in [
+            "PUSH_REPLY, redirect-gateway def1",
+            "PUSH_REPLY,--redirect-gateway def1",
+            "PUSH_REPLY,redirect-gateway\tdef1",
+            "PUSH_REPLY,route  0.0.0.0 0.0.0.0",
+            "PUSH_REPLY,route 0.0.0.0/0",
+            "PUSH_REPLY,route 0.0.0.0 224.0.0.0",
+            "PUSH_REPLY,route 8.8.8.0 255.255.255.0 vpn_gateway",
+            "PUSH_REPLY,route 100.64.0.0 255.192.0.0",
+            "PUSH_REPLY,route 100.100.100.100",
+            "PUSH_REPLY,route-ipv6 2000::/4",
+            "PUSH_REPLY,route-ipv6 0000::/0",
+            "PUSH_REPLY,route-ipv6 2001:db8::/32",
+            "PUSH_REPLY,ifconfig 1.2.3.4 255.255.255.0",
+            "PUSH_REPLY,ifconfig 10.8.0.2 100.64.0.1",
+            "PUSH_REPLY,ifconfig-ipv6 2001:db8::2/64 2001:db8::1",
+            ">LOG:1,I,PUSH: Received control message: 'PUSH_REPLY,setenv opt redirect-gateway def1'",
+        ] {
+            assert!(
+                profile::validate_push_reply(bad).is_err(),
+                "expected PUSH_REPLY rejection for: {bad}"
+            );
+        }
     }
 
     #[test]
@@ -2206,16 +2312,18 @@ mod tests {
         assert!(format_sanitized_log_line(">PASSWORD:Need 'Auth'").is_none());
         assert!(format_sanitized_log_line("username \"Auth\" alice").is_none());
         assert!(format_sanitized_log_line(">LOG:1,I,Initialization Sequence Completed").is_some());
+        assert!(!sanitize_error_text("ok line\nauth-token topsecret").contains("topsecret"));
+        assert!(!sanitize_error_text("password \"Auth\" hunter2").contains("hunter2"));
     }
 
     #[test]
     fn local_secret_roundtrip_and_tamper_detection() {
         let dir = std::env::temp_dir().join(format!("doraemon-vpn-sec-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let ct = secret::encrypt_local(&dir, "super-secret-bundle-中文").unwrap();
+        let ct = secret::encrypt_local_file_only(&dir, "super-secret-bundle-中文").unwrap();
         assert!(ct.starts_with("enc:local:"));
         assert!(!ct.contains("super-secret"));
-        let pt = secret::decrypt_local(&dir, &ct).unwrap();
+        let pt = secret::decrypt_local_file_only(&dir, &ct).unwrap();
         assert_eq!(pt, "super-secret-bundle-中文");
 
         // Tamper one character
@@ -2223,7 +2331,7 @@ mod tests {
         let replacement = if tampered.ends_with('A') { 'B' } else { 'A' };
         tampered.pop();
         tampered.push(replacement);
-        assert!(secret::decrypt_local(&dir, &tampered).is_err());
+        assert!(secret::decrypt_local_file_only(&dir, &tampered).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2250,6 +2358,7 @@ mod tests {
             let cfg_path = dir.join("c");
             std::fs::write(&cfg_path, cfg).unwrap();
             Command::new("/usr/bin/awk")
+                .env("LC_ALL", "C")
                 .arg("-f")
                 .arg(helper_dir.join("validate.awk"))
                 .arg(&cfg_path)
@@ -2400,6 +2509,23 @@ mod tests {
         );
         assert!(!validate(&format!("{base}{mgmt}{mgmt}")), "duplicate management rejected");
 
+        // Reject lines > 254 bytes (normal, comment, inline block, and multi-byte UTF-8) while allowing 254.
+        let ok_comment = format!("#{}\n", "a".repeat(253));
+        let ok_inline = format!("<ca>\n{}\n</ca>\n", "A".repeat(254));
+        assert!(validate(&format!("{base}{ok_comment}{ok_inline}{mgmt}")));
+        let long_directive = format!("remote {}.example.com 1194\n", "a".repeat(235));
+        let long_comment = format!("#{}\n", "a".repeat(254));
+        let long_inline = format!("<ca>\n{}\n</ca>\n", "A".repeat(255));
+        let long_utf8_comment = format!("# {}\n", "中".repeat(85));
+        for (label, line) in [
+            ("long directive", long_directive),
+            ("long comment", long_comment),
+            ("long inline block line", long_inline),
+            ("long utf8 comment", long_utf8_comment),
+        ] {
+            assert!(!validate(&format!("{base}{line}{mgmt}")), "should reject {label}");
+        }
+
         // End-to-end helper.zsh test with fake OpenVPN binary and real 0700 management socket dir.
         let real_tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         let live_mgmt_dir = real_tmp.join(format!("dvpn-test{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
@@ -2470,6 +2596,17 @@ mod tests {
             let bad_out = run_helper(&format!("{base}up /tmp/evil.sh\n{live_mgmt}"), false);
             assert!(bad_out.contains("@@DORAEMON ERR "), "got: {bad_out}");
             assert!(!bad_out.contains("fake openvpn"));
+
+            // Reject any NUL byte in decoded OpenVPN config before awk sees it.
+            for nul_cfg in [
+                format!("{base}remote vpn.example.com\0 1194\n{live_mgmt}"),
+                format!("{base}# comment\0up /tmp/evil.sh\n{live_mgmt}"),
+                format!("{base}<ca>\nPEM\0DATA\n</ca>\n{live_mgmt}"),
+            ] {
+                let nul_out = run_helper(&nul_cfg, false);
+                assert!(nul_out.contains("@@DORAEMON ERR "), "expected NUL rejection, got: {nul_out}");
+                assert!(!nul_out.contains("fake openvpn"));
+            }
 
             let good_out = run_helper(&format!("{base}{live_mgmt}"), true);
             assert!(good_out.contains("@@DORAEMON OK\n"), "got: {good_out}");

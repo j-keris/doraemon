@@ -135,7 +135,8 @@ function decodeBase64Bytes(input: string): Uint8Array {
   // URLSearchParams turns literal '+' into space when copy-pasting unescaped URIs.
   const normalized = input
     .trim()
-    .replace(/\s+/g, "+")
+    .replace(/ /g, "+")
+    .replace(/\s+/g, "")
     .replace(/-/g, "+")
     .replace(/_/g, "/");
   if (!normalized || !/^[A-Za-z0-9+/]*={0,2}$/.test(normalized)) {

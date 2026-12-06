@@ -41,6 +41,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   const [notice, setNotice] = useState<PinNotice | null>(null);
   const [copied, setCopied] = useState(false);
 
+  const rootRef = useRef<HTMLDivElement>(null);
   const baseSizeRef = useRef<{ width: number; height: number }>({ width: 400, height: 300 });
   const zoomRef = useRef(1);
   zoomRef.current = zoom;
@@ -190,26 +191,32 @@ export default function PinWindow({ pinId }: { pinId: string }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [applyZoom, closePin, handleCopy, handleOcr, handleSave, isMac]);
 
-  const handleWheel = (e: React.WheelEvent) => {
-    if (clickThrough) return;
-    e.preventDefault();
-    // macOS trackpad two-finger pinch maps to ctrlKey + wheel
-    if (isMac && e.ctrlKey) {
-      void applyZoom(zoomRef.current * pinchZoomFactor(e.deltaY));
-      return;
-    }
-    // Ignore smooth two-finger trackpad scroll unless holding Cmd for opacity (matches devoo PinView)
-    if (isMac && !e.metaKey && isPreciseWheel(e.nativeEvent)) return;
-    wheelAccumRef.current += e.deltaY;
-    if (Math.abs(wheelAccumRef.current) < WHEEL_STEP) return;
-    const step = wheelAccumRef.current < 0 ? 1 : -1;
-    wheelAccumRef.current = 0;
-    if (isMac ? e.metaKey : e.ctrlKey) {
-      setOpacity((o) => Math.max(0.2, Math.min(1, Math.round((o + step * 0.08) * 100) / 100)));
-    } else {
-      void applyZoom(zoomRef.current * (step > 0 ? 1.1 : 1 / 1.1));
-    }
-  };
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (clickThrough) return;
+      e.preventDefault();
+      // macOS trackpad two-finger pinch maps to ctrlKey + wheel
+      if (isMac && e.ctrlKey) {
+        void applyZoom(zoomRef.current * pinchZoomFactor(e.deltaY));
+        return;
+      }
+      // Ignore smooth two-finger trackpad scroll unless holding Cmd for opacity (matches devoo PinView)
+      if (isMac && !e.metaKey && isPreciseWheel(e)) return;
+      wheelAccumRef.current += e.deltaY;
+      if (Math.abs(wheelAccumRef.current) < WHEEL_STEP) return;
+      const step = wheelAccumRef.current < 0 ? 1 : -1;
+      wheelAccumRef.current = 0;
+      if (isMac ? e.metaKey : e.ctrlKey) {
+        setOpacity((o) => Math.max(0.2, Math.min(1, Math.round((o + step * 0.08) * 100) / 100)));
+      } else {
+        void applyZoom(zoomRef.current * (step > 0 ? 1.1 : 1 / 1.1));
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [applyZoom, clickThrough, isMac, pin]);
 
   const handleStartDrag = (e: React.MouseEvent) => {
     if (!isTauri() || clickThrough || e.button !== 0 || e.detail !== 1) return;
@@ -238,11 +245,11 @@ export default function PinWindow({ pinId }: { pinId: string }) {
 
   return (
     <div
+      ref={rootRef}
       onMouseDown={handleStartDrag}
       onDoubleClick={() => {
         if (!clickThrough) void closePin();
       }}
-      onWheel={handleWheel}
       style={{ opacity, cursor: "move", background: SCREENSHOT_OVERLAY.backdrop }}
       className="group fixed inset-0 overflow-hidden select-none"
     >

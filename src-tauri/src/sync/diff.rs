@@ -18,6 +18,7 @@ pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
     ".fseventsd",
     "Thumbs.db",
     "desktop.ini",
+    ".doraemonignore",
     ".doraemon-tmp-*",
     "*.sync-conflict-*",
     "~$*",
@@ -313,6 +314,35 @@ pub fn strip_sync_conflict_suffix(rel_path: &str) -> Option<String> {
     })
 }
 
+const MAX_IGNORE_FILE_BYTES: u64 = 64 * 1024;
+const MAX_IGNORE_FILE_LINES: usize = 2_000;
+
+/// Returns true if any path component matches `.doraemonignore` (case-insensitively).
+pub fn is_protected_ignore_file(rel: &str) -> bool {
+    rel.split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(".doraemonignore"))
+}
+
+fn read_ignore_file(dir: &Path) -> Option<String> {
+    let ignore_file = dir.join(".doraemonignore");
+    let meta = fs::symlink_metadata(&ignore_file).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_IGNORE_FILE_BYTES
+    {
+        return None;
+    }
+    let file = File::open(&ignore_file).ok()?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_IGNORE_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > MAX_IGNORE_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 /// Compile ignore globset merging built-in ignores, user patterns, and optional `<root>/.doraemonignore`.
 pub fn compile_ignore_matcher(root: Option<&Path>, extra_patterns: &[String]) -> GlobSet {
     let mut builder = GlobSetBuilder::new();
@@ -322,14 +352,11 @@ pub fn compile_ignore_matcher(root: Option<&Path>, extra_patterns: &[String]) ->
         .collect();
     all.extend(extra_patterns.iter().cloned());
 
-    if let Some(dir) = root {
-        let ignore_file = dir.join(".doraemonignore");
-        if let Ok(content) = fs::read_to_string(&ignore_file) {
-            for line in content.lines() {
-                let t = line.trim();
-                if !t.is_empty() && !t.starts_with('#') {
-                    all.push(t.to_string());
-                }
+    if let Some(content) = root.and_then(read_ignore_file) {
+        for line in content.lines().take(MAX_IGNORE_FILE_LINES) {
+            let t = line.trim();
+            if !t.is_empty() && !t.starts_with('#') {
+                all.push(t.to_string());
             }
         }
     }
@@ -339,20 +366,12 @@ pub fn compile_ignore_matcher(root: Option<&Path>, extra_patterns: &[String]) ->
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let is_dir_only = trimmed.ends_with('/');
         let pat = trimmed.trim_end_matches('/').trim_start_matches('/');
         if pat.is_empty() {
             continue;
         }
         let variants = if pat.contains('/') {
             vec![pat.to_string(), format!("{pat}/**")]
-        } else if is_dir_only {
-            vec![
-                pat.to_string(),
-                format!("**/{pat}"),
-                format!("{pat}/**"),
-                format!("**/{pat}/**"),
-            ]
         } else {
             vec![
                 pat.to_string(),
@@ -474,11 +493,17 @@ pub fn scan_local_folder(
         let Ok(rel) = entry.path().strip_prefix(root) else {
             continue;
         };
-        let raw_rel = rel
+        let Some(parts) = rel
             .components()
-            .filter_map(|c| c.as_os_str().to_str())
-            .collect::<Vec<_>>()
-            .join("/");
+            .map(|c| c.as_os_str().to_str())
+            .collect::<Option<Vec<_>>>()
+        else {
+            if ft.is_dir() {
+                it.skip_current_dir();
+            }
+            continue;
+        };
+        let raw_rel = parts.join("/");
         let Ok(norm_rel) = normalize_and_validate_rel_path(&raw_rel) else {
             if ft.is_dir() {
                 it.skip_current_dir();
@@ -486,7 +511,7 @@ pub fn scan_local_folder(
             continue;
         };
 
-        if matcher.is_match(&norm_rel) {
+        if is_protected_ignore_file(&norm_rel) || matcher.is_match(&norm_rel) {
             if ft.is_dir() {
                 it.skip_current_dir();
             }
@@ -1576,7 +1601,45 @@ mod tests {
         assert!(m.is_match("node_modules"));
         assert!(m.is_match("web/node_modules/pkg/index.js"));
         assert!(m.is_match("debug.log"));
+        assert!(m.is_match(".doraemonignore"));
+        assert!(m.is_match("sub/.doraemonignore"));
+        assert!(is_protected_ignore_file(".DoraemonIgnore"));
+        assert!(is_protected_ignore_file("nested/.DORAEMONIGNORE"));
+        assert!(!is_protected_ignore_file("notes/readme.md"));
         assert!(!m.is_match("notes/readme.md"));
+    }
+
+    #[test]
+    fn ignore_file_rejects_symlink_oversize_and_caps_lines() {
+        let dir = std::env::temp_dir().join(format!("doraemon-ign-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // > 64 KiB file is ignored safely.
+        let big = format!("*.big\n{}", "#".repeat(65 * 1024));
+        fs::write(dir.join(".doraemonignore"), big).unwrap();
+        assert!(!compile_ignore_matcher(Some(&dir), &[]).is_match("a.big"));
+
+        // > 2,000 lines only applies the first 2,000 lines.
+        let mut many = String::new();
+        for i in 0..2_005 {
+            many.push_str(&format!("p{i}.ign\n"));
+        }
+        fs::write(dir.join(".doraemonignore"), many).unwrap();
+        let m_many = compile_ignore_matcher(Some(&dir), &[]);
+        assert!(m_many.is_match("p0.ign"));
+        assert!(m_many.is_match("p1999.ign"));
+        assert!(!m_many.is_match("p2004.ign"));
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("real_ignore");
+            fs::write(&target, "*.sym\n").unwrap();
+            let _ = fs::remove_file(dir.join(".doraemonignore"));
+            std::os::unix::fs::symlink(&target, dir.join(".doraemonignore")).unwrap();
+            assert!(!compile_ignore_matcher(Some(&dir), &[]).is_match("x.sym"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

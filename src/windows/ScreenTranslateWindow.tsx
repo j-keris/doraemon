@@ -120,6 +120,7 @@ export default function ScreenTranslateWindow({ itemId }: { itemId: string }) {
   const ocrCacheRef = useRef<OcrResult | null>(null);
   const runGenRef = useRef(0);
   const streamsRef = useRef<Map<string, ActiveStreamEntry>>(new Map());
+  const listenerReadyRef = useRef<Promise<unknown>>(Promise.resolve(null));
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showOriginal = showOriginalToggle || spaceHeld;
@@ -170,51 +171,60 @@ export default function ScreenTranslateWindow({ itemId }: { itemId: string }) {
 
   // Subscribe once to window-scoped AI stream events and dispatch by requestId.
   useEffect(() => {
-    if (!native) return;
+    if (!native) {
+      listenerReadyRef.current = Promise.resolve(null);
+      return;
+    }
     let disposed = false;
     let unlisten: (() => void) | null = null;
-    void import("@tauri-apps/api/event").then(async ({ listen }) => {
-      const u = await listen<AiStreamEvent>("doraemon://ai-stream", (ev) => {
-        if (disposed) return;
-        const p = ev.payload;
-        if (!p?.requestId) return;
-        const entry = streamsRef.current.get(p.requestId);
-        if (!entry || entry.settled) return;
+    listenerReadyRef.current = import("@tauri-apps/api/event")
+      .then(async ({ listen }) => {
+        const u = await listen<AiStreamEvent>("doraemon://ai-stream", (ev) => {
+          if (disposed) return;
+          const p = ev.payload;
+          if (!p?.requestId) return;
+          const entry = streamsRef.current.get(p.requestId);
+          if (!entry || entry.settled) return;
 
-        if (p.kind === "delta" && p.text) {
-          const parsed = entry.parser.push(p.text);
-          if (parsed.length > 0) {
-            setTranslations((prev) => {
-              const next = { ...prev };
-              for (const row of parsed) next[row.id] = row.text;
-              return next;
-            });
+          if (p.kind === "delta" && p.text) {
+            const parsed = entry.parser.push(p.text);
+            if (parsed.length > 0) {
+              setTranslations((prev) => {
+                const next = { ...prev };
+                for (const row of parsed) next[row.id] = row.text;
+                return next;
+              });
+            }
+          } else if (p.kind === "done") {
+            const rest = entry.parser.flush();
+            if (rest.length > 0) {
+              setTranslations((prev) => {
+                const next = { ...prev };
+                for (const row of rest) next[row.id] = row.text;
+                return next;
+              });
+            }
+            entry.settled = true;
+            streamsRef.current.delete(p.requestId);
+            entry.resolve();
+          } else if (p.kind === "error") {
+            entry.settled = true;
+            streamsRef.current.delete(p.requestId);
+            entry.resolve(p.error || "AI 翻译请求失败");
+          } else if (p.kind === "aborted") {
+            entry.settled = true;
+            streamsRef.current.delete(p.requestId);
+            entry.resolve();
           }
-        } else if (p.kind === "done") {
-          const rest = entry.parser.flush();
-          if (rest.length > 0) {
-            setTranslations((prev) => {
-              const next = { ...prev };
-              for (const row of rest) next[row.id] = row.text;
-              return next;
-            });
-          }
-          entry.settled = true;
-          streamsRef.current.delete(p.requestId);
-          entry.resolve();
-        } else if (p.kind === "error") {
-          entry.settled = true;
-          streamsRef.current.delete(p.requestId);
-          entry.resolve(p.error || "AI 翻译请求失败");
-        } else if (p.kind === "aborted") {
-          entry.settled = true;
-          streamsRef.current.delete(p.requestId);
-          entry.resolve();
-        }
+        });
+        if (disposed) u();
+        else unlisten = u;
+        return null;
+      })
+      .catch((err) => {
+        console.warn("[screen-translate] failed to register stream listener:", err);
+        return err;
       });
-      if (disposed) u();
-      else unlisten = u;
-    });
     return () => {
       disposed = true;
       unlisten?.();
@@ -223,6 +233,9 @@ export default function ScreenTranslateWindow({ itemId }: { itemId: string }) {
 
   // Load screenshot payload once by id.
   useEffect(() => {
+    ocrCacheRef.current = null;
+    sampleBufRef.current = null;
+    setImgSize(null);
     if (!itemId) {
       setPhase("error");
       setErrorMsg("缺少翻译截图 ID");
@@ -342,6 +355,12 @@ export default function ScreenTranslateWindow({ itemId }: { itemId: string }) {
         if (batches.length === 0) {
           setPhase("done");
           return;
+        }
+
+        const listenErr = await listenerReadyRef.current;
+        if (runGenRef.current !== gen) return;
+        if (listenErr) {
+          throw new Error(`初始化流式监听失败: ${String(listenErr)}`);
         }
 
         setPhase("translating");
@@ -592,7 +611,7 @@ export default function ScreenTranslateWindow({ itemId }: { itemId: string }) {
 
   const startWindowDrag = useCallback(
     (e: React.PointerEvent) => {
-      if (e.button !== 0 || !native) return;
+      if (e.button !== 0 || e.detail !== 1 || !native) return;
       void getCurrentWindow()
         .startDragging()
         .catch(() => {});
@@ -625,7 +644,7 @@ export default function ScreenTranslateWindow({ itemId }: { itemId: string }) {
         void handleSaveImage();
       } else if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "l") {
         e.preventDefault();
-        setViewMode((v) => (v === "overlay" ? "list" : "overlay"));
+        setViewMode((v) => (v === "overlay" ? "list" : hasBoxes ? "overlay" : "list"));
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -641,7 +660,7 @@ export default function ScreenTranslateWindow({ itemId }: { itemId: string }) {
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [closeOverlay, handleCopyAll, handleSaveImage]);
+  }, [closeOverlay, handleCopyAll, handleSaveImage, hasBoxes]);
 
   const effectiveLabel =
     SCREEN_TRANSLATE_LANGS.find((l) => l.code === effectiveTarget)?.label ?? effectiveTarget;
@@ -685,6 +704,10 @@ export default function ScreenTranslateWindow({ itemId }: { itemId: string }) {
             aria-hidden="true"
             draggable={false}
             onLoad={handleImageLoad}
+            onError={() => {
+              setPhase("error");
+              setErrorMsg("截图解码失败");
+            }}
             className="pointer-events-none block h-full w-full object-contain opacity-0"
           />
 

@@ -90,10 +90,10 @@ export default function MenubarWindow() {
     if (!isTauri()) return;
     const [st, folderList] = await Promise.all([
       api.getMenubarStatus().catch(() => null),
-      api.listSyncFolders().catch(() => [] as SyncFolder[]),
+      api.listSyncFolders().catch(() => null),
     ]);
     if (st) setStatus(st);
-    setFolders(folderList);
+    if (folderList) setFolders(folderList);
   }, []);
 
   useEffect(() => {

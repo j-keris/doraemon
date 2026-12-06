@@ -833,6 +833,8 @@ export default function CaptureOverlayWindow({
         await api.closeAllCaptureWindows(restoreMain);
       } catch {
         await api.closeWindowByLabel(resolvedLabel).catch(() => {});
+      } finally {
+        setBusy(false);
       }
     },
     [clearSelectionAndAnnotations, flashStatus, resolvedLabel],
@@ -1198,12 +1200,15 @@ export default function CaptureOverlayWindow({
     if (editing) requestAnimationFrame(() => textAreaRef.current?.focus());
   }, [editing?.id, editing?.at.x, editing?.at.y]);
 
+  const annotationsRef = useRef(annotations);
+  annotationsRef.current = annotations;
+
   const commitAnnotations = useCallback((next: Annotation[]) => {
-    setAnnotations((prev) => {
-      setUndoStack((u) => [...u.slice(-49), prev]);
-      setRedoStack([]);
-      return next;
-    });
+    const prev = annotationsRef.current;
+    annotationsRef.current = next;
+    setUndoStack((u) => [...u.slice(-49), prev]);
+    setRedoStack([]);
+    setAnnotations(next);
   }, []);
 
   const commitEditing = useCallback((): Annotation[] => {
@@ -1616,17 +1621,17 @@ export default function CaptureOverlayWindow({
         void runAction("pin");
         return;
       }
-      if (!e.altKey && !e.shiftKey && k === "o") {
+      if (!mod && !e.altKey && !e.shiftKey && k === "o") {
         e.preventDefault();
         void runAction("ocr");
         return;
       }
-      if (!e.altKey && !e.shiftKey && k === "g") {
+      if (!mod && !e.altKey && !e.shiftKey && k === "g") {
         e.preventDefault();
         void runAction("translate");
         return;
       }
-      if (!e.altKey && !e.shiftKey && k === "q") {
+      if (!mod && !e.altKey && !e.shiftKey && k === "q") {
         e.preventDefault();
         void runAction("qr");
         return;

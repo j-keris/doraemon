@@ -139,15 +139,13 @@ export default function OcrTool() {
   );
 
   const handleToggleMerge = () => {
-    setMergeLines((prev) => {
-      const next = !prev;
-      if (rawText) {
-        setEditedText(next ? mergeBrokenLines(rawText) : rawText);
-      } else if (editedText && next) {
-        setEditedText(mergeBrokenLines(editedText));
-      }
-      return next;
-    });
+    const next = !mergeLines;
+    setMergeLines(next);
+    if (rawText) {
+      setEditedText(next ? mergeBrokenLines(rawText) : rawText);
+    } else if (editedText && next) {
+      setEditedText(mergeBrokenLines(editedText));
+    }
   };
 
   const toggleLanguage = (code: string) => {

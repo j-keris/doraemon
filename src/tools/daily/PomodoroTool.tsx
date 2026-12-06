@@ -240,6 +240,9 @@ export default function PomodoroTool() {
 
   const endAtRef = useRef<number | null>(null);
   const completedGuardRef = useRef(false);
+  const remainingSecRef = useRef(remainingSec);
+  remainingSecRef.current = remainingSec;
+  const sessionGenRef = useRef(0);
 
   const updatePref = <K extends keyof PomodoroPrefs>(key: K, value: PomodoroPrefs[K]) => {
     setPrefs((prev) => {
@@ -301,6 +304,7 @@ export default function PomodoroTool() {
 
   const handleSessionFinished = useCallback(
     async (finishedMode: TimerMode, skipped = false) => {
+      const gen = ++sessionGenRef.current;
       const durationMin = getModeMinutes(finishedMode);
       if (!skipped) {
         if (prefs.soundEnabled) playGentleChime("timer");
@@ -313,6 +317,7 @@ export default function PomodoroTool() {
           } catch {
             // ignore record error
           }
+          if (sessionGenRef.current !== gen) return;
           void sendDesktopNotification(
             "专注完成！",
             `已完成 ${durationMin} 分钟专注，休息一下眼睛和肩颈吧。`,
@@ -356,7 +361,7 @@ export default function PomodoroTool() {
   useEffect(() => {
     if (!running) return;
     if (!endAtRef.current) {
-      endAtRef.current = Date.now() + remainingSec * 1000;
+      endAtRef.current = Date.now() + remainingSecRef.current * 1000;
     }
     const id = window.setInterval(() => {
       if (!endAtRef.current) return;
@@ -372,7 +377,7 @@ export default function PomodoroTool() {
       }
     }, 250);
     return () => window.clearInterval(id);
-  }, [running, mode, handleSessionFinished, remainingSec]);
+  }, [running, mode, handleSessionFinished]);
 
   // Hydration / posture reminder loop
   useEffect(() => {
@@ -405,6 +410,7 @@ export default function PomodoroTool() {
   }, [prefs.breakReminderEnabled, prefs.breakReminderIntervalMin, prefs.soundEnabled, toast]);
 
   const switchMode = (nextMode: TimerMode) => {
+    sessionGenRef.current += 1;
     endAtRef.current = null;
     completedGuardRef.current = false;
     setRunning(false);
@@ -413,6 +419,7 @@ export default function PomodoroTool() {
   };
 
   const toggleRun = () => {
+    sessionGenRef.current += 1;
     if (running) {
       if (endAtRef.current) {
         setRemainingSec(Math.max(0, Math.ceil((endAtRef.current - Date.now()) / 1000)));
@@ -429,6 +436,7 @@ export default function PomodoroTool() {
   };
 
   const resetTimer = () => {
+    sessionGenRef.current += 1;
     endAtRef.current = null;
     completedGuardRef.current = false;
     setRunning(false);

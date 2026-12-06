@@ -175,6 +175,8 @@ export default function StickyNotesTool() {
   const lastSavedNoteRef = useRef<StickyNote | null>(null);
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedId;
+  const notesRef = useRef(notes);
+  notesRef.current = notes;
 
   const hydrateDraft = useCallback((note: StickyNote | null) => {
     dirtyRef.current = false;
@@ -489,16 +491,15 @@ export default function StickyNotesTool() {
       if (isTauri()) {
         await api.deleteStickyNote(id);
       }
-      setNotes((prev) => {
-        const next = prev.filter((n) => n.id !== id);
-        if (!isTauri()) saveLocalNotes(next);
-        if (selectedId === id) {
-          const fallback = next[0] ?? null;
-          setSelectedId(fallback?.id ?? null);
-          hydrateDraft(fallback);
-        }
-        return next;
-      });
+      const next = notesRef.current.filter((n) => n.id !== id);
+      notesRef.current = next;
+      setNotes(next);
+      if (!isTauri()) saveLocalNotes(next);
+      if (selectedIdRef.current === id) {
+        const fallback = next[0] ?? null;
+        setSelectedId(fallback?.id ?? null);
+        hydrateDraft(fallback);
+      }
       setConfirmDeleteId(null);
       toast("已删除便签", "success");
     } catch (e) {
@@ -535,7 +536,10 @@ export default function StickyNotesTool() {
     [notes, selectedId],
   );
 
-  const previewHtml = useMemo(() => renderSafeMarkdown(draftContent), [draftContent]);
+  const previewHtml = useMemo(
+    () => renderSafeMarkdown(draftContent, { blockRemoteImages: true }),
+    [draftContent],
+  );
 
   const handlePreviewClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const anchor = (e.target as HTMLElement | null)?.closest("a");

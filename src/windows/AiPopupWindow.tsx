@@ -32,6 +32,7 @@ import {
   buildPresetMessages,
   getAiActionPreset,
   isAiActionId,
+  isLocalEndpointUrl,
   type AiActionId,
 } from "@/lib/aiPresets";
 import { renderSafeMarkdown } from "@/lib/safeMarkdown";
@@ -56,6 +57,30 @@ interface ChatTurn {
 function makeRequestId(): string {
   return `ai-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
+
+const AssistantMarkdown = React.memo(function AssistantMarkdown({
+  content,
+  isStreaming,
+  onClick,
+}: {
+  content: string;
+  isStreaming: boolean;
+  onClick: (e: ReactMouseEvent<HTMLDivElement>) => void;
+}) {
+  const html = useMemo(
+    () => renderSafeMarkdown(content, { blockRemoteImages: true }),
+    [content],
+  );
+  return (
+    <div
+      onClick={onClick}
+      className={`ai-md text-[12.5px] leading-[1.65] break-words ${
+        isStreaming ? "ai-md-streaming" : ""
+      }`}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+});
 
 function createPreviewPayload(): AiPopupOpenedPayload {
   return {
@@ -104,6 +129,9 @@ export default function AiPopupWindow() {
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const lastSeqRef = useRef<number>(0);
+  const streamGenRef = useRef<number>(0);
+  const modeRef = useRef<PopupMode>(mode);
+  modeRef.current = mode;
   const activeReqIdRef = useRef<string | null>(null);
   const activeAssistantIdRef = useRef<string | null>(null);
   const lastMessagesRef = useRef<{
@@ -119,6 +147,8 @@ export default function AiPopupWindow() {
   const shouldStickBottomRef = useRef(true);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const autoRunTimerRef = useRef<number | null>(null);
+  const focusTimerRef = useRef<number | null>(null);
 
   const flashToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -143,25 +173,29 @@ export default function AiPopupWindow() {
     [flashToast],
   );
 
-  const stopActiveStream = useCallback(async () => {
-    const reqId = activeReqIdRef.current;
-    if (!reqId) return;
-    activeReqIdRef.current = null;
-    setStreamingReqId(null);
-    if (native) {
-      await api.cancelAiStream(reqId).catch(() => false);
-    }
-    const assistantId = activeAssistantIdRef.current;
-    if (assistantId) {
-      setTurns((prev) =>
-        prev.map((t) =>
-          t.id === assistantId && t.status === "streaming"
-            ? { ...t, status: "aborted" }
-            : t,
-        ),
-      );
-    }
-  }, [native]);
+  const stopActiveStream = useCallback(
+    async (invalidate = true) => {
+      if (invalidate) streamGenRef.current += 1;
+      const reqId = activeReqIdRef.current;
+      if (!reqId) return;
+      activeReqIdRef.current = null;
+      setStreamingReqId(null);
+      if (native) {
+        await api.cancelAiStream(reqId).catch(() => false);
+      }
+      const assistantId = activeAssistantIdRef.current;
+      if (assistantId) {
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === assistantId && t.status === "streaming"
+              ? { ...t, status: "aborted" }
+              : t,
+          ),
+        );
+      }
+    },
+    [native],
+  );
 
   const hideWindow = useCallback(
     async (restoreFocus: boolean) => {
@@ -184,7 +218,9 @@ export default function AiPopupWindow() {
         userApiContent: string;
       },
     ) => {
-      await stopActiveStream();
+      const gen = ++streamGenRef.current;
+      await stopActiveStream(false);
+      if (streamGenRef.current !== gen) return;
 
       const reqId = makeRequestId();
       const assistantId = `asst-${reqId}`;
@@ -242,11 +278,16 @@ export default function AiPopupWindow() {
 
       try {
         await api.startAiChatStream(reqId, messages, 0.3);
+        if (streamGenRef.current !== gen) {
+          void api.cancelAiStream(reqId).catch(() => false);
+          return;
+        }
       } catch (err) {
         if (activeReqIdRef.current === reqId) {
           activeReqIdRef.current = null;
           setStreamingReqId(null);
         }
+        if (streamGenRef.current !== gen) return;
         setTurns((prev) =>
           prev.map((t) =>
             t.id === assistantId
@@ -265,15 +306,18 @@ export default function AiPopupWindow() {
 
   const runPresetAction = useCallback(
     async (actionId: AiActionId, overrideText?: string) => {
+      const gen = ++streamGenRef.current;
       const text = (overrideText ?? sourceTextRef.current).trim();
       setActiveAction(actionId);
       setEditingSource(false);
 
-      if (mode !== "panel") {
+      if (modeRef.current !== "panel") {
+        modeRef.current = "panel";
         setMode("panel");
         setOpenAnimKey((k) => k + 1);
         if (native) {
           await api.setAiPopupMode("panel").catch(() => false);
+          if (streamGenRef.current !== gen) return;
         }
       }
 
@@ -292,7 +336,7 @@ export default function AiPopupWindow() {
         userApiContent: messages[messages.length - 1].content,
       });
     },
-    [flashToast, mode, native, startStream],
+    [flashToast, native, startStream],
   );
 
   const expandToAsk = useCallback(async () => {
@@ -361,7 +405,16 @@ export default function AiPopupWindow() {
       lastSeqRef.current = payload.seq;
       void stopActiveStream();
 
+      if (autoRunTimerRef.current !== null) {
+        window.clearTimeout(autoRunTimerRef.current);
+        autoRunTimerRef.current = null;
+      }
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+        focusTimerRef.current = null;
+      }
       const nextMode: PopupMode = payload.mode === "panel" ? "panel" : "bar";
+      modeRef.current = nextMode;
       setMode(nextMode);
       setOpenAnimKey((k) => k + 1);
       setSourceText(payload.text);
@@ -383,21 +436,34 @@ export default function AiPopupWindow() {
 
       if (nextMode === "panel" && isAiActionId(payload.action) && payload.text.trim()) {
         const chosen = payload.action;
-        window.setTimeout(() => {
+        const openedSeq = payload.seq;
+        autoRunTimerRef.current = window.setTimeout(() => {
+          autoRunTimerRef.current = null;
+          if (openedSeq !== lastSeqRef.current) return;
           void runPresetAction(chosen, payload.text);
         }, 0);
       } else if (nextMode === "panel") {
-        window.setTimeout(() => inputRef.current?.focus(), 60);
+        focusTimerRef.current = window.setTimeout(() => {
+          focusTimerRef.current = null;
+          inputRef.current?.focus();
+        }, 60);
       }
     },
     [runPresetAction, stopActiveStream],
   );
 
+  const applyOpenedPayloadRef = useRef(applyOpenedPayload);
+  applyOpenedPayloadRef.current = applyOpenedPayload;
+
   // Listen to backend open & SSE stream events + pull initial state on mount (prevents cold-boot race).
   useEffect(() => {
     if (!native) {
-      applyOpenedPayload(createPreviewPayload());
-      return;
+      applyOpenedPayloadRef.current(createPreviewPayload());
+      return () => {
+        if (autoRunTimerRef.current !== null) window.clearTimeout(autoRunTimerRef.current);
+        if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+        if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      };
     }
 
     let disposed = false;
@@ -412,7 +478,10 @@ export default function AiPopupWindow() {
           event: string,
           handler: (ev: { payload: T }) => void | Promise<void>,
         ) => {
-          const unlisten = await listen<T>(event, handler);
+          const unlisten = await listen<T>(event, (ev) => {
+            if (disposed) return;
+            void handler(ev);
+          });
           if (disposed) {
             unlisten();
           } else {
@@ -421,7 +490,7 @@ export default function AiPopupWindow() {
         };
 
         await bind<AiPopupOpenedPayload>("doraemon://ai-popup-opened", (ev) => {
-          applyOpenedPayload(ev.payload);
+          applyOpenedPayloadRef.current(ev.payload);
         });
         await bind<AiStreamEvent>("doraemon://ai-stream", (ev) => {
           const data = ev.payload;
@@ -478,12 +547,7 @@ export default function AiPopupWindow() {
           if (st) setHasApiKey(st.hasKey);
           if (s?.ai) {
             setModelName(s.ai.model || "gpt-4o-mini");
-            const lower = s.ai.baseUrl.toLowerCase();
-            setIsLocalEndpoint(
-              lower.includes("://127.0.0.1") ||
-                lower.includes("://localhost") ||
-                lower.includes("://[::1]"),
-            );
+            setIsLocalEndpoint(isLocalEndpointUrl(s.ai.baseUrl));
           }
         });
       } catch (err) {
@@ -494,15 +558,27 @@ export default function AiPopupWindow() {
 
       const initial = await api.getAiPopupState().catch(() => null);
       if (!disposed && initial) {
-        applyOpenedPayload(initial);
+        applyOpenedPayloadRef.current(initial);
       }
     })();
 
     return () => {
       disposed = true;
+      if (autoRunTimerRef.current !== null) {
+        window.clearTimeout(autoRunTimerRef.current);
+        autoRunTimerRef.current = null;
+      }
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+        focusTimerRef.current = null;
+      }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
       for (const u of unlisteners) u();
     };
-  }, [applyOpenedPayload, native]);
+  }, [native]);
 
   // Auto-scroll stream smoothly while user stays near bottom.
   useEffect(() => {
@@ -600,7 +676,7 @@ export default function AiPopupWindow() {
     }
   };
 
-  const handleMarkdownClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+  const handleMarkdownClick = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
     const anchor = (e.target as HTMLElement | null)?.closest("a");
     if (!anchor) return;
     const href = anchor.getAttribute("href");
@@ -609,21 +685,10 @@ export default function AiPopupWindow() {
     if (/^(https?:|mailto:)/i.test(href)) {
       void openExternalUrl(href).catch(() => {});
     }
-  };
+  }, []);
 
   const missingKey = !hasApiKey && !isLocalEndpoint;
   const charCount = sourceText.trim().length;
-  const renderedTurns = useMemo(
-    () =>
-      turns.map((turn) => ({
-        ...turn,
-        html:
-          turn.role === "assistant" && turn.content
-            ? renderSafeMarkdown(turn.content, { blockRemoteImages: true })
-            : "",
-      })),
-    [turns],
-  );
 
   // Compact PopClip-style mini toolbar mode
   if (mode === "bar") {
@@ -1011,7 +1076,7 @@ export default function AiPopupWindow() {
           </div>
 
           {/* Empty state hint before first action */}
-          {renderedTurns.length === 0 ? (
+          {turns.length === 0 ? (
             <div className="flex flex-col items-center justify-center px-4 py-10 text-center">
               <div
                 className={`mb-2.5 flex h-10 w-10 items-center justify-center rounded-full ${
@@ -1029,7 +1094,7 @@ export default function AiPopupWindow() {
             </div>
           ) : (
             <div className="space-y-2.5">
-              {renderedTurns.map((turn, idx) => {
+              {turns.map((turn, idx) => {
                 if (turn.role === "user") {
                   return (
                     <div key={turn.id} className="flex justify-end">
@@ -1040,7 +1105,7 @@ export default function AiPopupWindow() {
                   );
                 }
 
-                const isLast = idx === renderedTurns.length - 1;
+                const isLast = idx === turns.length - 1;
                 const isStreaming = turn.status === "streaming";
                 const reasoningOpen = Boolean(openReasoningIds[turn.id]);
 
@@ -1095,13 +1160,11 @@ export default function AiPopupWindow() {
                       </div>
                     )}
 
-                    {turn.html ? (
-                      <div
+                    {turn.content ? (
+                      <AssistantMarkdown
+                        content={turn.content}
+                        isStreaming={isStreaming}
                         onClick={handleMarkdownClick}
-                        className={`ai-md text-[12.5px] leading-[1.65] break-words ${
-                          isStreaming ? "ai-md-streaming" : ""
-                        }`}
-                        dangerouslySetInnerHTML={{ __html: turn.html }}
                       />
                     ) : isStreaming ? (
                       <div className="flex items-center gap-1.5 py-1 text-[12px] opacity-55">

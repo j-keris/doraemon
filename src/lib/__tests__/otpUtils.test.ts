@@ -240,6 +240,26 @@ describe("otpauth-migration:// Google Authenticator protobuf decoding", () => {
     expect(accounts[1].unsupportedReason).toContain("MD5");
   });
 
+  it("preserves consecutive '+' signs turned into consecutive spaces in unescaped migration URIs", () => {
+    // Prefix length is 4 bytes (0x0a, len, 0x0a, len); 2 pad bytes align 0xfb,0xef,0xbe to mod 3 === 0 -> '++++'.
+    const secret = new Uint8Array([0x01, 0x02, 0xfb, 0xef, 0xbe, 0xfb, 0xef, 0xbe, 0x03, 0x04]);
+    const entry = new Uint8Array([
+      ...encodeBytesField(1, secret),
+      ...encodeBytesField(2, enc.encode("alice")),
+      ...encodeBytesField(3, enc.encode("Test")),
+      ...encodeVarintField(4, 1),
+      ...encodeVarintField(5, 1),
+      ...encodeVarintField(6, 2),
+    ]);
+    const payload = new Uint8Array([...encodeBytesField(1, entry)]);
+    const rawB64 = toBase64(payload);
+    expect(rawB64).toContain("++");
+
+    const accounts = parseOtpMigrationUri(`otpauth-migration://offline?data=${rawB64.replace(/\+/g, " ")}`);
+    expect(accounts).toHaveLength(1);
+    expect(accounts[0].secretBase32).toBe(encodeBase32(secret));
+  });
+
   it("rejects empty, truncated or malformed protobuf payloads", () => {
     expect(() => parseOtpMigrationUri("otpauth-migration://offline")).toThrow(/data/);
     expect(() =>

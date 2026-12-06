@@ -66,50 +66,70 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
   const [pinned, setPinned] = useState<boolean>(true);
   const [previewMode, setPreviewMode] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirtyRef = useRef(false);
   const savingRef = useRef(false);
+  const inFlightSaveRef = useRef<Promise<void> | null>(null);
   const lastSavedUpdatedAtRef = useRef<number | null>(null);
   const titleFocusedRef = useRef(false);
   const latestRef = useRef({ title, content, color, opacity, pinned });
   latestRef.current = { title, content, color, opacity, pinned };
 
   const persistNow = useCallback(async () => {
-    if (!noteId || !dirtyRef.current) return;
-    dirtyRef.current = false;
-    savingRef.current = true;
-    const cur = latestRef.current;
-    setSaving(true);
-    try {
-      if (isTauri()) {
-        // Rust upsert_sticky_note broadcasts doraemon://note-updated to all windows.
-        const saved = await api.upsertStickyNote({
-          id: noteId,
-          title: cur.title || "无标题便签",
-          content: cur.content,
-          color: cur.color,
-          pinned: cur.pinned,
-          opacity: cur.opacity,
-        });
-        lastSavedUpdatedAtRef.current = saved.updatedAt;
-      } else {
-        const raw = localStorage.getItem(LOCAL_NOTES_KEY);
-        const list: StickyNote[] = raw ? JSON.parse(raw) : [];
-        const now = Date.now();
-        const exists = list.some((n) => n.id === noteId);
-        const next = exists
-          ? list.map((n) => (n.id === noteId ? { ...n, ...cur, updatedAt: now } : n))
-          : [...list, { id: noteId, ...cur, createdAt: now, updatedAt: now }];
-        localStorage.setItem(LOCAL_NOTES_KEY, JSON.stringify(next));
-        lastSavedUpdatedAtRef.current = now;
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const prev = inFlightSaveRef.current;
+    const task = (async () => {
+      if (prev) await prev;
+      if (!noteId || !dirtyRef.current) return;
+      dirtyRef.current = false;
+      savingRef.current = true;
+      const cur = latestRef.current;
+      setSaving(true);
+      setSaveError(false);
+      try {
+        if (isTauri()) {
+          // Rust upsert_sticky_note broadcasts doraemon://note-updated to all windows.
+          const saved = await api.upsertStickyNote({
+            id: noteId,
+            title: cur.title || "无标题便签",
+            content: cur.content,
+            color: cur.color,
+            pinned: cur.pinned,
+            opacity: cur.opacity,
+          });
+          lastSavedUpdatedAtRef.current = saved.updatedAt;
+        } else {
+          const raw = localStorage.getItem(LOCAL_NOTES_KEY);
+          const list: StickyNote[] = raw ? JSON.parse(raw) : [];
+          const now = Date.now();
+          const exists = list.some((n) => n.id === noteId);
+          const next = exists
+            ? list.map((n) => (n.id === noteId ? { ...n, ...cur, updatedAt: now } : n))
+            : [...list, { id: noteId, ...cur, createdAt: now, updatedAt: now }];
+          localStorage.setItem(LOCAL_NOTES_KEY, JSON.stringify(next));
+          lastSavedUpdatedAtRef.current = now;
+        }
+      } catch {
+        dirtyRef.current = true;
+        setSaveError(true);
+      } finally {
+        savingRef.current = false;
+        setSaving(false);
       }
-    } catch {
-      // ignore transient storage error
+    })();
+    inFlightSaveRef.current = task;
+    try {
+      await task;
     } finally {
-      savingRef.current = false;
-      setSaving(false);
+      if (inFlightSaveRef.current === task) {
+        inFlightSaveRef.current = null;
+      }
     }
   }, [noteId]);
 
@@ -197,6 +217,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
   }, [noteId, persistNow]);
 
   const closeNote = useCallback(async () => {
+    if (inFlightSaveRef.current) await inFlightSaveRef.current;
     if (dirtyRef.current) await persistNow();
     if (!isTauri()) return;
     try {
@@ -216,7 +237,10 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
 
   const palette = PASTEL_THEMES[color] ?? PASTEL_THEMES.yellow;
   const renderedHtml = useMemo(
-    () => (previewMode ? renderSafeMarkdown(content || "*暂无内容*") : ""),
+    () =>
+      previewMode
+        ? renderSafeMarkdown(content || "*暂无内容*", { blockRemoteImages: true })
+        : "",
     [content, previewMode],
   );
 
@@ -346,8 +370,8 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
             />
           ))}
         </div>
-        <span className="opacity-55">
-          {saving ? "保存中…" : `${Math.round(opacity * 100)}% · 已保存`}
+        <span className={saveError ? "font-medium text-rose-700" : "opacity-55"}>
+          {saving ? "保存中…" : saveError ? "保存失败" : `${Math.round(opacity * 100)}% · 已保存`}
         </span>
       </div>
     </div>

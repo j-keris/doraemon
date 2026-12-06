@@ -471,11 +471,9 @@ function OtpAccountCard({
               size="xs"
               variant={showQr ? "primary" : "secondary"}
               onClick={() => {
-                setShowQr((prev) => {
-                  const next = !prev;
-                  if (next) setExpanded(true);
-                  return next;
-                });
+                const next = !showQr;
+                setShowQr(next);
+                if (next) setExpanded(true);
               }}
             >
               <QrCode className="h-3 w-3" />

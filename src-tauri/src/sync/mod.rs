@@ -11,15 +11,15 @@ use crate::models::{
 };
 use crate::sync::diff::{
     compile_ignore_matcher, compute_file_sha256, compute_sync_plan, has_exact_case_entry,
-    is_same_file_identity, make_conflict_rel_path, metadata_mtime_ms, move_distinct_file,
-    normalize_and_validate_rel_path, resolve_safe_path, scan_local_folder, set_file_mtime_and_exec,
-    two_stage_case_rename, FileEntry, SyncOp,
+    is_protected_ignore_file, is_same_file_identity, make_conflict_rel_path, metadata_mtime_ms,
+    move_distinct_file, normalize_and_validate_rel_path, resolve_safe_path, scan_local_folder,
+    set_file_mtime_and_exec, strip_sync_conflict_suffix, two_stage_case_rename, FileEntry, SyncOp,
 };
 use crate::sync::server::{
     atomic_install_file, build_router, generate_pairing_code, install_file_exact_case, AckEntry,
     AckRequest, CopyByHashRequest, InitUploadRequest, InitUploadResponse, LockRequest,
     LockResponse, PairRequest, PairResponse, PingResponse, RemoteFolderDto, ServerContext,
-    SnapshotResponse, SYNC_SESSION_HEADER,
+    SnapshotResponse, MAX_HTTP_CHUNK_BYTES, SYNC_SESSION_HEADER,
 };
 use crate::sync::tailscale::{
     normalize_and_validate_tailnet_address, pick_preferred_tailscale_ip, query_tailscale_status,
@@ -43,6 +43,10 @@ const ECHO_SUPPRESS_TTL_MS: i64 = 3_500;
 const PAIR_CODE_TTL_MS: i64 = 5 * 60_000;
 const WATCH_DEBOUNCE_MS: u64 = 1_500;
 const MAX_DIFF_TEXT_BYTES: usize = 512 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+
+type CaseConflictKey = (String, String, String);
+type CaseConflictShas = (String, String);
 
 #[derive(Debug, Clone)]
 pub struct ActivePairing {
@@ -122,6 +126,7 @@ pub struct SyncRuntime {
     pub uploads: Mutex<HashMap<String, ActiveUpload>>,
     pub active_syncs: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub echo_suppress: Mutex<HashMap<(String, String), (String, i64)>>,
+    pub case_conflicts: Mutex<HashMap<CaseConflictKey, CaseConflictShas>>,
     pub debounce_gen: Mutex<HashMap<String, u64>>,
     pub watchers: Mutex<Vec<RecommendedWatcher>>,
     pub cached_tailscale: Mutex<Option<CachedTailscaleInfo>>,
@@ -140,6 +145,7 @@ impl SyncRuntime {
             uploads: Mutex::new(HashMap::new()),
             active_syncs: Mutex::new(HashMap::new()),
             echo_suppress: Mutex::new(HashMap::new()),
+            case_conflicts: Mutex::new(HashMap::new()),
             debounce_gen: Mutex::new(HashMap::new()),
             watchers: Mutex::new(Vec::new()),
             cached_tailscale: Mutex::new(None),
@@ -446,6 +452,65 @@ fn record_conflict_row(db: &Database, folder_id: &str, rel_path: &str, conflict_
             params![id, folder_id, rel_path, conflict_path, now],
         );
     }
+}
+
+fn has_existing_case_conflict(
+    db: &Database,
+    runtime: &SyncRuntime,
+    root: &Path,
+    folder_id: &str,
+    local: (&str, &FileEntry),
+    remote: (&str, &str),
+) -> bool {
+    let (local_path, local_entry) = local;
+    let (remote_path, remote_sha) = remote;
+    let rows: Vec<(String, i64)> = db
+        .conn
+        .lock()
+        .ok()
+        .and_then(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT conflict_path, created_at FROM sync_conflicts WHERE folder_id = ?1 AND rel_path = ?2",
+                )
+                .ok()?;
+            let list = stmt
+                .query_map(params![folder_id, local_path], |r| Ok((r.get(0)?, r.get(1)?)))
+                .ok()?
+                .filter_map(Result::ok)
+                .collect();
+            Some(list)
+        })
+        .unwrap_or_default();
+    let key = (
+        folder_id.to_string(),
+        local_path.to_string(),
+        remote_path.to_string(),
+    );
+    let seen_shas = runtime
+        .case_conflicts
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&key).cloned());
+    for (conflict_path, created_at) in rows {
+        if strip_sync_conflict_suffix(&conflict_path).as_deref() != Some(remote_path) {
+            continue;
+        }
+        let Ok(c_abs) = resolve_safe_path(root, &conflict_path) else {
+            continue;
+        };
+        if compute_file_sha256(&c_abs).ok().as_deref() != Some(remote_sha) {
+            continue;
+        }
+        let local_matches = match seen_shas.as_ref() {
+            Some((prev_l, prev_r)) => prev_l == &local_entry.sha256 && prev_r == remote_sha,
+            None => local_entry.mtime_ms <= created_at,
+        };
+        if local_matches {
+            return true;
+        }
+    }
+    false
 }
 
 // ── Public query & CRUD helpers ─────────────────────────────────────────────
@@ -1311,6 +1376,7 @@ fn build_http_client(timeout_secs: u64) -> Result<Client, String> {
     Client::builder()
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy() // Talk directly over Tailscale interface; bypass system HTTP proxies!
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
@@ -1333,9 +1399,20 @@ fn validated_base_url(address: &str, port: u16) -> Result<String, String> {
     Ok(format_base_url(&host, port))
 }
 
-async fn read_error_body(resp: reqwest::Response) -> String {
+async fn read_error_body(mut resp: reqwest::Response) -> String {
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if buf.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
         if let Some(msg) = v["error"].as_str() {
             return format!("{msg} (HTTP {})", status.as_u16());
@@ -1346,6 +1423,26 @@ async fn read_error_body(resp: reqwest::Response) -> String {
     } else {
         format!("{} (HTTP {})", text.trim(), status.as_u16())
     }
+}
+
+async fn read_response_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(format!("下载 {label} 响应体超出上限 ({cl} > {max_bytes})"));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("下载 {label} 响应体超出分块上限 ({max_bytes} 字节)"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 pub async fn pair_with_peer(
@@ -1529,6 +1626,21 @@ pub async fn list_remote_folders(db: &Database, peer_id: &str) -> Result<Vec<Rem
 
 // ── Sync execution engine ───────────────────────────────────────────────────
 
+fn is_valid_sha256_hex(sha256: &str) -> bool {
+    sha256.len() == 64
+        && sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn is_valid_remote_entry(entry: &FileEntry) -> bool {
+    match entry.entry_type.as_str() {
+        "file" => is_valid_sha256_hex(&entry.sha256),
+        "dir" => entry.sha256.is_empty(),
+        _ => false,
+    }
+}
+
 async fn fetch_remote_snapshot(
     client: &Client,
     peer: &PeerRow,
@@ -1553,10 +1665,17 @@ async fn fetch_remote_snapshot(
         .map_err(|e| format!("解析对端快照失败: {e}"))?;
     let mut map = HashMap::with_capacity(snap.entries.len());
     for mut e in snap.entries {
-        if let Ok(norm) = normalize_and_validate_rel_path(&e.rel_path) {
-            e.rel_path = norm.clone();
-            map.insert(norm, e);
+        let Ok(norm) = normalize_and_validate_rel_path(&e.rel_path) else {
+            continue;
+        };
+        if is_protected_ignore_file(&norm) {
+            continue;
         }
+        if !is_valid_remote_entry(&e) {
+            return Err(format!("对端快照包含无效条目元数据: {norm}"));
+        }
+        e.rel_path = norm.clone();
+        map.insert(norm, e);
     }
     Ok((snap.device_name, map))
 }
@@ -1778,6 +1897,9 @@ async fn download_file_from_peer(
     done_bytes: &mut u64,
     total_bytes: u64,
 ) -> Result<(u64, i64), String> {
+    if entry.entry_type != "file" || !is_valid_sha256_hex(&entry.sha256) {
+        return Err(format!("远端文件元数据无效，拒绝下载: {remote_rel}"));
+    }
     let root = Path::new(&folder.local_path);
     ensure_disk_space(root, entry.size)?;
     let dst = resolve_safe_path(root, local_target_rel)?;
@@ -1804,7 +1926,7 @@ async fn download_file_from_peer(
     *done_bytes = done_bytes.saturating_add(offset);
 
     if entry.size == 0 {
-        fs::write(&part_path, &[]).map_err(|e| e.to_string())?;
+        fs::write(&part_path, []).map_err(|e| e.to_string())?;
     } else if entry.size <= CHUNK_SIZE as u64 && offset == 0 {
         let resp = client
             .get(format!("{base_url}/v1/folders/{}/file", folder.id))
@@ -1816,7 +1938,7 @@ async fn download_file_from_peer(
         if !resp.status().is_success() {
             return Err(format!("下载 {remote_rel} 失败: {}", read_error_body(resp).await));
         }
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+        let bytes = read_response_bytes_capped(resp, MAX_HTTP_CHUNK_BYTES, remote_rel).await?;
         let p = part_path.clone();
         let len = bytes.len() as u64;
         tokio::task::spawn_blocking(move || fs::write(&p, &bytes))
@@ -1839,10 +1961,17 @@ async fn download_file_from_peer(
                 .send()
                 .await
                 .map_err(|e| format!("分块下载 {remote_rel} 失败: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("下载 {remote_rel} 失败: {}", read_error_body(resp).await));
+            if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                if !resp.status().is_success() {
+                    return Err(format!("下载 {remote_rel} 失败: {}", read_error_body(resp).await));
+                }
+                return Err(format!(
+                    "分块下载 {remote_rel} 期望 HTTP 206，实际收到 HTTP {}",
+                    resp.status().as_u16()
+                ));
             }
-            let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+            let expected_max = (end - offset + 1).min(MAX_HTTP_CHUNK_BYTES as u64) as usize;
+            let bytes = read_response_bytes_capped(resp, expected_max, remote_rel).await?;
             let chunk_len = bytes.len() as u64;
             if chunk_len == 0 {
                 return Err(format!("下载 {remote_rel} 意外收到空分块"));
@@ -1853,6 +1982,7 @@ async fn download_file_from_peer(
                 let mut f = OpenOptions::new()
                     .create(true)
                     .write(true)
+                    .truncate(false)
                     .open(&p)
                     .map_err(|e| e.to_string())?;
                 f.seek(SeekFrom::Start(write_off)).map_err(|e| e.to_string())?;
@@ -2258,7 +2388,7 @@ async fn execute_plan_ops(
 
     for op in computed.ops {
         if cancel.load(Ordering::SeqCst) {
-            flush_acks(client, base_url, peer, &folder.id, session_id, &mut acks).await;
+            flush_acks(db, client, base_url, peer, &folder.id, session_id, &mut acks).await;
             return Ok(SyncRunResult {
                 folder_id: folder.id.clone(),
                 status: "cancelled".to_string(),
@@ -2416,7 +2546,7 @@ async fn execute_plan_ops(
                                     transferred_bytes += n;
                                     uploaded += 1;
                                     let _ = upsert_manifest_entry(db, &folder.id, &entry);
-                                    let _ = client
+                                    match client
                                         .delete(format!("{base_url}/v1/folders/{}/file", folder.id))
                                         .bearer_auth(&peer.shared_token)
                                         .header(SYNC_SESSION_HEADER, session_id)
@@ -2425,8 +2555,23 @@ async fn execute_plan_ops(
                                             ("expectedSha256", entry.sha256.as_str()),
                                         ])
                                         .send()
-                                        .await;
-                                    let _ = delete_manifest_entry(db, &folder.id, &from_path);
+                                        .await
+                                    {
+                                        Ok(r)
+                                            if r.status().is_success()
+                                                || r.status() == reqwest::StatusCode::NOT_FOUND =>
+                                        {
+                                            let _ =
+                                                delete_manifest_entry(db, &folder.id, &from_path);
+                                        }
+                                        Ok(r) => soft_errors.push(format!(
+                                            "移动后删除对端旧文件 {from_path} 失败: {}",
+                                            read_error_body(r).await
+                                        )),
+                                        Err(e) => soft_errors.push(format!(
+                                            "移动后删除对端旧文件 {from_path} 失败: {e}"
+                                        )),
+                                    }
                                 }
                                 Err(e) if e == "CANCELLED" => continue,
                                 Err(e) => soft_errors.push(e),
@@ -3041,76 +3186,95 @@ async fn execute_plan_ops(
                     }
                     _ if is_case_collision => {
                         // Safe `keep_both` for case-fold collisions (e.g. `B.txt` vs `b.txt`):
-                        // preserve each side's original file untouched and mirror conflict copies.
-                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        // preserve each side's original file untouched and mirror conflict copies once per content pair.
                         conflicts += 1;
-                        let local_conflict_rel =
-                            make_conflict_rel_path(&remote_path_rel, &remote_name, now_ms);
-                        let remote_conflict_rel =
-                            make_conflict_rel_path(&local_path_rel, &cfg.device_name, now_ms);
-                        match download_file_from_peer(
-                            client,
+                        if !has_existing_case_conflict(
                             db,
                             runtime,
-                            peer,
-                            folder,
-                            &remote_path_rel,
-                            &local_conflict_rel,
-                            &r_entry,
-                            None,
-                            cancel,
-                            app,
-                            done_files,
-                            total_files,
-                            &mut done_bytes,
-                            total_bytes,
-                        )
-                        .await
-                        {
-                            Ok((n, _)) => {
-                                transferred_bytes += n;
-                                record_conflict_row(
-                                    db,
-                                    &folder.id,
-                                    &local_path_rel,
-                                    &local_conflict_rel,
-                                );
-                                if let Ok(l_abs) = resolve_safe_path(root, &local_path_rel) {
-                                    let mut dummy_done = done_bytes;
-                                    let _ = upload_file_to_peer(
-                                        client,
-                                        peer,
-                                        session_id,
+                            root,
+                            &folder.id,
+                            (&local_path_rel, &l_entry),
+                            (&remote_path_rel, &r_entry.sha256),
+                        ) {
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            let local_conflict_rel =
+                                make_conflict_rel_path(&remote_path_rel, &remote_name, now_ms);
+                            let remote_conflict_rel =
+                                make_conflict_rel_path(&local_path_rel, &cfg.device_name, now_ms);
+                            match download_file_from_peer(
+                                client,
+                                db,
+                                runtime,
+                                peer,
+                                folder,
+                                &remote_path_rel,
+                                &local_conflict_rel,
+                                &r_entry,
+                                None,
+                                cancel,
+                                app,
+                                done_files,
+                                total_files,
+                                &mut done_bytes,
+                                total_bytes,
+                            )
+                            .await
+                            {
+                                Ok((n, _)) => {
+                                    transferred_bytes += n;
+                                    record_conflict_row(
+                                        db,
                                         &folder.id,
-                                        &folder.name,
-                                        &l_abs,
-                                        &remote_conflict_rel,
-                                        &l_entry,
-                                        None,
-                                        true,
-                                        cancel,
-                                        lease_lost,
-                                        app,
-                                        done_files,
-                                        total_files,
-                                        &mut dummy_done,
-                                        total_bytes,
-                                    )
-                                    .await;
+                                        &local_path_rel,
+                                        &local_conflict_rel,
+                                    );
+                                    if let Ok(mut seen) = runtime.case_conflicts.lock() {
+                                        seen.insert(
+                                            (
+                                                folder.id.clone(),
+                                                local_path_rel.clone(),
+                                                remote_path_rel.clone(),
+                                            ),
+                                            (l_entry.sha256.clone(), r_entry.sha256.clone()),
+                                        );
+                                    }
+                                    if let Ok(l_abs) = resolve_safe_path(root, &local_path_rel) {
+                                        let mut dummy_done = done_bytes;
+                                        let _ = upload_file_to_peer(
+                                            client,
+                                            peer,
+                                            session_id,
+                                            &folder.id,
+                                            &folder.name,
+                                            &l_abs,
+                                            &remote_conflict_rel,
+                                            &l_entry,
+                                            None,
+                                            true,
+                                            cancel,
+                                            lease_lost,
+                                            app,
+                                            done_files,
+                                            total_files,
+                                            &mut dummy_done,
+                                            total_bytes,
+                                        )
+                                        .await;
+                                    }
+                                    record_sync_log(
+                                        db,
+                                        &folder.id,
+                                        "warn",
+                                        "conflict",
+                                        Some(&local_path_rel),
+                                        r_entry.size,
+                                        Some(&format!(
+                                            "大小写冲突已保留双份（{reason} -> {local_conflict_rel}）"
+                                        )),
+                                    );
                                 }
-                                record_sync_log(
-                                    db,
-                                    &folder.id,
-                                    "warn",
-                                    "conflict",
-                                    Some(&local_path_rel),
-                                    r_entry.size,
-                                    Some(&format!(
-                                        "大小写冲突已保留双份（{reason} -> {local_conflict_rel}）"
-                                    )),
-                                );
+                                Err(e) => soft_errors.push(e),
                             }
-                            Err(e) => soft_errors.push(e),
                         }
                     }
                     _ => {
@@ -3212,6 +3376,7 @@ async fn execute_plan_ops(
                                 if let Err(e) = fs::copy(&l_abs, &c_abs) {
                                     soft_errors.push(format!("备份本地冲突副本失败: {e}"));
                                 } else {
+                                    set_file_mtime_and_exec(&c_abs, l_entry.mtime_ms, l_entry.executable);
                                     // Mirror conflict copy to peer (skip_manifest=true because conflict files are ignored).
                                     let mut dummy_done = done_bytes;
                                     let _ = upload_file_to_peer(
@@ -3290,11 +3455,11 @@ async fn execute_plan_ops(
         }
 
         if acks.len() >= 100 {
-            flush_acks(client, base_url, peer, &folder.id, session_id, &mut acks).await;
+            flush_acks(db, client, base_url, peer, &folder.id, session_id, &mut acks).await;
         }
     }
 
-    flush_acks(client, base_url, peer, &folder.id, session_id, &mut acks).await;
+    flush_acks(db, client, base_url, peer, &folder.id, session_id, &mut acks).await;
 
     // Prune expired / over-quota trash items in background.
     let _ = prune_trash(db, cfg.trash_retention_days, cfg.trash_max_mb);
@@ -3361,6 +3526,7 @@ async fn execute_plan_ops(
 }
 
 async fn flush_acks(
+    db: &Database,
     client: &Client,
     base_url: &str,
     peer: &PeerRow,
@@ -3372,13 +3538,40 @@ async fn flush_acks(
         return;
     }
     let batch = std::mem::take(acks);
-    let _ = client
+    let count = batch.len();
+    match client
         .post(format!("{base_url}/v1/folders/{folder_id}/ack"))
         .bearer_auth(&peer.shared_token)
         .header(SYNC_SESSION_HEADER, session_id)
         .json(&AckRequest { entries: batch })
         .send()
-        .await;
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            let err = read_error_body(resp).await;
+            record_sync_log(
+                db,
+                folder_id,
+                "warn",
+                "ack",
+                None,
+                0,
+                Some(&format!("回写对端同步清单确认失败 ({count} 项): {err}")),
+            );
+        }
+        Err(e) => {
+            record_sync_log(
+                db,
+                folder_id,
+                "warn",
+                "ack",
+                None,
+                0,
+                Some(&format!("回写对端同步清单确认失败 ({count} 项): {e}")),
+            );
+        }
+    }
 }
 
 // ── File Watcher & Periodic Scheduler ───────────────────────────────────────
@@ -3451,18 +3644,21 @@ pub fn rebuild_watchers(app: &AppHandle) {
                     let Some(rel) = rel_opt else {
                         continue;
                     };
-                    let raw = rel
+                    let Some(parts) = rel
                         .components()
-                        .filter_map(|c| c.as_os_str().to_str())
-                        .collect::<Vec<_>>()
-                        .join("/");
+                        .map(|c| c.as_os_str().to_str())
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
+                    };
+                    let raw = parts.join("/");
                     if raw.is_empty() {
                         continue;
                     }
                     let Ok(norm) = normalize_and_validate_rel_path(&raw) else {
                         continue;
                     };
-                    if matcher.is_match(&norm) {
+                    if is_protected_ignore_file(&norm) || matcher.is_match(&norm) {
                         continue;
                     }
                     if rt_cb.is_echo_suppressed(&fid, &norm) {
@@ -3985,6 +4181,19 @@ mod tests {
             fs::read_to_string(sync_a.join(&conflicts[0].conflict_path)).unwrap(),
             "precious peer file"
         );
+        // Repeating sync without content edits must NOT spawn duplicate conflict copies.
+        let col_res2 = execute_folder_sync(
+            Arc::clone(&db_a),
+            Arc::clone(&rt_a),
+            None,
+            "sec-folder",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(col_res2.status, "conflict");
+        assert_eq!(list_conflicts(&db_a, Some("sec-folder")).unwrap().len(), 1);
 
         // 5. Security guards: lease `X-Sync-Session`, unlock validation, ignore rules, copy-by-hash trash, send_only, paused.
         use sha2::Digest as _;
@@ -4081,6 +4290,29 @@ mod tests {
             .unwrap();
         assert_eq!(ig_ack.status().as_u16(), 403);
 
+        // `.doraemonignore` is protected against remote mutation (including case variants and nested/conflict copies).
+        for protected in [
+            ".doraemonignore",
+            ".DoraemonIgnore",
+            "sub/.DORAEMONIGNORE",
+            ".doraemonignore.sync-conflict-20261205-201500-mac",
+        ] {
+            let p_put = raw
+                .put(format!("http://{addr_b}/v1/folders/sec-folder/file"))
+                .bearer_auth(&peer_b_row.shared_token)
+                .header(SYNC_SESSION_HEADER, &lease.session_id)
+                .query(&[
+                    ("path", protected),
+                    ("sha256", hello_sha.as_str()),
+                    ("skipManifest", "true"),
+                ])
+                .body("hi")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(p_put.status().as_u16(), 403, "expected 403 for {protected}");
+        }
+
         // Direct copy-by-hash move onto distinct existing file moves victim to sync_trash instead of unlinking.
         fs::write(sync_b.join("src_move.txt"), "new body").unwrap();
         fs::write(sync_b.join("dst_victim.txt"), "victim body").unwrap();
@@ -4134,8 +4366,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ro_put.status().as_u16(), 403);
+        // `/ack` is allowed on non-paused `send_only` folders.
+        let ro_ack = raw
+            .post(format!("http://{addr_b}/v1/folders/sec-folder/ack"))
+            .bearer_auth(&peer_b_row.shared_token)
+            .header(SYNC_SESSION_HEADER, &lease.session_id)
+            .json(&AckRequest { entries: vec![] })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ro_ack.status().as_u16(), 204);
 
-        // `paused` rejects writes with 423.
+        // `paused` rejects writes and `/ack` with 423.
         {
             let conn = db_b.conn.lock().unwrap();
             conn.execute(
@@ -4154,19 +4396,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(paused_put.status().as_u16(), 423);
+        let paused_ack = raw
+            .post(format!("http://{addr_b}/v1/folders/sec-folder/ack"))
+            .bearer_auth(&peer_b_row.shared_token)
+            .header(SYNC_SESSION_HEADER, &lease.session_id)
+            .json(&AckRequest { entries: vec![] })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(paused_ack.status().as_u16(), 423);
 
         // Proper unlock with matching session_id succeeds.
         let unlock_ok = raw
             .post(format!("http://{addr_b}/v1/folders/sec-folder/unlock"))
             .bearer_auth(&peer_b_row.shared_token)
             .json(&LockRequest {
-                device_id: peer_a_id,
+                device_id: peer_a_id.clone(),
                 session_id: Some(lease.session_id),
             })
             .send()
             .await
             .unwrap();
         assert_eq!(unlock_ok.status().as_u16(), 204);
+
+        // Expired lease renewal returns 409 Conflict instead of re-minting `old_sid`.
+        {
+            let conn = db_b.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sync_folders SET paused = 0 WHERE id = 'sec-folder'",
+                [],
+            )
+            .unwrap();
+        }
+        rt_b.locks.lock().unwrap().insert(
+            "sec-folder".to_string(),
+            FolderLease {
+                session_id: "expired-sid".to_string(),
+                device_id: peer_a_id.clone(),
+                expires_at: 1,
+            },
+        );
+        let renew_expired = raw
+            .post(format!("http://{addr_b}/v1/folders/sec-folder/lock"))
+            .bearer_auth(&peer_b_row.shared_token)
+            .json(&LockRequest {
+                device_id: peer_a_id,
+                session_id: Some("expired-sid".to_string()),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(renew_expired.status().as_u16(), 409);
 
         // 6. Stale `last_status = 'syncing'` recovery on startup.
         update_folder_status(&db_a, "sec-folder", "syncing", None, false);
@@ -4179,5 +4459,28 @@ mod tests {
         rt_a.shutdown();
         rt_b.shutdown();
         let _ = fs::remove_dir_all(&root_tmp);
+    }
+
+    #[test]
+    fn validates_remote_sha256_and_entry_type() {
+        let valid_sha = "a1b2c3d4".repeat(8);
+        assert!(is_valid_sha256_hex(&valid_sha));
+        assert!(!is_valid_sha256_hex(&"A1B2C3D4".repeat(8))); // uppercase rejected
+        assert!(!is_valid_sha256_hex("deadbeef")); // short
+        assert!(!is_valid_sha256_hex(&format!("../../{}", "a".repeat(58)))); // traversal
+
+        let make = |entry_type: &str, sha: &str| FileEntry {
+            rel_path: "x".to_string(),
+            entry_type: entry_type.to_string(),
+            size: 0,
+            mtime_ms: 0,
+            sha256: sha.to_string(),
+            executable: false,
+        };
+        assert!(is_valid_remote_entry(&make("file", &valid_sha)));
+        assert!(!is_valid_remote_entry(&make("file", "")));
+        assert!(is_valid_remote_entry(&make("dir", "")));
+        assert!(!is_valid_remote_entry(&make("dir", &valid_sha)));
+        assert!(!is_valid_remote_entry(&make("symlink", &valid_sha)));
     }
 }

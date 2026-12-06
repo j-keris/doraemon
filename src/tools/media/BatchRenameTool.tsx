@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowDownAZ,
@@ -28,6 +28,7 @@ import {
   computeRenamePreview,
   pathToFileEntry,
   type CaseMode,
+  type RenamePreviewResult,
   type RenameRule,
   type SeqMode,
 } from "@/lib/renamePreview";
@@ -36,6 +37,22 @@ import { useAppStore } from "@/store/useAppStore";
 import type { FileEntryInfo, RenamePair } from "@/types/tools";
 
 type RowFilter = "all" | "changed" | "issues";
+
+const REGEX_TIMEOUT_MS = 250;
+const REGEX_DEBOUNCE_MS = 80;
+
+const RENAME_REGEX_WORKER_SOURCE = `
+self.onmessage = function (e) {
+  const { seq, pattern, flags, replace, stems } = e.data;
+  try {
+    const rx = new RegExp(pattern, flags);
+    const out = stems.map(function (s) { return s.replace(rx, replace); });
+    self.postMessage({ seq, ok: true, stems: out });
+  } catch (err) {
+    self.postMessage({ seq, ok: false, error: err && err.message ? err.message : String(err) });
+  }
+};
+`;
 
 const SAMPLE_FILES: FileEntryInfo[] = [
   "/Users/demo/Pictures/IMG_20260501_Vacation Photo.JPG",
@@ -141,7 +158,178 @@ export default function BatchRenameTool() {
     );
   };
 
-  const preview = useMemo(() => computeRenamePreview(entries, rule), [entries, rule]);
+  const regexFlags = `${rule.replaceAll ? "g" : ""}${rule.caseSensitive ? "" : "i"}`;
+  const needsRegexWorker = rule.useRegex && rule.find.length > 0 && entries.length > 0;
+  const regexSyntaxError = useMemo(() => {
+    if (!rule.useRegex || rule.find.length === 0) return null;
+    try {
+      // eslint-disable-next-line no-new
+      new RegExp(rule.find, regexFlags);
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  }, [regexFlags, rule.find, rule.useRegex]);
+
+  const workerReq = useMemo(
+    () => ({ entries, find: rule.find, replace: rule.replace, flags: regexFlags }),
+    [entries, regexFlags, rule.find, rule.replace],
+  );
+  const [workerResult, setWorkerResult] = useState<{
+    req: typeof workerReq | null;
+    stems: string[] | null;
+    error: string | null;
+  }>({ req: null, stems: null, error: null });
+  const [regexPending, setRegexPending] = useState(false);
+  const regexSeqRef = useRef(0);
+
+  useEffect(() => {
+    const seq = ++regexSeqRef.current;
+    if (!needsRegexWorker || regexSyntaxError) {
+      setRegexPending(false);
+      return;
+    }
+    if (typeof Worker === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) {
+      setRegexPending(false);
+      setWorkerResult({
+        req: workerReq,
+        stems: null,
+        error: "当前环境不支持 Web Worker，已暂停正则预览以避免界面卡死",
+      });
+      return;
+    }
+
+    let worker: Worker | null = null;
+    let blobUrl: string | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+
+    const cleanupWorker = () => {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      if (worker) {
+        worker.terminate();
+        worker = null;
+      }
+      if (blobUrl) {
+        URL.revokeObjectURL(blobUrl);
+        blobUrl = null;
+      }
+    };
+
+    setRegexPending(true);
+    const debounceId = setTimeout(() => {
+      if (disposed || seq !== regexSeqRef.current) return;
+      try {
+        blobUrl = URL.createObjectURL(
+          new Blob([RENAME_REGEX_WORKER_SOURCE], { type: "application/javascript" }),
+        );
+        worker = new Worker(blobUrl);
+        worker.onmessage = (
+          ev: MessageEvent<
+            | { seq: number; ok: true; stems: string[] }
+            | { seq: number; ok: false; error: string }
+          >,
+        ) => {
+          const data = ev.data;
+          if (disposed || !data || data.seq !== regexSeqRef.current) return;
+          cleanupWorker();
+          setRegexPending(false);
+          setWorkerResult(
+            data.ok
+              ? { req: workerReq, stems: data.stems, error: null }
+              : { req: workerReq, stems: null, error: data.error },
+          );
+        };
+        worker.onerror = (ev) => {
+          if (disposed || seq !== regexSeqRef.current) return;
+          cleanupWorker();
+          setRegexPending(false);
+          setWorkerResult({
+            req: workerReq,
+            stems: null,
+            error: ev.message ? `正则 Worker 错误: ${ev.message}` : "正则 Worker 执行失败",
+          });
+        };
+        timeoutId = setTimeout(() => {
+          if (disposed || seq !== regexSeqRef.current) return;
+          cleanupWorker();
+          setRegexPending(false);
+          setWorkerResult({
+            req: workerReq,
+            stems: null,
+            error: `正则匹配超时（>${REGEX_TIMEOUT_MS}ms），可能存在灾难性回溯 (ReDoS)`,
+          });
+        }, REGEX_TIMEOUT_MS);
+        worker.postMessage({
+          seq,
+          pattern: workerReq.find,
+          flags: workerReq.flags,
+          replace: workerReq.replace,
+          stems: workerReq.entries.map((e) => e.stem),
+        });
+      } catch (err) {
+        cleanupWorker();
+        setRegexPending(false);
+        setWorkerResult({
+          req: workerReq,
+          stems: null,
+          error: `无法启动安全正则 Worker（${err instanceof Error ? err.message : String(err)}），已暂停预览以避免卡死`,
+        });
+      }
+    }, REGEX_DEBOUNCE_MS);
+
+    return () => {
+      disposed = true;
+      clearTimeout(debounceId);
+      cleanupWorker();
+    };
+  }, [needsRegexWorker, regexSyntaxError, workerReq]);
+
+  const isWorkerStale = needsRegexWorker && !regexSyntaxError && workerResult.req !== workerReq;
+
+  const preview = useMemo<RenamePreviewResult>(() => {
+    if (!needsRegexWorker || regexSyntaxError) {
+      return computeRenamePreview(entries, rule);
+    }
+    if (workerResult.req === workerReq && workerResult.stems) {
+      return computeRenamePreview(entries, rule, workerResult.stems);
+    }
+    if (workerResult.req === workerReq && workerResult.error) {
+      return {
+        rows: entries.map((entry) => ({
+          entry,
+          newName: entry.name,
+          newPath: entry.path,
+          changed: false,
+          conflict: false,
+          error: workerResult.error,
+        })),
+        regexError: workerResult.error,
+        totalCount: entries.length,
+        changedCount: 0,
+        conflictCount: 0,
+        errorCount: entries.length,
+      };
+    }
+    return {
+      rows: entries.map((entry) => ({
+        entry,
+        newName: entry.name,
+        newPath: entry.path,
+        changed: false,
+        conflict: false,
+        error: null,
+      })),
+      regexError: null,
+      totalCount: entries.length,
+      changedCount: 0,
+      conflictCount: 0,
+      errorCount: 0,
+    };
+  }, [entries, needsRegexWorker, regexSyntaxError, rule, workerReq, workerResult]);
 
   const visibleRows = useMemo(() => {
     if (filter === "changed") return preview.rows.filter((r) => r.changed);
@@ -155,7 +343,8 @@ export default function BatchRenameTool() {
   }, [entries]);
 
   const hasIssues = preview.conflictCount > 0 || preview.errorCount > 0 || Boolean(preview.regexError);
-  const canExecute = native && !running && preview.changedCount > 0 && !hasIssues;
+  const canExecute =
+    native && !running && !regexPending && !isWorkerStale && preview.changedCount > 0 && !hasIssues;
 
   const handleExecute = async () => {
     if (!canExecute) return;

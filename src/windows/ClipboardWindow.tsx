@@ -117,6 +117,7 @@ const VIRTUALIZE_THRESHOLD = 50;
 const CARD_GAP = 6;
 const OVERSCAN_COUNT = 8;
 const DEFAULT_VIEWPORT_HEIGHT = 640;
+const MAX_THUMB_CACHE = 80;
 
 const CLIP_MONO_CLASS = "font-mono tabular-nums";
 
@@ -1065,7 +1066,13 @@ export default function ClipboardWindow() {
   const [icons, setIcons] = useState<Record<string, string>>({});
   const [toast, setToast] = useState<ClipboardToast | null>(null);
 
+  const panelRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
+  const thumbsRef = useRef(thumbs);
+  thumbsRef.current = thumbs;
+  const iconsRef = useRef(icons);
+  iconsRef.current = icons;
   const loadingThumbsRef = useRef<Set<string>>(new Set());
   const requestedBundlesRef = useRef<Set<string>>(new Set());
   const stackPasteInFlightRef = useRef(false);
@@ -1096,10 +1103,21 @@ export default function ClipboardWindow() {
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (openAnimKey === 0) return;
+    const el = panelRef.current;
+    if (!el) return;
+    el.classList.remove("clip-dock-animate");
+    void el.offsetWidth;
+    el.classList.add("clip-dock-animate");
+  }, [openAnimKey]);
 
   const hidePanel = useCallback(async (restoreFocus = true) => {
     if (!isTauri()) return;
@@ -1214,30 +1232,56 @@ export default function ClipboardWindow() {
     ensureIndexVisible(selectedIndex);
   }, [ensureIndexVisible, selectedIndex, selectedItem, stripRef]);
 
+  // Prune thumbnail cache entries whose items were deleted or are no longer loaded
+  useEffect(() => {
+    const validIds = new Set(items.map((item) => item.id));
+    setThumbs((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((id) => validIds.has(id))) return prev;
+      const next: Record<string, string> = {};
+      for (const id of keys) {
+        if (validIds.has(id)) next[id] = prev[id];
+      }
+      return next;
+    });
+  }, [items]);
+
   // Lazy-load thumbnails for visible image entries + selected preview image
   useEffect(() => {
     if (!native) return;
-    let cancelled = false;
     const candidates = selectedItem?.kind === "image" ? [selectedItem, ...visibleItems] : visibleItems;
     for (const item of candidates.slice(0, 32)) {
-      if (item.kind !== "image" || thumbs[item.id] || loadingThumbsRef.current.has(item.id)) {
+      if (
+        item.kind !== "image" ||
+        thumbsRef.current[item.id] ||
+        loadingThumbsRef.current.has(item.id)
+      ) {
         continue;
       }
       loadingThumbsRef.current.add(item.id);
       void api
         .getClipboardImageDataUrl(item.id)
         .then((url) => {
-          if (!cancelled && url) setThumbs((prev) => ({ ...prev, [item.id]: url }));
+          if (!mountedRef.current || !url) return;
+          setThumbs((prev) => {
+            const next = { ...prev };
+            delete next[item.id];
+            next[item.id] = url;
+            const keys = Object.keys(next);
+            if (keys.length > MAX_THUMB_CACHE) {
+              for (const oldKey of keys.slice(0, keys.length - MAX_THUMB_CACHE)) {
+                delete next[oldKey];
+              }
+            }
+            return next;
+          });
         })
         .catch(() => {})
         .finally(() => {
           loadingThumbsRef.current.delete(item.id);
         });
     }
-    return () => {
-      cancelled = true;
-    };
-  }, [native, selectedItem, thumbs, visibleItems]);
+  }, [native, selectedItem, visibleItems]);
 
   // Batch-load native macOS source app icons for visible cards
   useEffect(() => {
@@ -1245,16 +1289,25 @@ export default function ClipboardWindow() {
     const missing: string[] = [];
     for (const item of visibleItems) {
       const bid = item.sourceBundle?.trim();
-      if (!bid || icons[bid] || requestedBundlesRef.current.has(bid)) continue;
+      if (!bid || iconsRef.current[bid] || requestedBundlesRef.current.has(bid)) continue;
       requestedBundlesRef.current.add(bid);
       missing.push(bid);
     }
     if (missing.length === 0) return;
     let cancelled = false;
+    let settled = false;
+    const releaseMissing = () => {
+      for (const bid of missing) requestedBundlesRef.current.delete(bid);
+    };
     void api
       .getClipboardAppIcons(missing)
       .then((fetched) => {
-        if (cancelled || !fetched) return;
+        settled = true;
+        if (cancelled) {
+          releaseMissing();
+          return;
+        }
+        if (!fetched) return;
         const entries = Object.entries(fetched).filter(([, url]) => Boolean(url));
         if (entries.length === 0) return;
         setIcons((prev) => {
@@ -1263,11 +1316,15 @@ export default function ClipboardWindow() {
           return next;
         });
       })
-      .catch(() => {});
+      .catch(() => {
+        settled = true;
+        releaseMissing();
+      });
     return () => {
       cancelled = true;
+      if (!settled) releaseMissing();
     };
-  }, [icons, native, visibleItems]);
+  }, [native, visibleItems]);
 
   const toggleDrawer = useCallback(
     (nextOpen: boolean, tab: DrawerTabMode = "preview") => {
@@ -1371,8 +1428,8 @@ export default function ClipboardWindow() {
           const res = await api.pasteClipboardItem({ id: item.id, plainText: wantPlain });
           handlePasteResultFeedback(res);
         } else {
-          if (item.kind === "image" && thumbs[item.id]) {
-            await copyImageDataUrl(thumbs[item.id]);
+          if (item.kind === "image" && thumbsRef.current[item.id]) {
+            await copyImageDataUrl(thumbsRef.current[item.id]);
           } else {
             await copyText(item.content);
           }
@@ -1382,7 +1439,7 @@ export default function ClipboardWindow() {
         showToast("error", err instanceof Error ? err.message : "粘贴失败");
       }
     },
-    [handlePasteResultFeedback, plainTextOnly, showToast, thumbs],
+    [handlePasteResultFeedback, plainTextOnly, showToast],
   );
 
   const handleCopyOnly = useCallback(
@@ -1664,7 +1721,11 @@ export default function ClipboardWindow() {
 
       if (filteredItems.length === 0) return;
 
-      if (e.key === "ArrowDown" || e.key === "ArrowRight" || (e.key === "Tab" && !e.shiftKey)) {
+      if (
+        e.key === "ArrowDown" ||
+        (!isSearchBox && e.key === "ArrowRight") ||
+        (e.key === "Tab" && !e.shiftKey)
+      ) {
         e.preventDefault();
         const nextIndex = Math.min(filteredItems.length - 1, selectedIndex + 1);
         const nextItem = filteredItems[nextIndex];
@@ -1672,7 +1733,11 @@ export default function ClipboardWindow() {
         return;
       }
 
-      if (e.key === "ArrowUp" || e.key === "ArrowLeft" || (e.key === "Tab" && e.shiftKey)) {
+      if (
+        e.key === "ArrowUp" ||
+        (!isSearchBox && e.key === "ArrowLeft") ||
+        (e.key === "Tab" && e.shiftKey)
+      ) {
         e.preventDefault();
         const prevIndex = Math.max(0, selectedIndex <= 0 ? 0 : selectedIndex - 1);
         const prevItem = filteredItems[prevIndex];
@@ -1719,7 +1784,7 @@ export default function ClipboardWindow() {
         return;
       }
 
-      if (isMod && (e.key === "Backspace" || e.key === "Delete")) {
+      if (!isSearchBox && isMod && (e.key === "Backspace" || e.key === "Delete")) {
         e.preventDefault();
         handleDeleteCard(selectedItem);
       }
@@ -1741,7 +1806,7 @@ export default function ClipboardWindow() {
   return (
     <div className="clip-dock-shell box-border w-full h-dvh min-h-0 select-none px-3 pt-2.5 pb-3.5 flex flex-col bg-transparent overflow-hidden">
       <div
-        key={openAnimKey}
+        ref={panelRef}
         className={`clip-dock-animate relative flex-1 min-h-0 w-full flex flex-col rounded-[20px] overflow-hidden isolate backdrop-blur-[32px] backdrop-saturate-[160%] border border-solid ${
           isDark
             ? "bg-[rgba(24,24,24,0.96)] border-white/10 shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_12px_28px_-8px_rgba(0,0,0,0.58),0_3px_10px_rgba(0,0,0,0.34)]"

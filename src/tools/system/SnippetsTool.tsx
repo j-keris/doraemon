@@ -43,8 +43,8 @@ function renderTemplate(template: string, clipboardSample: string, previewUuid: 
     .replace(/\{\{\s*date\s*\}\}/gi, date)
     .replace(/\{\{\s*time\s*\}\}/gi, time)
     .replace(/\{\{\s*datetime\s*\}\}/gi, `${date} ${time}`)
-    .replace(/\{\{\s*uuid\s*\}\}/gi, previewUuid)
-    .replace(/\{\{\s*clipboard\s*\}\}/gi, clipboardSample);
+    .replace(/\{\{\s*uuid\s*\}\}/gi, () => previewUuid)
+    .replace(/\{\{\s*clipboard\s*\}\}/gi, () => clipboardSample);
 }
 
 function makeUuid(): string {
@@ -310,20 +310,27 @@ export default function SnippetsTool() {
 
   const handleRenderAndCopy = async (item?: SnippetItem) => {
     try {
-      if (item && isTauri() && !(item.id === draft.id && dirty)) {
+      const isEditingThisDirty = Boolean(item && item.id === draft.id && dirty);
+      let nativeDraftClipboardSkipped = false;
+      if (item && isTauri() && !isEditingThisDirty) {
         await api.renderAndCopySnippet(item.id);
         setSnippets((prev) =>
           prev.map((s) => (s.id === item.id ? { ...s, useCount: s.useCount + 1 } : s)),
         );
       } else {
-        const template = item ? item.content : draft.content;
+        const template = !item || isEditingThisDirty ? draft.content : item.content;
         let clip = "";
-        try {
-          if (!isTauri() && navigator.clipboard?.readText) {
-            clip = await navigator.clipboard.readText();
+        if (isTauri()) {
+          // tauri.ts does not expose a raw clipboard-read IPC; saved snippets expand {{clipboard}} in Rust.
+          nativeDraftClipboardSkipped = /\{\{\s*clipboard\s*\}\}/i.test(template);
+        } else {
+          try {
+            if (navigator.clipboard?.readText) {
+              clip = await navigator.clipboard.readText();
+            }
+          } catch {
+            // clipboard read permission may be blocked in browser
           }
-        } catch {
-          // clipboard read permission may be blocked in browser
         }
         const rendered = renderTemplate(template, clip, makeUuid());
         await copyText(rendered);
@@ -337,7 +344,12 @@ export default function SnippetsTool() {
       }
       const targetId = item?.id ?? "draft";
       setCopiedId(targetId);
-      toast("已渲染变量并复制到剪贴板", "success");
+      toast(
+        nativeDraftClipboardSkipped
+          ? "已复制草稿（未保存状态下 {{clipboard}} 为空，请先保存以读取系统剪贴板）"
+          : "已渲染变量并复制到剪贴板",
+        nativeDraftClipboardSkipped ? "info" : "success",
+      );
       setTimeout(() => setCopiedId((cur) => (cur === targetId ? null : cur)), 1300);
     } catch (e) {
       toast(`渲染复制失败: ${String(e)}`, "error");

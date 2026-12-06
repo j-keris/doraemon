@@ -967,12 +967,15 @@ export const AnnotationCanvas = forwardRef<
     }
   }, [editingText]);
 
+  const annotationsRef = useRef(annotations);
+  annotationsRef.current = annotations;
+
   const commit = useCallback((next: Annotation[]) => {
-    setAnnotations((prev) => {
-      setUndoStack((u) => [...u.slice(-49), prev]);
-      setRedoStack([]);
-      return next;
-    });
+    const prev = annotationsRef.current;
+    annotationsRef.current = next;
+    setUndoStack((u) => [...u.slice(-49), prev]);
+    setRedoStack([]);
+    setAnnotations(next);
   }, []);
 
   const commitText = useCallback(() => {

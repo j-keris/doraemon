@@ -140,4 +140,5 @@ if otool -L "$stage/bin/openvpn" "$stage"/lib/*(N.) | awk 'NR>0 && /^\t/ {print 
   print -u2 '依赖路径重写不完整'
   exit 1
 fi
-"$stage/bin/openvpn" --version | head -n 1
+ver_out=$(OPENSSL_CONF=/dev/null OPENSSL_MODULES=/nonexistent OPENSSL_ENGINES=/nonexistent "$stage/bin/openvpn" --version)
+print -r -- "${ver_out%%$'\n'*}"

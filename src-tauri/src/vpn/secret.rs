@@ -133,16 +133,24 @@ fn write_key_file_atomic(data_dir: &Path, key: &[u8; 32]) -> Result<(), String> 
     res
 }
 
+const ERR_SEC_DUPLICATE_ITEM: i32 = -25299;
+
+enum KeyLookup {
+    Found(String),
+    NotFound,
+    Error(i32),
+}
+
 fn load_or_create_key_with<G, S>(
     data_dir: &Path,
     create_if_missing: bool,
     use_keychain: bool,
     kc_get: G,
-    kc_set: S,
+    kc_add: S,
 ) -> Result<ZeroizingKey, String>
 where
-    G: Fn() -> Option<String>,
-    S: Fn(&str) -> bool,
+    G: Fn() -> KeyLookup,
+    S: Fn(&str) -> Result<(), i32>,
 {
     let _guard = KEY_LOCK
         .get_or_init(|| Mutex::new(()))
@@ -150,12 +158,21 @@ where
         .map_err(|e| e.to_string())?;
 
     if use_keychain {
-        if let Some(mut raw) = kc_get() {
-            let parsed = parse_key_material(raw.as_bytes());
-            zeroize_string(&mut raw);
-            let key = parsed
-                .ok_or_else(|| "系统钥匙串中的 VPN 密钥格式损坏，无法解密凭据".to_string())?;
-            return Ok(ZeroizingKey(key));
+        match kc_get() {
+            KeyLookup::Found(mut raw) => {
+                let parsed = parse_key_material(raw.as_bytes());
+                zeroize_string(&mut raw);
+                let key = parsed
+                    .ok_or_else(|| "系统钥匙串中的 VPN 密钥格式损坏，无法解密凭据".to_string())?;
+                return Ok(ZeroizingKey(key));
+            }
+            KeyLookup::NotFound => {}
+            KeyLookup::Error(status) => {
+                // Fail closed so a locked/denied Keychain never causes key overwrite or split-brain file creation.
+                return Err(format!(
+                    "访问系统钥匙串失败 (OSStatus {status})，请先解锁钥匙串或允许访问后重试"
+                ));
+            }
         }
     }
 
@@ -173,17 +190,18 @@ where
             let wrapped = ZeroizingKey(key);
             if use_keychain {
                 let mut hex_key = hex::encode(wrapped.0);
-                let stored = kc_set(&hex_key);
+                let stored = kc_add(&hex_key).is_ok();
                 let verified = if stored {
-                    kc_get()
-                        .map(|mut check_raw| {
+                    match kc_get() {
+                        KeyLookup::Found(mut check_raw) => {
                             let same = parse_key_material(check_raw.as_bytes())
                                 .map(|k| k == wrapped.0)
                                 .unwrap_or(false);
                             zeroize_string(&mut check_raw);
                             same
-                        })
-                        .unwrap_or(false)
+                        }
+                        _ => false,
+                    }
                 } else {
                     false
                 };
@@ -213,10 +231,29 @@ where
 
     if use_keychain {
         let mut hex_key = hex::encode(key.0);
-        let stored = kc_set(&hex_key);
+        let add_res = kc_add(&hex_key);
         zeroize_string(&mut hex_key);
-        if stored {
-            return Ok(key);
+        match add_res {
+            Ok(()) => return Ok(key),
+            Err(ERR_SEC_DUPLICATE_ITEM) => {
+                // Another writer just added the master key; never overwrite or create a split-brain file.
+                return match kc_get() {
+                    KeyLookup::Found(mut raw) => {
+                        let parsed = parse_key_material(raw.as_bytes());
+                        zeroize_string(&mut raw);
+                        parsed.map(ZeroizingKey).ok_or_else(|| {
+                            "系统钥匙串中的 VPN 密钥格式损坏，无法解密凭据".to_string()
+                        })
+                    }
+                    KeyLookup::Error(status) => Err(format!(
+                        "系统钥匙串中已存在 VPN 密钥但无法读取 (OSStatus {status})"
+                    )),
+                    KeyLookup::NotFound => {
+                        Err("系统钥匙串中已存在 VPN 密钥但读取结果不一致，请重试".to_string())
+                    }
+                };
+            }
+            Err(_) => {}
         }
     }
 
@@ -231,22 +268,48 @@ fn load_or_create_key(data_dir: &Path, create_if_missing: bool) -> Result<Zeroiz
             data_dir,
             create_if_missing,
             true,
-            || crate::db::keychain_get(crate::db::KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT),
-            |secret| crate::db::keychain_set(crate::db::KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, secret),
+            || match crate::db::keychain_get_checked(crate::db::KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+            {
+                crate::db::KeychainLookup::Found(v) => KeyLookup::Found(v),
+                crate::db::KeychainLookup::NotFound => KeyLookup::NotFound,
+                crate::db::KeychainLookup::Error(s) => KeyLookup::Error(s),
+            },
+            |secret| {
+                crate::db::keychain_add_new(crate::db::KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, secret)
+            },
         )
     }
     #[cfg(not(target_os = "macos"))]
     {
-        load_or_create_key_with(data_dir, create_if_missing, false, || None, |_| false)
+        load_or_create_key_with(
+            data_dir,
+            create_if_missing,
+            false,
+            || KeyLookup::NotFound,
+            |_| Err(-1),
+        )
     }
 }
 
-/// Encrypts plaintext using AES-256-GCM backed by macOS Keychain (or atomic `0600` local fallback).
-pub fn encrypt_local(data_dir: &Path, plaintext: &str) -> Result<String, String> {
+fn encrypt_local_inner(
+    data_dir: &Path,
+    plaintext: &str,
+    use_keychain: bool,
+) -> Result<String, String> {
     if plaintext.is_empty() {
         return Ok(String::new());
     }
-    let key_bytes = load_or_create_key(data_dir, true)?;
+    let key_bytes = if use_keychain {
+        load_or_create_key(data_dir, true)?
+    } else {
+        load_or_create_key_with(
+            data_dir,
+            true,
+            false,
+            || KeyLookup::NotFound,
+            |_| Err(-1),
+        )?
+    };
     let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes.0)
         .map_err(|_| "初始化加密密钥失败".to_string())?;
     let key = LessSafeKey::new(unbound);
@@ -275,12 +338,25 @@ pub fn encrypt_local(data_dir: &Path, plaintext: &str) -> Result<String, String>
     Ok(format!("{LOCAL_SECRET_PREFIX}{}", B64.encode(payload)))
 }
 
-/// Decrypts an `enc:local:` AES-256-GCM ciphertext produced by `encrypt_local`.
-pub fn decrypt_local(data_dir: &Path, ciphertext: &str) -> Result<String, String> {
+fn decrypt_local_inner(
+    data_dir: &Path,
+    ciphertext: &str,
+    use_keychain: bool,
+) -> Result<String, String> {
     let encoded = ciphertext
         .strip_prefix(LOCAL_SECRET_PREFIX)
         .ok_or_else(|| "无效的本地密文格式".to_string())?;
-    let key_bytes = load_or_create_key(data_dir, false)?;
+    let key_bytes = if use_keychain {
+        load_or_create_key(data_dir, false)?
+    } else {
+        load_or_create_key_with(
+            data_dir,
+            false,
+            false,
+            || KeyLookup::NotFound,
+            |_| Err(-1),
+        )?
+    };
     let payload = B64
         .decode(encoded)
         .map_err(|_| "本地密文数据解码失败".to_string())?;
@@ -315,6 +391,26 @@ pub fn decrypt_local(data_dir: &Path, ciphertext: &str) -> Result<String, String
     result
 }
 
+/// Encrypts plaintext using AES-256-GCM backed by macOS Keychain (or atomic `0600` local fallback).
+pub fn encrypt_local(data_dir: &Path, plaintext: &str) -> Result<String, String> {
+    encrypt_local_inner(data_dir, plaintext, true)
+}
+
+/// Decrypts an `enc:local:` AES-256-GCM ciphertext produced by `encrypt_local`.
+pub fn decrypt_local(data_dir: &Path, ciphertext: &str) -> Result<String, String> {
+    decrypt_local_inner(data_dir, ciphertext, true)
+}
+
+#[cfg(test)]
+pub(crate) fn encrypt_local_file_only(data_dir: &Path, plaintext: &str) -> Result<String, String> {
+    encrypt_local_inner(data_dir, plaintext, false)
+}
+
+#[cfg(test)]
+pub(crate) fn decrypt_local_file_only(data_dir: &Path, ciphertext: &str) -> Result<String, String> {
+    decrypt_local_inner(data_dir, ciphertext, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,10 +429,16 @@ mod tests {
             &dir,
             false,
             true,
-            || store.borrow().clone(),
+            || match store.borrow().clone() {
+                Some(v) => KeyLookup::Found(v),
+                None => KeyLookup::NotFound,
+            },
             |s| {
+                if store.borrow().is_some() {
+                    return Err(ERR_SEC_DUPLICATE_ITEM);
+                }
                 *store.borrow_mut() = Some(s.to_string());
-                true
+                Ok(())
             },
         )
         .unwrap();
@@ -349,7 +451,10 @@ mod tests {
             &dir,
             false,
             true,
-            || store.borrow().clone(),
+            || match store.borrow().clone() {
+                Some(v) => KeyLookup::Found(v),
+                None => KeyLookup::NotFound,
+            },
             |_| panic!("should not overwrite existing keychain key"),
         )
         .unwrap();
@@ -362,7 +467,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("doraemon-vpn-fb-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
 
-        let created = load_or_create_key_with(&dir, true, true, || None, |_| false).unwrap();
+        let created = load_or_create_key_with(
+            &dir,
+            true,
+            true,
+            || KeyLookup::NotFound,
+            |_| Err(-25308),
+        )
+        .unwrap();
         let key_path = dir.join(KEY_FILENAME);
         assert!(key_path.exists());
         #[cfg(unix)]
@@ -378,8 +490,45 @@ mod tests {
             .collect();
         assert_eq!(entries.len(), 1);
 
-        let reloaded = load_or_create_key_with(&dir, false, false, || None, |_| false).unwrap();
+        let reloaded = load_or_create_key_with(
+            &dir,
+            false,
+            false,
+            || KeyLookup::NotFound,
+            |_| Err(-1),
+        )
+        .unwrap();
         assert_eq!(created.0, reloaded.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fails_closed_on_keychain_error_and_duplicate_item() {
+        let dir = std::env::temp_dir().join(format!("doraemon-vpn-err-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join(KEY_FILENAME);
+
+        // Locked/denied Keychain error must neither call kc_add nor write a split-brain key file.
+        let err = load_or_create_key_with(
+            &dir,
+            true,
+            true,
+            || KeyLookup::Error(-25293),
+            |_| panic!("must not write keychain when lookup errored"),
+        );
+        assert!(err.is_err());
+        assert!(!key_path.exists());
+
+        // Duplicate item on SecItemAdd must fail closed instead of creating a local file.
+        let dup_err = load_or_create_key_with(
+            &dir,
+            true,
+            true,
+            || KeyLookup::NotFound,
+            |_| Err(ERR_SEC_DUPLICATE_ITEM),
+        );
+        assert!(dup_err.is_err());
+        assert!(!key_path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

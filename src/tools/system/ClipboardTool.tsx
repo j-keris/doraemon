@@ -215,10 +215,23 @@ export default function ClipboardTool() {
 
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
+  const imageCacheRef = useRef(imageCache);
+  imageCacheRef.current = imageCache;
+  const iconCacheRef = useRef(iconCache);
+  iconCacheRef.current = iconCache;
+  const fetchSeqRef = useRef(0);
   const pendingImagesRef = useRef<Set<string>>(new Set());
   const requestedBundlesRef = useRef<Set<string>>(new Set());
   const fetchItemsRef = useRef<() => Promise<void>>(async () => {});
   const demoMode = !isTauri();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const fetchItems = useCallback(async () => {
     if (demoMode) {
@@ -228,6 +241,7 @@ export default function ClipboardTool() {
       );
       return;
     }
+    const seq = ++fetchSeqRef.current;
     setLoading(true);
     try {
       const rows = await api.listClipboard({
@@ -236,11 +250,16 @@ export default function ClipboardTool() {
         pinnedOnly: filter === "pinned",
         limit: 200,
       });
+      if (seq !== fetchSeqRef.current || !mountedRef.current) return;
       setItems(rows);
     } catch (e) {
-      toast(`加载剪贴板历史失败: ${String(e)}`, "error");
+      if (seq === fetchSeqRef.current && mountedRef.current) {
+        toast(`加载剪贴板历史失败: ${String(e)}`, "error");
+      }
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current && mountedRef.current) {
+        setLoading(false);
+      }
     }
   }, [demoMode, filter, query, toast]);
 
@@ -323,19 +342,21 @@ export default function ClipboardTool() {
 
   const ensureImageLoaded = useCallback(
     (id: string) => {
-      if (demoMode || imageCache[id] || pendingImagesRef.current.has(id)) return;
+      if (demoMode || imageCacheRef.current[id] || pendingImagesRef.current.has(id)) return;
       pendingImagesRef.current.add(id);
       void api
         .getClipboardImageDataUrl(id)
         .then((url) => {
-          if (url) setImageCache((prev) => ({ ...prev, [id]: url }));
+          if (mountedRef.current && url) {
+            setImageCache((prev) => ({ ...prev, [id]: url }));
+          }
         })
         .catch(() => {})
         .finally(() => {
           pendingImagesRef.current.delete(id);
         });
     },
-    [demoMode, imageCache],
+    [demoMode],
   );
 
   useEffect(() => {
@@ -353,16 +374,25 @@ export default function ClipboardTool() {
     const missing: string[] = [];
     for (const item of visibleItems.slice(0, 64)) {
       const bid = item.sourceBundle?.trim();
-      if (!bid || iconCache[bid] || requestedBundlesRef.current.has(bid)) continue;
+      if (!bid || iconCacheRef.current[bid] || requestedBundlesRef.current.has(bid)) continue;
       requestedBundlesRef.current.add(bid);
       missing.push(bid);
     }
     if (missing.length === 0) return;
     let cancelled = false;
+    let settled = false;
+    const releaseMissing = () => {
+      for (const bid of missing) requestedBundlesRef.current.delete(bid);
+    };
     void api
       .getClipboardAppIcons(missing)
       .then((fetched) => {
-        if (cancelled || !fetched) return;
+        settled = true;
+        if (cancelled) {
+          releaseMissing();
+          return;
+        }
+        if (!fetched) return;
         const entries = Object.entries(fetched).filter(([, u]) => Boolean(u));
         if (entries.length === 0) return;
         setIconCache((prev) => {
@@ -371,11 +401,15 @@ export default function ClipboardTool() {
           return next;
         });
       })
-      .catch(() => {});
+      .catch(() => {
+        settled = true;
+        releaseMissing();
+      });
     return () => {
       cancelled = true;
+      if (!settled) releaseMissing();
     };
-  }, [demoMode, iconCache, visibleItems]);
+  }, [demoMode, visibleItems]);
 
   const handleCopyItem = useCallback(
     async (item: ClipboardItem, plainText = false) => {
@@ -546,7 +580,12 @@ export default function ClipboardTool() {
       } else if (mod && (e.key.toLowerCase() === "d" || e.key.toLowerCase() === "s") && selectedItem) {
         e.preventDefault();
         void handleTogglePin(selectedItem);
-      } else if (mod && (e.key === "Backspace" || e.key === "Delete") && selectedItem) {
+      } else if (
+        target !== searchRef.current &&
+        mod &&
+        (e.key === "Backspace" || e.key === "Delete") &&
+        selectedItem
+      ) {
         e.preventDefault();
         void handleDelete(selectedItem);
       }
@@ -745,7 +784,11 @@ export default function ClipboardTool() {
                     onDoubleClick={() => void handleCopyItem(item)}
                     onKeyDown={(e) => {
                       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                      if (e.key === "Enter") void handleCopyItem(item, e.shiftKey);
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        void handleCopyItem(item, e.shiftKey);
+                      }
                     }}
                     className={`group flex h-[82px] min-h-[82px] max-h-[82px] shrink-0 cursor-pointer items-start gap-2 overflow-hidden rounded-[14px] border px-2.5 py-2 transition-all duration-120 select-none ${
                       isDark

@@ -110,10 +110,11 @@ fn should_skip_entry(name: &str) -> bool {
 
 #[tauri::command]
 pub async fn execute_batch_rename(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     items: Vec<RenamePair>,
 ) -> Result<BatchRenameResult, String> {
-    let had_items = !items.is_empty();
+    crate::commands::system::ensure_main_window(&window)?;
     let mut outcome = tokio::task::spawn_blocking(move || perform_two_phase_rename(&items))
         .await
         .map_err(|e| format!("批量重命名任务异常: {e}"))?;
@@ -124,15 +125,17 @@ pub async fn execute_batch_rename(
         .map_err(|e| format!("撤销记录锁异常: {e}"))?;
     if !outcome.undo_pairs.is_empty() {
         *undo_guard = outcome.undo_pairs;
-    } else if outcome.result.renamed == 0 && had_items {
-        undo_guard.clear();
     }
     outcome.result.can_undo = !undo_guard.is_empty();
     Ok(outcome.result)
 }
 
 #[tauri::command]
-pub async fn undo_last_batch_rename(state: State<'_, AppState>) -> Result<BatchRenameResult, String> {
+pub async fn undo_last_batch_rename(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<BatchRenameResult, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     let undo_items = {
         let mut undo_guard = state
             .last_rename_undo
@@ -308,11 +311,24 @@ fn perform_two_phase_rename(items: &[RenamePair]) -> RenameOutcome {
             failed_pairs.push(pair.clone());
             continue;
         }
+        let Some(from_parent) = from_path.parent() else {
+            errors.push(format!("源路径缺少父目录: {}", pair.from));
+            failed_pairs.push(pair.clone());
+            continue;
+        };
         let Some(to_parent) = to_path.parent() else {
             errors.push(format!("目标路径缺少父目录: {}", pair.to));
             failed_pairs.push(pair.clone());
             continue;
         };
+        if from_parent != to_parent {
+            errors.push(format!(
+                "批量重命名不允许跨目录移动文件: {} -> {}",
+                pair.from, pair.to
+            ));
+            failed_pairs.push(pair.clone());
+            continue;
+        }
         if !to_parent.is_dir() {
             errors.push(format!("目标目录不存在: {}", to_parent.display()));
             failed_pairs.push(pair.clone());
@@ -521,10 +537,21 @@ fn hash_single_file(path: &str, buf: &mut [u8]) -> FileHashResult {
         error: Some(msg),
     };
 
+    // Check before opening so FIFOs/devices don't block on open, and re-check the open fd to close TOCTOU.
+    match fs::metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return fail("仅支持对普通文件计算哈希".to_string()),
+        Err(e) => return fail(format!("无法读取文件信息: {e}")),
+    }
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) => return fail(format!("无法打开文件: {e}")),
     };
+    match file.metadata() {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return fail("仅支持对普通文件计算哈希".to_string()),
+        Err(e) => return fail(format!("无法读取文件信息: {e}")),
+    }
 
     let mut hasher = MultiHasher::new();
     let mut total = 0u64;
@@ -730,5 +757,33 @@ mod tests {
         assert_eq!(res.crc32, "3610a686");
         assert!(res.error.is_none());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_batch_rename_rejects_cross_directory_move_and_hash_rejects_dir() {
+        let base = std::env::temp_dir().join(format!("doraemon-xdir-test-{}", uuid::Uuid::new_v4()));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let src = dir_a.join("file.txt");
+        let dst = dir_b.join("file.txt");
+        fs::write(&src, "stay").unwrap();
+
+        let out = perform_two_phase_rename(&[RenamePair {
+            from: src.to_string_lossy().to_string(),
+            to: dst.to_string_lossy().to_string(),
+        }]);
+        assert_eq!(out.result.renamed, 0);
+        assert_eq!(out.result.errors.len(), 1);
+        assert!(src.exists());
+        assert!(!dst.exists());
+
+        let mut buf = vec![0u8; 64];
+        let dir_hash = hash_single_file(&dir_a.to_string_lossy(), &mut buf);
+        assert!(dir_hash.error.is_some());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

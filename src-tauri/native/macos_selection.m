@@ -73,7 +73,28 @@ bool doraemon_keychain_set(const char *service, const char *account, const char 
     }
 }
 
-char *doraemon_keychain_get(const char *service, const char *account) {
+int32_t doraemon_keychain_add_new(const char *service, const char *account, const char *secret) {
+    if (!service || !account || !secret) return (int32_t)errSecParam;
+    @autoreleasepool {
+        NSString *svc = [NSString stringWithUTF8String:service];
+        NSString *acct = [NSString stringWithUTF8String:account];
+        NSString *sec = [NSString stringWithUTF8String:secret];
+        NSData *data = sec ? [sec dataUsingEncoding:NSUTF8StringEncoding] : nil;
+        if (!svc || !acct || !data || data.length == 0) return (int32_t)errSecParam;
+
+        NSDictionary *addQuery = @{
+            (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService : svc,
+            (__bridge id)kSecAttrAccount : acct,
+            (__bridge id)kSecValueData : data,
+            (__bridge id)kSecAttrAccessible : (__bridge id)kSecAttrAccessibleAfterFirstUnlock,
+        };
+        return (int32_t)SecItemAdd((__bridge CFDictionaryRef)addQuery, NULL);
+    }
+}
+
+char *doraemon_keychain_get_status(const char *service, const char *account, int32_t *out_status) {
+    if (out_status) *out_status = (int32_t)errSecParam;
     if (!service || !account) return NULL;
     @autoreleasepool {
         NSString *svc = [NSString stringWithUTF8String:service];
@@ -89,15 +110,37 @@ char *doraemon_keychain_get(const char *service, const char *account) {
         };
         CFTypeRef result = NULL;
         OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
-        if (status != errSecSuccess || !result) {
+        if (status != errSecSuccess) {
             if (result) CFRelease(result);
+            if (out_status) *out_status = (int32_t)status;
+            return NULL;
+        }
+        if (!result) {
+            if (out_status) *out_status = (int32_t)errSecDecode;
             return NULL;
         }
         NSData *data = (__bridge_transfer NSData *)result;
-        if (![data isKindOfClass:[NSData class]]) return NULL;
+        if (![data isKindOfClass:[NSData class]]) {
+            if (out_status) *out_status = (int32_t)errSecDecode;
+            return NULL;
+        }
         NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        return sel_dup_nsstring_utf8(str);
+        if (!str) {
+            if (out_status) *out_status = (int32_t)errSecDecode;
+            return NULL;
+        }
+        char *copy = sel_dup_nsstring_utf8(str);
+        if (!copy) {
+            if (out_status) *out_status = (int32_t)errSecAllocate;
+            return NULL;
+        }
+        if (out_status) *out_status = (int32_t)errSecSuccess;
+        return copy;
     }
+}
+
+char *doraemon_keychain_get(const char *service, const char *account) {
+    return doraemon_keychain_get_status(service, account, NULL);
 }
 
 bool doraemon_keychain_delete(const char *service, const char *account) {
@@ -382,28 +425,46 @@ char *doraemon_sel_capture_cmd_c(
         if (timeout_ms < 40) timeout_ms = 40;
         if (timeout_ms > 600) timeout_ms = 600;
 
+        static const NSUInteger kSelMaxFlavorBytes = 16 * 1024 * 1024;
+        static const NSUInteger kSelMaxTotalBytes = 32 * 1024 * 1024;
+
         __block NSInteger beforeCount = 0;
+        __block bool hadConcealed = false;
+        __block bool snapshotTooLarge = false;
         __block NSMutableArray<NSDictionary<NSPasteboardType, NSData *> *> *snapshot = nil;
 
         sel_run_on_main_sync(^{
-            NSPasteboard *pb = [NSPasteboard generalPasteboard];
-            beforeCount = pb.changeCount;
-            NSArray<NSPasteboardItem *> *items = pb.pasteboardItems ?: @[];
-            snapshot = [NSMutableArray arrayWithCapacity:items.count];
-            for (NSPasteboardItem *item in items) {
-                NSMutableDictionary<NSPasteboardType, NSData *> *entry = [NSMutableDictionary dictionary];
-                for (NSPasteboardType t in item.types) {
-                    // Cap single flavor copy at 16 MB to avoid stalling UI on giant clipboard blobs.
-                    NSData *d = [item dataForType:t];
-                    if (d && d.length <= 16 * 1024 * 1024) {
+            @autoreleasepool {
+                NSPasteboard *pb = [NSPasteboard generalPasteboard];
+                beforeCount = pb.changeCount;
+                hadConcealed = sel_pb_has_concealed_marker(pb);
+                NSArray<NSPasteboardItem *> *items = pb.pasteboardItems ?: @[];
+                snapshot = [NSMutableArray arrayWithCapacity:items.count];
+                NSUInteger totalBytes = 0;
+                for (NSPasteboardItem *item in items) {
+                    NSMutableDictionary<NSPasteboardType, NSData *> *entry = [NSMutableDictionary dictionary];
+                    for (NSPasteboardType t in item.types) {
+                        NSData *d = [item dataForType:t];
+                        if (!d) continue;
+                        if (d.length > kSelMaxFlavorBytes || d.length > kSelMaxTotalBytes - totalBytes) {
+                            snapshotTooLarge = true;
+                            snapshot = nil;
+                            return;
+                        }
+                        totalBytes += d.length;
                         entry[t] = [d copy];
                     }
-                }
-                if (entry.count > 0) {
-                    [snapshot addObject:entry];
+                    if (entry.count > 0) {
+                        [snapshot addObject:entry];
+                    }
                 }
             }
         });
+
+        if (snapshotTooLarge) {
+            if (out_final_change_count) *out_final_change_count = (intptr_t)beforeCount;
+            return NULL;
+        }
 
         if (!sel_post_cmd_c(target_pid)) {
             if (out_final_change_count) *out_final_change_count = (intptr_t)beforeCount;
@@ -440,8 +501,12 @@ char *doraemon_sel_capture_cmd_c(
                 captured = [pb stringForType:NSPasteboardTypeString];
             }
 
-            // Restore original pasteboard contents faithfully.
-            [pb clearContents];
+            // Restore original pasteboard contents faithfully, preserving CurrentHostOnly for concealed secrets.
+            if (hadConcealed) {
+                (void)[pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+            } else {
+                [pb clearContents];
+            }
             if (snapshot.count > 0) {
                 NSMutableArray<NSPasteboardItem *> *restored = [NSMutableArray arrayWithCapacity:snapshot.count];
                 for (NSDictionary<NSPasteboardType, NSData *> *entry in snapshot) {
@@ -501,9 +566,11 @@ static bool sel_try_get_focused_window_frame(int32_t pid, CGRect *outRect) {
             CGPoint pos = CGPointZero;
             CGSize size = CGSizeZero;
             bool gotPos = AXUIElementCopyAttributeValue(winEl, kAXPositionAttribute, &posRef) == kAXErrorSuccess
-                && posRef && AXValueGetValue((AXValueRef)posRef, kAXValueTypeCGPoint, &pos);
+                && posRef && CFGetTypeID(posRef) == AXValueGetTypeID()
+                && AXValueGetValue((AXValueRef)posRef, kAXValueTypeCGPoint, &pos);
             bool gotSize = AXUIElementCopyAttributeValue(winEl, kAXSizeAttribute, &sizeRef) == kAXErrorSuccess
-                && sizeRef && AXValueGetValue((AXValueRef)sizeRef, kAXValueTypeCGSize, &size);
+                && sizeRef && CFGetTypeID(sizeRef) == AXValueGetTypeID()
+                && AXValueGetValue((AXValueRef)sizeRef, kAXValueTypeCGSize, &size);
             if (posRef) CFRelease(posRef);
             if (sizeRef) CFRelease(sizeRef);
             if (gotPos && gotSize) {

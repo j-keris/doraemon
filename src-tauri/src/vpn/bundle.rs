@@ -138,7 +138,7 @@ fn is_valid_filename(name: &str) -> bool {
 
 fn is_valid_base64_str(s: &str) -> bool {
     let max_b64_len = (MAX_FILE_BYTES * 7) / 5;
-    if s.len() > max_b64_len || s.len() % 4 != 0 {
+    if s.len() > max_b64_len || !s.len().is_multiple_of(4) {
         return false;
     }
     let bytes = s.as_bytes();

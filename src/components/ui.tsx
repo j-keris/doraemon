@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { ArrowRight, Check, Copy, Info, ShieldAlert, X } from "lucide-react";
 import { copyText, isTauri } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
@@ -105,13 +105,24 @@ export function CopyButton({
 }) {
   const [copied, setCopied] = useState(false);
   const toast = useAppStore((s) => s.toast);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    };
+  }, []);
 
   const handleCopy = async () => {
     if (!text || disabled) return;
     try {
       await copyText(text);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1400);
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        setCopied(false);
+      }, 1400);
     } catch (e) {
       toast(`复制失败: ${String(e)}`, "error");
     }

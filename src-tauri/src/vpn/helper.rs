@@ -1,7 +1,7 @@
 use crate::models::VpnHelperStatus;
 
 // Bump when helper.zsh / validate.awk / install.sh / bundle-openvpn.zsh change so the UI offers a reinstall.
-pub const HELPER_VERSION: &str = "3";
+pub const HELPER_VERSION: &str = "4";
 pub const HELPER_LABEL: &str = "com.doraemon.vpn";
 pub const HELPER_DIR: &str = "/Library/PrivilegedHelperTools/com.doraemon.vpn";
 pub const HELPER_SOCKET: &str = "/var/run/com.doraemon.vpn.sock";

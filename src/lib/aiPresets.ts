@@ -159,3 +159,14 @@ export function buildFollowUpMessages(
   base.push({ role: "user", content: question.trim() });
   return base;
 }
+
+export function isLocalEndpointUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+  } catch {
+    return false;
+  }
+}

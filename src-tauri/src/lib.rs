@@ -80,43 +80,43 @@ pub fn run() {
                     setup_launch_state.store(3, Ordering::SeqCst);
                     let _ = win.hide();
                     tray::sync_macos_activation_policy(app.handle(), &settings.menubar);
-                } else if setup_launch_state.swap(1, Ordering::SeqCst) == 2 {
-                    setup_launch_state.store(3, Ordering::SeqCst);
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                } else {
+                } else if setup_launch_state
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
                     let fallback_state = setup_launch_state.clone();
-                    let fallback_win = win.clone();
+                    let fallback_app = app.handle().clone();
                     tauri::async_runtime::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
                         if fallback_state
                             .compare_exchange(1, 3, Ordering::SeqCst, Ordering::SeqCst)
                             .is_ok()
                         {
-                            let _ = fallback_win.show();
-                            let _ = fallback_win.set_focus();
+                            let _ =
+                                commands::system::show_main_window_internal(&fallback_app, None);
                         }
                     });
+                } else if setup_launch_state
+                    .compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    let _ = commands::system::show_main_window_internal(app.handle(), None);
                 }
             }
             Ok(())
         })
         .on_page_load(move |webview, payload| {
-            if webview.label() == "main" && matches!(payload.event(), PageLoadEvent::Finished) {
-                if load_launch_state
+            if webview.label() == "main"
+                && matches!(payload.event(), PageLoadEvent::Finished)
+                && load_launch_state
+                    .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                && load_launch_state
                     .compare_exchange(1, 3, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
-                {
-                    // Webview::show() only unhides the WKWebView subview; show the outer NSWindow.
-                    let _ = commands::system::show_main_window_internal(webview.app_handle(), None);
-                } else {
-                    let _ = load_launch_state.compare_exchange(
-                        0,
-                        2,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    );
-                }
+            {
+                // Webview::show() only unhides the WKWebView subview; show the outer NSWindow.
+                let _ = commands::system::show_main_window_internal(webview.app_handle(), None);
             }
         })
         .on_window_event(|window, event| {

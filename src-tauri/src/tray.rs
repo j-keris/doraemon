@@ -16,12 +16,24 @@ pub const TRAY_ID: &str = "doraemon-tray";
 
 #[cfg(target_os = "macos")]
 static IBAR_SEQ: AtomicU64 = AtomicU64::new(0);
+static IBAR_GEN: AtomicU64 = AtomicU64::new(0);
 static IBAR_VISIBLE: AtomicBool = AtomicBool::new(false);
 static IBAR_PINNED: AtomicBool = AtomicBool::new(false);
 static IBAR_LAST_PAYLOAD: OnceLock<Mutex<Option<IBarWindowPayload>>> = OnceLock::new();
 #[cfg(target_os = "macos")]
 static IBAR_LAST_FRAME: OnceLock<Mutex<(f64, f64, f64, f64)>> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static HIDDEN_BAR_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+#[cfg(target_os = "macos")]
+fn lock_hidden_bar() -> std::sync::MutexGuard<'static, ()> {
+    HIDDEN_BAR_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn compute_ibar_subbar_bounds(
     anchor_x: f64,
     anchor_y: f64,
@@ -38,7 +50,7 @@ pub fn compute_ibar_subbar_bounds(
     const GAP: f64 = 4.0;
     const HEIGHT: f64 = 58.0;
 
-    let max_w = (mon_w - EDGE * 2.0).max(220.0).min(780.0);
+    let max_w = (mon_w - EDGE * 2.0).clamp(220.0, 780.0);
     let desired_w = if item_count == 0 {
         326.0
     } else {
@@ -150,13 +162,19 @@ mod hidden_bar {
                 // otherwise toggle the floating second-row bar cleanly below the trigger.
                 std::thread::spawn(move || {
                     let state = app.state::<AppState>();
-                    let mut settings = state.db.load_settings();
-                    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
-                    if !settings.menubar.hidden_bar_collapsed {
-                        settings.menubar.hidden_bar_collapsed = true;
-                        let _ = state.db.save_settings(&settings);
-                        apply(&settings.menubar);
-                        let _ = app.emit("doraemon://settings-changed", &settings);
+                    let mut collapsed_now = false;
+                    let updated = state.db.update_settings(|s| {
+                        if !s.menubar.hidden_bar_collapsed {
+                            s.menubar.hidden_bar_collapsed = true;
+                            collapsed_now = true;
+                        }
+                    });
+                    if collapsed_now {
+                        if let Ok(mut settings) = updated {
+                            crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
+                            apply(&settings.menubar);
+                            let _ = app.emit("doraemon://settings-changed", &settings);
+                        }
                         return;
                     }
                     if IBAR_VISIBLE.load(Ordering::SeqCst) {
@@ -184,13 +202,12 @@ mod hidden_bar {
                 // Inline collapsed state changed (manual / auto-collapse / safety rollback).
                 std::thread::spawn(move || {
                     let state = app.state::<AppState>();
-                    let mut settings = state.db.load_settings();
-                    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
-                    if settings.menubar.hidden_bar_collapsed != collapsed {
-                        settings.menubar.hidden_bar_collapsed = collapsed;
-                        let _ = state.db.save_settings(&settings);
+                    if let Ok(mut settings) = state.db.update_settings(|s| {
+                        s.menubar.hidden_bar_collapsed = collapsed;
+                    }) {
+                        crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
+                        let _ = app.emit("doraemon://settings-changed", &settings);
                     }
-                    let _ = app.emit("doraemon://settings-changed", &settings);
                 });
             }
             4 => {
@@ -292,15 +309,14 @@ mod hidden_bar {
         (code, snap)
     }
 
-    pub fn order_front_inactive(win: &tauri::WebviewWindow) {
-        let win_main = win.clone();
-        let _ = win.run_on_main_thread(move || {
-            if let Ok(ns_win) = win_main.ns_window() {
-                if !ns_win.is_null() {
-                    unsafe { doraemon_sel_order_front_inactive(ns_win) };
-                }
+    pub fn order_front_inactive_on_main(win: &tauri::WebviewWindow) -> bool {
+        if let Ok(ns_win) = win.ns_window() {
+            if !ns_win.is_null() {
+                unsafe { doraemon_sel_order_front_inactive(ns_win) };
+                return true;
             }
-        });
+        }
+        false
     }
 }
 
@@ -311,6 +327,7 @@ pub fn get_ibar_state_internal() -> Option<IBarWindowPayload> {
 }
 
 pub fn hide_ibar_window_internal(app: &AppHandle) {
+    IBAR_GEN.fetch_add(1, Ordering::SeqCst);
     IBAR_VISIBLE.store(false, Ordering::SeqCst);
     #[cfg(target_os = "macos")]
     hidden_bar::set_subbar_state(0.0, 0.0, 0.0, 0.0, false, IBAR_PINNED.load(Ordering::SeqCst));
@@ -335,6 +352,7 @@ pub fn set_ibar_pinned_internal(pinned: bool) -> bool {
 pub fn scan_ibar_items_internal(capture_images: bool, temporary_expand: bool) -> IBarScanSnapshot {
     #[cfg(target_os = "macos")]
     {
+        let _guard = lock_hidden_bar();
         hidden_bar::scan_items(capture_images, temporary_expand)
     }
     #[cfg(not(target_os = "macos"))]
@@ -357,9 +375,9 @@ pub fn click_ibar_item_internal(
             .load_settings()
             .menubar
             .hidden_bar_auto_collapse_secs
-            .max(6)
-            .min(60) as i32;
+            .clamp(6, 60) as i32;
         hide_ibar_window_internal(app);
+        let _guard = lock_hidden_bar();
         Ok(hidden_bar::click_item(window_id, right_click, secs))
     }
     #[cfg(not(target_os = "macos"))]
@@ -377,11 +395,7 @@ pub fn set_ibar_item_visible_internal(
 ) -> Result<IBarScanSnapshot, String> {
     #[cfg(target_os = "macos")]
     {
-        static MOVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _guard = MOVE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| "菜单栏移动锁异常，请重试".to_string())?;
+        let _guard = lock_hidden_bar();
         hide_ibar_window_internal(app);
         match hidden_bar::set_item_visible(window_id, expected_pid, visible) {
             (0, Some(snap)) => Ok(snap),
@@ -426,8 +440,15 @@ pub fn show_ibar_window_internal(
 
     #[cfg(target_os = "macos")]
     {
+        let show_gen = IBAR_GEN.fetch_add(1, Ordering::SeqCst) + 1;
         let cfg = app.state::<AppState>().db.load_settings().menubar;
-        let scan = hidden_bar::scan_items(true, true);
+        let scan = {
+            let _guard = lock_hidden_bar();
+            hidden_bar::scan_items(true, true)
+        };
+        if IBAR_GEN.load(Ordering::SeqCst) != show_gen {
+            return Ok(());
+        }
         let always_hidden_count = scan
             .items
             .iter()
@@ -488,14 +509,18 @@ pub fn show_ibar_window_internal(
 
         let app_main = app.clone();
         let _ = app.run_on_main_thread(move || {
-            IBAR_VISIBLE.store(true, Ordering::SeqCst);
+            if IBAR_GEN.load(Ordering::SeqCst) != show_gen {
+                return;
+            }
             if let Some(win) = app_main.get_webview_window("ibar") {
                 let _ = win.set_size(LogicalSize::new(w, h));
                 let _ = win.set_position(LogicalPosition::new(x, y));
                 let _ = win.set_visible_on_all_workspaces(true);
                 let _ = app_main.emit_to("ibar", "doraemon://ibar-opened", payload);
-                hidden_bar::order_front_inactive(&win);
-                hidden_bar::set_subbar_state(x, y, w, h, true, IBAR_PINNED.load(Ordering::SeqCst));
+                if hidden_bar::order_front_inactive_on_main(&win) {
+                    IBAR_VISIBLE.store(true, Ordering::SeqCst);
+                    hidden_bar::set_subbar_state(x, y, w, h, true, IBAR_PINNED.load(Ordering::SeqCst));
+                }
                 return;
             }
             if let Ok(win) = WebviewWindowBuilder::new(
@@ -517,9 +542,15 @@ pub fn show_ibar_window_internal(
             .visible(false)
             .build()
             {
+                if IBAR_GEN.load(Ordering::SeqCst) != show_gen {
+                    let _ = win.hide();
+                    return;
+                }
                 let _ = win.set_visible_on_all_workspaces(true);
-                hidden_bar::order_front_inactive(&win);
-                hidden_bar::set_subbar_state(x, y, w, h, true, IBAR_PINNED.load(Ordering::SeqCst));
+                if hidden_bar::order_front_inactive_on_main(&win) {
+                    IBAR_VISIBLE.store(true, Ordering::SeqCst);
+                    hidden_bar::set_subbar_state(x, y, w, h, true, IBAR_PINNED.load(Ordering::SeqCst));
+                }
                 let _ = app_main.emit_to("ibar", "doraemon://ibar-opened", payload);
             }
         });
@@ -531,22 +562,28 @@ pub fn toggle_hidden_bar(app: &AppHandle) -> Result<bool, String> {
     #[cfg(target_os = "macos")]
     {
         let state = app.state::<AppState>();
-        let mut settings = state.db.load_settings();
+        let mut enabled_now = false;
+        let mut collapsed_now = false;
+        let mut settings = state.db.update_settings(|s| {
+            if !s.menubar.hidden_bar_enabled {
+                // Enable in expanded state first so the user can Cmd-drag icons left of `|`.
+                s.menubar.hidden_bar_enabled = true;
+                s.menubar.hidden_bar_collapsed = false;
+                enabled_now = true;
+            } else if s.menubar.hidden_bar_mode != "inline" && !s.menubar.hidden_bar_collapsed {
+                // In subbar mode, ensure top bar is collapsed before toggling the floating second row.
+                s.menubar.hidden_bar_collapsed = true;
+                collapsed_now = true;
+            }
+        })?;
         crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
-        if !settings.menubar.hidden_bar_enabled {
-            // Enable in expanded state first so the user can Cmd-drag icons left of `|`.
-            settings.menubar.hidden_bar_enabled = true;
-            settings.menubar.hidden_bar_collapsed = false;
-            state.db.save_settings(&settings)?;
+        if enabled_now {
             hidden_bar::apply(&settings.menubar);
             let _ = app.emit("doraemon://settings-changed", &settings);
             return Ok(false);
         }
         if settings.menubar.hidden_bar_mode != "inline" {
-            // In subbar mode, ensure top bar is collapsed and toggle the floating second row.
-            if !settings.menubar.hidden_bar_collapsed {
-                settings.menubar.hidden_bar_collapsed = true;
-                let _ = state.db.save_settings(&settings);
+            if collapsed_now {
                 hidden_bar::apply(&settings.menubar);
                 let _ = app.emit("doraemon://settings-changed", &settings);
             }

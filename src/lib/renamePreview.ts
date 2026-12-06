@@ -123,11 +123,12 @@ function joinDirAndName(dir: string, name: string): string {
 export function computeRenamePreview(
   entries: FileEntryInfo[],
   rule: RenameRule,
+  precomputedStems?: readonly string[],
 ): RenamePreviewResult {
   let matcher: RegExp | null = null;
   let regexError: string | null = null;
 
-  if (rule.find.length > 0) {
+  if (!precomputedStems && rule.find.length > 0) {
     const flags = `${rule.replaceAll ? "g" : ""}${rule.caseSensitive ? "" : "i"}`;
     if (rule.useRegex) {
       try {
@@ -168,7 +169,9 @@ export function computeRenamePreview(
     const origExt = entry.ext.replace(/^\.+/, "");
     let stem = entry.stem;
 
-    if (matcher) {
+    if (precomputedStems) {
+      stem = precomputedStems[index] ?? entry.stem;
+    } else if (matcher) {
       stem = rule.useRegex
         ? stem.replace(matcher, rule.replace)
         : stem.replace(matcher, () => rule.replace);

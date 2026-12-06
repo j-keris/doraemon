@@ -95,8 +95,8 @@ function renderSnippetClientSide(template: string, clipboardValue = ""): string 
     .replace(/\{\{\s*date\s*\}\}/gi, date)
     .replace(/\{\{\s*time\s*\}\}/gi, time)
     .replace(/\{\{\s*datetime\s*\}\}/gi, `${date} ${time}`)
-    .replace(/\{\{\s*uuid\s*\}\}/gi, uuid)
-    .replace(/\{\{\s*clipboard\s*\}\}/gi, clipboardValue);
+    .replace(/\{\{\s*uuid\s*\}\}/gi, () => uuid)
+    .replace(/\{\{\s*clipboard\s*\}\}/gi, () => clipboardValue);
 }
 
 function loadLocalSnippets(query: string): SnippetItem[] {
@@ -429,9 +429,13 @@ export function CommandPaletteContent({
         badge: "复制",
         icon: <Calculator className="h-4 w-4 text-[var(--accent)]" />,
         run: async () => {
-          await copyText(mathResult.formatted);
-          toast(`已复制结果: ${mathResult.formatted}`, "success");
-          onClose?.();
+          try {
+            await copyText(mathResult.formatted);
+            toast(`已复制结果: ${mathResult.formatted}`, "success");
+            onClose?.();
+          } catch (e) {
+            toast(`复制失败: ${String(e)}`, "error");
+          }
         },
       });
     }

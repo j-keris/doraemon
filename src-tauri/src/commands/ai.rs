@@ -7,7 +7,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
+};
 
 const BAR_WIDTH: f64 = 524.0;
 const BAR_HEIGHT: f64 = 56.0;
@@ -166,14 +169,23 @@ pub fn get_ai_key_status(state: State<'_, AppState>) -> AiKeyStatus {
 }
 
 #[tauri::command]
-pub fn save_ai_api_key(state: State<'_, AppState>, api_key: String) -> Result<AiKeyStatus, String> {
+pub fn save_ai_api_key(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    api_key: String,
+) -> Result<AiKeyStatus, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     write_stored_api_key(&state, &api_key)?;
     let key = read_stored_api_key(&state);
     Ok(build_key_status(&key))
 }
 
 #[tauri::command]
-pub fn import_ai_key_from_translator(state: State<'_, AppState>) -> Result<AiKeyStatus, String> {
+pub fn import_ai_key_from_translator(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<AiKeyStatus, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     // Ensure any legacy plaintext translator.api_key is migrated first.
     let mut settings = state.db.load_settings();
     crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
@@ -247,15 +259,46 @@ pub fn is_localhost_url(base_url: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn ai_origin_matches_saved(saved_raw: &str, target_base: &str) -> bool {
+    let saved_trimmed = saved_raw.trim();
+    let saved_effective = if saved_trimmed.is_empty() {
+        "https://api.openai.com/v1"
+    } else {
+        saved_trimmed
+    };
+    match (
+        crate::commands::daily::normalized_url_origin(saved_effective),
+        crate::commands::daily::normalized_url_origin(target_base),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn resolve_effective_api_key(
     state: &AppState,
     base_url: &str,
+    saved_base_url: Option<&str>,
     override_key: Option<String>,
 ) -> Result<String, String> {
-    let key = match override_key {
-        Some(k) if !k.trim().is_empty() => k.trim().to_string(),
-        _ => read_stored_api_key(state),
-    };
+    if let Some(k) = override_key {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    if let Some(saved) = saved_base_url {
+        if !ai_origin_matches_saved(saved, base_url) {
+            if is_localhost_url(base_url) {
+                return Ok(String::new());
+            }
+            return Err(
+                "测试新接口地址时不会自动附带已保存的 API Key，请填写该地址的 API Key 或先保存设置"
+                    .to_string(),
+            );
+        }
+    }
+    let key = read_stored_api_key(state);
     if key.is_empty() && !is_localhost_url(base_url) {
         return Err("请先在「偏好设置 → AI 模型」中填写并保存 API Key".to_string());
     }
@@ -293,27 +336,54 @@ fn extract_api_error_message(status: reqwest::StatusCode, body: &str) -> String 
     }
 }
 
+const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Default)]
 pub struct SseLineBuffer {
     buf: Vec<u8>,
+    discarding: bool,
 }
 
 impl SseLineBuffer {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
-        self.buf.extend_from_slice(chunk);
         let mut lines = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut raw = self.buf.drain(..=pos).collect::<Vec<u8>>();
-            raw.pop(); // drop '\n'
-            if raw.last() == Some(&b'\r') {
-                raw.pop();
+        let mut rest = chunk;
+        while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+            let part = &rest[..pos];
+            rest = &rest[pos + 1..];
+            if self.discarding {
+                self.discarding = false;
+                self.buf.clear();
+                continue;
             }
+            if self.buf.len().saturating_add(part.len()) > MAX_SSE_LINE_BYTES {
+                self.buf.clear();
+                continue;
+            }
+            self.buf.extend_from_slice(part);
+            if self.buf.last() == Some(&b'\r') {
+                self.buf.pop();
+            }
+            let raw = std::mem::take(&mut self.buf);
             lines.push(String::from_utf8_lossy(&raw).into_owned());
+        }
+        if !rest.is_empty() && !self.discarding {
+            if self.buf.len().saturating_add(rest.len()) > MAX_SSE_LINE_BYTES {
+                self.buf.clear();
+                self.discarding = true;
+            } else {
+                self.buf.extend_from_slice(rest);
+            }
         }
         lines
     }
 
     pub fn flush(&mut self) -> Option<String> {
+        if self.discarding {
+            self.discarding = false;
+            self.buf.clear();
+            return None;
+        }
         if self.buf.is_empty() {
             return None;
         }
@@ -420,14 +490,19 @@ pub fn cancel_ai_stream(state: State<'_, AppState>, request_id: String) -> bool 
 
 #[tauri::command]
 pub async fn fetch_ai_models(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     base_url: Option<String>,
     api_key_override: Option<String>,
 ) -> Result<Vec<String>, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     let settings = state.db.load_settings();
-    let raw_url = base_url.unwrap_or(settings.ai.base_url);
+    let (raw_url, saved_for_check) = match base_url {
+        Some(u) => (u, Some(settings.ai.base_url.as_str())),
+        None => (settings.ai.base_url.clone(), None),
+    };
     let base = normalize_openai_base_url(&raw_url)?;
-    let key = resolve_effective_api_key(&state, &base, api_key_override)?;
+    let key = resolve_effective_api_key(&state, &base, saved_for_check, api_key_override)?;
 
     let client = build_http_client(15)?;
     let endpoint = format!("{base}/models");
@@ -474,31 +549,40 @@ pub async fn fetch_ai_models(
 
 #[tauri::command]
 pub async fn test_ai_connection(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     base_url: Option<String>,
     model: Option<String>,
     api_key_override: Option<String>,
 ) -> Result<AiTestResult, String> {
+    crate::commands::system::ensure_main_window(&window)?;
     let settings = state.db.load_settings();
-    let raw_url = base_url.unwrap_or(settings.ai.base_url);
+    let (raw_url, saved_for_check) = match base_url {
+        Some(u) => (u, Some(settings.ai.base_url.as_str())),
+        None => (settings.ai.base_url.clone(), None),
+    };
     let model_name = model.unwrap_or(settings.ai.model).trim().to_string();
     if model_name.is_empty() {
         return Err("请填写模型名称".to_string());
     }
     let base = normalize_openai_base_url(&raw_url)?;
-    let key = resolve_effective_api_key(&state, &base, api_key_override)?;
+    let key = resolve_effective_api_key(&state, &base, saved_for_check, api_key_override)?;
 
     let client = build_http_client(25)?;
     let endpoint = format!("{base}/chat/completions");
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model_name,
         "messages": [
             { "role": "user", "content": "Reply with OK only." }
         ],
         "max_tokens": 16,
-        "temperature": 0,
         "stream": false
     });
+    if crate::commands::daily::openai_model_supports_temperature(&model_name) {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("temperature".to_string(), serde_json::json!(0));
+        }
+    }
 
     let started = Instant::now();
     let mut req = client.post(&endpoint).json(&body);
@@ -569,7 +653,7 @@ pub async fn start_ai_chat_stream(
     if model.is_empty() {
         return Err("请先在「偏好设置 → AI 模型」中填写模型名称".to_string());
     }
-    let api_key = resolve_effective_api_key(&state, &base, None)?;
+    let api_key = resolve_effective_api_key(&state, &base, None, None)?;
 
     let (cancel_tx_raw, mut cancel_rx) = tokio::sync::watch::channel(false);
     let cancel_tx = Arc::new(cancel_tx_raw);
@@ -622,12 +706,16 @@ pub async fn start_ai_chat_stream(
             }
         };
 
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": model,
             "messages": sanitized_msgs,
-            "temperature": temp,
             "stream": true
         });
+        if crate::commands::daily::openai_model_supports_temperature(&model) {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("temperature".to_string(), serde_json::json!(temp));
+            }
+        }
         let mut req = client
             .post(&endpoint)
             .header("Accept", "text/event-stream, application/json")
@@ -771,13 +859,21 @@ pub async fn start_ai_chat_stream(
                 }
                 Ok(Ok(None)) => {
                     if let Some(tail) = line_buf.flush() {
-                        if let ParsedSseLine::Delta { content, reasoning } = parse_sse_line(&tail) {
-                            if let Some(r) = reasoning {
-                                emit_event("reasoning", Some(r), None);
+                        match parse_sse_line(&tail) {
+                            ParsedSseLine::Delta { content, reasoning } => {
+                                if let Some(r) = reasoning {
+                                    emit_event("reasoning", Some(r), None);
+                                }
+                                if let Some(c) = content {
+                                    emit_event("delta", Some(c), None);
+                                }
                             }
-                            if let Some(c) = content {
-                                emit_event("delta", Some(c), None);
+                            ParsedSseLine::Error(msg) => {
+                                emit_event("error", None, Some(msg));
+                                remove_stream_entry(&app_clone, &req_id, &cancel_tx);
+                                return;
                             }
+                            ParsedSseLine::Ignore | ParsedSseLine::Done => {}
                         }
                     }
                     break;
@@ -980,9 +1076,12 @@ fn show_ai_popup_internal(
     save_anchor(pt.0, pt.1);
 
     let self_pid = std::process::id() as i32;
-    if target_pid > 0 && target_pid != self_pid {
-        POPUP_TARGET_PID.store(target_pid, Ordering::SeqCst);
-    }
+    let valid_pid = if target_pid > 0 && target_pid != self_pid {
+        target_pid
+    } else {
+        0
+    };
+    POPUP_TARGET_PID.store(valid_pid, Ordering::SeqCst);
 
     let payload = AiPopupOpenedPayload {
         seq,
@@ -1184,7 +1283,10 @@ pub async fn paste_ai_result(app: AppHandle, text: String) -> Result<bool, Strin
             return Ok(false);
         }
         hide_ai_popup_internal(&app, false);
-        let _ = crate::commands::clipboard::macos_activate_pid(pid);
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            crate::commands::clipboard::macos_activate_pid(pid)
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(90)).await;
         let posted = tauri::async_runtime::spawn_blocking(move || unsafe {
             doraemon_cb_post_cmd_v(pid)
@@ -1348,8 +1450,9 @@ pub fn trigger_ai_selection_shortcut_internal(app: &AppHandle) -> Result<(), Str
     #[cfg(not(target_os = "macos"))]
     {
         // shortcut: global automatic selection capture is implemented via macOS Accessibility/CGEvent; non-macOS shortcut opens the AI panel directly for paste/input.
+        // Avoid Windows WebView2 deadlock by building the window from a blocking worker thread.
         let app_clone = app.clone();
-        let _ = app.run_on_main_thread(move || {
+        tauri::async_runtime::spawn_blocking(move || {
             let _ = show_ai_popup_internal(
                 &app_clone,
                 String::new(),
@@ -1632,5 +1735,42 @@ mod tests {
                 .await
                 .expect("req-3 should cancel");
         });
+    }
+
+    #[test]
+    fn ai_origin_guard_matches_equivalent_origins_and_blocks_cross_origin() {
+        assert!(ai_origin_matches_saved(
+            "",
+            "https://api.openai.com:443/v1"
+        ));
+        assert!(ai_origin_matches_saved(
+            "https://api.deepseek.com/v1",
+            "https://API.DEEPSEEK.COM/v2"
+        ));
+        assert!(!ai_origin_matches_saved(
+            "https://api.openai.com/v1",
+            "https://evil.example/v1"
+        ));
+        assert!(!ai_origin_matches_saved(
+            "https://api.openai.com/v1",
+            "http://api.openai.com/v1"
+        ));
+        assert!(!ai_origin_matches_saved(
+            "https://api.openai.com/v1",
+            "https://api.openai.com:8443/v1"
+        ));
+    }
+
+    #[test]
+    fn sse_line_buffer_drops_overlong_lines_and_recovers() {
+        let mut buf = SseLineBuffer::default();
+        let huge = vec![b'a'; MAX_SSE_LINE_BYTES + 16];
+        assert!(buf.push(&huge).is_empty());
+        assert_eq!(
+            buf.push(b"still-too-long\ndata: [DONE]\n"),
+            vec!["data: [DONE]".to_string()]
+        );
+        assert!(buf.push(&huge).is_empty());
+        assert!(buf.flush().is_none());
     }
 }

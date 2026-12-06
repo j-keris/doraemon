@@ -16,6 +16,7 @@ use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowE
 use uuid::Uuid;
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const MAX_DATA_URL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHED_CAPTURES: usize = 20;
 const MAX_COLOR_HISTORY: usize = 200;
 const MIN_PIN_WIDTH: u32 = 120;
@@ -27,6 +28,7 @@ const RECT_DEDUP_EPSILON: f64 = 2.0;
 
 /// Clip a global rectangle `(rx, ry, rw, rh)` to display `(dx, dy, dw, dh)` and translate into
 /// display-local coordinates. Rejects non-finite rects or clipped rects smaller than 4×4.
+#[allow(clippy::too_many_arguments)]
 pub fn clip_rect_to_display(
     rx: f64,
     ry: f64,
@@ -100,19 +102,42 @@ pub fn decode_data_url(data_url: &str) -> Result<Vec<u8>, String> {
     let (header, payload) = trimmed
         .split_once(',')
         .ok_or_else(|| "无效的 Data URL：缺少逗号分隔符".to_string())?;
-    let meta = &header["data:".len()..];
-    if !meta.to_ascii_lowercase().ends_with(";base64") {
+    let meta_lower = header["data:".len()..].to_ascii_lowercase();
+    let Some(mime_raw) = meta_lower.strip_suffix(";base64") else {
         return Err("无效的 Data URL：仅支持 base64 编码".to_string());
+    };
+    let mime = mime_raw.split(';').next().unwrap_or("").trim();
+    if !matches!(
+        mime,
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/webp"
+            | "image/gif"
+            | "image/bmp"
+            | "image/ico"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+    ) {
+        return Err(format!("不支持的图片 MIME 类型: {mime}"));
     }
-    let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-    if cleaned.is_empty() {
+    let max_b64_len = (MAX_DATA_URL_BYTES / 3 + 1) * 4;
+    let non_ws_len = payload.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+    if non_ws_len == 0 {
         return Err("无效的 Data URL：内容为空".to_string());
     }
+    if non_ws_len > max_b64_len {
+        return Err("图片数据过大（上限 64 MB）".to_string());
+    }
+    let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
     let bytes = BASE64_STANDARD
         .decode(cleaned.as_bytes())
         .map_err(|e| format!("Data URL Base64 解码失败: {e}"))?;
     if bytes.is_empty() {
         return Err("无效的 Data URL：解码结果为空".to_string());
+    }
+    if bytes.len() > MAX_DATA_URL_BYTES {
+        return Err("图片数据过大（上限 64 MB）".to_string());
     }
     Ok(bytes)
 }
@@ -197,7 +222,7 @@ fn prune_old_captures(dir: &Path, keep: usize) {
     if files.len() <= keep {
         return;
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     for (_, path) in files.into_iter().skip(keep) {
         let _ = std::fs::remove_file(path);
     }
@@ -1230,7 +1255,7 @@ fn run_platform_screencapture(
                     "-window",
                     "root",
                     "-crop",
-                    &format!("{}x{}+{}+{}", r.width, r.height, r.x, r.y),
+                    &format!("{}x{}{:+}{:+}", r.width, r.height, r.x, r.y),
                 ]);
             }
             _ => {}
@@ -1272,16 +1297,36 @@ fn save_data_url_image_sync(data_url: &str, path: &str) -> Result<String, String
         return Err("保存路径无效".to_string());
     }
     let target = PathBuf::from(trimmed_path);
-    let ext = validate_save_image_extension(&target)?;
-    let bytes = decode_data_url(data_url)?;
-    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+    if !target.is_absolute() {
+        return Err("保存路径必须是绝对路径".to_string());
     }
+    if target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("保存路径不允许包含 `..` 上级目录跳转".to_string());
+    }
+    let ext = validate_save_image_extension(&target)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err("拒绝覆盖符号链接目标文件".to_string());
+        }
+        if meta.is_dir() {
+            return Err("保存路径不能是目录".to_string());
+        }
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "保存路径缺少有效父目录".to_string())?;
+    let bytes = decode_data_url(data_url)?;
 
-    // Preserve already-encoded PNG bytes directly (inspired by devoo/capture.js) to avoid unnecessary re-encoding.
+    // Preserve already-encoded PNG/JPEG bytes after verifying full image decode to avoid re-encoding loss and polyglots.
     let output_bytes = match ext.as_str() {
         "jpg" | "jpeg" => {
             if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+                    .map_err(|e| format!("JPEG 图像数据无效: {e}"))?;
                 bytes
             } else {
                 let img = image::load_from_memory(&bytes)
@@ -1299,7 +1344,11 @@ fn save_data_url_image_sync(data_url: &str, path: &str) -> Result<String, String
                 buf
             }
         }
-        "png" if bytes.starts_with(PNG_MAGIC) => bytes,
+        "png" if bytes.starts_with(PNG_MAGIC) => {
+            image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .map_err(|e| format!("PNG 图像数据无效: {e}"))?;
+            bytes
+        }
         "png" | "webp" | "bmp" | "gif" => {
             let img = image::load_from_memory(&bytes)
                 .map_err(|e| format!("解析图像失败: {e}"))?;
@@ -1318,12 +1367,42 @@ fn save_data_url_image_sync(data_url: &str, path: &str) -> Result<String, String
         _ => unreachable!(),
     };
 
-    std::fs::write(&target, &output_bytes).map_err(|e| format!("写入图片文件失败: {e}"))?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+    let tmp_path = parent.join(format!(".doraemon.tmp.{}", Uuid::new_v4()));
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("创建临时图片文件失败: {e}"))?;
+        if let Err(e) = file.write_all(&output_bytes).and_then(|_| file.sync_all()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("写入图片文件失败: {e}"));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("保存图片文件失败: {e}"));
+    }
     Ok(target.to_string_lossy().to_string())
 }
 
 #[tauri::command]
-pub async fn save_data_url_image(data_url: String, path: String) -> Result<String, String> {
+pub async fn save_data_url_image(
+    window: tauri::WebviewWindow,
+    data_url: String,
+    path: String,
+) -> Result<String, String> {
+    let label = window.label();
+    if label != "main"
+        && label != "capture"
+        && !label.starts_with("capture-")
+        && !label.starts_with("pin-")
+        && !label.starts_with("translate-")
+    {
+        return Err("当前窗口无权保存图片文件".to_string());
+    }
     tokio::task::spawn_blocking(move || save_data_url_image_sync(&data_url, &path))
         .await
         .map_err(|e| format!("保存图片任务异常中断: {e}"))?
@@ -1427,7 +1506,7 @@ pub async fn create_pin_window(
 pub fn list_pins(state: State<'_, AppState>) -> Result<Vec<PinItem>, String> {
     let pins = state.pins.lock().map_err(|e| e.to_string())?;
     let mut items: Vec<PinItem> = pins.values().cloned().collect();
-    items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    items.sort_by_key(|item| std::cmp::Reverse(item.created_at));
     Ok(items)
 }
 
@@ -1833,6 +1912,9 @@ mod tests {
         assert!(decode_data_url("data:image/png,plain").is_err());
         assert!(decode_data_url("data:image/png;base64,").is_err());
         assert!(decode_data_url("data:image/png;base64,!!!invalid!!!").is_err());
+        assert!(decode_data_url(&format!("data:image/svg+xml;base64,{encoded}")).is_err());
+        assert!(decode_data_url(&format!("data:text/html;base64,{encoded}")).is_err());
+        assert!(decode_data_url(&format!("data:;base64,{encoded}")).is_err());
     }
 
     #[test]
@@ -1869,6 +1951,42 @@ mod tests {
             validate_save_image_extension(Path::new("/tmp/shot.jpeg")).unwrap(),
             "jpeg"
         );
+
+        let dir = std::env::temp_dir().join(format!("doraemon-cap-save-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut valid_png = Vec::new();
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut std::io::Cursor::new(&mut valid_png), image::ImageFormat::Png)
+            .unwrap();
+        let valid_url = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&valid_png));
+
+        // Reject relative path, traversal, and spoofed PNG magic header.
+        assert!(save_data_url_image_sync(&valid_url, "relative.png").is_err());
+        assert!(save_data_url_image_sync(&valid_url, &format!("{}/../x.png", dir.display())).is_err());
+        let mut fake_png = PNG_MAGIC.to_vec();
+        fake_png.extend_from_slice(b"not-a-real-png");
+        let fake_url = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&fake_png));
+        assert!(save_data_url_image_sync(&fake_url, dir.join("fake.png").to_str().unwrap()).is_err());
+
+        // Valid PNG writes atomically with no lingering temp files.
+        let out = dir.join("ok.png");
+        save_data_url_image_sync(&valid_url, out.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), valid_png);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".doraemon.tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.png");
+            std::os::unix::fs::symlink(&out, &link).unwrap();
+            assert!(save_data_url_image_sync(&valid_url, link.to_str().unwrap()).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

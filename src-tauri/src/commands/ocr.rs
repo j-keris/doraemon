@@ -254,6 +254,9 @@ fn run_tesseract_ocr(
     languages: &[String],
     allow_eng_fallback: bool,
 ) -> Result<(String, Vec<String>, Vec<OcrBlock>, String), String> {
+    if img_path.as_os_str().to_string_lossy().starts_with('-') {
+        return Err("图片路径不能以 `-` 开头".to_string());
+    }
     let Some(tesseract_bin) = resolve_command_path("tesseract") else {
         return Err("未安装 tesseract".to_string());
     };
@@ -323,12 +326,21 @@ fn parse_windows_ocr_output(stdout: &[u8]) -> (Vec<String>, Vec<OcrBlock>) {
     (lines, Vec::new())
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn strip_win_extended_prefix(s: &str) -> String {
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(s).to_string()
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn winrt_friendly_path(path: &Path) -> String {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let s = abs.to_string_lossy().to_string();
+    let s = abs.to_string_lossy();
     // WinRT StorageFile::GetFileFromPathAsync rejects extended-length `\\?\` paths.
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    strip_win_extended_prefix(&s)
 }
 
 #[cfg(target_os = "windows")]
@@ -471,8 +483,8 @@ fn run_ocr_sync(
         let tmp_dir = data_dir.join("tmp");
         std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时 OCR 目录失败: {e}"))?;
         let tmp_path = tmp_dir.join(format!("ocr-{}.{ext}", Uuid::new_v4()));
-        std::fs::write(&tmp_path, &bytes).map_err(|e| format!("写入临时 OCR 图片失败: {e}"))?;
         _temp_guard = TempFileGuard(Some(tmp_path.clone()));
+        std::fs::write(&tmp_path, &bytes).map_err(|e| format!("写入临时 OCR 图片失败: {e}"))?;
         tmp_path
     } else if let Some(p) = image_path
         .as_deref()
@@ -618,5 +630,19 @@ mod tests {
         assert_eq!(lines, vec!["你好"]);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].text, "你好");
+    }
+
+    #[test]
+    fn strips_windows_extended_and_unc_prefixes_and_rejects_dash_path() {
+        assert_eq!(
+            strip_win_extended_prefix(r"\\?\UNC\server\share\shot.png"),
+            r"\\server\share\shot.png"
+        );
+        assert_eq!(
+            strip_win_extended_prefix(r"\\?\C:\Users\demo\shot.png"),
+            r"C:\Users\demo\shot.png"
+        );
+        assert_eq!(strip_win_extended_prefix(r"C:\shot.png"), r"C:\shot.png");
+        assert!(run_tesseract_ocr(Path::new("-evil.png"), &[], false).is_err());
     }
 }
