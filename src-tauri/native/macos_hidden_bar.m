@@ -1249,6 +1249,33 @@ static uint32_t hb_resolve_unique_pid_status_window(
     return found;
 }
 
+typedef struct {
+    CGDirectDisplayID display;
+    BOOL locked;
+    BOOL hidden;
+} HBCursorGuard;
+
+static void hb_cursor_begin(HBCursorGuard *g) {
+    if (!g || g->locked) return;
+    g->display = CGMainDisplayID();
+    CGAssociateMouseAndMouseCursorPosition(false);
+    g->locked = YES;
+    g->hidden = (CGDisplayHideCursor(g->display) == kCGErrorSuccess);
+}
+
+static void hb_cursor_end(HBCursorGuard *g, BOOL restorePos, CGPoint prevPt) {
+    if (restorePos) {
+        CGWarpMouseCursorPosition(prevPt);
+    }
+    if (!g || !g->locked) return;
+    CGAssociateMouseAndMouseCursorPosition(true);
+    if (g->hidden) {
+        CGDisplayShowCursor(g->display);
+        g->hidden = NO;
+    }
+    g->locked = NO;
+}
+
 bool doraemon_hidden_bar_click_item(uint32_t window_id, bool right_click, int32_t recollapse_secs) {
     if (window_id == 0) return false;
     if (@available(macOS 10.15, *)) {
@@ -1305,10 +1332,14 @@ bool doraemon_hidden_bar_click_item(uint32_t window_id, bool right_click, int32_
             targetBounds.origin.y + targetBounds.size.height * 0.5
         );
 
-        // Save previous cursor position (top-left global DIP coords).
+        // Save previous cursor position (top-left global DIP coords) and hide cursor during synthetic click.
         CGEventRef posEvt = CGEventCreate(NULL);
-        CGPoint prevPt = posEvt ? CGEventGetLocation(posEvt) : clickPt;
+        BOOL hasPrevPt = (posEvt != NULL);
+        CGPoint prevPt = hasPrevPt ? CGEventGetLocation(posEvt) : clickPt;
         if (posEvt) CFRelease(posEvt);
+
+        HBCursorGuard cursorGuard = {0};
+        hb_cursor_begin(&cursorGuard);
 
         CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
         CGEventType downType = right_click ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
@@ -1319,15 +1350,14 @@ bool doraemon_hidden_bar_click_item(uint32_t window_id, bool right_click, int32_
         CGEventRef down = CGEventCreateMouseEvent(src, downType, clickPt, btn);
         CGEventRef up = CGEventCreateMouseEvent(src, upType, clickPt, btn);
         if (move) { CGEventPost(kCGHIDEventTap, move); CFRelease(move); }
-        usleep(12 * 1000);
+        usleep(10 * 1000);
         if (down) { CGEventPost(kCGHIDEventTap, down); CFRelease(down); }
-        usleep(18 * 1000);
+        usleep(14 * 1000);
         if (up) { CGEventPost(kCGHIDEventTap, up); CFRelease(up); }
         if (src) CFRelease(src);
 
-        // Restore cursor shortly after triggering if we didn't need to keep hovering right on it.
-        usleep(35 * 1000);
-        CGWarpMouseCursorPosition(prevPt);
+        usleep(25 * 1000);
+        hb_cursor_end(&cursorGuard, hasPrevPt, prevPt);
 
         // Schedule gentle re-collapse so the third-party app's dropdown menu stays alive while user interacts with it.
         int32_t delaySecs = recollapse_secs > 0 ? recollapse_secs : 8;
@@ -1485,14 +1515,19 @@ int32_t doraemon_hidden_bar_set_item_visible(
         });
 
         CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        HBCursorGuard cursorGuard = {0};
+        BOOL cursorMoved = NO;
 
-        // Reveal auto-hidden menu bar near the status area, and wait until '|' truly shrinks and target slides onscreen.
-        BOOL needsReveal = (targetBounds.origin.y < screenTopY - 2.0) || !targetOnScreen;
+        // Only poke screen top when the menu bar itself is slid off-top (auto-hide / fullscreen), not merely collapsing left.
+        BOOL needsReveal = (targetBounds.origin.y < screenTopY - 2.0) ||
+                           (hasToggle && toggleRect.origin.y < screenTopY - 2.0);
         if (needsReveal) {
+            hb_cursor_begin(&cursorGuard);
             double anchorX = hasToggle ? (toggleRect.origin.x + toggleRect.size.width * 0.5) : (screenMaxX - 180.0);
             double revealX = fmin(fmax(anchorX, screenMinX + 120.0), screenMaxX - 40.0);
             CGPoint topPt = CGPointMake(revealX, screenTopY);
             CGWarpMouseCursorPosition(topPt);
+            cursorMoved = YES;
             CGEventRef mv = CGEventCreateMouseEvent(src, kCGEventMouseMoved, topPt, kCGMouseButtonLeft);
             if (mv) { CGEventPost(kCGHIDEventTap, mv); CFRelease(mv); }
         }
@@ -1516,7 +1551,7 @@ int32_t doraemon_hidden_bar_set_item_visible(
 
         if (!hasSep) {
             if (src) CFRelease(src);
-            if (hasPrevPt) CGWarpMouseCursorPosition(prevPt);
+            hb_cursor_end(&cursorGuard, hasPrevPt && cursorMoved, prevPt);
             restoreBar();
             return 2;
         }
@@ -1526,7 +1561,7 @@ int32_t doraemon_hidden_bar_set_item_visible(
             targetBounds.origin.x < screenMinX - 2.0 ||
             CGRectGetMaxX(targetBounds) > screenMaxX + 2.0) {
             if (src) CFRelease(src);
-            if (hasPrevPt) CGWarpMouseCursorPosition(prevPt);
+            hb_cursor_end(&cursorGuard, hasPrevPt && cursorMoved, prevPt);
             restoreBar();
             return 4;
         }
@@ -1535,16 +1570,16 @@ int32_t doraemon_hidden_bar_set_item_visible(
         BOOL currentlyVisible = (startMidX >= CGRectGetMaxX(sepRect));
         if ((visible && currentlyVisible) || (!visible && !currentlyVisible)) {
             if (src) CFRelease(src);
+            hb_cursor_end(&cursorGuard, hasPrevPt && cursorMoved, prevPt);
             if (out_scan_json) {
                 *out_scan_json = doraemon_hidden_bar_scan_items_json(true, false);
             }
-            if (hasPrevPt) CGWarpMouseCursorPosition(prevPt);
             restoreBar();
             return 0;
         }
 
         double barY = targetBounds.origin.y + targetBounds.size.height * 0.5;
-        CGPoint startPt = CGPointMake(startMidX, barY);
+        __block CGPoint startPt = CGPointMake(startMidX, barY);
         double destX = startMidX;
         if (visible) {
             destX = (hasToggle && toggleRect.origin.x >= sepRect.origin.x)
@@ -1560,86 +1595,123 @@ int32_t doraemon_hidden_bar_set_item_visible(
         }
         CGPoint destPt = CGPointMake(destX, barY);
 
-        CGEventRef moveStart = CGEventCreateMouseEvent(src, kCGEventMouseMoved, startPt, kCGMouseButtonLeft);
-        if (moveStart) { CGEventPost(kCGHIDEventTap, moveStart); CFRelease(moveStart); }
-        usleep(30 * 1000);
+        BOOL (^checkMoved)(int, useconds_t) = ^(int maxChecks, useconds_t pollUs) {
+            for (int i = 0; i < maxChecks; i++) {
+                usleep(pollUs);
+                CGRect afterBounds = CGRectZero;
+                CGRect afterSep = sepRect;
+                if (sepWinNum > 0) {
+                    hb_query_window_info((uint32_t)sepWinNum, &afterSep, NULL);
+                }
+                double afterSepRight = CGRectGetMaxX(afterSep);
+                if (hb_query_window_bounds(window_id, &afterBounds)) {
+                    double afterMidX = afterBounds.origin.x + afterBounds.size.width * 0.5;
+                    if (visible ? (afterMidX >= afterSepRight) : (afterMidX < afterSepRight)) {
+                        return YES;
+                    }
+                }
+            }
+            return NO;
+        };
 
-        CGEventRef cmdDown = CGEventCreateKeyboardEvent(src, (CGKeyCode)55, true);
-        if (cmdDown) {
-            CGEventSetFlags(cmdDown, kCGEventFlagMaskCommand);
-            CGEventPost(kCGHIDEventTap, cmdDown);
-            CFRelease(cmdDown);
-        }
-        usleep(25 * 1000);
-
-        CGEventRef down = CGEventCreateMouseEvent(src, kCGEventLeftMouseDown, startPt, kCGMouseButtonLeft);
-        if (down) {
-            CGEventSetFlags(down, kCGEventFlagMaskCommand);
-            CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
-            CGEventPost(kCGHIDEventTap, down);
-            CFRelease(down);
-        }
-        usleep(80 * 1000);
-
-        const int steps = 16;
-        double prevStepX = startPt.x;
-        for (int s = 1; s <= steps; s++) {
-            double t = (double)s / (double)steps;
-            double curX = startPt.x + (destPt.x - startPt.x) * t;
+        void (^postDragHop)(double, double, useconds_t) = ^(double curX, double prevX, useconds_t waitUs) {
             CGPoint pt = CGPointMake(curX, barY);
             CGEventRef drag = CGEventCreateMouseEvent(src, kCGEventLeftMouseDragged, pt, kCGMouseButtonLeft);
             if (drag) {
                 CGEventSetFlags(drag, kCGEventFlagMaskCommand);
-                CGEventSetIntegerValueField(drag, kCGMouseEventDeltaX, (int64_t)llround(curX - prevStepX));
+                CGEventSetIntegerValueField(drag, kCGMouseEventDeltaX, (int64_t)llround(curX - prevX));
                 CGEventSetIntegerValueField(drag, kCGMouseEventDeltaY, 0);
                 CGEventPost(kCGHIDEventTap, drag);
                 CFRelease(drag);
             }
-            prevStepX = curX;
-            usleep(14 * 1000);
-        }
-        usleep(90 * 1000);
+            if (waitUs > 0) usleep(waitUs);
+        };
 
-        CGEventRef up = CGEventCreateMouseEvent(src, kCGEventLeftMouseUp, destPt, kCGMouseButtonLeft);
-        if (up) {
-            CGEventSetFlags(up, kCGEventFlagMaskCommand);
-            CGEventPost(kCGHIDEventTap, up);
-            CFRelease(up);
-        }
-        usleep(25 * 1000);
+        void (^runCmdDrag)(int, useconds_t, useconds_t, useconds_t) = ^(
+            int steps, useconds_t downUs, useconds_t stepUs, useconds_t preUpUs
+        ) {
+            CGEventRef moveStart = CGEventCreateMouseEvent(src, kCGEventMouseMoved, startPt, kCGMouseButtonLeft);
+            if (moveStart) { CGEventPost(kCGHIDEventTap, moveStart); CFRelease(moveStart); }
+            usleep(8 * 1000);
 
-        CGEventRef cmdUp = CGEventCreateKeyboardEvent(src, (CGKeyCode)55, false);
-        if (cmdUp) {
-            CGEventSetFlags(cmdUp, 0);
-            CGEventPost(kCGHIDEventTap, cmdUp);
-            CFRelease(cmdUp);
-        }
-        if (src) CFRelease(src);
-
-        BOOL movedOk = NO;
-        for (int i = 0; i < 8; i++) {
-            usleep(25 * 1000);
-            CGRect afterBounds = CGRectZero;
-            CGRect afterSep = sepRect;
-            if (sepWinNum > 0) {
-                hb_query_window_info((uint32_t)sepWinNum, &afterSep, NULL);
+            CGEventRef cmdDown = CGEventCreateKeyboardEvent(src, (CGKeyCode)55, true);
+            if (cmdDown) {
+                CGEventSetFlags(cmdDown, kCGEventFlagMaskCommand);
+                CGEventPost(kCGHIDEventTap, cmdDown);
+                CFRelease(cmdDown);
             }
-            double afterSepRight = CGRectGetMaxX(afterSep);
-            if (hb_query_window_bounds(window_id, &afterBounds)) {
-                double afterMidX = afterBounds.origin.x + afterBounds.size.width * 0.5;
-                if (visible ? (afterMidX >= afterSepRight) : (afterMidX < afterSepRight)) {
-                    movedOk = YES;
-                    break;
+            usleep(10 * 1000);
+
+            CGEventRef down = CGEventCreateMouseEvent(src, kCGEventLeftMouseDown, startPt, kCGMouseButtonLeft);
+            if (down) {
+                CGEventSetFlags(down, kCGEventFlagMaskCommand);
+                CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
+                CGEventPost(kCGHIDEventTap, down);
+                CFRelease(down);
+            }
+            usleep(downUs);
+
+            if (steps <= 2) {
+                double dist = destPt.x - startPt.x;
+                double nudgeX = (fabs(dist) > 10.0)
+                    ? (startPt.x + (dist > 0 ? 8.0 : -8.0))
+                    : (startPt.x + dist * 0.5);
+                postDragHop(nudgeX, startPt.x, stepUs);
+                postDragHop(destPt.x, nudgeX, preUpUs);
+            } else {
+                double prevStepX = startPt.x;
+                for (int s = 1; s <= steps; s++) {
+                    double curX = startPt.x + (destPt.x - startPt.x) * ((double)s / (double)steps);
+                    postDragHop(curX, prevStepX, stepUs);
+                    prevStepX = curX;
                 }
+                if (preUpUs > 0) usleep(preUpUs);
             }
+
+            CGEventRef up = CGEventCreateMouseEvent(src, kCGEventLeftMouseUp, destPt, kCGMouseButtonLeft);
+            if (up) {
+                CGEventSetFlags(up, kCGEventFlagMaskCommand);
+                CGEventPost(kCGHIDEventTap, up);
+                CFRelease(up);
+            }
+            usleep(10 * 1000);
+
+            CGEventRef cmdUp = CGEventCreateKeyboardEvent(src, (CGKeyCode)55, false);
+            if (cmdUp) {
+                CGEventSetFlags(cmdUp, 0);
+                CGEventPost(kCGHIDEventTap, cmdUp);
+                CFRelease(cmdUp);
+            }
+        };
+
+        // Hide & decouple the hardware cursor so synthetic Cmd-drag never visibly sweeps across the screen.
+        hb_cursor_begin(&cursorGuard);
+        cursorMoved = YES;
+
+        // Pass 1: instant 2-hop jump (~0.1s). Pass 2: fallback multi-step drag (still hidden) if macOS ignored Pass 1.
+        runCmdDrag(2, 25 * 1000, 10 * 1000, 25 * 1000);
+        BOOL movedOk = checkMoved(5, 20 * 1000);
+        if (!movedOk) {
+            CGRect retryBounds = CGRectZero;
+            if (hb_query_window_bounds(window_id, &retryBounds)) {
+                startPt = CGPointMake(
+                    retryBounds.origin.x + retryBounds.size.width * 0.5,
+                    retryBounds.origin.y + retryBounds.size.height * 0.5
+                );
+            }
+            runCmdDrag(8, 50 * 1000, 10 * 1000, 45 * 1000);
+            movedOk = checkMoved(6, 25 * 1000);
         }
+
+        if (src) CFRelease(src);
+        // Restore cursor right away before PNG snapshot capture so the pointer stays seamless.
+        hb_cursor_end(&cursorGuard, hasPrevPt, prevPt);
 
         if (movedOk && out_scan_json) {
             // Capture fresh snapshot while still expanded to avoid a second visible expand/collapse bounce.
             *out_scan_json = doraemon_hidden_bar_scan_items_json(true, false);
         }
 
-        if (hasPrevPt) CGWarpMouseCursorPosition(prevPt);
         restoreBar();
         return movedOk ? 0 : 5;
     }
