@@ -14,6 +14,7 @@ fn compile_macos_native() {
         "native/macos_ocr.m",
         "native/macos_hidden_bar.m",
         "native/macos_clipboard.m",
+        "native/macos_selection.m",
     ];
     for src in sources {
         println!("cargo:rerun-if-changed={src}");
@@ -70,4 +71,5 @@ fn compile_macos_native() {
     println!("cargo:rustc-link-lib=framework=ApplicationServices");
     println!("cargo:rustc-link-lib=framework=ImageIO");
     println!("cargo:rustc-link-lib=framework=Vision");
+    println!("cargo:rustc-link-lib=framework=Security");
 }

@@ -31,8 +31,8 @@ const CLIPBOARD_EXPANDED_HEIGHT: f64 = 800.0;
 const CLIPBOARD_EDGE_MARGIN: f64 = 12.0;
 static LAST_MENUBAR_SHOW_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_MENUBAR_HIDE_MS: AtomicI64 = AtomicI64::new(0);
-const MENUBAR_WIDTH: f64 = 356.0;
-const MENUBAR_HEIGHT: f64 = 500.0;
+const MENUBAR_WIDTH: f64 = 340.0;
+const MENUBAR_HEIGHT: f64 = 368.0;
 const MENUBAR_BLUR_DEBOUNCE_MS: i64 = 240;
 const MENUBAR_REOPEN_GUARD_MS: i64 = 180;
 static CAPTURE_HID_MAIN: AtomicBool = AtomicBool::new(false);
@@ -275,6 +275,20 @@ fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
     if !settings.menubar.hidden_bar_enabled {
         settings.menubar.hidden_bar_collapsed = false;
     }
+    if !matches!(settings.menubar.hidden_bar_mode.as_str(), "subbar" | "inline") {
+        settings.menubar.hidden_bar_mode = "subbar".to_string();
+    }
+    if !matches!(settings.menubar.hidden_bar_subbar_shape.as_str(), "pill" | "card") {
+        settings.menubar.hidden_bar_subbar_shape = "pill".to_string();
+    }
+    if !matches!(
+        settings.menubar.hidden_bar_trigger_style.as_str(),
+        "chevron" | "dots" | "slash" | "caret"
+    ) {
+        settings.menubar.hidden_bar_trigger_style = "chevron".to_string();
+    }
+    settings.menubar.hidden_bar_auto_collapse_secs =
+        settings.menubar.hidden_bar_auto_collapse_secs.min(120);
     if settings.sync.listen_port < 1024 {
         settings.sync.listen_port = 39421;
     }
@@ -286,6 +300,19 @@ fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
         settings.sync.mass_delete_guard_ratio = 0.5;
     }
     settings.sync.mass_delete_guard_ratio = settings.sync.mass_delete_guard_ratio.clamp(0.05, 1.0);
+    settings.ai.base_url = settings.ai.base_url.trim().to_string();
+    if settings.ai.base_url.is_empty() {
+        settings.ai.base_url = "https://api.openai.com/v1".to_string();
+    }
+    settings.ai.model = settings.ai.model.trim().to_string();
+    settings.ai.selection_min_chars = settings.ai.selection_min_chars.clamp(1, 50);
+    settings.ai.selection_ignored_apps = settings
+        .ai
+        .selection_ignored_apps
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     settings
 }
 
@@ -1051,6 +1078,9 @@ pub fn save_settings(
     {
         crate::commands::sync::reconfigure_sync_service_background(app.clone());
     }
+    if prev.ai.selection_enabled != cleaned.ai.selection_enabled {
+        crate::commands::ai::sync_selection_monitor(&app, cleaned.ai.selection_enabled);
+    }
     let _ = app.emit("doraemon://settings-changed", &cleaned);
     let _ = app.emit("doraemon://shortcut-warnings", &warnings);
     Ok(cleaned)
@@ -1191,6 +1221,60 @@ pub async fn toggle_menubar_window(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn toggle_menubar_hidden_icons(app: AppHandle) -> Result<bool, String> {
     crate::tray::toggle_hidden_bar(&app)
+}
+
+#[tauri::command]
+pub async fn scan_ibar_items(
+    capture_images: Option<bool>,
+    temporary_expand: Option<bool>,
+) -> Result<crate::models::IBarScanSnapshot, String> {
+    let cap = capture_images.unwrap_or(true);
+    let temp = temporary_expand.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || crate::tray::scan_ibar_items_internal(cap, temp))
+        .await
+        .map_err(|e| format!("扫描菜单栏图标失败: {e}"))
+}
+
+#[tauri::command]
+pub fn get_ibar_state() -> Option<crate::models::IBarWindowPayload> {
+    crate::tray::get_ibar_state_internal()
+}
+
+#[tauri::command]
+pub fn hide_ibar_window(app: AppHandle) {
+    crate::tray::hide_ibar_window_internal(&app);
+}
+
+#[tauri::command]
+pub fn set_ibar_pinned(pinned: bool) -> bool {
+    crate::tray::set_ibar_pinned_internal(pinned)
+}
+
+#[tauri::command]
+pub async fn click_ibar_item(
+    app: AppHandle,
+    window_id: u32,
+    right_click: Option<bool>,
+) -> Result<bool, String> {
+    let right = right_click.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::tray::click_ibar_item_internal(&app, window_id, right)
+    })
+    .await
+    .map_err(|e| format!("触发状态栏图标失败: {e}"))?
+}
+
+#[tauri::command]
+pub fn expand_ibar_for_reorder(app: AppHandle, seconds: Option<u32>) -> Result<(), String> {
+    crate::tray::expand_ibar_for_reorder_internal(&app, seconds.unwrap_or(20))
+}
+
+#[tauri::command]
+pub fn open_menubar_settings(app: AppHandle) -> Result<(), String> {
+    crate::tray::hide_ibar_window_internal(&app);
+    show_main_window_internal(&app, Some("settings".to_string()))?;
+    let _ = app.emit("doraemon://open-settings-tab", "menubar");
+    Ok(())
 }
 
 #[tauri::command]

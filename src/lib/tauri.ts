@@ -1,5 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AiChatMessage,
+  AiKeyStatus,
+  AiPopupOpenedPayload,
+  AiTestResult,
   AppSettings,
   BatchRenameResult,
   CaptureRect,
@@ -12,6 +16,8 @@ import type {
   HostsPayload,
   HostsProfile,
   HostsProfileInput,
+  IBarScanSnapshot,
+  IBarWindowPayload,
   IconGenRequest,
   IconGenResult,
   ImageConvertRequest,
@@ -389,4 +395,61 @@ export const api = {
     invoke<number>("purge_sync_trash", { folderId: folderId ?? null }),
   listSyncLogs: (folderId?: string | null, limit = 150) =>
     invoke<SyncLogItem[]>("list_sync_logs", { folderId: folderId ?? null, limit }),
+
+  // AI selection analysis & OpenAI-compatible streaming
+  getAiKeyStatus: () => invoke<AiKeyStatus>("get_ai_key_status"),
+  saveAiApiKey: (apiKey: string) => invoke<AiKeyStatus>("save_ai_api_key", { apiKey }),
+  fetchAiModels: (baseUrl?: string, apiKeyOverride?: string) =>
+    invoke<string[]>("fetch_ai_models", {
+      baseUrl: baseUrl ?? null,
+      apiKeyOverride: apiKeyOverride ?? null,
+    }),
+  testAiConnection: (params?: {
+    baseUrl?: string;
+    model?: string;
+    apiKeyOverride?: string;
+  }) =>
+    invoke<AiTestResult>("test_ai_connection", {
+      baseUrl: params?.baseUrl ?? null,
+      model: params?.model ?? null,
+      apiKeyOverride: params?.apiKeyOverride ?? null,
+    }),
+  startAiChatStream: (requestId: string, messages: AiChatMessage[], temperature?: number) =>
+    invoke<void>("start_ai_chat_stream", {
+      requestId,
+      messages,
+      temperature: temperature ?? null,
+    }),
+  cancelAiStream: (requestId: string) => invoke<boolean>("cancel_ai_stream", { requestId }),
+  getAiPopupState: () => invoke<AiPopupOpenedPayload | null>("get_ai_popup_state"),
+  openAiPopupWithText: (params: {
+    text: string;
+    action?: string | null;
+    mode?: "bar" | "panel";
+    sourceApp?: string | null;
+  }) =>
+    invoke<void>("open_ai_popup_with_text", {
+      text: params.text,
+      action: params.action ?? null,
+      mode: params.mode ?? "panel",
+      sourceApp: params.sourceApp ?? null,
+    }),
+  hideAiPopup: (restoreFocus = false) => invoke<void>("hide_ai_popup", { restoreFocus }),
+  setAiPopupMode: (mode: "bar" | "panel") => invoke<boolean>("set_ai_popup_mode", { mode }),
+  setAiPopupPinned: (pinned: boolean) => invoke<boolean>("set_ai_popup_pinned", { pinned }),
+  pasteAiResult: (text: string) => invoke<boolean>("paste_ai_result", { text }),
+  triggerAiSelectionShortcut: () => invoke<void>("trigger_ai_selection_shortcut"),
+  openAiSettings: () => invoke<void>("open_ai_settings"),
+
+  // iBar menu bar icon organizer (macOS)
+  scanIbarItems: (captureImages = true, temporaryExpand = true) =>
+    invoke<IBarScanSnapshot>("scan_ibar_items", { captureImages, temporaryExpand }),
+  getIbarState: () => invoke<IBarWindowPayload | null>("get_ibar_state"),
+  hideIbarWindow: () => invoke<void>("hide_ibar_window"),
+  setIbarPinned: (pinned: boolean) => invoke<boolean>("set_ibar_pinned", { pinned }),
+  clickIbarItem: (windowId: number, rightClick = false) =>
+    invoke<boolean>("click_ibar_item", { windowId, rightClick }),
+  expandIbarForReorder: (seconds = 20) =>
+    invoke<void>("expand_ibar_for_reorder", { seconds }),
+  openMenubarSettings: () => invoke<void>("open_menubar_settings"),
 };

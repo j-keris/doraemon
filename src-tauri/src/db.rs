@@ -3,7 +3,7 @@ use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicIsize};
 use std::sync::{Arc, Mutex};
 
 pub struct Database {
@@ -484,7 +484,10 @@ pub struct AppState {
     pub last_capture: Mutex<Option<CaptureSnapshot>>,
     pub capture_snapshots: Mutex<HashMap<String, CaptureSnapshot>>,
     pub last_clipboard_hash: Mutex<String>,
+    pub clipboard_capture_suppressed: AtomicBool,
+    pub clipboard_suppressed_change_count: AtomicIsize,
     pub clipboard_app_icons: Mutex<HashMap<String, Option<String>>>,
+    pub ai_streams: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     pub last_rename_undo: Mutex<Vec<RenamePair>>,
     pub keep_awake: Mutex<KeepAwakeHandle>,
     pub recorder: Mutex<RecorderHandle>,
@@ -500,7 +503,10 @@ impl AppState {
             last_capture: Mutex::new(None),
             capture_snapshots: Mutex::new(HashMap::new()),
             last_clipboard_hash: Mutex::new(String::new()),
+            clipboard_capture_suppressed: AtomicBool::new(false),
+            clipboard_suppressed_change_count: AtomicIsize::new(-1),
             clipboard_app_icons: Mutex::new(HashMap::new()),
+            ai_streams: Mutex::new(HashMap::new()),
             last_rename_undo: Mutex::new(Vec::new()),
             keep_awake: Mutex::new(KeepAwakeHandle::default()),
             recorder: Mutex::new(RecorderHandle::default()),
@@ -510,6 +516,8 @@ impl AppState {
     }
 
     pub fn shutdown(&self) {
+        crate::commands::ai::stop_selection_monitor();
+        crate::commands::ai::cancel_all_streams_in_map(&self.ai_streams);
         self.sync_runtime.shutdown();
         if let Ok(mut ka) = self.keep_awake.lock() {
             if let Some(mut c) = ka.child.take() {

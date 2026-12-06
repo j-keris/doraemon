@@ -72,6 +72,50 @@ export interface MenubarConfig {
   titleShowRecorder: boolean;
   hiddenBarEnabled: boolean;
   hiddenBarCollapsed: boolean;
+  hiddenBarMode: "subbar" | "inline" | string;
+  hiddenBarSubbarShape: "pill" | "card" | string;
+  hiddenBarTriggerStyle: "chevron" | "dots" | "slash" | "caret" | string;
+  hiddenBarAlwaysHiddenEnabled: boolean;
+  hiddenBarHoverExpand: boolean;
+  hiddenBarAutoCollapseSecs: number;
+  hiddenBarCompactSpacing: boolean;
+}
+
+export interface IBarStatusItem {
+  windowId: number;
+  pid: number;
+  ownerName: string;
+  title: string;
+  bundleId: string;
+  zone: "visible" | "hidden" | "always_hidden" | string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  iconDataUrl: string;
+  isNativeIcon: boolean;
+}
+
+export interface IBarScanSnapshot {
+  enabled: boolean;
+  screenRecording: boolean;
+  accessibility: boolean;
+  separatorX: number;
+  toggleX: number;
+  alwaysHiddenEnabled: boolean;
+  items: IBarStatusItem[];
+}
+
+export interface IBarWindowPayload {
+  seq: number;
+  shape: "pill" | "card" | string;
+  compact: boolean;
+  autoCollapseSecs: number;
+  pinned: boolean;
+  screenRecording: boolean;
+  accessibility: boolean;
+  items: IBarStatusItem[];
+  alwaysHiddenCount: number;
 }
 
 export interface SyncGlobalConfig {
@@ -83,6 +127,57 @@ export interface SyncGlobalConfig {
   trashMaxMb: number;
   massDeleteGuardCount: number;
   massDeleteGuardRatio: number;
+}
+
+export interface AiConfig {
+  baseUrl: string;
+  model: string;
+  selectionEnabled: boolean;
+  selectionUseCmdCFallback: boolean;
+  selectionMinChars: number;
+  selectionIgnoredApps: string[];
+}
+
+export interface AiKeyStatus {
+  hasKey: boolean;
+  masked: string;
+  storage: "keychain" | "local" | string;
+}
+
+export interface AiChatMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+
+export interface AiStreamEvent {
+  requestId: string;
+  kind: "delta" | "reasoning" | "done" | "error" | "aborted" | string;
+  text?: string | null;
+  error?: string | null;
+}
+
+export interface AiTestResult {
+  ok: boolean;
+  latencyMs: number;
+  reply: string;
+  error?: string | null;
+}
+
+export interface AiPopupOpenedPayload {
+  seq: number;
+  mode: "bar" | "panel" | string;
+  text: string;
+  truncated: boolean;
+  sourceApp: string;
+  action?: string | null;
+  hasApiKey: boolean;
+  isLocalEndpoint: boolean;
+  model: string;
+  baseUrl: string;
+  pinned: boolean;
+  hasTargetApp: boolean;
+  accessibilityTrusted: boolean;
+  openedAt: number;
 }
 
 export interface AppSettings {
@@ -98,6 +193,7 @@ export interface AppSettings {
   translator: TranslatorConfig;
   menubar: MenubarConfig;
   sync: SyncGlobalConfig;
+  ai: AiConfig;
 }
 
 export interface PermissionStatus {
@@ -683,6 +779,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   shortcuts: {
     palette: "CmdOrCtrl+Shift+Space",
     clipboard: "CmdOrCtrl+Shift+V",
+    ai_analyze: "CmdOrCtrl+Shift+E",
+    hidden_bar: "CmdOrCtrl+Alt+H",
     screenshot: "CmdOrCtrl+Shift+A",
     color_picker: "CmdOrCtrl+Shift+C",
     ocr: "CmdOrCtrl+Shift+O",
@@ -711,6 +809,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
     titleShowRecorder: true,
     hiddenBarEnabled: false,
     hiddenBarCollapsed: false,
+    hiddenBarMode: "subbar",
+    hiddenBarSubbarShape: "pill",
+    hiddenBarTriggerStyle: "chevron",
+    hiddenBarAlwaysHiddenEnabled: false,
+    hiddenBarHoverExpand: true,
+    hiddenBarAutoCollapseSecs: 5,
+    hiddenBarCompactSpacing: false,
   },
   sync: {
     enabled: false,
@@ -721,5 +826,19 @@ export const DEFAULT_SETTINGS: AppSettings = {
     trashMaxMb: 1024,
     massDeleteGuardCount: 20,
     massDeleteGuardRatio: 0.5,
+  },
+  ai: {
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4o-mini",
+    selectionEnabled: true,
+    selectionUseCmdCFallback: true,
+    selectionMinChars: 2,
+    selectionIgnoredApps: [
+      "1Password",
+      "Bitwarden",
+      "KeePassXC",
+      "Keychain Access",
+      "Passwords",
+    ],
   },
 };

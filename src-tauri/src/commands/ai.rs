@@ -1,0 +1,1556 @@
+use crate::db::AppState;
+use crate::models::{
+    AiChatMessage, AiKeyStatus, AiPopupOpenedPayload, AiStreamEvent, AiTestResult,
+};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+const BAR_WIDTH: f64 = 452.0;
+const BAR_HEIGHT: f64 = 56.0;
+const PANEL_WIDTH: f64 = 480.0;
+const PANEL_HEIGHT: f64 = 560.0;
+const EDGE_MARGIN: f64 = 12.0;
+const CURSOR_GAP_ABOVE: f64 = 10.0;
+const CURSOR_GAP_BELOW: f64 = 18.0;
+const MAX_SELECTION_CHARS: usize = 24_000;
+const BLUR_DEBOUNCE_MS: i64 = 240;
+
+#[cfg(target_os = "macos")]
+const KEYCHAIN_SERVICE: &str = "com.doraemon.toolbox";
+#[cfg(target_os = "macos")]
+const KEYCHAIN_ACCOUNT: &str = "ai_openai_api_key";
+#[cfg(not(target_os = "macos"))]
+const LOCAL_KEY_DB_SLOT: &str = "ai_openai_api_key";
+
+static GLOBAL_APP_HANDLE: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
+static LAST_POPUP_PAYLOAD: OnceLock<Mutex<Option<AiPopupOpenedPayload>>> = OnceLock::new();
+static CMD_C_CAPTURE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LAST_ANCHOR: OnceLock<Mutex<(f64, f64)>> = OnceLock::new();
+
+static MOUSE_TRIGGER_SEQ: AtomicU64 = AtomicU64::new(0);
+static POPUP_OPEN_SEQ: AtomicU64 = AtomicU64::new(0);
+static POPUP_TARGET_PID: AtomicI32 = AtomicI32::new(0);
+static POPUP_PINNED: AtomicBool = AtomicBool::new(false);
+static POPUP_IS_PANEL: AtomicBool = AtomicBool::new(false);
+static LAST_POPUP_SHOW_MS: AtomicI64 = AtomicI64::new(0);
+static SUPPRESS_BLUR_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn doraemon_sel_free_str(ptr: *mut std::ffi::c_char);
+    fn doraemon_keychain_set(
+        service: *const std::ffi::c_char,
+        account: *const std::ffi::c_char,
+        secret: *const std::ffi::c_char,
+    ) -> bool;
+    fn doraemon_keychain_get(
+        service: *const std::ffi::c_char,
+        account: *const std::ffi::c_char,
+    ) -> *mut std::ffi::c_char;
+    fn doraemon_keychain_delete(
+        service: *const std::ffi::c_char,
+        account: *const std::ffi::c_char,
+    ) -> bool;
+    fn doraemon_sel_app_info_json(pid: i32) -> *mut std::ffi::c_char;
+    fn doraemon_sel_order_front_inactive(ns_win_ptr: *mut std::ffi::c_void);
+    fn doraemon_sel_inspect_ax_json(pid: i32) -> *mut std::ffi::c_char;
+    fn doraemon_sel_capture_cmd_c(
+        target_pid: i32,
+        timeout_ms: i32,
+        out_final_change_count: *mut isize,
+    ) -> *mut std::ffi::c_char;
+    fn doraemon_sel_set_popup_frame(x: f64, y: f64, w: f64, h: f64, visible: bool);
+    fn doraemon_sel_start_mouse_monitor(
+        trigger_cb: extern "C" fn(f64, f64, i32, i32),
+        dismiss_cb: extern "C" fn(),
+    );
+    fn doraemon_sel_stop_mouse_monitor();
+    fn doraemon_cb_post_cmd_v(pid: i32) -> bool;
+}
+
+#[cfg(target_os = "macos")]
+fn take_c_string(ptr: *mut std::ffi::c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe {
+        let s = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        doraemon_sel_free_str(ptr);
+        Some(s)
+    }
+}
+
+fn store_app_handle(app: &AppHandle) {
+    let slot = GLOBAL_APP_HANDLE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(app.clone());
+    }
+}
+
+fn get_app_handle() -> Option<AppHandle> {
+    GLOBAL_APP_HANDLE
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|g| g.clone()))
+}
+
+fn save_last_payload(payload: AiPopupOpenedPayload) {
+    let slot = LAST_POPUP_PAYLOAD.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(payload);
+    }
+}
+
+fn save_anchor(x: f64, y: f64) {
+    let slot = LAST_ANCHOR.get_or_init(|| Mutex::new((0.0, 0.0)));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = (x, y);
+    }
+}
+
+fn load_anchor() -> Option<(f64, f64)> {
+    LAST_ANCHOR
+        .get()
+        .and_then(|m| m.lock().ok().map(|g| *g))
+        .filter(|(x, y)| x.is_finite() && y.is_finite() && (*x != 0.0 || *y != 0.0))
+}
+
+fn set_native_popup_frame(x: f64, y: f64, w: f64, h: f64, visible: bool) {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        doraemon_sel_set_popup_frame(x, y, w, h, visible);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (x, y, w, h, visible);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// API Key secure storage (macOS Keychain / non-macOS isolated SQLite row)
+// ---------------------------------------------------------------------------
+
+pub fn mask_api_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "•".repeat(chars.len().max(6));
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}••••••••{tail}")
+}
+
+fn read_stored_api_key(state: &AppState) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = state;
+        let Ok(svc) = std::ffi::CString::new(KEYCHAIN_SERVICE) else {
+            return String::new();
+        };
+        let Ok(acct) = std::ffi::CString::new(KEYCHAIN_ACCOUNT) else {
+            return String::new();
+        };
+        unsafe { take_c_string(doraemon_keychain_get(svc.as_ptr(), acct.as_ptr())) }
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // shortcut: non-macOS builds store AI API key in a dedicated SQLite row excluded from app_settings JSON; upgrade to `keyring` crate if OS vault encryption is needed on Windows/Linux.
+        let Ok(conn) = state.db.conn.lock() else {
+            return String::new();
+        };
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            rusqlite::params![LOCAL_KEY_DB_SLOT],
+            |r| r.get::<_, String>(0),
+        )
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+    }
+}
+
+fn write_stored_api_key(state: &AppState, raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = state;
+        let svc = std::ffi::CString::new(KEYCHAIN_SERVICE).map_err(|e| e.to_string())?;
+        let acct = std::ffi::CString::new(KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
+        let ok = if trimmed.is_empty() {
+            unsafe { doraemon_keychain_delete(svc.as_ptr(), acct.as_ptr()) }
+        } else {
+            let sec = std::ffi::CString::new(trimmed)
+                .map_err(|_| "API Key 包含无效空字符".to_string())?;
+            unsafe { doraemon_keychain_set(svc.as_ptr(), acct.as_ptr(), sec.as_ptr()) }
+        };
+        if !ok {
+            return Err("写入 macOS 钥匙串失败，请检查系统钥匙串访问权限".to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        if trimmed.is_empty() {
+            conn.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                rusqlite::params![LOCAL_KEY_DB_SLOT],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                rusqlite::params![LOCAL_KEY_DB_SLOT, trimmed],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+fn build_key_status(key: &str) -> AiKeyStatus {
+    AiKeyStatus {
+        has_key: !key.is_empty(),
+        masked: mask_api_key(key),
+        storage: if cfg!(target_os = "macos") {
+            "keychain".to_string()
+        } else {
+            "local".to_string()
+        },
+    }
+}
+
+#[tauri::command]
+pub fn get_ai_key_status(state: State<'_, AppState>) -> AiKeyStatus {
+    let key = read_stored_api_key(&state);
+    build_key_status(&key)
+}
+
+#[tauri::command]
+pub fn save_ai_api_key(state: State<'_, AppState>, api_key: String) -> Result<AiKeyStatus, String> {
+    write_stored_api_key(&state, &api_key)?;
+    let key = read_stored_api_key(&state);
+    Ok(build_key_status(&key))
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI-compatible URL normalization & SSE chunk parser
+// ---------------------------------------------------------------------------
+
+pub fn normalize_openai_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请填写模型接口 Base URL".to_string());
+    }
+    let mut parsed =
+        reqwest::Url::parse(trimmed).map_err(|_| "Base URL 格式无效，请以 http:// 或 https:// 开头".to_string())?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err("Base URL 仅支持 http:// 或 https:// 协议".to_string());
+    }
+    if parsed.host_str().unwrap_or("").is_empty() {
+        return Err("Base URL 缺少主机名".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Base URL 不允许内嵌账号密码".to_string());
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+
+    let mut path = parsed.path().trim_end_matches('/').to_string();
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with("/chat/completions") {
+        let cut = path.len() - "/chat/completions".len();
+        path.truncate(cut);
+    } else if lower.ends_with("/models") {
+        let cut = path.len() - "/models".len();
+        path.truncate(cut);
+    }
+    let path = path.trim_end_matches('/');
+    parsed.set_path(if path.is_empty() { "" } else { path });
+
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+pub fn is_localhost_url(base_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    lower
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+fn resolve_effective_api_key(
+    state: &AppState,
+    base_url: &str,
+    override_key: Option<String>,
+) -> Result<String, String> {
+    let key = match override_key {
+        Some(k) if !k.trim().is_empty() => k.trim().to_string(),
+        _ => read_stored_api_key(state),
+    };
+    if key.is_empty() && !is_localhost_url(base_url) {
+        return Err("请先在「偏好设置 → AI 模型」中填写并保存 API Key".to_string());
+    }
+    Ok(key)
+}
+
+fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent("Doraemon/0.1")
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
+}
+
+fn extract_api_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if let Ok(json) = serde_json::from_str::<Value>(body) {
+        if let Some(msg) = json
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .or_else(|| json.get("message").and_then(|v| v.as_str()))
+            .or_else(|| json.get("error").and_then(|v| v.as_str()))
+        {
+            let clean = msg.trim();
+            if !clean.is_empty() {
+                return format!("HTTP {} · {}", status.as_u16(), clean);
+            }
+        }
+    }
+    let preview: String = body.trim().chars().take(180).collect();
+    if preview.is_empty() {
+        format!("HTTP {} 请求失败", status.as_u16())
+    } else {
+        format!("HTTP {} · {}", status.as_u16(), preview)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct SseLineBuffer {
+    buf: Vec<u8>,
+}
+
+impl SseLineBuffer {
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(chunk);
+        let mut lines = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let mut raw = self.buf.drain(..=pos).collect::<Vec<u8>>();
+            raw.pop(); // drop '\n'
+            if raw.last() == Some(&b'\r') {
+                raw.pop();
+            }
+            lines.push(String::from_utf8_lossy(&raw).into_owned());
+        }
+        lines
+    }
+
+    pub fn flush(&mut self) -> Option<String> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let mut raw = std::mem::take(&mut self.buf);
+        if raw.last() == Some(&b'\r') {
+            raw.pop();
+        }
+        Some(String::from_utf8_lossy(&raw).into_owned())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParsedSseLine {
+    Ignore,
+    Done,
+    Delta {
+        content: Option<String>,
+        reasoning: Option<String>,
+    },
+    Error(String),
+}
+
+pub fn parse_sse_line(line: &str) -> ParsedSseLine {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') {
+        return ParsedSseLine::Ignore;
+    }
+    let Some(rest) = trimmed.strip_prefix("data:") else {
+        return ParsedSseLine::Ignore;
+    };
+    let payload = rest.trim();
+    if payload.is_empty() {
+        return ParsedSseLine::Ignore;
+    }
+    if payload == "[DONE]" {
+        return ParsedSseLine::Done;
+    }
+    let Ok(json) = serde_json::from_str::<Value>(payload) else {
+        return ParsedSseLine::Ignore;
+    };
+    if let Some(err_msg) = json.pointer("/error/message").and_then(|v| v.as_str()) {
+        return ParsedSseLine::Error(err_msg.to_string());
+    }
+    let choice = json.pointer("/choices/0");
+    let content = choice
+        .and_then(|c| {
+            c.pointer("/delta/content")
+                .or_else(|| c.pointer("/message/content"))
+        })
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let reasoning = choice
+        .and_then(|c| {
+            c.pointer("/delta/reasoning_content")
+                .or_else(|| c.pointer("/delta/reasoning"))
+        })
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    if content.is_some() || reasoning.is_some() {
+        ParsedSseLine::Delta { content, reasoning }
+    } else {
+        ParsedSseLine::Ignore
+    }
+}
+
+pub fn cancel_all_streams_in_map(map: &Mutex<HashMap<String, Arc<tokio::sync::Notify>>>) {
+    if let Ok(mut guard) = map.lock() {
+        for (_, notify) in guard.drain() {
+            notify.notify_waiters();
+        }
+    }
+}
+
+#[tauri::command]
+pub fn cancel_ai_stream(state: State<'_, AppState>, request_id: String) -> bool {
+    if let Ok(mut guard) = state.ai_streams.lock() {
+        if let Some(notify) = guard.remove(&request_id) {
+            notify.notify_waiters();
+            return true;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+pub async fn fetch_ai_models(
+    state: State<'_, AppState>,
+    base_url: Option<String>,
+    api_key_override: Option<String>,
+) -> Result<Vec<String>, String> {
+    let settings = state.db.load_settings();
+    let raw_url = base_url.unwrap_or(settings.ai.base_url);
+    let base = normalize_openai_base_url(&raw_url)?;
+    let key = resolve_effective_api_key(&state, &base, api_key_override)?;
+
+    let client = build_http_client(15)?;
+    let endpoint = format!("{base}/models");
+    let mut req = client.get(&endpoint).header("Accept", "application/json");
+    if !key.is_empty() {
+        req = req.bearer_auth(&key);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("请求模型列表失败: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取响应失败: {e}"))?;
+    if !status.is_success() {
+        return Err(extract_api_error_message(status, &body));
+    }
+
+    let json: Value =
+        serde_json::from_str(&body).map_err(|_| "模型列表响应不是有效 JSON".to_string())?;
+    let arr = json
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| json.get("models").and_then(|v| v.as_array()))
+        .ok_or_else(|| "响应中未找到 data 模型数组".to_string())?;
+
+    let mut ids: Vec<String> = arr
+        .iter()
+        .filter_map(|item| {
+            item.get("id")
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+#[tauri::command]
+pub async fn test_ai_connection(
+    state: State<'_, AppState>,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key_override: Option<String>,
+) -> Result<AiTestResult, String> {
+    let settings = state.db.load_settings();
+    let raw_url = base_url.unwrap_or(settings.ai.base_url);
+    let model_name = model.unwrap_or(settings.ai.model).trim().to_string();
+    if model_name.is_empty() {
+        return Err("请填写模型名称".to_string());
+    }
+    let base = normalize_openai_base_url(&raw_url)?;
+    let key = resolve_effective_api_key(&state, &base, api_key_override)?;
+
+    let client = build_http_client(25)?;
+    let endpoint = format!("{base}/chat/completions");
+    let body = serde_json::json!({
+        "model": model_name,
+        "messages": [
+            { "role": "user", "content": "Reply with OK only." }
+        ],
+        "max_tokens": 16,
+        "temperature": 0,
+        "stream": false
+    });
+
+    let started = Instant::now();
+    let mut req = client.post(&endpoint).json(&body);
+    if !key.is_empty() {
+        req = req.bearer_auth(&key);
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(AiTestResult {
+                ok: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                reply: String::new(),
+                error: Some(format!("连接失败: {e}")),
+            });
+        }
+    };
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let latency_ms = started.elapsed().as_millis() as u64;
+    if !status.is_success() {
+        return Ok(AiTestResult {
+            ok: false,
+            latency_ms,
+            reply: String::new(),
+            error: Some(extract_api_error_message(status, &text)),
+        });
+    }
+
+    let reply = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/choices/0/message/content")
+                .and_then(|c| c.as_str())
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_else(|| "OK".to_string());
+
+    Ok(AiTestResult {
+        ok: true,
+        latency_ms,
+        reply,
+        error: None,
+    })
+}
+
+#[tauri::command]
+pub async fn start_ai_chat_stream(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    request_id: String,
+    messages: Vec<AiChatMessage>,
+    temperature: Option<f32>,
+) -> Result<(), String> {
+    let req_id = request_id.trim().to_string();
+    if req_id.is_empty() {
+        return Err("requestId 不能为空".to_string());
+    }
+    if messages.is_empty() {
+        return Err("消息列表不能为空".to_string());
+    }
+
+    let settings = state.db.load_settings();
+    let base = normalize_openai_base_url(&settings.ai.base_url)?;
+    let model = settings.ai.model.trim().to_string();
+    if model.is_empty() {
+        return Err("请先在「偏好设置 → AI 模型」中填写模型名称".to_string());
+    }
+    let api_key = resolve_effective_api_key(&state, &base, None)?;
+
+    let cancel = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut guard = state.ai_streams.lock().map_err(|e| e.to_string())?;
+        if let Some(prev) = guard.insert(req_id.clone(), cancel.clone()) {
+            prev.notify_waiters();
+        }
+    }
+
+    let target_label = window.label().to_string();
+    let endpoint = format!("{base}/chat/completions");
+    let temp = temperature.unwrap_or(0.3).clamp(0.0, 2.0);
+    let sanitized_msgs: Vec<Value> = messages
+        .into_iter()
+        .filter(|m| matches!(m.role.as_str(), "system" | "user" | "assistant"))
+        .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
+        .collect();
+    if sanitized_msgs.is_empty() {
+        if let Ok(mut guard) = state.ai_streams.lock() {
+            guard.remove(&req_id);
+        }
+        return Err("没有有效的对话消息".to_string());
+    }
+
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let emit_event = |kind: &str, text: Option<String>, error: Option<String>| {
+            let ev = AiStreamEvent {
+                request_id: req_id.clone(),
+                kind: kind.to_string(),
+                text,
+                error,
+            };
+            let _ = app_clone.emit_to(&target_label, "doraemon://ai-stream", ev);
+        };
+
+        let client = match reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .user_agent("Doraemon/0.1")
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                emit_event("error", None, Some(format!("初始化请求失败: {e}")));
+                remove_stream_entry(&app_clone, &req_id, &cancel);
+                return;
+            }
+        };
+
+        let body = serde_json::json!({
+            "model": model,
+            "messages": sanitized_msgs,
+            "temperature": temp,
+            "stream": true
+        });
+        let mut req = client
+            .post(&endpoint)
+            .header("Accept", "text/event-stream, application/json")
+            .json(&body);
+        if !api_key.is_empty() {
+            req = req.bearer_auth(&api_key);
+        }
+
+        let resp_res = tokio::select! {
+            _ = cancel.notified() => {
+                emit_event("aborted", None, None);
+                remove_stream_entry(&app_clone, &req_id, &cancel);
+                return;
+            }
+            r = tokio::time::timeout(Duration::from_secs(35), req.send()) => r,
+        };
+
+        let mut resp = match resp_res {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                emit_event("error", None, Some(format!("网络请求失败: {e}")));
+                remove_stream_entry(&app_clone, &req_id, &cancel);
+                return;
+            }
+            Err(_) => {
+                emit_event("error", None, Some("请求超时，请检查接口地址与网络".to_string()));
+                remove_stream_entry(&app_clone, &req_id, &cancel);
+                return;
+            }
+        };
+
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            emit_event("error", None, Some(extract_api_error_message(status, &err_body)));
+            remove_stream_entry(&app_clone, &req_id, &cancel);
+            return;
+        }
+
+        // Graceful fallback if an OpenAI-compatible proxy returns plain JSON instead of SSE.
+        if content_type.contains("application/json") {
+            let raw_text = resp.text().await.unwrap_or_default();
+            if let Ok(json) = serde_json::from_str::<Value>(&raw_text) {
+                if let Some(msg) = json
+                    .pointer("/choices/0/message/content")
+                    .and_then(|v| v.as_str())
+                {
+                    emit_event("delta", Some(msg.to_string()), None);
+                    emit_event("done", None, None);
+                    remove_stream_entry(&app_clone, &req_id, &cancel);
+                    return;
+                }
+                if let Some(err_msg) = json.pointer("/error/message").and_then(|v| v.as_str()) {
+                    emit_event("error", None, Some(err_msg.to_string()));
+                    remove_stream_entry(&app_clone, &req_id, &cancel);
+                    return;
+                }
+            }
+            emit_event("error", None, Some("模型返回了无法解析的 JSON 响应".to_string()));
+            remove_stream_entry(&app_clone, &req_id, &cancel);
+            return;
+        }
+
+        let mut line_buf = SseLineBuffer::default();
+        let mut finished = false;
+
+        loop {
+            let next_chunk = tokio::select! {
+                _ = cancel.notified() => {
+                    emit_event("aborted", None, None);
+                    remove_stream_entry(&app_clone, &req_id, &cancel);
+                    return;
+                }
+                c = tokio::time::timeout(Duration::from_secs(60), resp.chunk()) => c,
+            };
+
+            match next_chunk {
+                Ok(Ok(Some(bytes))) => {
+                    for line in line_buf.push(&bytes) {
+                        match parse_sse_line(&line) {
+                            ParsedSseLine::Ignore => {}
+                            ParsedSseLine::Done => {
+                                finished = true;
+                                break;
+                            }
+                            ParsedSseLine::Delta { content, reasoning } => {
+                                if let Some(r) = reasoning {
+                                    emit_event("reasoning", Some(r), None);
+                                }
+                                if let Some(c) = content {
+                                    emit_event("delta", Some(c), None);
+                                }
+                            }
+                            ParsedSseLine::Error(msg) => {
+                                emit_event("error", None, Some(msg));
+                                remove_stream_entry(&app_clone, &req_id, &cancel);
+                                return;
+                            }
+                        }
+                    }
+                    if finished {
+                        break;
+                    }
+                }
+                Ok(Ok(None)) => {
+                    if let Some(tail) = line_buf.flush() {
+                        if let ParsedSseLine::Delta { content, reasoning } = parse_sse_line(&tail) {
+                            if let Some(r) = reasoning {
+                                emit_event("reasoning", Some(r), None);
+                            }
+                            if let Some(c) = content {
+                                emit_event("delta", Some(c), None);
+                            }
+                        }
+                    }
+                    break;
+                }
+                Ok(Err(e)) => {
+                    emit_event("error", None, Some(format!("读取流式响应中断: {e}")));
+                    remove_stream_entry(&app_clone, &req_id, &cancel);
+                    return;
+                }
+                Err(_) => {
+                    emit_event("error", None, Some("模型响应超时（超过 60 秒无输出）".to_string()));
+                    remove_stream_entry(&app_clone, &req_id, &cancel);
+                    return;
+                }
+            }
+        }
+
+        emit_event("done", None, None);
+        remove_stream_entry(&app_clone, &req_id, &cancel);
+    });
+
+    Ok(())
+}
+
+fn remove_stream_entry(app: &AppHandle, req_id: &str, expected: &Arc<tokio::sync::Notify>) {
+    let state = app.state::<AppState>();
+    if let Ok(mut guard) = state.ai_streams.lock() {
+        if guard.get(req_id).is_some_and(|v| Arc::ptr_eq(v, expected)) {
+            guard.remove(req_id);
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Popup bounds & floating window lifecycle ("ai-popup": bar <-> panel)
+// ---------------------------------------------------------------------------
+
+pub fn compute_ai_popup_bounds(
+    wx: f64,
+    wy: f64,
+    ww: f64,
+    wh: f64,
+    cx: f64,
+    cy: f64,
+    is_panel: bool,
+) -> (f64, f64, f64, f64) {
+    let (target_w, target_h) = if is_panel {
+        (PANEL_WIDTH, PANEL_HEIGHT)
+    } else {
+        (BAR_WIDTH, BAR_HEIGHT)
+    };
+    let width = target_w.min((ww - EDGE_MARGIN * 2.0).max(160.0));
+    let height = target_h.min((wh - EDGE_MARGIN * 2.0).max(48.0));
+
+    let min_x = wx + EDGE_MARGIN;
+    let max_x = (wx + ww - width - EDGE_MARGIN).max(min_x);
+    let min_y = wy + EDGE_MARGIN;
+    let max_y = (wy + wh - height - EDGE_MARGIN).max(min_y);
+
+    let x = (cx - width / 2.0).clamp(min_x, max_x).round();
+    let y = if !is_panel {
+        // Mini bar prefers floating directly above the cursor; flip below if near top edge.
+        let above = cy - height - CURSOR_GAP_ABOVE;
+        if above >= min_y {
+            above.clamp(min_y, max_y).round()
+        } else {
+            (cy + CURSOR_GAP_BELOW).clamp(min_y, max_y).round()
+        }
+    } else {
+        // Expanded panel prefers fitting below cursor, else above, else centered/clamped.
+        let below = cy + 14.0;
+        let above = cy - height - 14.0;
+        if below + height <= wy + wh - EDGE_MARGIN {
+            below.clamp(min_y, max_y).round()
+        } else if above >= min_y {
+            above.clamp(min_y, max_y).round()
+        } else {
+            (wy + (wh - height) / 2.0).clamp(min_y, max_y).round()
+        }
+    };
+
+    (x, y, width, height)
+}
+
+fn resolve_work_area(app: &AppHandle, anchor: (f64, f64)) -> (f64, f64, f64, f64) {
+    if let Some(area) = crate::commands::clipboard::macos_display_work_area(anchor.0, anchor.1) {
+        return area;
+    }
+    let monitors = app.available_monitors().unwrap_or_default();
+    let picked = monitors
+        .iter()
+        .find(|m| {
+            let sf = m.scale_factor();
+            let mp = m.position().to_logical::<f64>(sf);
+            let ms = m.size().to_logical::<f64>(sf);
+            anchor.0 >= mp.x
+                && anchor.0 < mp.x + ms.width
+                && anchor.1 >= mp.y
+                && anchor.1 < mp.y + ms.height
+        })
+        .or_else(|| monitors.first());
+    if let Some(m) = picked {
+        let sf = m.scale_factor();
+        let mp = m.position().to_logical::<f64>(sf);
+        let ms = m.size().to_logical::<f64>(sf);
+        (mp.x, mp.y, ms.width, ms.height)
+    } else {
+        (0.0, 0.0, 1440.0, 900.0)
+    }
+}
+
+fn show_mac_window_inactive(win: &tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        let win_main = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            if let Ok(ns_win) = win_main.ns_window() {
+                if !ns_win.is_null() {
+                    unsafe {
+                        doraemon_sel_order_front_inactive(ns_win);
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win.show();
+    }
+}
+
+fn configure_mac_popup_active(win: &tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        let win_main = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            if let Ok(ns_win) = win_main.ns_window() {
+                if !ns_win.is_null() {
+                    unsafe {
+                        doraemon_sel_order_front_inactive(ns_win);
+                    }
+                }
+            }
+        });
+    }
+    let _ = win.show();
+    let _ = win.set_focus();
+}
+
+pub fn hide_ai_popup_internal(app: &AppHandle, restore_focus: bool) {
+    POPUP_IS_PANEL.store(false, Ordering::SeqCst);
+    set_native_popup_frame(0.0, 0.0, 0.0, 0.0, false);
+    if let Some(win) = app.get_webview_window("ai-popup") {
+        let _ = win.hide();
+    }
+    if restore_focus {
+        let pid = POPUP_TARGET_PID.load(Ordering::SeqCst);
+        if pid > 0 {
+            let _ = crate::commands::clipboard::macos_activate_pid(pid);
+        }
+    }
+}
+
+fn suppress_blur(ms: i64) {
+    let until = chrono::Utc::now().timestamp_millis() + ms;
+    SUPPRESS_BLUR_UNTIL_MS.store(until, Ordering::SeqCst);
+}
+
+fn truncate_selection(raw: &str) -> (String, bool) {
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    let mut iter = trimmed.chars();
+    let kept: String = iter.by_ref().take(MAX_SELECTION_CHARS).collect();
+    let truncated = iter.next().is_some();
+    (kept, truncated)
+}
+
+fn show_ai_popup_internal(
+    app: &AppHandle,
+    text: String,
+    source_app: String,
+    target_pid: i32,
+    mode: &str,
+    action: Option<String>,
+    anchor: Option<(f64, f64)>,
+) -> Result<(), String> {
+    let is_panel = mode == "panel";
+    let (cleaned_text, truncated) = truncate_selection(&text);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let seq = POPUP_OPEN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+
+    let state = app.state::<AppState>();
+    let settings = state.db.load_settings();
+    let key = read_stored_api_key(&state);
+    let is_local = is_localhost_url(&settings.ai.base_url);
+
+    let pt = anchor
+        .or_else(crate::commands::capture::current_cursor_global_dip)
+        .unwrap_or((600.0, 380.0));
+    save_anchor(pt.0, pt.1);
+
+    let self_pid = std::process::id() as i32;
+    if target_pid > 0 && target_pid != self_pid {
+        POPUP_TARGET_PID.store(target_pid, Ordering::SeqCst);
+    }
+
+    let payload = AiPopupOpenedPayload {
+        seq,
+        mode: if is_panel { "panel" } else { "bar" }.to_string(),
+        text: cleaned_text,
+        truncated,
+        source_app,
+        action,
+        has_api_key: !key.is_empty(),
+        is_local_endpoint: is_local,
+        model: settings.ai.model.clone(),
+        base_url: settings.ai.base_url.clone(),
+        pinned: POPUP_PINNED.load(Ordering::SeqCst),
+        has_target_app: POPUP_TARGET_PID.load(Ordering::SeqCst) > 0,
+        accessibility_trusted: crate::commands::clipboard::macos_can_post_events(false),
+        opened_at: now_ms,
+    };
+    save_last_payload(payload.clone());
+
+    let (wx, wy, ww, wh) = resolve_work_area(app, pt);
+    let (x, y, w, h) = compute_ai_popup_bounds(wx, wy, ww, wh, pt.0, pt.1, is_panel);
+
+    POPUP_IS_PANEL.store(is_panel, Ordering::SeqCst);
+    LAST_POPUP_SHOW_MS.store(now_ms, Ordering::SeqCst);
+    suppress_blur(360);
+
+    if let Some(win) = app.get_webview_window("ai-popup") {
+        let _ = win.set_size(LogicalSize::new(w, h));
+        let _ = win.set_position(LogicalPosition::new(x, y));
+        let _ = win.set_visible_on_all_workspaces(true);
+        let _ = app.emit_to("ai-popup", "doraemon://ai-popup-opened", payload);
+        if is_panel {
+            configure_mac_popup_active(&win);
+        } else {
+            show_mac_window_inactive(&win);
+        }
+        set_native_popup_frame(x, y, w, h, true);
+        return Ok(());
+    }
+
+    let win = WebviewWindowBuilder::new(
+        app,
+        "ai-popup",
+        WebviewUrl::App("index.html?window=ai-popup".into()),
+    )
+    .title("Doraemon AI 划词分析")
+    .inner_size(w, h)
+    .position(x, y)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .focused(is_panel)
+    .visible(false)
+    .build()
+    .map_err(|e| format!("创建 AI 划词浮窗失败: {e}"))?;
+
+    let _ = win.set_visible_on_all_workspaces(true);
+
+    let app_for_blur = app.clone();
+    win.on_window_event(move |event| {
+        if let WindowEvent::Focused(false) = event {
+            if !POPUP_IS_PANEL.load(Ordering::SeqCst) {
+                return;
+            }
+            let now = chrono::Utc::now().timestamp_millis();
+            if now - LAST_POPUP_SHOW_MS.load(Ordering::SeqCst) <= BLUR_DEBOUNCE_MS
+                || now < SUPPRESS_BLUR_UNTIL_MS.load(Ordering::SeqCst)
+                || POPUP_PINNED.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            hide_ai_popup_internal(&app_for_blur, false);
+        }
+    });
+
+    if is_panel {
+        configure_mac_popup_active(&win);
+    } else {
+        show_mac_window_inactive(&win);
+    }
+    set_native_popup_frame(x, y, w, h, true);
+    let _ = app.emit_to("ai-popup", "doraemon://ai-popup-opened", payload);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_ai_popup_state() -> Option<AiPopupOpenedPayload> {
+    LAST_POPUP_PAYLOAD
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|g| g.clone()))
+}
+
+#[tauri::command]
+pub fn open_ai_popup_with_text(
+    app: AppHandle,
+    text: String,
+    action: Option<String>,
+    mode: Option<String>,
+    source_app: Option<String>,
+) -> Result<(), String> {
+    let front = crate::commands::clipboard::macos_frontmost_pid();
+    let resolved_mode = match mode.as_deref() {
+        Some("bar") => "bar",
+        _ => "panel",
+    };
+    show_ai_popup_internal(
+        &app,
+        text,
+        source_app.unwrap_or_else(|| "Doraemon".to_string()),
+        front,
+        resolved_mode,
+        action,
+        None,
+    )
+}
+
+#[tauri::command]
+pub fn hide_ai_popup(app: AppHandle, restore_focus: Option<bool>) {
+    MOUSE_TRIGGER_SEQ.fetch_add(1, Ordering::SeqCst);
+    hide_ai_popup_internal(&app, restore_focus.unwrap_or(false));
+}
+
+#[tauri::command]
+pub fn set_ai_popup_mode(app: AppHandle, mode: String) -> Result<bool, String> {
+    let is_panel = mode == "panel";
+    let Some(win) = app.get_webview_window("ai-popup") else {
+        return Ok(false);
+    };
+    let anchor = load_anchor()
+        .or_else(crate::commands::capture::current_cursor_global_dip)
+        .unwrap_or((600.0, 380.0));
+    let (wx, wy, ww, wh) = resolve_work_area(&app, anchor);
+    let (x, y, w, h) = compute_ai_popup_bounds(wx, wy, ww, wh, anchor.0, anchor.1, is_panel);
+
+    suppress_blur(380);
+    POPUP_IS_PANEL.store(is_panel, Ordering::SeqCst);
+    let _ = win.set_size(LogicalSize::new(w, h));
+    let _ = win.set_position(LogicalPosition::new(x, y));
+    if is_panel {
+        configure_mac_popup_active(&win);
+    } else {
+        show_mac_window_inactive(&win);
+    }
+    set_native_popup_frame(x, y, w, h, true);
+    Ok(is_panel)
+}
+
+#[tauri::command]
+pub fn set_ai_popup_pinned(pinned: bool) -> bool {
+    POPUP_PINNED.store(pinned, Ordering::SeqCst);
+    pinned
+}
+
+#[tauri::command]
+pub fn paste_ai_result(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<bool, String> {
+    if text.is_empty() {
+        return Ok(false);
+    }
+    crate::commands::clipboard::write_text_to_clipboard(&state, &text)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let pid = POPUP_TARGET_PID.load(Ordering::SeqCst);
+        if pid <= 0 || !crate::commands::clipboard::macos_can_post_events(false) {
+            return Ok(false);
+        }
+        hide_ai_popup_internal(&app, false);
+        let _ = crate::commands::clipboard::macos_activate_pid(pid);
+        std::thread::sleep(Duration::from_millis(90));
+        let posted = unsafe { doraemon_cb_post_cmd_v(pid) };
+        Ok(posted)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub fn trigger_ai_selection_shortcut(app: AppHandle) -> Result<(), String> {
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let _ = trigger_ai_selection_shortcut_internal(&handle);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_ai_settings(app: AppHandle) -> Result<(), String> {
+    hide_ai_popup_internal(&app, false);
+    crate::commands::system::show_main_window_internal(&app, Some("settings".to_string()))?;
+    let _ = app.emit("doraemon://open-settings-tab", "ai");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Native text-selection capture & passive mouse monitor
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+struct AppMeta {
+    name: String,
+    bundle_id: String,
+    pid: i32,
+}
+
+#[cfg(target_os = "macos")]
+fn query_app_meta(pid: i32) -> AppMeta {
+    let raw = unsafe { take_c_string(doraemon_sel_app_info_json(pid)) }.unwrap_or_default();
+    let json = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
+    AppMeta {
+        name: json
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        bundle_id: json
+            .get("bundleId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        pid: json
+            .get("pid")
+            .and_then(|v| v.as_i64())
+            .map(|v| v as i32)
+            .unwrap_or(pid),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn capture_selected_text_macos(
+    app: &AppHandle,
+    pid: i32,
+    allow_cmd_c_fallback: bool,
+    timeout_ms: i32,
+) -> Option<String> {
+    let ax_raw = unsafe { take_c_string(doraemon_sel_inspect_ax_json(pid)) }.unwrap_or_default();
+    let ax = serde_json::from_str::<Value>(&ax_raw).unwrap_or(Value::Null);
+    let blocked = ax.get("blocked").and_then(|v| v.as_bool()).unwrap_or(false);
+    if blocked {
+        return None;
+    }
+
+    let ax_text = ax
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if !ax_text.trim().is_empty() {
+        return Some(ax_text);
+    }
+
+    let skip_cmd_c = ax.get("skipCmdC").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !allow_cmd_c_fallback || skip_cmd_c {
+        return None;
+    }
+    if !crate::commands::clipboard::macos_can_post_events(false) {
+        return None;
+    }
+
+    let lock = CMD_C_CAPTURE_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().ok()?;
+    let state = app.state::<AppState>();
+    state
+        .clipboard_capture_suppressed
+        .store(true, Ordering::SeqCst);
+
+    let mut final_count: isize = -1;
+    let captured = unsafe {
+        take_c_string(doraemon_sel_capture_cmd_c(
+            pid,
+            timeout_ms,
+            &mut final_count as *mut isize,
+        ))
+    };
+
+    if final_count >= 0 {
+        state
+            .clipboard_suppressed_change_count
+            .store(final_count, Ordering::SeqCst);
+    }
+    state
+        .clipboard_capture_suppressed
+        .store(false, Ordering::SeqCst);
+
+    captured.filter(|s| !s.trim().is_empty())
+}
+
+pub fn trigger_ai_selection_shortcut_internal(app: &AppHandle) -> Result<(), String> {
+    MOUSE_TRIGGER_SEQ.fetch_add(1, Ordering::SeqCst);
+
+    #[cfg(target_os = "macos")]
+    {
+        let self_pid = std::process::id() as i32;
+        let meta = query_app_meta(0);
+        let is_external = meta.pid > 0 && meta.pid != self_pid;
+        let text = if is_external {
+            // Brief settle pause so global hotkey modifiers finish releasing before Cmd+C fallback.
+            std::thread::sleep(Duration::from_millis(35));
+            capture_selected_text_macos(app, meta.pid, true, 220).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let app_clone = app.clone();
+        let source = if meta.name.is_empty() {
+            "快捷唤起".to_string()
+        } else {
+            meta.name
+        };
+        let target_pid = if is_external { meta.pid } else { 0 };
+        let anchor = crate::commands::capture::current_cursor_global_dip();
+        let _ = app.run_on_main_thread(move || {
+            let _ = show_ai_popup_internal(
+                &app_clone,
+                text,
+                source,
+                target_pid,
+                "panel",
+                None,
+                anchor,
+            );
+        });
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // shortcut: global automatic selection capture is implemented via macOS Accessibility/CGEvent; non-macOS shortcut opens the AI panel directly for paste/input.
+        let app_clone = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let _ = show_ai_popup_internal(
+                &app_clone,
+                String::new(),
+                "快捷唤起".to_string(),
+                0,
+                "panel",
+                None,
+                None,
+            );
+        });
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn on_native_mouse_selection(x: f64, y: f64, pid: i32, click_count: i32) {
+    let seq = MOUSE_TRIGGER_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let Some(app) = get_app_handle() else {
+        return;
+    };
+
+    std::thread::spawn(move || {
+        // Give triple-click a window to supersede double-click and let apps commit the selection range.
+        let wait_ms = if click_count == 2 { 160 } else { 90 };
+        std::thread::sleep(Duration::from_millis(wait_ms));
+        if MOUSE_TRIGGER_SEQ.load(Ordering::SeqCst) != seq {
+            return;
+        }
+
+        // Do not clobber an open expanded analysis panel.
+        if POPUP_IS_PANEL.load(Ordering::SeqCst) {
+            if let Some(win) = app.get_webview_window("ai-popup") {
+                if win.is_visible().unwrap_or(false) {
+                    return;
+                }
+            }
+        }
+
+        let state = app.state::<AppState>();
+        let settings = state.db.load_settings();
+        if !settings.ai.selection_enabled {
+            return;
+        }
+
+        let meta = query_app_meta(pid);
+        if crate::commands::clipboard::is_ignored_app(
+            &meta.name,
+            &meta.bundle_id,
+            &settings.ai.selection_ignored_apps,
+        ) {
+            return;
+        }
+
+        let Some(selected) = capture_selected_text_macos(
+            &app,
+            pid,
+            settings.ai.selection_use_cmd_c_fallback,
+            130,
+        ) else {
+            return;
+        };
+
+        let min_chars = settings.ai.selection_min_chars.clamp(1, 50) as usize;
+        if selected.trim().chars().count() < min_chars {
+            return;
+        }
+
+        if MOUSE_TRIGGER_SEQ.load(Ordering::SeqCst) != seq {
+            return;
+        }
+
+        let app_main = app.clone();
+        let source_name = meta.name;
+        let _ = app.run_on_main_thread(move || {
+            if MOUSE_TRIGGER_SEQ.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let _ = show_ai_popup_internal(
+                &app_main,
+                selected,
+                source_name,
+                pid,
+                "bar",
+                None,
+                Some((x, y)),
+            );
+        });
+    });
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn on_native_mouse_dismiss() {
+    MOUSE_TRIGGER_SEQ.fetch_add(1, Ordering::SeqCst);
+    if POPUP_IS_PANEL.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Some(app) = get_app_handle() {
+        let app_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if !POPUP_IS_PANEL.load(Ordering::SeqCst) {
+                hide_ai_popup_internal(&app_main, false);
+            }
+        });
+    }
+}
+
+pub fn sync_selection_monitor(app: &AppHandle, enabled: bool) {
+    store_app_handle(app);
+    #[cfg(target_os = "macos")]
+    unsafe {
+        if enabled {
+            doraemon_sel_start_mouse_monitor(on_native_mouse_selection, on_native_mouse_dismiss);
+        } else {
+            doraemon_sel_stop_mouse_monitor();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = enabled;
+    }
+}
+
+pub fn stop_selection_monitor() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        doraemon_sel_stop_mouse_monitor();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_openai_base_url_variants_and_rejects_unsafe_schemes() {
+        assert_eq!(
+            normalize_openai_base_url("https://api.openai.com/v1/").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_openai_base_url("https://api.openai.com/v1/chat/completions").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_openai_base_url("https://api.deepseek.com/models?foo=1#bar").unwrap(),
+            "https://api.deepseek.com"
+        );
+        assert_eq!(
+            normalize_openai_base_url("http://127.0.0.1:12200/v1/chat/completions/").unwrap(),
+            "http://127.0.0.1:12200/v1"
+        );
+        assert!(normalize_openai_base_url("").is_err());
+        assert!(normalize_openai_base_url("file:///etc/passwd").is_err());
+        assert!(normalize_openai_base_url("ftp://example.com/v1").is_err());
+        assert!(normalize_openai_base_url("https://user:pass@api.openai.com/v1").is_err());
+    }
+
+    #[test]
+    fn detects_localhost_endpoints_accurately() {
+        assert!(is_localhost_url("http://127.0.0.1:11434/v1"));
+        assert!(is_localhost_url("http://localhost:12200/v1"));
+        assert!(is_localhost_url("http://[::1]:8000/v1"));
+        assert!(!is_localhost_url("https://api.openai.com/v1"));
+        assert!(!is_localhost_url("https://localhost.evil.com/v1"));
+    }
+
+    #[test]
+    fn buffers_split_utf8_and_parses_sse_events() {
+        let mut buf = SseLineBuffer::default();
+        let line1 = "data: {\"choices\":[{\"delta\":{\"content\":\"你好世界\"}}]}\r\n";
+        let bytes = line1.as_bytes();
+        // Split right inside a 3-byte Chinese UTF-8 sequence.
+        let split = bytes.iter().position(|&b| b >= 0x80).unwrap() + 1;
+        assert!(buf.push(&bytes[..split]).is_empty());
+        let out = buf.push(&bytes[split..]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            parse_sse_line(&out[0]),
+            ParsedSseLine::Delta {
+                content: Some("你好世界".to_string()),
+                reasoning: None
+            }
+        );
+
+        assert_eq!(
+            parse_sse_line("data:{\"choices\":[{\"delta\":{\"reasoning_content\":\"思考中\"}}]}"),
+            ParsedSseLine::Delta {
+                content: None,
+                reasoning: Some("思考中".to_string())
+            }
+        );
+        assert_eq!(parse_sse_line("data: [DONE]"), ParsedSseLine::Done);
+        assert_eq!(parse_sse_line(": keep-alive"), ParsedSseLine::Ignore);
+        assert_eq!(
+            parse_sse_line("data: {\"error\":{\"message\":\"rate limit\"}}"),
+            ParsedSseLine::Error("rate limit".to_string())
+        );
+    }
+
+    #[test]
+    fn clamps_and_flips_popup_bounds_within_work_area() {
+        // Near top edge: mini bar flips below cursor.
+        let (x, y, w, h) = compute_ai_popup_bounds(0.0, 25.0, 1440.0, 875.0, 720.0, 40.0, false);
+        assert_eq!((w, h), (BAR_WIDTH, BAR_HEIGHT));
+        assert!(y >= 40.0 + CURSOR_GAP_BELOW - 1.0);
+        assert!(x >= EDGE_MARGIN && x + w <= 1440.0 - EDGE_MARGIN);
+
+        // Normal middle area: mini bar floats above cursor.
+        let (_, y_mid, _, _) =
+            compute_ai_popup_bounds(0.0, 25.0, 1440.0, 875.0, 720.0, 400.0, false);
+        assert_eq!(y_mid, (400.0 - BAR_HEIGHT - CURSOR_GAP_ABOVE).round());
+
+        // Far right edge: panel stays clamped inside monitor work area.
+        let (px, py, pw, ph) =
+            compute_ai_popup_bounds(100.0, 0.0, 1280.0, 720.0, 1370.0, 700.0, true);
+        assert!(px >= 100.0 + EDGE_MARGIN);
+        assert!(px + pw <= 100.0 + 1280.0 - EDGE_MARGIN);
+        assert!(py >= EDGE_MARGIN);
+        assert!(py + ph <= 720.0 - EDGE_MARGIN);
+    }
+
+    #[test]
+    fn masks_api_keys_safely() {
+        assert_eq!(mask_api_key(""), "");
+        assert_eq!(mask_api_key("short"), "••••••");
+        assert_eq!(mask_api_key("sk-1234567890abcd"), "sk-1••••••••abcd");
+    }
+}

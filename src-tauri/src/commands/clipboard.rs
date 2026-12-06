@@ -895,6 +895,13 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                 let poll_ms = settings.clipboard_poll_ms.clamp(250, 10_000);
                 std::thread::sleep(Duration::from_millis(poll_ms));
 
+                if state
+                    .clipboard_capture_suppressed
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    continue;
+                }
+
                 if clipboard.is_none() {
                     clipboard = arboard::Clipboard::new().ok();
                 }
@@ -904,6 +911,16 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
 
                 #[cfg(target_os = "macos")]
                 if let Some(count) = macos_pasteboard_change_count() {
+                    let suppressed_count = state
+                        .clipboard_suppressed_change_count
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if suppressed_count >= 0 && count == suppressed_count {
+                        last_change_count = Some(count);
+                        state
+                            .clipboard_suppressed_change_count
+                            .store(-1, std::sync::atomic::Ordering::SeqCst);
+                        continue;
+                    }
                     if last_change_count == Some(count) {
                         continue;
                     }

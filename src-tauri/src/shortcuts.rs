@@ -195,6 +195,18 @@ fn trigger_shortcut_action(app: &AppHandle, action: &str) {
                 let _ = commands::system::toggle_clipboard_window_internal(&handle);
             });
         }
+        "ai_analyze" => {
+            let handle = app.clone();
+            std::thread::spawn(move || {
+                let _ = commands::ai::trigger_ai_selection_shortcut_internal(&handle);
+            });
+        }
+        "hidden_bar" => {
+            let handle = app.clone();
+            std::thread::spawn(move || {
+                let _ = crate::tray::toggle_hidden_bar(&handle);
+            });
+        }
         "screenshot" => {
             let _ = app.emit("doraemon://navigate", "screenshot");
             let _ = app.emit("doraemon://trigger-action", "screenshot");

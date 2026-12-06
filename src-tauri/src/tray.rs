@@ -1,6 +1,10 @@
 use crate::commands;
 use crate::db::AppState;
-use crate::models::MenubarConfig;
+use crate::models::{IBarScanSnapshot, IBarWindowPayload, MenubarConfig};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+#[cfg(target_os = "macos")]
+use tauri::{LogicalPosition, LogicalSize, WebviewUrl, WebviewWindowBuilder};
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -11,47 +15,442 @@ use tauri::{
 pub const TRAY_ID: &str = "doraemon-tray";
 
 #[cfg(target_os = "macos")]
+static IBAR_SEQ: AtomicU64 = AtomicU64::new(0);
+static IBAR_VISIBLE: AtomicBool = AtomicBool::new(false);
+static IBAR_PINNED: AtomicBool = AtomicBool::new(false);
+static IBAR_LAST_PAYLOAD: OnceLock<Mutex<Option<IBarWindowPayload>>> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static IBAR_LAST_FRAME: OnceLock<Mutex<(f64, f64, f64, f64)>> = OnceLock::new();
+
+pub fn compute_ibar_subbar_bounds(
+    anchor_x: f64,
+    anchor_y: f64,
+    anchor_w: f64,
+    anchor_h: f64,
+    item_count: usize,
+    compact: bool,
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+) -> (f64, f64, f64, f64) {
+    const EDGE: f64 = 12.0;
+    const GAP: f64 = 4.0;
+    const HEIGHT: f64 = 58.0;
+
+    let max_w = (mon_w - EDGE * 2.0).max(220.0).min(780.0);
+    let desired_w = if item_count == 0 {
+        326.0
+    } else {
+        let slot = if compact { 32.0 } else { 38.0 };
+        let controls_and_pad = 136.0;
+        (item_count as f64 * slot + controls_and_pad).max(220.0)
+    };
+    let w = desired_w.min(max_w).round();
+    let h = HEIGHT;
+
+    // Right-align subbar under trigger icon (classic iBar / Ice placement), clamped within display.
+    let min_x = mon_x + EDGE;
+    let max_x = (mon_x + mon_w - w - EDGE).max(min_x);
+    let raw_x = anchor_x + anchor_w + 18.0 - w;
+    let x = raw_x.clamp(min_x, max_x).round();
+
+    let min_y = mon_y + 2.0;
+    let max_y = (mon_y + mon_h - h - EDGE).max(min_y);
+    let y = (anchor_y + anchor_h + GAP).clamp(min_y, max_y).round();
+    (x, y, w, h)
+}
+
+#[cfg(target_os = "macos")]
 mod hidden_bar {
-    use crate::db::AppState;
-    use std::sync::OnceLock;
-    use tauri::{AppHandle, Emitter, Manager};
+    use super::*;
 
     static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 
     extern "C" {
-        fn doraemon_hidden_bar_set_callback(cb: extern "C" fn(bool));
-        fn doraemon_hidden_bar_apply(enabled: bool, collapsed: bool);
-        fn doraemon_hidden_bar_toggle();
+        fn doraemon_hidden_bar_free_str(ptr: *mut std::ffi::c_char);
+        fn doraemon_hidden_bar_set_event_callback(
+            cb: extern "C" fn(i32, bool, bool, f64, f64, f64, f64),
+        );
+        fn doraemon_hidden_bar_configure(
+            enabled: bool,
+            collapsed: bool,
+            always_hidden_enabled: bool,
+            reveal_always_hidden: bool,
+            trigger_style: *const std::ffi::c_char,
+            hover_expand: bool,
+            auto_collapse_secs: i32,
+            subbar_mode: bool,
+        );
+        fn doraemon_hidden_bar_set_subbar_state(
+            x: f64,
+            y: f64,
+            w: f64,
+            h: f64,
+            visible: bool,
+            pinned: bool,
+        );
+        fn doraemon_hidden_bar_toggle_rect(
+            out_x: *mut f64,
+            out_y: *mut f64,
+            out_w: *mut f64,
+            out_h: *mut f64,
+        ) -> bool;
+        fn doraemon_hidden_bar_toggle_inline(reveal_always_hidden: bool);
+        fn doraemon_hidden_bar_expand_for_reorder(seconds: i32);
+        fn doraemon_hidden_bar_scan_items_json(
+            capture_images: bool,
+            temporary_expand: bool,
+        ) -> *mut std::ffi::c_char;
+        fn doraemon_hidden_bar_click_item(
+            window_id: u32,
+            right_click: bool,
+            recollapse_secs: i32,
+        ) -> bool;
+        fn doraemon_sel_order_front_inactive(ns_win_ptr: *mut std::ffi::c_void);
     }
 
-    extern "C" fn on_native_toggle(collapsed: bool) {
-        if let Some(app) = APP_HANDLE.get().cloned() {
-            std::thread::spawn(move || {
-                let state = app.state::<AppState>();
-                let mut settings = state.db.load_settings();
-                if settings.menubar.hidden_bar_collapsed != collapsed {
-                    settings.menubar.hidden_bar_collapsed = collapsed;
-                    let _ = state.db.save_settings(&settings);
-                }
-                let _ = app.emit("doraemon://settings-changed", &settings);
-            });
+    fn take_str(ptr: *mut std::ffi::c_char) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        unsafe {
+            let s = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            doraemon_hidden_bar_free_str(ptr);
+            Some(s)
         }
     }
 
-    pub fn init(app: &AppHandle, enabled: bool, collapsed: bool) {
+    extern "C" fn on_native_event(
+        kind: i32,
+        collapsed: bool,
+        _option_held: bool,
+        ax: f64,
+        ay: f64,
+        aw: f64,
+        ah: f64,
+    ) {
+        let Some(app) = APP_HANDLE.get().cloned() else {
+            return;
+        };
+        let anchor = if aw > 0.0 && ah > 0.0 {
+            Some((ax, ay, aw, ah))
+        } else {
+            None
+        };
+        match kind {
+            1 => {
+                // Click in subbar mode: if top bar was expanded (first setup / reorder), collapse it first;
+                // otherwise toggle the floating second-row bar cleanly below the trigger.
+                std::thread::spawn(move || {
+                    let state = app.state::<AppState>();
+                    let mut settings = state.db.load_settings();
+                    if !settings.menubar.hidden_bar_collapsed {
+                        settings.menubar.hidden_bar_collapsed = true;
+                        let _ = state.db.save_settings(&settings);
+                        apply(&settings.menubar);
+                        let _ = app.emit("doraemon://settings-changed", &settings);
+                        return;
+                    }
+                    if IBAR_VISIBLE.load(Ordering::SeqCst) {
+                        hide_ibar_window_internal(&app);
+                    } else {
+                        let _ = show_ibar_window_internal(&app, anchor);
+                    }
+                });
+            }
+            2 => {
+                // Hover in subbar mode: only open floating subbar when top bar is already collapsed.
+                std::thread::spawn(move || {
+                    let collapsed = app
+                        .state::<AppState>()
+                        .db
+                        .load_settings()
+                        .menubar
+                        .hidden_bar_collapsed;
+                    if collapsed && !IBAR_VISIBLE.load(Ordering::SeqCst) {
+                        let _ = show_ibar_window_internal(&app, anchor);
+                    }
+                });
+            }
+            3 => {
+                // Inline collapsed state changed (manual / auto-collapse / safety rollback).
+                std::thread::spawn(move || {
+                    let state = app.state::<AppState>();
+                    let mut settings = state.db.load_settings();
+                    if settings.menubar.hidden_bar_collapsed != collapsed {
+                        settings.menubar.hidden_bar_collapsed = collapsed;
+                        let _ = state.db.save_settings(&settings);
+                    }
+                    let _ = app.emit("doraemon://settings-changed", &settings);
+                });
+            }
+            4 => {
+                // Outside click or Escape dismiss for non-activating subbar.
+                let app_main = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    hide_ibar_window_internal(&app_main);
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub fn init(app: &AppHandle, cfg: &MenubarConfig) {
         let _ = APP_HANDLE.set(app.clone());
         unsafe {
-            doraemon_hidden_bar_set_callback(on_native_toggle);
-            doraemon_hidden_bar_apply(enabled, collapsed);
+            doraemon_hidden_bar_set_event_callback(on_native_event);
+        }
+        apply(cfg);
+    }
+
+    pub fn apply(cfg: &MenubarConfig) {
+        let style_c = std::ffi::CString::new(cfg.hidden_bar_trigger_style.as_str())
+            .unwrap_or_else(|_| std::ffi::CString::new("chevron").expect("valid cstr"));
+        let is_subbar = cfg.hidden_bar_mode != "inline";
+        // In subbar mode, keep the top separator collapsed so icons stay off the notch
+        // unless the user explicitly triggers reorder/Option-click.
+        let collapsed = cfg.hidden_bar_enabled && cfg.hidden_bar_collapsed;
+        unsafe {
+            doraemon_hidden_bar_configure(
+                cfg.hidden_bar_enabled,
+                collapsed,
+                cfg.hidden_bar_always_hidden_enabled,
+                false,
+                style_c.as_ptr(),
+                cfg.hidden_bar_hover_expand,
+                cfg.hidden_bar_auto_collapse_secs.min(120) as i32,
+                is_subbar,
+            );
         }
     }
 
-    pub fn apply(enabled: bool, collapsed: bool) {
-        unsafe { doraemon_hidden_bar_apply(enabled, collapsed) };
+    pub fn toggle_inline(reveal_always_hidden: bool) {
+        unsafe { doraemon_hidden_bar_toggle_inline(reveal_always_hidden) };
     }
 
-    pub fn toggle() {
-        unsafe { doraemon_hidden_bar_toggle() };
+    pub fn expand_for_reorder(seconds: i32) {
+        unsafe { doraemon_hidden_bar_expand_for_reorder(seconds) };
+    }
+
+    pub fn toggle_rect() -> Option<(f64, f64, f64, f64)> {
+        let (mut x, mut y, mut w, mut h) = (0.0, 0.0, 0.0, 0.0);
+        let ok = unsafe { doraemon_hidden_bar_toggle_rect(&mut x, &mut y, &mut w, &mut h) };
+        if ok && w > 0.0 && h > 0.0 {
+            Some((x, y, w, h))
+        } else {
+            None
+        }
+    }
+
+    pub fn set_subbar_state(x: f64, y: f64, w: f64, h: f64, visible: bool, pinned: bool) {
+        unsafe { doraemon_hidden_bar_set_subbar_state(x, y, w, h, visible, pinned) };
+    }
+
+    pub fn scan_items(capture_images: bool, temporary_expand: bool) -> IBarScanSnapshot {
+        let raw = unsafe {
+            take_str(doraemon_hidden_bar_scan_items_json(
+                capture_images,
+                temporary_expand,
+            ))
+        };
+        raw.and_then(|s| serde_json::from_str::<IBarScanSnapshot>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn click_item(window_id: u32, right_click: bool, recollapse_secs: i32) -> bool {
+        unsafe { doraemon_hidden_bar_click_item(window_id, right_click, recollapse_secs) }
+    }
+
+    pub fn order_front_inactive(win: &tauri::WebviewWindow) {
+        let win_main = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            if let Ok(ns_win) = win_main.ns_window() {
+                if !ns_win.is_null() {
+                    unsafe { doraemon_sel_order_front_inactive(ns_win) };
+                }
+            }
+        });
+    }
+}
+
+pub fn get_ibar_state_internal() -> Option<IBarWindowPayload> {
+    IBAR_LAST_PAYLOAD
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|g| g.clone()))
+}
+
+pub fn hide_ibar_window_internal(app: &AppHandle) {
+    IBAR_VISIBLE.store(false, Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    hidden_bar::set_subbar_state(0.0, 0.0, 0.0, 0.0, false, IBAR_PINNED.load(Ordering::SeqCst));
+    if let Some(win) = app.get_webview_window("ibar") {
+        let _ = win.hide();
+    }
+}
+
+pub fn set_ibar_pinned_internal(pinned: bool) -> bool {
+    IBAR_PINNED.store(pinned, Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    {
+        let (x, y, w, h) = IBAR_LAST_FRAME
+            .get()
+            .and_then(|m| m.lock().ok().map(|g| *g))
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
+        hidden_bar::set_subbar_state(x, y, w, h, IBAR_VISIBLE.load(Ordering::SeqCst), pinned);
+    }
+    pinned
+}
+
+pub fn scan_ibar_items_internal(capture_images: bool, temporary_expand: bool) -> IBarScanSnapshot {
+    #[cfg(target_os = "macos")]
+    {
+        hidden_bar::scan_items(capture_images, temporary_expand)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (capture_images, temporary_expand);
+        IBarScanSnapshot::default()
+    }
+}
+
+pub fn click_ibar_item_internal(
+    app: &AppHandle,
+    window_id: u32,
+    right_click: bool,
+) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let secs = app
+            .state::<AppState>()
+            .db
+            .load_settings()
+            .menubar
+            .hidden_bar_auto_collapse_secs
+            .max(6)
+            .min(60) as i32;
+        hide_ibar_window_internal(app);
+        Ok(hidden_bar::click_item(window_id, right_click, secs))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, window_id, right_click);
+        Ok(false)
+    }
+}
+
+pub fn expand_ibar_for_reorder_internal(app: &AppHandle, seconds: u32) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        hide_ibar_window_internal(app);
+        hidden_bar::expand_for_reorder(seconds.min(120) as i32);
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, seconds);
+        Err("菜单栏图标收纳仅支持 macOS".to_string())
+    }
+}
+
+pub fn show_ibar_window_internal(
+    app: &AppHandle,
+    anchor: Option<(f64, f64, f64, f64)>,
+) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, anchor);
+        return Err("菜单栏悬浮副栏仅支持 macOS".to_string());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let cfg = app.state::<AppState>().db.load_settings().menubar;
+        let scan = hidden_bar::scan_items(true, true);
+        let always_hidden_count = scan
+            .items
+            .iter()
+            .filter(|i| i.zone == "always_hidden")
+            .count();
+        let hidden_items: Vec<_> = scan
+            .items
+            .into_iter()
+            .filter(|i| i.zone == "hidden")
+            .collect();
+
+        let seq = IBAR_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        let payload = IBarWindowPayload {
+            seq,
+            shape: cfg.hidden_bar_subbar_shape.clone(),
+            compact: cfg.hidden_bar_compact_spacing,
+            auto_collapse_secs: cfg.hidden_bar_auto_collapse_secs,
+            pinned: IBAR_PINNED.load(Ordering::SeqCst),
+            screen_recording: scan.screen_recording,
+            accessibility: scan.accessibility,
+            items: hidden_items,
+            always_hidden_count,
+        };
+        let item_count = payload.items.len();
+        let compact = payload.compact;
+
+        let slot = IBAR_LAST_PAYLOAD.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(payload.clone());
+        }
+
+        let (ax, ay, aw, ah) = anchor
+            .or_else(hidden_bar::toggle_rect)
+            .unwrap_or((1100.0, 0.0, 22.0, 26.0));
+        let (mx, my, mw, mh) = commands::clipboard::macos_display_work_area(ax + aw * 0.5, ay + 4.0)
+            .unwrap_or((0.0, 0.0, 1440.0, 900.0));
+        // Menu bar lives above `visibleFrame.y`, so allow clamping right under the status bar.
+        let top_y = my.min(ay);
+        let (x, y, w, h) = compute_ibar_subbar_bounds(
+            ax, ay, aw, ah, item_count, compact, mx, top_y, mw, mh + (my - top_y),
+        );
+
+        let frame_slot = IBAR_LAST_FRAME.get_or_init(|| Mutex::new((0.0, 0.0, 0.0, 0.0)));
+        if let Ok(mut fg) = frame_slot.lock() {
+            *fg = (x, y, w, h);
+        }
+
+        let app_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            IBAR_VISIBLE.store(true, Ordering::SeqCst);
+            if let Some(win) = app_main.get_webview_window("ibar") {
+                let _ = win.set_size(LogicalSize::new(w, h));
+                let _ = win.set_position(LogicalPosition::new(x, y));
+                let _ = win.set_visible_on_all_workspaces(true);
+                let _ = app_main.emit_to("ibar", "doraemon://ibar-opened", payload);
+                hidden_bar::order_front_inactive(&win);
+                hidden_bar::set_subbar_state(x, y, w, h, true, IBAR_PINNED.load(Ordering::SeqCst));
+                return;
+            }
+            if let Ok(win) = WebviewWindowBuilder::new(
+                &app_main,
+                "ibar",
+                WebviewUrl::App("index.html?window=ibar".into()),
+            )
+            .title("Doraemon iBar")
+            .inner_size(w, h)
+            .position(x, y)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(false)
+            .focused(false)
+            .visible(false)
+            .build()
+            {
+                let _ = win.set_visible_on_all_workspaces(true);
+                hidden_bar::order_front_inactive(&win);
+                hidden_bar::set_subbar_state(x, y, w, h, true, IBAR_PINNED.load(Ordering::SeqCst));
+                let _ = app_main.emit_to("ibar", "doraemon://ibar-opened", payload);
+            }
+        });
+        Ok(())
     }
 }
 
@@ -65,12 +464,27 @@ pub fn toggle_hidden_bar(app: &AppHandle) -> Result<bool, String> {
             settings.menubar.hidden_bar_enabled = true;
             settings.menubar.hidden_bar_collapsed = false;
             state.db.save_settings(&settings)?;
-            hidden_bar::apply(true, false);
+            hidden_bar::apply(&settings.menubar);
             let _ = app.emit("doraemon://settings-changed", &settings);
             return Ok(false);
         }
+        if settings.menubar.hidden_bar_mode != "inline" {
+            // In subbar mode, ensure top bar is collapsed and toggle the floating second row.
+            if !settings.menubar.hidden_bar_collapsed {
+                settings.menubar.hidden_bar_collapsed = true;
+                let _ = state.db.save_settings(&settings);
+                hidden_bar::apply(&settings.menubar);
+                let _ = app.emit("doraemon://settings-changed", &settings);
+            }
+            if IBAR_VISIBLE.load(Ordering::SeqCst) {
+                hide_ibar_window_internal(app);
+                return Ok(true);
+            }
+            show_ibar_window_internal(app, None)?;
+            return Ok(false);
+        }
         let next = !settings.menubar.hidden_bar_collapsed;
-        hidden_bar::toggle();
+        hidden_bar::toggle_inline(false);
         Ok(next)
     }
     #[cfg(not(target_os = "macos"))]
@@ -227,6 +641,8 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
     let clipboard_popup =
         MenuItem::with_id(app, "clipboard_popup", "剪贴板浮窗", true, None::<&str>)
             .map_err(|e| e.to_string())?;
+    let ai_analyze = MenuItem::with_id(app, "ai_analyze", "AI 划词分析", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
     let screenshot = MenuItem::with_id(app, "screenshot", "快捷截图与标注", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let color = MenuItem::with_id(app, "color", "屏幕取色器", true, None::<&str>)
@@ -236,8 +652,6 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
     let pin = MenuItem::with_id(app, "pin", "贴图当前剪贴板图片", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let sep3 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
-    let clipboard = MenuItem::with_id(app, "clipboard", "剪贴板历史", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
     let note = MenuItem::with_id(app, "note", "悬浮便签", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let keep_awake = MenuItem::with_id(app, "keep_awake", "切换防休眠", true, None::<&str>)
@@ -261,12 +675,12 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
             &sep2,
             &palette,
             &clipboard_popup,
+            &ai_analyze,
             &screenshot,
             &color,
             &ocr,
             &pin,
             &sep3,
-            &clipboard,
             &note,
             &keep_awake,
             &sep4,
@@ -336,6 +750,12 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
                         let _ = commands::system::toggle_clipboard_window_internal(&handle);
                     });
                 }
+                "ai_analyze" => {
+                    let handle = app.clone();
+                    std::thread::spawn(move || {
+                        let _ = commands::ai::trigger_ai_selection_shortcut_internal(&handle);
+                    });
+                }
                 "screenshot" => {
                     let _ = app.emit("doraemon://navigate", "screenshot");
                     let _ = app.emit("doraemon://trigger-action", "screenshot");
@@ -352,12 +772,6 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
                     let _ = app.emit("doraemon://trigger-action", "pin-clipboard");
                     let _ =
                         commands::system::show_main_window_internal(app, Some("pin".to_string()));
-                }
-                "clipboard" => {
-                    let _ = commands::system::show_main_window_internal(
-                        app,
-                        Some("clipboard".to_string()),
-                    );
                 }
                 "note" => {
                     let _ = commands::system::show_main_window_internal(
@@ -433,7 +847,7 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
 
     let _ = tray.set_visible(cfg.enabled);
     #[cfg(target_os = "macos")]
-    hidden_bar::init(app, cfg.hidden_bar_enabled, cfg.hidden_bar_collapsed);
+    hidden_bar::init(app, cfg);
     sync_macos_activation_policy(app, cfg);
     Ok(())
 }
@@ -471,8 +885,11 @@ pub fn apply_menubar_config(app: &AppHandle, cfg: &MenubarConfig) {
     } else {
         refresh_tray_title_with_cfg(app, cfg);
     }
+    if !cfg.hidden_bar_enabled || cfg.hidden_bar_mode == "inline" {
+        hide_ibar_window_internal(app);
+    }
     #[cfg(target_os = "macos")]
-    hidden_bar::apply(cfg.hidden_bar_enabled, cfg.hidden_bar_collapsed);
+    hidden_bar::apply(cfg);
     sync_macos_activation_policy(app, cfg);
 }
 
@@ -632,5 +1049,26 @@ mod tests {
             1200.0, 860.0, 24.0, 40.0, 348.0, 480.0, 0.0, 0.0, 1440.0, 900.0,
         );
         assert_eq!(y3, 860.0 - 480.0 - 6.0);
+    }
+
+    #[test]
+    fn ibar_subbar_bounds_size_dynamically_and_clamp() {
+        let (x_empty, y_empty, w_empty, h_empty) =
+            compute_ibar_subbar_bounds(1180.0, 0.0, 22.0, 26.0, 0, false, 0.0, 0.0, 1440.0, 900.0);
+        assert_eq!((w_empty, h_empty), (326.0, 58.0));
+        assert_eq!(y_empty, 30.0);
+        assert!(x_empty >= 12.0 && x_empty + w_empty <= 1440.0 - 12.0);
+
+        let (_, _, w_std, _) =
+            compute_ibar_subbar_bounds(1180.0, 0.0, 22.0, 26.0, 6, false, 0.0, 0.0, 1440.0, 900.0);
+        let (_, _, w_cmp, _) =
+            compute_ibar_subbar_bounds(1180.0, 0.0, 22.0, 26.0, 6, true, 0.0, 0.0, 1440.0, 900.0);
+        assert!(w_cmp < w_std);
+
+        // Far-left trigger clamps cleanly inside left margin
+        let (x_left, _, w_left, _) =
+            compute_ibar_subbar_bounds(20.0, 0.0, 22.0, 26.0, 5, false, 0.0, 0.0, 1440.0, 900.0);
+        assert_eq!(x_left, 12.0);
+        assert!(x_left + w_left <= 1440.0 - 12.0);
     }
 }

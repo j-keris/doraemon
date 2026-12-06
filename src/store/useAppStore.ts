@@ -63,6 +63,7 @@ function normalizeSettings(parsed?: Partial<AppSettings> | null): AppSettings {
     translator: { ...DEFAULT_SETTINGS.translator, ...(parsed.translator ?? {}) },
     menubar: { ...DEFAULT_SETTINGS.menubar, ...(parsed.menubar ?? {}) },
     sync: { ...DEFAULT_SETTINGS.sync, ...(parsed.sync ?? {}) },
+    ai: { ...DEFAULT_SETTINGS.ai, ...(parsed.ai ?? {}) },
   };
 }
 

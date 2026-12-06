@@ -7,8 +7,10 @@ import { applyThemeClass, useAppStore } from "@/store/useAppStore";
 import type { AppSettings, ToolId } from "@/types/tools";
 
 const MenubarWindow = lazy(() => import("@/windows/MenubarWindow"));
+const IBarWindow = lazy(() => import("@/windows/IBarWindow"));
 const PaletteWindow = lazy(() => import("@/windows/PaletteWindow"));
 const ClipboardWindow = lazy(() => import("@/windows/ClipboardWindow"));
+const AiPopupWindow = lazy(() => import("@/windows/AiPopupWindow"));
 const CaptureOverlayWindow = lazy(() => import("@/windows/CaptureOverlayWindow"));
 const PinWindow = lazy(() => import("@/windows/PinWindow"));
 const StickyNoteWindow = lazy(() => import("@/windows/StickyNoteWindow"));
@@ -93,8 +95,10 @@ export default function App() {
   useEffect(() => {
     if (
       windowKind === "menubar" ||
+      windowKind === "ibar" ||
       windowKind === "palette" ||
       windowKind === "clipboard" ||
+      windowKind === "ai-popup" ||
       windowKind === "capture" ||
       windowKind === "pin" ||
       windowKind === "note"
@@ -176,6 +180,9 @@ export default function App() {
         }>("doraemon://handoff", (payload) => {
           if (payload?.target) sendHandoff(payload);
         });
+        await bind<string>("doraemon://open-settings-tab", (tabName) => {
+          if (tabName) sendHandoff({ target: "settings", text: tabName });
+        });
       }
     };
 
@@ -202,6 +209,13 @@ export default function App() {
       </Suspense>
     );
   }
+  if (windowKind === "ibar") {
+    return (
+      <Suspense fallback={null}>
+        <IBarWindow />
+      </Suspense>
+    );
+  }
   if (windowKind === "palette") {
     return (
       <Suspense fallback={null}>
@@ -213,6 +227,13 @@ export default function App() {
     return (
       <Suspense fallback={null}>
         <ClipboardWindow />
+      </Suspense>
+    );
+  }
+  if (windowKind === "ai-popup") {
+    return (
+      <Suspense fallback={null}>
+        <AiPopupWindow />
       </Suspense>
     );
   }

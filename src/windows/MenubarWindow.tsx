@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -6,8 +6,6 @@ import {
   ClipboardList,
   Coffee,
   Command,
-  Eye,
-  EyeOff,
   FolderSync,
   Pause,
   Pin,
@@ -16,18 +14,16 @@ import {
   RefreshCw,
   ScanText,
   Scissors,
-  Search,
   Settings,
+  Sparkles,
   Square,
-  StickyNote,
   Timer,
   WifiOff,
 } from "lucide-react";
 import { Badge, ToastHost, formatBytes, formatRelativeTime } from "@/components/ui";
-import { api, copyText, isTauri } from "@/lib/tauri";
+import { api, isTauri } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type {
-  ClipboardItem,
   KeepAwakeStatus,
   MenubarStatusSnapshot,
   SyncFolder,
@@ -35,7 +31,7 @@ import type {
   SyncProgressEvent,
 } from "@/types/tools";
 
-type PopoverTab = "overview" | "clipboard" | "sync";
+type PopoverTab = "overview" | "sync";
 
 const MODE_LABEL: Record<string, string> = {
   bidirectional: "双向",
@@ -53,7 +49,7 @@ function syncBadgeMeta(ov: SyncOverviewStatus): {
   }
   switch (ov.badge) {
     case "syncing":
-      return { label: "同步中", dot: "bg-sky-500 animate-pulse", tone: "blue" };
+      return { label: "同步中", dot: "bg-[#417CDD] animate-pulse", tone: "blue" };
     case "conflict":
       return { label: `${ov.conflictCount} 冲突`, dot: "bg-amber-500", tone: "amber" };
     case "error":
@@ -71,19 +67,15 @@ function syncBadgeMeta(ov: SyncOverviewStatus): {
 export default function MenubarWindow() {
   const toast = useAppStore((s) => s.toast);
   const settings = useAppStore((s) => s.settings);
+  const updateSettings = useAppStore((s) => s.updateSettings);
   const isMac = useAppStore((s) =>
     s.platformInfo?.os ? s.platformInfo.os === "macos" : /Mac/i.test(navigator.platform),
   );
   const [tab, setTab] = useState<PopoverTab>("overview");
   const [status, setStatus] = useState<MenubarStatusSnapshot | null>(null);
-  const [clips, setClips] = useState<ClipboardItem[]>([]);
-  const [clipQuery, setClipQuery] = useState("");
-  const [thumbs, setThumbs] = useState<Record<string, string>>({});
   const [folders, setFolders] = useState<SyncFolder[]>([]);
   const [progressMap, setProgressMap] = useState<Record<string, SyncProgressEvent>>({});
   const [syncingAll, setSyncingAll] = useState(false);
-
-  const loadingThumbsRef = useRef<Set<string>>(new Set());
 
   const hidePopover = useCallback(async () => {
     if (!isTauri()) return;
@@ -95,41 +87,17 @@ export default function MenubarWindow() {
 
   const refreshAll = useCallback(async () => {
     if (!isTauri()) return;
-    const [st, clipList, folderList] = await Promise.all([
+    const [st, folderList] = await Promise.all([
       api.getMenubarStatus().catch(() => null),
-      api.listClipboard({ limit: 20 }).catch(() => [] as ClipboardItem[]),
       api.listSyncFolders().catch(() => [] as SyncFolder[]),
     ]);
     if (st) setStatus(st);
-    setClips(clipList);
     setFolders(folderList);
   }, []);
 
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
-
-  // Lazy load thumbnails for visible image clipboard items.
-  useEffect(() => {
-    if (!isTauri()) return;
-    let cancelled = false;
-    const targets = clips.filter(
-      (c) => c.kind === "image" && !thumbs[c.id] && !loadingThumbsRef.current.has(c.id),
-    );
-    for (const item of targets.slice(0, 6)) {
-      loadingThumbsRef.current.add(item.id);
-      void api
-        .getClipboardImageDataUrl(item.id)
-        .then((url) => {
-          if (!cancelled) setThumbs((prev) => ({ ...prev, [item.id]: url }));
-        })
-        .catch(() => {})
-        .finally(() => loadingThumbsRef.current.delete(item.id));
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [clips, thumbs]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -159,14 +127,6 @@ export default function MenubarWindow() {
 
       await bind<number>("doraemon://menubar-opened", () => {
         void refreshAll();
-      });
-      await bind<unknown>("doraemon://clipboard-updated", () => {
-        void api
-          .listClipboard({ limit: 20 })
-          .then((list) => {
-            if (!disposed) setClips(list);
-          })
-          .catch(() => {});
       });
       await bind<KeepAwakeStatus>("doraemon://keep-awake-changed", (ka) => {
         setStatus((prev) => (prev ? { ...prev, keepAwake: ka } : prev));
@@ -257,20 +217,6 @@ export default function MenubarWindow() {
     }
   };
 
-  const handleCopyClip = async (item: ClipboardItem) => {
-    try {
-      if (isTauri()) {
-        await api.copyClipboardItem(item.id, false);
-        await hidePopover();
-      } else {
-        await copyText(item.content);
-        toast("已复制", "success");
-      }
-    } catch (e) {
-      toast(`复制失败: ${String(e)}`, "error");
-    }
-  };
-
   const handleSyncAll = async () => {
     if (!isTauri() || syncingAll) return;
     setSyncingAll(true);
@@ -314,15 +260,15 @@ export default function MenubarWindow() {
     }
   };
 
-  const filteredClips = useMemo(() => {
-    const q = clipQuery.trim().toLowerCase();
-    if (!q) return clips;
-    return clips.filter(
-      (c) =>
-        c.preview.toLowerCase().includes(q) ||
-        (c.sourceApp?.toLowerCase().includes(q) ?? false),
-    );
-  }, [clips, clipQuery]);
+  const handleToggleHiddenBar = async () => {
+    if (!isTauri()) return;
+    try {
+      await hidePopover();
+      await api.toggleMenubarHiddenIcons();
+    } catch (e) {
+      toast(`切换菜单栏收纳失败: ${String(e)}`, "error");
+    }
+  };
 
   const syncOv: SyncOverviewStatus = status?.sync ?? {
     enabled: false,
@@ -349,6 +295,7 @@ export default function MenubarWindow() {
       label: "截图",
       icon: Scissors,
       active: false,
+      accent: false,
       onClick: () => void triggerCapture("screenshot"),
     },
     {
@@ -356,6 +303,7 @@ export default function MenubarWindow() {
       label: "OCR",
       icon: ScanText,
       active: false,
+      accent: false,
       onClick: () => void triggerCapture("ocr"),
     },
     {
@@ -363,6 +311,7 @@ export default function MenubarWindow() {
       label: "取色",
       icon: Pipette,
       active: false,
+      accent: false,
       onClick: () => void triggerCapture("color"),
     },
     {
@@ -370,6 +319,7 @@ export default function MenubarWindow() {
       label: "贴图",
       icon: Pin,
       active: false,
+      accent: false,
       onClick: () => void handlePinClipboard(),
     },
     {
@@ -377,9 +327,23 @@ export default function MenubarWindow() {
       label: "剪贴板",
       icon: ClipboardList,
       active: false,
+      accent: false,
+      title: `唤起独立剪贴板浮窗 (${settings.shortcuts.clipboard || "⌘⇧V"})`,
       onClick: async () => {
         await hidePopover();
         await api.toggleClipboardWindow().catch(() => {});
+      },
+    },
+    {
+      id: "ai",
+      label: "AI 划词",
+      icon: Sparkles,
+      active: false,
+      accent: true,
+      title: `唤起 AI 划词分析 (${settings.shortcuts.ai_analyze || "⌘⇧E"})`,
+      onClick: async () => {
+        await hidePopover();
+        await api.triggerAiSelectionShortcut().catch(() => {});
       },
     },
     {
@@ -387,30 +351,33 @@ export default function MenubarWindow() {
       label: "命令",
       icon: Command,
       active: false,
+      accent: false,
       onClick: async () => {
         await hidePopover();
         await api.togglePaletteWindow().catch(() => {});
       },
     },
     {
-      id: "notes",
-      label: "便签",
-      icon: StickyNote,
-      active: false,
-      onClick: () => void openMainTool("sticky-notes"),
-    },
-    {
       id: "awake",
       label: keepAwakeActive ? "常亮中" : "防休眠",
       icon: Coffee,
       active: keepAwakeActive,
+      accent: false,
       onClick: () => void handleToggleKeepAwake(),
     },
   ];
 
+  const hiddenBarTag = !settings.menubar.hiddenBarEnabled
+    ? "未开启"
+    : settings.menubar.hiddenBarMode === "inline"
+      ? settings.menubar.hiddenBarCollapsed
+        ? "已收起"
+        : "已展开"
+      : "副栏";
+
   return (
     <div className="flex h-screen w-screen flex-col p-1.5 select-none">
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[18px] border border-[var(--border-color)] bg-[var(--bg-glass)] text-[var(--text-primary)] shadow-[0_24px_60px_-15px_rgba(0,0,0,0.24),0_6px_20px_rgba(0,0,0,0.08)] backdrop-blur-[32px] backdrop-saturate-[160%] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_24px_60px_-15px_rgba(0,0,0,0.65),0_6px_20px_rgba(0,0,0,0.40)]">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[20px] border border-[var(--border-color)] bg-[var(--bg-glass)] text-[var(--text-primary)] shadow-[0_24px_60px_-15px_rgba(0,0,0,0.24),0_6px_20px_rgba(0,0,0,0.08)] backdrop-blur-[32px] backdrop-saturate-[160%] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_24px_60px_-15px_rgba(0,0,0,0.65),0_6px_20px_rgba(0,0,0,0.40)]">
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 px-3.5 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
@@ -426,33 +393,11 @@ export default function MenubarWindow() {
             </button>
           </div>
           <div className="flex shrink-0 items-center gap-1">
-            {isMac && isTauri() && settings.menubar.hiddenBarEnabled && (
-              <button
-                type="button"
-                onClick={() =>
-                  void api.toggleMenubarHiddenIcons().catch((e) => {
-                    toast(`切换菜单栏收纳失败: ${String(e)}`, "error");
-                  })
-                }
-                title={
-                  settings.menubar.hiddenBarCollapsed
-                    ? "展开已隐藏的菜单栏图标"
-                    : "收起分隔线左侧的菜单栏图标"
-                }
-                aria-label="展开或收起隐藏的菜单栏图标"
-                className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
-              >
-                {settings.menubar.hiddenBarCollapsed ? (
-                  <Eye className="h-3.5 w-3.5" />
-                ) : (
-                  <EyeOff className="h-3.5 w-3.5" />
-                )}
-              </button>
-            )}
             <button
               type="button"
               onClick={() => void openMainTool("settings")}
               title="偏好设置"
+              aria-label="偏好设置"
               className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
             >
               <Settings className="h-3.5 w-3.5" />
@@ -469,17 +414,16 @@ export default function MenubarWindow() {
           </div>
         </div>
 
-        {/* Segmented tabs */}
+        {/* Cindy Pill Segmented Tabs (2 tabs — clipboard history moved exclusively to Cmd+Shift+V popup) */}
         <div className="shrink-0 px-3 pt-2.5 pb-1.5">
-          <div className="grid grid-cols-3 gap-0.5 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--cindy-surface-chip)] p-0.5">
+          <div className="grid grid-cols-2 gap-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-0.5 dark:bg-white/[0.05]">
             {(
               [
-                { id: "overview", label: "概览" },
-                { id: "clipboard", label: "剪贴板" },
+                { id: "overview", label: "快捷控制" },
                 {
                   id: "sync",
                   label:
-                    syncOv.conflictCount > 0 ? `同步 (${syncOv.conflictCount})` : "文件同步",
+                    syncOv.conflictCount > 0 ? `文件同步 (${syncOv.conflictCount})` : "文件同步",
                 },
               ] as const
             ).map((item) => (
@@ -487,7 +431,7 @@ export default function MenubarWindow() {
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`cursor-pointer rounded-[8px] py-1 text-[11.5px] font-medium transition-all ${
+                className={`cursor-pointer rounded-full py-1 text-[11.5px] font-medium transition-all ${
                   tab === item.id
                     ? "bg-[var(--nav-active-bg)] text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
@@ -502,8 +446,7 @@ export default function MenubarWindow() {
         {/* Body */}
         <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
           {tab === "overview" && (
-            <div className="space-y-2.5 pt-1">
-              {/* Active recording alert */}
+            <div className="space-y-2 pt-1">
               {isRecording && (
                 <div className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11.5px] text-rose-700 dark:text-rose-200">
                   <div className="flex items-center gap-2 font-medium">
@@ -529,6 +472,7 @@ export default function MenubarWindow() {
                     <button
                       key={act.id}
                       type="button"
+                      title={act.title}
                       onClick={act.onClick}
                       className={`flex cursor-pointer flex-col items-center justify-center gap-1 rounded-xl border py-2.5 text-[11px] font-medium transition ${
                         act.active
@@ -536,11 +480,66 @@ export default function MenubarWindow() {
                           : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-selected)]/60 hover:text-[var(--text-primary)]"
                       }`}
                     >
-                      <Icon className="h-4 w-4" strokeWidth={1.8} />
+                      <Icon
+                        className={`h-4 w-4 ${act.accent ? "text-[var(--accent)]" : ""}`}
+                        strokeWidth={1.8}
+                      />
                       <span className="truncate">{act.label}</span>
                     </button>
                   );
                 })}
+              </div>
+
+              {/* Quick Live Switches: AI auto selection + macOS iBar */}
+              <div className={isMac ? "grid grid-cols-2 gap-1.5" : "grid grid-cols-1"}>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void updateSettings({
+                      ai: {
+                        ...settings.ai,
+                        selectionEnabled: !settings.ai.selectionEnabled,
+                      },
+                    })
+                  }
+                  className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-2 text-left transition hover:border-[var(--cindy-border-strong)]"
+                  title="切换鼠标划词自动弹出迷你浮条"
+                >
+                  <span className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
+                    划词浮条
+                  </span>
+                  <span
+                    className={`inline-flex h-[18px] w-[30px] shrink-0 items-center rounded-full p-0.5 transition-colors ${
+                      settings.ai.selectionEnabled
+                        ? "justify-end bg-[var(--accent)]"
+                        : "justify-start bg-black/15 dark:bg-white/18"
+                    }`}
+                  >
+                    <span className="h-3.5 w-3.5 rounded-full bg-white shadow-xs" />
+                  </span>
+                </button>
+
+                {isMac && (
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleHiddenBar()}
+                    className="flex cursor-pointer items-center justify-between gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-2 text-left transition hover:border-[var(--cindy-border-strong)]"
+                    title="展开 / 收起菜单栏隐藏图标 (iBar)"
+                  >
+                    <span className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
+                      iBar 收纳
+                    </span>
+                    <span
+                      className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                        settings.menubar.hiddenBarEnabled
+                          ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                          : "bg-[var(--cindy-surface-chip)] text-[var(--text-muted)]"
+                      }`}
+                    >
+                      {hiddenBarTag}
+                    </span>
+                  </button>
+                )}
               </div>
 
               {/* Pomodoro Mini Strip */}
@@ -564,8 +563,8 @@ export default function MenubarWindow() {
                 </span>
               </button>
 
-              {/* Tailscale File Sync Card */}
-              <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-3">
+              {/* Compact Tailscale File Sync Card */}
+              <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
@@ -579,10 +578,10 @@ export default function MenubarWindow() {
                       </div>
                       <div className="truncate text-[10.5px] text-[var(--text-muted)]">
                         {!syncOv.enabled
-                          ? "点击进入配置并开启双机同步"
+                          ? "点击进入配置双机同步"
                           : !syncOv.tailscaleRunning
                             ? "等待 Tailscale 连接…"
-                            : `${syncOv.folderCount} 个目录 · ${syncOv.onlinePeerCount}/${syncOv.peerCount} 台在线${
+                            : `${syncOv.folderCount} 目录 · ${syncOv.onlinePeerCount}/${syncOv.peerCount} 在线${
                                 syncOv.lastSyncAt
                                   ? ` · ${formatRelativeTime(syncOv.lastSyncAt)}`
                                   : ""
@@ -658,117 +657,11 @@ export default function MenubarWindow() {
                   </button>
                 )}
               </div>
-
-              {/* Recent Clipboard */}
-              <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
-                <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-2">
-                  <span className="text-[11.5px] font-medium text-[var(--text-primary)]">
-                    最近剪贴板
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setTab("clipboard")}
-                    className="cursor-pointer text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                  >
-                    全部 →
-                  </button>
-                </div>
-                {clips.length === 0 ? (
-                  <div className="px-3 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
-                    暂无剪贴板记录
-                  </div>
-                ) : (
-                  <div className="divide-y divide-[var(--border-subtle)]">
-                    {clips.slice(0, 4).map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => void handleCopyClip(item)}
-                        className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left transition hover:bg-[var(--cindy-surface-hover)]"
-                      >
-                        {item.kind === "image" && thumbs[item.id] ? (
-                          <img
-                            src={thumbs[item.id]}
-                            alt=""
-                            className="h-7 w-7 shrink-0 rounded-md border border-[var(--border-subtle)] object-cover"
-                          />
-                        ) : null}
-                        <span className="min-w-0 flex-1 truncate text-[11.5px] text-[var(--text-primary)]">
-                          {item.kind === "image"
-                            ? `[图片] ${item.imageWidth ?? "?"}×${item.imageHeight ?? "?"}`
-                            : item.preview.replace(/\s+/g, " ")}
-                        </span>
-                        <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
-                          {formatRelativeTime(item.updatedAt)}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {tab === "clipboard" && (
-            <div className="space-y-2 pt-1">
-              <div className="relative">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-                <input
-                  type="text"
-                  value={clipQuery}
-                  onChange={(e) => setClipQuery(e.target.value)}
-                  placeholder="筛选最近剪贴板…"
-                  className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] py-1.5 pr-3 pl-8 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-                />
-              </div>
-              <div className="divide-y divide-[var(--border-subtle)] overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
-                {filteredClips.length === 0 ? (
-                  <div className="px-3 py-8 text-center text-[11.5px] text-[var(--text-muted)]">
-                    没有匹配的记录
-                  </div>
-                ) : (
-                  filteredClips.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => void handleCopyClip(item)}
-                      className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-2 text-left transition hover:bg-[var(--cindy-surface-hover)]"
-                    >
-                      {item.kind === "image" && thumbs[item.id] ? (
-                        <img
-                          src={thumbs[item.id]}
-                          alt=""
-                          className="h-8 w-8 shrink-0 rounded-md border border-[var(--border-subtle)] object-cover"
-                        />
-                      ) : null}
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-[11.5px] text-[var(--text-primary)]">
-                          {item.kind === "image"
-                            ? `[图片] ${item.imageWidth ?? "?"}×${item.imageHeight ?? "?"}`
-                            : item.preview.replace(/\s+/g, " ")}
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
-                          {item.pinned && <span className="text-amber-500">已置顶</span>}
-                          {item.sourceApp && <span>{item.sourceApp}</span>}
-                          <span>{formatRelativeTime(item.updatedAt)}</span>
-                        </div>
-                      </div>
-                    </button>
-                  ))
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => void openMainTool("clipboard")}
-                className="w-full cursor-pointer rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
-              >
-                在主窗口查看完整历史 →
-              </button>
             </div>
           )}
 
           {tab === "sync" && (
-            <div className="space-y-2.5 pt-1">
+            <div className="space-y-2 pt-1">
               <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2">
                 <div className="min-w-0 text-[11.5px]">
                   <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
@@ -798,7 +691,7 @@ export default function MenubarWindow() {
               </div>
 
               {folders.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-[var(--border-color)] bg-[var(--bg-surface)] px-4 py-8 text-center">
+                <div className="rounded-xl border border-dashed border-[var(--border-color)] bg-[var(--bg-surface)] px-4 py-6 text-center">
                   <FolderSync className="mx-auto h-6 w-6 text-[var(--text-muted)]" />
                   <p className="mt-2 text-[12px] text-[var(--text-secondary)]">
                     还没有绑定同步文件夹
@@ -806,7 +699,7 @@ export default function MenubarWindow() {
                   <button
                     type="button"
                     onClick={() => void openMainTool("file-sync")}
-                    className="mt-3 cursor-pointer rounded-full bg-[var(--cta-bg)] px-3.5 py-1.5 text-[11.5px] font-medium text-[var(--cta-fg)] hover:bg-[var(--cta-bg-hover)]"
+                    className="mt-2.5 cursor-pointer rounded-full bg-[var(--cta-bg)] px-3.5 py-1.5 text-[11.5px] font-medium text-[var(--cta-fg)] hover:bg-[var(--cta-bg-hover)]"
                   >
                     前往配置 Tailscale 同步
                   </button>
@@ -894,7 +787,7 @@ export default function MenubarWindow() {
                   <button
                     type="button"
                     onClick={() => void openMainTool("file-sync")}
-                    className="w-full cursor-pointer rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
+                    className="w-full cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
                   >
                     管理目录 / 冲突 / 回收站 →
                   </button>

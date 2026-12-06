@@ -39,6 +39,7 @@ pub fn run() {
                 eprintln!("[doraemon] shortcut warnings: {}", shortcut_warnings.join("; "));
             }
             commands::clipboard::spawn_clipboard_watcher(app.handle().clone());
+            commands::ai::sync_selection_monitor(app.handle(), settings.ai.selection_enabled);
             commands::sync::init_sync_background(app.handle().clone());
 
             if settings.start_minimized || std::env::args().any(|a| a == "--minimized") {
@@ -68,6 +69,12 @@ pub fn run() {
                 } else if window.label() == "clipboard" {
                     api.prevent_close();
                     commands::system::hide_clipboard_window_internal(window.app_handle(), true);
+                } else if window.label() == "ai-popup" {
+                    api.prevent_close();
+                    commands::ai::hide_ai_popup_internal(window.app_handle(), true);
+                } else if window.label() == "ibar" {
+                    api.prevent_close();
+                    tray::hide_ibar_window_internal(window.app_handle());
                 } else if window.label() == "palette" || window.label() == "menubar" {
                     api.prevent_close();
                     let _ = window.hide();
@@ -95,6 +102,13 @@ pub fn run() {
             commands::system::set_clipboard_paste_stack_active,
             commands::system::toggle_menubar_window,
             commands::system::toggle_menubar_hidden_icons,
+            commands::system::scan_ibar_items,
+            commands::system::get_ibar_state,
+            commands::system::hide_ibar_window,
+            commands::system::set_ibar_pinned,
+            commands::system::click_ibar_item,
+            commands::system::expand_ibar_for_reorder,
+            commands::system::open_menubar_settings,
             commands::system::get_menubar_status,
             commands::system::open_capture_window,
             commands::system::get_last_capture,
@@ -198,6 +212,21 @@ pub fn run() {
             commands::sync::restore_sync_trash_item,
             commands::sync::purge_sync_trash,
             commands::sync::list_sync_logs,
+            // AI selection analysis & OpenAI-compatible streaming
+            commands::ai::get_ai_key_status,
+            commands::ai::save_ai_api_key,
+            commands::ai::fetch_ai_models,
+            commands::ai::test_ai_connection,
+            commands::ai::start_ai_chat_stream,
+            commands::ai::cancel_ai_stream,
+            commands::ai::get_ai_popup_state,
+            commands::ai::open_ai_popup_with_text,
+            commands::ai::hide_ai_popup,
+            commands::ai::set_ai_popup_mode,
+            commands::ai::set_ai_popup_pinned,
+            commands::ai::paste_ai_result,
+            commands::ai::trigger_ai_selection_shortcut,
+            commands::ai::open_ai_settings,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Doraemon application")

@@ -18,6 +18,8 @@ import {
 } from "lucide-react";
 import { ToolIcon } from "@/components/ToolIcon";
 import { Badge, Button, SectionCard, ToolShell } from "@/components/ui";
+import { AiSettingsSection } from "@/tools/settings/AiSettingsSection";
+import { IBarSettingsSection } from "@/tools/settings/IBarSettingsSection";
 import { api, copyText, isTauri, revealInFileManager } from "@/lib/tauri";
 import { CATEGORY_LABELS, CATEGORY_ORDER, TOOL_REGISTRY } from "@/lib/toolRegistry";
 import { useAppStore } from "@/store/useAppStore";
@@ -25,6 +27,7 @@ import { DEFAULT_SETTINGS, type AppSettings, type ToolCategory } from "@/types/t
 
 type SettingsTab =
   | "general"
+  | "ai"
   | "menubar"
   | "shortcuts"
   | "clipboard"
@@ -35,6 +38,8 @@ type SettingsTab =
 const SHORTCUT_ITEMS: Array<{ key: string; label: string; desc: string }> = [
   { key: "palette", label: "全局命令面板", desc: "呼出 / 隐藏悬浮 Spotlight 搜索框" },
   { key: "clipboard", label: "剪贴板悬浮窗", desc: "呼出 / 隐藏独立剪贴板历史小窗" },
+  { key: "ai_analyze", label: "AI 划词分析", desc: "读取当前选中文本并呼出 AI 流式分析浮窗" },
+  { key: "hidden_bar", label: "iBar 菜单栏收纳", desc: "展开 / 收起 macOS 菜单栏隐藏图标或悬浮副栏" },
   { key: "screenshot", label: "区域截图与标注", desc: "打开全屏截图遮罩并框选" },
   { key: "color_picker", label: "屏幕取色器", desc: "启动像素放大镜吸管取色" },
   { key: "ocr", label: "截图 OCR 识字", desc: "框选区域离线提取文字" },
@@ -296,8 +301,18 @@ export default function SettingsTool() {
   const platformInfo = useAppStore((s) => s.platformInfo);
   const refreshPlatformInfo = useAppStore((s) => s.refreshPlatformInfo);
   const toast = useAppStore((s) => s.toast);
+  const handoff = useAppStore((s) => s.handoff);
+  const consumeHandoff = useAppStore((s) => s.consumeHandoff);
 
   const [tab, setTab] = useState<SettingsTab>("general");
+
+  useEffect(() => {
+    if (!handoff || handoff.target !== "settings") return;
+    const item = consumeHandoff("settings");
+    if (item?.text === "ai" || item?.text === "menubar") {
+      setTab(item.text);
+    }
+  }, [handoff, consumeHandoff]);
   const [recordingKey, setRecordingKey] = useState<string | null>(null);
   const [pendingTapMod, setPendingTapMod] = useState<string | null>(null);
   const tapStateRef = useRef<TapRecordState | null>(null);
@@ -512,6 +527,7 @@ export default function SettingsTool() {
 
   const TABS: Array<{ id: SettingsTab; label: string; warn?: boolean }> = [
     { id: "general", label: "外观与常规" },
+    { id: "ai", label: "AI 模型" },
     { id: "menubar", label: "菜单栏" },
     { id: "shortcuts", label: "全局快捷键", warn: shortcutWarnings.length > 0 },
     { id: "clipboard", label: "剪贴板" },
@@ -562,6 +578,19 @@ export default function SettingsTool() {
             </button>
           ))}
         </div>
+
+        {/* AI Model & Selection */}
+        {tab === "ai" && (
+          <AiSettingsSection
+            isMac={isMac}
+            accessibilityStatus={platformInfo?.permissions.accessibility}
+            onOpenAccessibility={() => {
+              if (isTauri()) {
+                void api.openPermissionSettings("accessibility").catch(() => {});
+              }
+            }}
+          />
+        )}
 
         {/* Appearance & General */}
         {tab === "general" && (
@@ -849,53 +878,13 @@ export default function SettingsTool() {
             </SectionCard>
 
             {isMac && (
-              <SectionCard
-                title="菜单栏图标收纳（Hidden Bar）"
-                extra={
-                  isTauri() && settings.menubar.hiddenBarEnabled ? (
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      onClick={() =>
-                        void api.toggleMenubarHiddenIcons().catch((e) => {
-                          toast(`切换失败: ${String(e)}`, "error");
-                        })
-                      }
-                    >
-                      {settings.menubar.hiddenBarCollapsed ? "立即展开" : "立即收起"}
-                    </Button>
-                  ) : null
-                }
-              >
-                <div className="flex items-center justify-between gap-4">
-                  <div>
-                    <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-primary)]">
-                      <span>启用其他 App 菜单栏图标折叠隐藏</span>
-                      {settings.menubar.hiddenBarEnabled && (
-                        <Badge tone={settings.menubar.hiddenBarCollapsed ? "blue" : "neutral"}>
-                          {settings.menubar.hiddenBarCollapsed ? "已收起" : "已展开"}
-                        </Badge>
-                      )}
-                    </div>
-                    <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                      开启后，按住 ⌘ 将需要隐藏的第三方菜单栏图标拖到顶部「|」分隔线左侧，点击右侧「› / ‹」即可一键收起或展开（无需辅助功能权限）
-                    </div>
-                  </div>
-                  <Toggle
-                    label="启用菜单栏图标收纳"
-                    checked={settings.menubar.hiddenBarEnabled}
-                    onChange={(v) =>
-                      void updateSettings({
-                        menubar: {
-                          ...settings.menubar,
-                          hiddenBarEnabled: v,
-                          hiddenBarCollapsed: false,
-                        },
-                      })
-                    }
-                  />
-                </div>
-              </SectionCard>
+              <IBarSettingsSection
+                onOpenPermission={(kind) => {
+                  if (isTauri()) {
+                    void api.openPermissionSettings(kind).catch(() => {});
+                  }
+                }}
+              />
             )}
 
             {isMac && (

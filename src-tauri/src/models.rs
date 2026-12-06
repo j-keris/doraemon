@@ -16,6 +16,7 @@ pub struct AppSettings {
     pub translator: TranslatorConfig,
     pub menubar: MenubarConfig,
     pub sync: SyncGlobalConfig,
+    pub ai: AiConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +34,13 @@ pub struct MenubarConfig {
     pub title_show_recorder: bool,
     pub hidden_bar_enabled: bool,
     pub hidden_bar_collapsed: bool,
+    pub hidden_bar_mode: String,            // "subbar" | "inline"
+    pub hidden_bar_subbar_shape: String,    // "pill" | "card"
+    pub hidden_bar_trigger_style: String,   // "chevron" | "dots" | "slash" | "caret"
+    pub hidden_bar_always_hidden_enabled: bool,
+    pub hidden_bar_hover_expand: bool,
+    pub hidden_bar_auto_collapse_secs: u32, // 0 = off, else seconds
+    pub hidden_bar_compact_spacing: bool,
 }
 
 impl Default for MenubarConfig {
@@ -50,8 +58,58 @@ impl Default for MenubarConfig {
             title_show_recorder: true,
             hidden_bar_enabled: false,
             hidden_bar_collapsed: false,
+            hidden_bar_mode: "subbar".to_string(),
+            hidden_bar_subbar_shape: "pill".to_string(),
+            hidden_bar_trigger_style: "chevron".to_string(),
+            hidden_bar_always_hidden_enabled: false,
+            hidden_bar_hover_expand: true,
+            hidden_bar_auto_collapse_secs: 5,
+            hidden_bar_compact_spacing: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IBarStatusItem {
+    pub window_id: u32,
+    pub pid: i32,
+    pub owner_name: String,
+    pub title: String,
+    pub bundle_id: String,
+    pub zone: String, // "visible" | "hidden" | "always_hidden"
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub icon_data_url: String,
+    pub is_native_icon: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct IBarScanSnapshot {
+    pub enabled: bool,
+    pub screen_recording: bool,
+    pub accessibility: bool,
+    pub separator_x: f64,
+    pub toggle_x: f64,
+    pub always_hidden_enabled: bool,
+    pub items: Vec<IBarStatusItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IBarWindowPayload {
+    pub seq: u64,
+    pub shape: String,
+    pub compact: bool,
+    pub auto_collapse_secs: u32,
+    pub pinned: bool,
+    pub screen_recording: bool,
+    pub accessibility: bool,
+    pub items: Vec<IBarStatusItem>,
+    pub always_hidden_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,11 +160,95 @@ impl Default for TranslatorConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AiConfig {
+    pub base_url: String,
+    pub model: String,
+    pub selection_enabled: bool,
+    pub selection_use_cmd_c_fallback: bool,
+    pub selection_min_chars: u32,
+    pub selection_ignored_apps: Vec<String>,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            selection_enabled: true,
+            selection_use_cmd_c_fallback: true,
+            selection_min_chars: 2,
+            selection_ignored_apps: vec![
+                "1Password".to_string(),
+                "Bitwarden".to_string(),
+                "KeePassXC".to_string(),
+                "Keychain Access".to_string(),
+                "Passwords".to_string(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiKeyStatus {
+    pub has_key: bool,
+    pub masked: String,
+    pub storage: String, // "keychain" | "local"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiChatMessage {
+    pub role: String, // "system" | "user" | "assistant"
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiStreamEvent {
+    pub request_id: String,
+    pub kind: String, // "delta" | "reasoning" | "done" | "error" | "aborted"
+    pub text: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub reply: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiPopupOpenedPayload {
+    pub seq: u64,
+    pub mode: String, // "bar" | "panel"
+    pub text: String,
+    pub truncated: bool,
+    pub source_app: String,
+    pub action: Option<String>,
+    pub has_api_key: bool,
+    pub is_local_endpoint: bool,
+    pub model: String,
+    pub base_url: String,
+    pub pinned: bool,
+    pub has_target_app: bool,
+    pub accessibility_trusted: bool,
+    pub opened_at: i64,
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         let mut shortcuts = HashMap::new();
         shortcuts.insert("palette".to_string(), "CmdOrCtrl+Shift+Space".to_string());
         shortcuts.insert("clipboard".to_string(), "CmdOrCtrl+Shift+V".to_string());
+        shortcuts.insert("ai_analyze".to_string(), "CmdOrCtrl+Shift+E".to_string());
+        shortcuts.insert("hidden_bar".to_string(), "CmdOrCtrl+Alt+H".to_string());
         shortcuts.insert("screenshot".to_string(), "CmdOrCtrl+Shift+A".to_string());
         shortcuts.insert("color_picker".to_string(), "CmdOrCtrl+Shift+C".to_string());
         shortcuts.insert("ocr".to_string(), "CmdOrCtrl+Shift+O".to_string());
@@ -135,6 +277,7 @@ impl Default for AppSettings {
             translator: TranslatorConfig::default(),
             menubar: MenubarConfig::default(),
             sync: SyncGlobalConfig::default(),
+            ai: AiConfig::default(),
         }
     }
 }
