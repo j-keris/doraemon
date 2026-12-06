@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <ImageIO/ImageIO.h>
 #import <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <stdbool.h>
@@ -70,21 +71,65 @@ static DoraCGWindowListCreateImageFn hb_resolve_window_image_fn(void) {
     return fn;
 }
 
+static BOOL hb_cgimage_has_visible_pixels(CGImageRef cgImg) {
+    size_t w = CGImageGetWidth(cgImg);
+    size_t h = CGImageGetHeight(cgImg);
+    if (w == 0 || h == 0) return NO;
+    // Sample down to at most 64x32 to check alpha cheaply.
+    size_t sw = w > 64 ? 64 : w;
+    size_t sh = h > 32 ? 32 : h;
+    size_t bytesPerRow = sw * 4;
+    uint8_t *buf = (uint8_t *)calloc(sh, bytesPerRow);
+    if (!buf) return YES;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        buf, sw, sh, 8, bytesPerRow, cs,
+        (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big)
+    );
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        free(buf);
+        return YES;
+    }
+    CGContextDrawImage(ctx, CGRectMake(0, 0, sw, sh), cgImg);
+    CGContextRelease(ctx);
+    BOOL visible = NO;
+    size_t total = sw * sh;
+    for (size_t i = 0; i < total; i++) {
+        if (buf[i * 4 + 3] > 12) {
+            visible = YES;
+            break;
+        }
+    }
+    free(buf);
+    return visible;
+}
+
 static NSString *hb_png_data_url_from_cgimage(CGImageRef cgImg) {
     if (!cgImg) return nil;
     size_t w = CGImageGetWidth(cgImg);
     size_t h = CGImageGetHeight(cgImg);
     if (w == 0 || h == 0 || w > 1024 || h > 256) return nil;
+    if (!hb_cgimage_has_visible_pixels(cgImg)) return nil;
 
-    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImg];
-    if (!rep) return nil;
-    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-    if (!png || png.length == 0 || png.length > 512 * 1024) return nil;
+    // Encode via ImageIO so PNG serialization stays thread-safe off the main thread.
+    NSMutableData *png = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)png,
+        CFSTR("public.png"),
+        1,
+        NULL
+    );
+    if (!dest) return nil;
+    CGImageDestinationAddImage(dest, cgImg, NULL);
+    bool finalized = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    if (!finalized || png.length == 0 || png.length > 512 * 1024) return nil;
     NSString *b64 = [png base64EncodedStringWithOptions:0];
     return b64.length > 0 ? [@"data:image/png;base64," stringByAppendingString:b64] : nil;
 }
 
-static NSString *hb_app_icon_data_url_for_pid(pid_t pid) {
+static NSString *hb_app_icon_data_url_for_pid_on_main(pid_t pid) {
     if (pid <= 0) return nil;
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     NSURL *url = app.bundleURL ?: app.executableURL;
@@ -726,6 +771,7 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
         __block BOOL hadAlways = NO;
         __block BOOL wasAlwaysCollapsed = NO;
         __block BOOL enabled = NO;
+        __block BOOL subbarMode = NO;
         __block NSInteger toggleWinNum = -1;
         __block NSInteger sepWinNum = -1;
         __block NSInteger alwaysWinNum = -1;
@@ -733,6 +779,7 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
         hb_run_on_main_sync(^{
             DoraHiddenBarController *ctrl = [DoraHiddenBarController shared];
             enabled = ctrl.enabled;
+            subbarMode = ctrl.subbarMode;
             if (!enabled) return;
             [ctrl ensureItemsCreated];
             wasCollapsed = (ctrl.separatorItem.length > 500.0);
@@ -756,18 +803,36 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
         }
 
         __block double sepX = 0.0;
+        __block double sepY = 0.0;
         __block double toggleX = 0.0;
+        __block double toggleY = 0.0;
         __block double alwaysX = -1e9;
+        __block BOOL hasToggle = NO;
         __block BOOL hasSep = NO;
         __block BOOL hasAlwaysPos = NO;
+        __block NSMutableArray<NSNumber *> *screenTopYs = [NSMutableArray array];
 
         hb_run_on_main_sync(^{
+            NSArray<NSScreen *> *screens = [NSScreen screens];
+            CGFloat primaryH = (screens && screens.count > 0) ? screens[0].frame.size.height : 0.0;
+            for (NSScreen *scr in screens) {
+                double topY = primaryH - (scr.frame.origin.y + scr.frame.size.height);
+                [screenTopYs addObject:@(topY)];
+            }
+            if (screenTopYs.count == 0) {
+                [screenTopYs addObject:@(0.0)];
+            }
             DoraHiddenBarController *ctrl = [DoraHiddenBarController shared];
             if (ctrl.toggleItem.button.window) {
-                toggleX = hb_cocoa_rect_to_top_left(ctrl.toggleItem.button.window.frame).origin.x;
+                CGRect tr = hb_cocoa_rect_to_top_left(ctrl.toggleItem.button.window.frame);
+                toggleX = tr.origin.x;
+                toggleY = tr.origin.y;
+                hasToggle = YES;
             }
             if (ctrl.separatorItem.button.window) {
-                sepX = hb_cocoa_rect_to_top_left(ctrl.separatorItem.button.window.frame).origin.x;
+                CGRect sr = hb_cocoa_rect_to_top_left(ctrl.separatorItem.button.window.frame);
+                sepX = sr.origin.x;
+                sepY = sr.origin.y;
                 hasSep = YES;
             }
             if (ctrl.alwaysSeparatorItem.button.window) {
@@ -785,8 +850,8 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
             : NULL;
 
         CFArrayRef rawList = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
-        NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
-        NSMutableDictionary<NSNumber *, NSString *> *appIconCache = [NSMutableDictionary dictionary];
+        NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
+        BOOL hasAnyOnScreen = NO;
 
         if (rawList) {
             NSArray *winList = (__bridge_transfer NSArray *)rawList;
@@ -816,74 +881,142 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
                 }
                 if (bounds.size.width < 6.0 || bounds.size.width > 240.0) continue;
                 if (bounds.size.height < 14.0 || bounds.size.height > 48.0) continue;
-                // Only collect menu bar row near top of screen (y around 0..44).
-                if (bounds.origin.y < -8.0 || bounds.origin.y > 48.0) continue;
 
-                NSString *title = info[(id)kCGWindowName] ?: @"";
-                // Skip invisible system placeholder items like Control Center spacer.
-                if ([ownerName isEqualToString:@"Control Center"] && [title isEqualToString:@"BentoBox"]) {
-                    // keep or skip gracefully; skip if width > 80
-                    if (bounds.size.width > 80.0) continue;
-                }
-
-                NSString *zone = @"visible";
-                if (enabled && hasSep) {
-                    double midX = bounds.origin.x + bounds.size.width * 0.5;
-                    if (midX < sepX) {
-                        if (hadAlways && hasAlwaysPos && midX < alwaysX) {
-                            zone = @"always_hidden";
-                        } else {
-                            zone = @"hidden";
+                // Match any screen's menu bar band, including slid-up auto-hide / fullscreen space (e.g. y = -68).
+                BOOL inMenuBand = (hasToggle && fabs(bounds.origin.y - toggleY) <= 12.0) ||
+                                  (hasSep && fabs(bounds.origin.y - sepY) <= 12.0);
+                if (!inMenuBand) {
+                    for (NSNumber *topNum in screenTopYs) {
+                        double topY = topNum.doubleValue;
+                        if (bounds.origin.y >= topY - 140.0 && bounds.origin.y <= topY + 48.0) {
+                            inMenuBand = YES;
+                            break;
                         }
                     }
                 }
+                if (!inMenuBand) continue;
 
-                NSString *iconUrl = nil;
-                BOOL isNativeIcon = NO;
-                if (captureFn) {
-                    CGImageRef shot = captureFn(
-                        bounds,
-                        kCGWindowListOptionIncludingWindow,
-                        (CGWindowID)wid,
-                        kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution
-                    );
-                    if (shot) {
-                        iconUrl = hb_png_data_url_from_cgimage(shot);
-                        CGImageRelease(shot);
-                        if (iconUrl.length > 0) isNativeIcon = YES;
-                    }
-                }
-                if (!iconUrl && capture_images) {
-                    NSString *cached = appIconCache[@(pid)];
-                    if (!cached) {
-                        cached = hb_app_icon_data_url_for_pid(pid) ?: @"";
-                        appIconCache[@(pid)] = cached;
-                    }
-                    if (cached.length > 0) iconUrl = cached;
+                NSString *title = info[(id)kCGWindowName] ?: @"";
+                if ([ownerName isEqualToString:@"Control Center"] && [title isEqualToString:@"BentoBox"]) {
+                    if (bounds.size.width > 80.0) continue;
                 }
 
-                NSRunningApplication *runApp = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-                NSString *bundleId = runApp.bundleIdentifier ?: @"";
+                BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
+                if (onScreen) hasAnyOnScreen = YES;
 
-                [items addObject:@{
-                    @"windowId" : @((uint32_t)wid),
+                [candidates addObject:@{
+                    @"wid" : @((uint32_t)wid),
                     @"pid" : @((int32_t)pid),
                     @"ownerName" : ownerName,
                     @"title" : title,
-                    @"bundleId" : bundleId,
-                    @"zone" : zone,
+                    @"onScreen" : @(onScreen),
                     @"x" : @(bounds.origin.x),
                     @"y" : @(bounds.origin.y),
                     @"width" : @(bounds.size.width),
                     @"height" : @(bounds.size.height),
-                    @"iconDataUrl" : iconUrl ?: @"",
-                    @"isNativeIcon" : @(isNativeIcon),
                 }];
             }
         }
 
-        if (temporary_expand && (wasCollapsed || wasAlwaysCollapsed)) {
-            hb_run_on_main_sync(^{
+        // When menu bar is slid off-top (auto-hide / fullscreen), pick the active bar row y so dead y=0 slots are ignored.
+        double activeSlidY = 0.0;
+        BOOL filterBySlidY = NO;
+        if (!hasAnyOnScreen && candidates.count > 0) {
+            if (hasToggle) {
+                activeSlidY = toggleY;
+                filterBySlidY = YES;
+            } else if (hasSep) {
+                activeSlidY = sepY;
+                filterBySlidY = YES;
+            } else {
+                NSMutableDictionary<NSNumber *, NSNumber *> *yBuckets = [NSMutableDictionary dictionary];
+                NSInteger bestBucket = 0;
+                NSInteger bestCount = 0;
+                for (NSDictionary *c in candidates) {
+                    NSInteger bucket = (NSInteger)llround([c[@"y"] doubleValue] / 4.0) * 4;
+                    NSInteger next = yBuckets[@(bucket)].integerValue + 1;
+                    yBuckets[@(bucket)] = @(next);
+                    if (next > bestCount) {
+                        bestCount = next;
+                        bestBucket = bucket;
+                    }
+                }
+                activeSlidY = (double)bestBucket;
+                filterBySlidY = YES;
+            }
+        }
+
+        NSMutableArray<NSMutableDictionary *> *items = [NSMutableArray array];
+        // When temporarily expanding in subbar mode, only screenshot `hidden` items to avoid
+        // expensive window captures on visible/always-hidden icons during the brief expand window.
+        BOOL captureHiddenOnly = (temporary_expand && enabled && hasSep && subbarMode);
+
+        for (NSDictionary *c in candidates) {
+            uint32_t wid = [c[@"wid"] unsignedIntValue];
+            pid_t pid = (pid_t)[c[@"pid"] intValue];
+            NSString *ownerName = c[@"ownerName"];
+            NSString *title = c[@"title"];
+            BOOL onScreen = [c[@"onScreen"] boolValue];
+            CGRect bounds = CGRectMake(
+                [c[@"x"] doubleValue],
+                [c[@"y"] doubleValue],
+                [c[@"width"] doubleValue],
+                [c[@"height"] doubleValue]
+            );
+            double midX = bounds.origin.x + bounds.size.width * 0.5;
+            BOOL pushedLeft = bounds.origin.x < 0.0 || (enabled && hasSep && midX < sepX);
+
+            if (hasAnyOnScreen) {
+                if (!onScreen && !pushedLeft) continue;
+            } else if (filterBySlidY) {
+                if (fabs(bounds.origin.y - activeSlidY) > 8.0) continue;
+            }
+
+            NSString *zone = @"visible";
+            if (enabled && hasSep && midX < sepX) {
+                if (hadAlways && hasAlwaysPos && midX < alwaysX) {
+                    zone = @"always_hidden";
+                } else {
+                    zone = @"hidden";
+                }
+            }
+
+            NSString *iconUrl = nil;
+            BOOL isNativeIcon = NO;
+            BOOL shouldCaptureShot = !captureHiddenOnly || [zone isEqualToString:@"hidden"];
+            if (captureFn && shouldCaptureShot) {
+                CGImageRef shot = captureFn(
+                    bounds,
+                    kCGWindowListOptionIncludingWindow,
+                    (CGWindowID)wid,
+                    kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution
+                );
+                if (shot) {
+                    iconUrl = hb_png_data_url_from_cgimage(shot);
+                    CGImageRelease(shot);
+                    if (iconUrl.length > 0) isNativeIcon = YES;
+                }
+            }
+
+            [items addObject:[@{
+                @"windowId" : @(wid),
+                @"pid" : @((int32_t)pid),
+                @"ownerName" : ownerName,
+                @"title" : title,
+                @"bundleId" : @"",
+                @"zone" : zone,
+                @"x" : @(bounds.origin.x),
+                @"y" : @(bounds.origin.y),
+                @"width" : @(bounds.size.width),
+                @"height" : @(bounds.size.height),
+                @"iconDataUrl" : iconUrl ?: @"",
+                @"isNativeIcon" : @(isNativeIcon),
+            } mutableCopy]];
+        }
+
+        // Re-collapse before batched main-thread AppKit lookups/drawing to minimize bar flash time.
+        hb_run_on_main_sync(^{
+            if (temporary_expand && (wasCollapsed || wasAlwaysCollapsed)) {
                 DoraHiddenBarController *ctrl = [DoraHiddenBarController shared];
                 if (ctrl.enabled) {
                     if (wasCollapsed && [ctrl isSeparatorSafelyLeftOfToggle]) {
@@ -893,8 +1026,33 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
                         ctrl.alwaysSeparatorItem.length = kDoraSeparatorCollapsedLen;
                     }
                 }
-            });
-        }
+            }
+            NSMutableDictionary<NSNumber *, NSString *> *appIconCache = [NSMutableDictionary dictionary];
+            NSMutableDictionary<NSNumber *, NSString *> *bundleIdCache = [NSMutableDictionary dictionary];
+            for (NSMutableDictionary *entry in items) {
+                NSNumber *pidKey = entry[@"pid"];
+                pid_t pid = (pid_t)pidKey.intValue;
+                NSString *bundleId = bundleIdCache[pidKey];
+                if (!bundleId) {
+                    NSRunningApplication *runApp = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                    bundleId = runApp.bundleIdentifier ?: @"";
+                    bundleIdCache[pidKey] = bundleId;
+                }
+                entry[@"bundleId"] = bundleId;
+
+                NSString *existingIcon = entry[@"iconDataUrl"];
+                if (capture_images && existingIcon.length == 0) {
+                    NSString *cached = appIconCache[pidKey];
+                    if (!cached) {
+                        cached = hb_app_icon_data_url_for_pid_on_main(pid) ?: @"";
+                        appIconCache[pidKey] = cached;
+                    }
+                    if (cached.length > 0) {
+                        entry[@"iconDataUrl"] = cached;
+                    }
+                }
+            }
+        });
 
         [items sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
             double ax = [a[@"x"] doubleValue];

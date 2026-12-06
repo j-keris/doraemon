@@ -25,10 +25,10 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { Badge, Button, NativeOnlyNotice, ToolShell } from "@/components/ui";
+import { Badge, Button, NativeOnlyNotice, PermissionNotice, ToolShell } from "@/components/ui";
 import {
   DEVELOPER_TRANSFORMS,
-  KIND_LABELS,
+  KIND_BADGE_STYLES,
   estimateItemByteSize,
   formatByteMetric,
   formatCardTimestamp,
@@ -42,7 +42,7 @@ import { api, copyImageDataUrl, copyText, isTauri } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type { ClipboardItem } from "@/types/tools";
 
-type FilterTab = "all" | "text" | "code" | "image" | "file" | "pinned";
+type FilterTab = "all" | "text" | "image" | "file" | "pinned";
 type InspectorTab = "preview" | "transform" | "edit";
 
 interface FilterTabConfig {
@@ -70,14 +70,6 @@ const FILTER_TABS: readonly FilterTabConfig[] = [
     badgeTextLight: "#047857",
     badgeBgDark: "rgba(16, 185, 129, 0.22)",
     badgeTextDark: "#6EE7B7",
-  },
-  {
-    id: "code",
-    label: "代码",
-    badgeBgLight: "rgba(13, 148, 136, 0.14)",
-    badgeTextLight: "#0F766E",
-    badgeBgDark: "rgba(20, 184, 166, 0.22)",
-    badgeTextDark: "#5EEAD4",
   },
   {
     id: "image",
@@ -580,8 +572,9 @@ export default function ClipboardTool() {
   return (
     <ToolShell
       title="剪贴板历史"
-      description="自动记录文本、代码、链接、颜色、图片与文件 · ↑↓ 切换 · ⌘1-9 速复制 · ↵ 复制 · ⇧↵ 纯文本 · ⌘D 收藏"
+      description="自动记录文本、链接、颜色、图片与文件 · ↑↓ 切换 · ⌘1-9 速复制 · ↵ 复制"
       fullHeight
+      flush
       actions={
         <>
           {demoMode && <Badge tone="amber">演示数据</Badge>}
@@ -606,12 +599,25 @@ export default function ClipboardTool() {
         </>
       }
     >
-      <div className="clip-dock-shell flex h-full min-h-0 flex-col">
-        <NativeOnlyNotice message="浏览器预览模式展示示例剪贴板记录，可直接体验搜索、筛选、开发者转换与就地编辑；桌面端支持后台监听、忽略密码管理器与快捷键浮窗自动粘贴。" />
+      <div className="clip-dock-shell flex h-full min-h-0 flex-col bg-[var(--bg-app)]">
+        {!isTauri() && (
+          <div className="shrink-0 px-4 pt-3 [&>div]:mb-0">
+            <NativeOnlyNotice message="浏览器预览模式展示示例剪贴板记录，可直接体验搜索、筛选、开发者转换与就地编辑；桌面端支持后台监听、忽略密码管理器与快捷键浮窗自动粘贴。" />
+          </div>
+        )}
+        <PermissionNotice
+          kind="accessibility"
+          message="未授予 macOS「辅助功能」权限，剪贴板悬浮窗回车自动粘贴将回退为仅复制。"
+          className="mx-4 mt-3 shrink-0"
+        />
 
-        {/* Devoo-style colored filter pills + capsule search */}
-        <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+        {/* Compact single-row filter strip: tinted kind pills + capsule search */}
+        <div
+          className={`flex h-[40px] shrink-0 items-center justify-between gap-3 border-b px-4 select-none ${
+            isDark ? "border-white/[0.08]" : "border-black/[0.08]"
+          }`}
+        >
+          <div className="no-scrollbar flex min-w-0 items-center gap-1.5 overflow-x-auto">
             {FILTER_TABS.map((t) => {
               const active = filter === t.id;
               return (
@@ -619,7 +625,7 @@ export default function ClipboardTool() {
                   key={t.id}
                   type="button"
                   onClick={() => setFilter(t.id)}
-                  className={`inline-flex h-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-none px-3 text-[12px] font-semibold whitespace-nowrap transition-all ${
+                  className={`inline-flex h-[22px] shrink-0 cursor-pointer items-center justify-center rounded-full border-none px-2.5 text-[11px] font-semibold whitespace-nowrap transition-all ${
                     active
                       ? isDark
                         ? "shadow-xs ring-1 ring-white/15"
@@ -650,14 +656,14 @@ export default function ClipboardTool() {
           </div>
 
           <div
-            className={`relative flex h-7.5 min-w-[200px] max-w-[300px] flex-1 items-center rounded-full border px-2.5 transition-colors ${
+            className={`relative flex h-[26px] w-56 max-w-[260px] shrink-0 items-center rounded-full border px-2.5 transition-colors ${
               isDark
-                ? "bg-white/[0.05] border-white/[0.10] focus-within:border-[#417CDD] focus-within:bg-white/[0.09]"
-                : "bg-black/[0.04] border-black/[0.09] focus-within:border-[#417CDD] focus-within:bg-[#FDFDF8]"
+                ? "border-white/[0.10] bg-white/[0.05] focus-within:border-[#417CDD] focus-within:bg-white/[0.09]"
+                : "border-black/[0.09] bg-black/[0.04] focus-within:border-[#417CDD] focus-within:bg-[#FDFDF8]"
             }`}
           >
             <Search
-              className={`mr-1.5 h-3.5 w-3.5 shrink-0 ${
+              className={`mr-1.5 h-3 w-3 shrink-0 ${
                 isDark ? "text-white/45" : "text-black/44"
               }`}
             />
@@ -667,7 +673,7 @@ export default function ClipboardTool() {
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="搜索内容或来源应用 (⌘F)…"
-              className={`w-full border-none bg-transparent text-[12px] outline-none ${
+              className={`w-full border-none bg-transparent text-[11.5px] outline-none ${
                 isDark
                   ? "text-white/92 placeholder:text-white/38"
                   : "text-black/88 placeholder:text-black/42"
@@ -681,7 +687,7 @@ export default function ClipboardTool() {
                   setQuery("");
                   searchRef.current?.focus();
                 }}
-                className={`flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border-none ${
+                className={`flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded-full border-none ${
                   isDark
                     ? "bg-white/15 text-white/70 hover:bg-white/25"
                     : "bg-black/12 text-black/62 hover:bg-black/20"
@@ -693,17 +699,18 @@ export default function ClipboardTool() {
           </div>
         </div>
 
-        {/* Split-pane Devoo card list + Devoo 3-tab detail inspector */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 lg:grid-cols-12">
-          {/* Left: Vertical ClipCard list */}
+        {/* Full-bleed Devoo master-detail split: left fixed-height ClipCard list, right PreviewPane */}
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
+          {/* Left column: borderless vertical fixed-height ClipCard list */}
           <div
-            ref={listRef}
-            className={`clip-list-scroll flex min-h-0 flex-col gap-2 overflow-y-auto rounded-2xl border p-2.5 lg:col-span-5 ${
-              isDark
-                ? "border-white/[0.08] bg-[rgba(24,24,24,0.72)]"
-                : "border-black/[0.07] bg-[#F2F2ED]"
+            className={`flex min-h-0 flex-col border-b lg:w-[392px] lg:shrink-0 lg:border-r lg:border-b-0 xl:w-[428px] ${
+              isDark ? "border-white/[0.08]" : "border-black/[0.08]"
             }`}
           >
+            <div
+              ref={listRef}
+              className="clip-list-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-2.5"
+            >
             {visibleItems.length === 0 ? (
               <div className="flex h-full min-h-[240px] flex-col items-center justify-center gap-2 text-center">
                 <Inbox
@@ -740,20 +747,20 @@ export default function ClipboardTool() {
                       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                       if (e.key === "Enter") void handleCopyItem(item, e.shiftKey);
                     }}
-                    className={`group flex shrink-0 cursor-pointer items-start gap-2.5 rounded-2xl border px-3 py-2.5 transition-all select-none ${
+                    className={`group flex h-[82px] min-h-[82px] max-h-[82px] shrink-0 cursor-pointer items-start gap-2 overflow-hidden rounded-[14px] border px-2.5 py-2 transition-all duration-120 select-none ${
                       isDark
                         ? selected
-                          ? "bg-[#272727] border-white/[0.18] text-white/90"
-                          : "bg-[#1F1F1F] border-white/[0.08] hover:border-white/[0.16] hover:bg-[#262626] text-white/88"
+                          ? "bg-[#272727] border-white/[0.18] text-white/92 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]"
+                          : "bg-[#1F1F1F] border-white/[0.08] hover:border-white/[0.16] hover:bg-[#252525] text-white/88"
                         : selected
-                          ? "bg-[#FAFAF5] border-black/[0.16] text-black/88 shadow-2xs"
-                          : "bg-[#FDFDF8] border-black/[0.08] hover:border-black/[0.15] hover:bg-[#FAFAF5] text-black/88 shadow-2xs"
+                          ? "bg-[#FFFFFF] border-black/[0.16] text-black/90 shadow-[0_2px_8px_-3px_rgba(0,0,0,0.08)]"
+                          : "bg-[#FDFDF8] border-black/[0.075] hover:border-black/[0.14] hover:bg-[#FAFAF5] text-black/88 shadow-[0_1px_2px_rgba(0,0,0,0.025)]"
                     }`}
                   >
-                    <div className="flex w-6 shrink-0 items-center justify-center pt-0.5">
+                    <div className="flex h-[18px] w-5.5 shrink-0 items-center justify-center">
                       {idx < 9 ? (
                         <span
-                          className={`font-mono text-[13.5px] leading-none font-bold tracking-tight tabular-nums ${
+                          className={`font-mono text-[12.5px] leading-none font-bold tracking-tight tabular-nums ${
                             isDark ? "text-[#56B3A8]" : "text-[#4DAAA0]"
                           }`}
                         >
@@ -761,26 +768,26 @@ export default function ClipboardTool() {
                         </span>
                       ) : (
                         <span
-                          className={`mt-1.5 h-1.5 w-1.5 rounded-full ${
+                          className={`h-1.5 w-1.5 rounded-full ${
                             isDark ? "bg-white/22" : "bg-black/20"
                           }`}
                         />
                       )}
                     </div>
 
-                    <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                      <div className="flex items-center justify-between gap-1.5">
+                    <div className="flex h-full min-w-0 flex-1 flex-col gap-1 overflow-hidden">
+                      <div className="flex h-[18px] shrink-0 items-center justify-between gap-1.5">
                         <div className="flex min-w-0 items-center gap-1.5">
                           {iconUrl ? (
                             <img
                               src={iconUrl}
                               alt=""
                               draggable={false}
-                              className="h-4 w-4 shrink-0 rounded-[3px] object-contain"
+                              className="h-3.5 w-3.5 shrink-0 rounded-[3px] object-contain"
                             />
                           ) : (
                             <span
-                              className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-[9px] font-bold ${
+                              className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[3px] text-[8.5px] font-bold ${
                                 isDark
                                   ? "bg-white/10 text-white/70"
                                   : "bg-black/[0.07] text-black/72"
@@ -790,18 +797,24 @@ export default function ClipboardTool() {
                             </span>
                           )}
                           <span
-                            className={`shrink-0 text-[12px] font-semibold ${
-                              isDark ? "text-white/90" : "text-black/88"
-                            }`}
+                            className="inline-flex h-[16px] shrink-0 items-center rounded-full px-1.5 text-[10px] leading-none font-semibold"
+                            style={{
+                              backgroundColor: isDark
+                                ? KIND_BADGE_STYLES[displayKind].bgDark
+                                : KIND_BADGE_STYLES[displayKind].bgLight,
+                              color: isDark
+                                ? KIND_BADGE_STYLES[displayKind].textDark
+                                : KIND_BADGE_STYLES[displayKind].textLight,
+                            }}
                           >
-                            {KIND_LABELS[displayKind]}
+                            {KIND_BADGE_STYLES[displayKind].label}
                           </span>
                           <span
-                            className={`truncate text-[11px] ${
-                              isDark ? "text-white/45" : "text-black/48"
+                            className={`truncate text-[10.5px] leading-none tabular-nums ${
+                              isDark ? "text-white/44" : "text-black/46"
                             }`}
                           >
-                            {metricLabel} {timeLabel}
+                            {metricLabel} · {timeLabel}
                           </span>
                           {item.pinned && (
                             <Star className="h-2.5 w-2.5 shrink-0 fill-amber-400 text-amber-400" />
@@ -817,9 +830,9 @@ export default function ClipboardTool() {
                               e.stopPropagation();
                               void handleCopyItem(item);
                             }}
-                            className={`inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-md border-none bg-transparent transition-colors ${
+                            className={`inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-[5px] border-none bg-transparent transition-colors ${
                               copiedId === item.id
-                                ? "text-emerald-500"
+                                ? "cindy-status-neutral"
                                 : isDark
                                   ? "text-white/45 hover:bg-white/10 hover:text-white"
                                   : "text-black/44 hover:bg-black/[0.06] hover:text-black/88"
@@ -828,7 +841,7 @@ export default function ClipboardTool() {
                             {copiedId === item.id ? (
                               <Check className="h-2.5 w-2.5" strokeWidth={2.5} />
                             ) : (
-                              <Copy className="h-[11px] w-[11px]" />
+                              <Copy className="h-[10.5px] w-[10.5px]" />
                             )}
                           </button>
                           <button
@@ -839,16 +852,18 @@ export default function ClipboardTool() {
                               e.stopPropagation();
                               void handleTogglePin(item);
                             }}
-                            className={`hidden h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-md border-none bg-transparent transition-colors group-hover:inline-flex group-focus-within:inline-flex ${
+                            className={`hidden h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-[5px] border-none bg-transparent transition-colors group-hover:inline-flex group-focus-within:inline-flex ${
                               item.pinned
-                                ? "text-amber-400"
+                                ? isDark
+                                  ? "text-amber-400 hover:bg-white/10"
+                                  : "text-amber-500 hover:bg-black/[0.06]"
                                 : isDark
                                   ? "text-white/45 hover:bg-white/10 hover:text-amber-400"
                                   : "text-black/44 hover:bg-black/[0.06] hover:text-amber-600"
                             }`}
                           >
                             <Star
-                              className={`h-[11px] w-[11px] ${item.pinned ? "fill-amber-400" : ""}`}
+                              className={`h-[10.5px] w-[10.5px] ${item.pinned ? "fill-amber-400" : ""}`}
                             />
                           </button>
                           <button
@@ -859,96 +874,102 @@ export default function ClipboardTool() {
                               e.stopPropagation();
                               void handleDelete(item);
                             }}
-                            className={`hidden h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-md border-none bg-transparent transition-colors group-hover:inline-flex group-focus-within:inline-flex ${
+                            className={`hidden h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-[5px] border-none bg-transparent transition-colors group-hover:inline-flex group-focus-within:inline-flex ${
                               isDark
                                 ? "text-white/45 hover:bg-white/10 hover:text-white"
                                 : "text-black/44 hover:bg-black/[0.06] hover:text-black/88"
                             }`}
                           >
-                            <Trash2 className="h-[11px] w-[11px]" />
+                            <Trash2 className="h-[10.5px] w-[10.5px]" />
                           </button>
                         </div>
                       </div>
 
-                      {displayKind === "image" ? (
-                        <div
-                          className={`flex max-h-[70px] items-center justify-center overflow-hidden rounded-lg border ${
-                            isDark
-                              ? "border-white/[0.06] bg-black/25"
-                              : "border-black/[0.06] bg-black/[0.03]"
-                          }`}
-                        >
-                          {thumbUrl ? (
-                            <img
-                              src={thumbUrl}
-                              alt="剪贴板图片"
-                              className="max-h-[70px] max-w-full object-contain"
-                            />
-                          ) : (
-                            <span
-                              className={`py-2.5 text-[11px] ${
-                                isDark ? "text-white/40" : "text-black/44"
-                              }`}
-                            >
-                              图片缩略图加载中…
-                            </span>
-                          )}
-                        </div>
-                      ) : displayKind === "color" && itemColor ? (
-                        <div className="flex items-center gap-2 py-0.5">
-                          <span
-                            className="h-4.5 w-4.5 rounded-md border border-black/10 shadow-xs shrink-0"
-                            style={{ backgroundColor: itemColor.colorCss }}
-                          />
-                          <span className="font-mono text-[11.5px] font-semibold tabular-nums">
-                            {itemColor.colorHex}
-                          </span>
-                        </div>
-                      ) : displayKind === "file" ? (
-                        <div className="flex items-center gap-1.5 truncate py-0.5 text-[11px]">
-                          <FolderOpen
-                            className={`h-3 w-3 shrink-0 ${
-                              isDark ? "text-[#7CA8F0]" : "text-[#417CDD]"
+                      <div className="min-h-0 flex-1 overflow-hidden">
+                        {displayKind === "image" ? (
+                          <div
+                            className={`flex h-full items-center justify-center overflow-hidden rounded-md border ${
+                              isDark
+                                ? "border-white/[0.06] bg-black/25"
+                                : "border-black/[0.06] bg-black/[0.03]"
                             }`}
-                          />
-                          <span className="truncate font-medium">
+                          >
+                            {thumbUrl ? (
+                              <img
+                                src={thumbUrl}
+                                alt="剪贴板图片"
+                                className="max-h-full max-w-full object-contain"
+                              />
+                            ) : (
+                              <span
+                                className={`text-[10.5px] ${
+                                  isDark ? "text-white/40" : "text-black/44"
+                                }`}
+                              >
+                                图片缩略图加载中…
+                              </span>
+                            )}
+                          </div>
+                        ) : displayKind === "color" && itemColor ? (
+                          <div className="flex h-full items-center gap-2">
+                            <span
+                              className="h-5 w-5 shrink-0 rounded-[5px] border border-black/10 shadow-xs"
+                              style={{ backgroundColor: itemColor.colorCss }}
+                            />
+                            <span className="truncate font-mono text-[11.5px] font-semibold tabular-nums">
+                              {itemColor.colorHex}
+                            </span>
+                          </div>
+                        ) : displayKind === "file" ? (
+                          <div className="flex h-full items-center gap-1.5 truncate text-[11.5px]">
+                            <FolderOpen
+                              className={`h-3.5 w-3.5 shrink-0 ${
+                                isDark ? "text-[#C4B5FD]" : "text-[#6D28D9]"
+                              }`}
+                            />
+                            <span className="truncate font-medium">
+                              {item.preview || item.content}
+                            </span>
+                          </div>
+                        ) : displayKind === "code" ? (
+                          <div
+                            className={`flex h-full items-center overflow-hidden rounded-md border px-2 ${
+                              isDark
+                                ? "border-white/[0.06] bg-[#141414] text-emerald-200"
+                                : "border-black/[0.06] bg-[#F2F2ED] text-black/85"
+                            }`}
+                          >
+                            <pre className="m-0 w-full min-w-0 line-clamp-2 overflow-hidden font-mono text-[11px] leading-[1.38] break-words whitespace-pre-wrap">
+                              {item.content || item.preview}
+                            </pre>
+                          </div>
+                        ) : (
+                          <div
+                            className={`line-clamp-2 text-[12px] leading-[1.42] break-words whitespace-pre-wrap ${
+                              isDark ? "text-white/85" : "text-black/84"
+                            }`}
+                          >
                             {item.preview || item.content}
-                          </span>
-                        </div>
-                      ) : displayKind === "code" ? (
-                        <pre
-                          className={`m-0 line-clamp-2 overflow-hidden rounded-md border px-2.5 py-1 font-mono text-[11.5px] leading-[1.40] break-words whitespace-pre-wrap ${
-                            isDark
-                              ? "border-white/[0.06] bg-[#141414] text-emerald-200"
-                              : "border-black/[0.06] bg-[#F2F2ED] text-black/85"
-                          }`}
-                        >
-                          {item.content || item.preview}
-                        </pre>
-                      ) : (
-                        <div
-                          className={`line-clamp-2 text-[12px] leading-[1.44] break-words whitespace-pre-wrap ${
-                            isDark ? "text-white/85" : "text-black/84"
-                          }`}
-                        >
-                          {item.preview || item.content}
-                        </div>
-                      )}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
                 );
               })
             )}
+            </div>
           </div>
 
           {/* Right: Devoo-style 3-tab Detail Inspector */}
-          <div
-            className={`flex min-h-0 flex-col overflow-hidden rounded-2xl border lg:col-span-7 ${
-              isDark
-                ? "border-white/[0.10] bg-[#1F1F1F]"
-                : "border-black/[0.08] bg-[#FDFDF8] shadow-2xs"
-            }`}
-          >
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-2.5">
+            <div
+              className={`flex min-h-0 flex-1 flex-col overflow-hidden rounded-[14px] border ${
+                isDark
+                  ? "border-white/[0.10] bg-[#1F1F1F]"
+                  : "border-black/[0.08] bg-[#FDFDF8] shadow-[0_1px_2px_rgba(0,0,0,0.025)]"
+              }`}
+            >
             {!selectedItem ? (
               <div
                 className={`flex h-full items-center justify-center p-8 text-[13px] ${
@@ -959,17 +980,17 @@ export default function ClipboardTool() {
               </div>
             ) : (
               <>
-                {/* Inspector Header: Devoo mode tabs + actions */}
+                {/* Inspector Header: compact single-row Devoo mode tabs + actions */}
                 <div
-                  className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 ${
+                  className={`flex h-[36px] shrink-0 items-center justify-between gap-2 border-b px-3 ${
                     isDark ? "border-white/[0.08]" : "border-black/[0.06]"
                   }`}
                 >
-                  <div className="flex items-center gap-1.5">
+                  <div className="no-scrollbar flex min-w-0 items-center gap-1 overflow-x-auto">
                     <button
                       type="button"
                       onClick={() => setInspectorTab("preview")}
-                      className={`inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium transition-colors ${
+                      className={`inline-flex h-6.5 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
                         inspectorTab === "preview"
                           ? isDark
                             ? "border-[#417CDD]/45 bg-[#417CDD]/18 text-[#7CA8F0]"
@@ -987,7 +1008,7 @@ export default function ClipboardTool() {
                         <button
                           type="button"
                           onClick={() => setInspectorTab("transform")}
-                          className={`inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium transition-colors ${
+                          className={`inline-flex h-6.5 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
                             inspectorTab === "transform"
                               ? isDark
                                 ? "border-emerald-500/45 bg-emerald-500/16 text-emerald-400"
@@ -1003,7 +1024,7 @@ export default function ClipboardTool() {
                         <button
                           type="button"
                           onClick={() => setInspectorTab("edit")}
-                          className={`inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium transition-colors ${
+                          className={`inline-flex h-6.5 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
                             inspectorTab === "edit"
                               ? isDark
                                 ? "border-amber-500/45 bg-amber-500/16 text-amber-400"
@@ -1020,23 +1041,24 @@ export default function ClipboardTool() {
                     )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex shrink-0 items-center gap-1">
                     <button
                       type="button"
                       onClick={() => void handleCopyItem(selectedItem, false)}
-                      className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border-none bg-[#417CDD] px-3 text-[11.5px] font-medium text-white transition-colors hover:bg-[#5289E3]"
+                      className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border-none bg-[#417CDD] px-3 text-[11.5px] font-medium whitespace-nowrap text-white transition-colors hover:bg-[#5289E3]"
                     >
                       <Copy className="h-3 w-3" />
-                      <span>复制原文</span>
+                      <span>复制</span>
                     </button>
                     {selectedItem.kind !== "image" && (
                       <button
                         type="button"
+                        title="复制为纯文本 (⇧↵)"
                         onClick={() => void handleCopyItem(selectedItem, true)}
-                        className={`inline-flex h-6.5 cursor-pointer items-center rounded-full border px-2.5 text-[11px] transition-colors ${
+                        className={`inline-flex h-6.5 cursor-pointer items-center rounded-full border px-2.5 text-[11px] whitespace-nowrap transition-colors ${
                           isDark
-                            ? "border-white/12 bg-white/[0.05] text-white/82 hover:bg-white/10"
-                            : "border-black/10 bg-black/[0.04] text-black/80 hover:bg-black/8"
+                            ? "border-white/10 bg-white/[0.04] text-white/78 hover:bg-white/[0.08] hover:text-white"
+                            : "border-black/10 bg-black/[0.03] text-black/75 hover:bg-black/[0.06] hover:text-black"
                         }`}
                       >
                         纯文本
@@ -1044,31 +1066,33 @@ export default function ClipboardTool() {
                     )}
                     <button
                       type="button"
+                      title={selectedItem.pinned ? "取消收藏 (⌘D)" : "收藏 (⌘D)"}
+                      aria-label={selectedItem.pinned ? "取消收藏" : "收藏"}
+                      aria-pressed={selectedItem.pinned}
                       onClick={() => void handleTogglePin(selectedItem)}
-                      className={`inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border px-2.5 text-[11px] transition-colors ${
+                      className={`inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-full border-none bg-transparent transition-colors ${
                         selectedItem.pinned
                           ? isDark
-                            ? "border-amber-500/35 bg-amber-500/14 text-amber-300"
-                            : "border-amber-500/30 bg-amber-500/10 text-amber-700"
+                            ? "text-amber-400 hover:bg-white/10"
+                            : "text-amber-500 hover:bg-black/[0.06]"
                           : isDark
-                            ? "border-white/12 bg-white/[0.05] text-white/75 hover:bg-white/10"
-                            : "border-black/10 bg-black/[0.04] text-black/72 hover:bg-black/8"
+                            ? "text-white/50 hover:bg-white/10 hover:text-amber-400"
+                            : "text-black/48 hover:bg-black/[0.06] hover:text-amber-600"
                       }`}
                     >
                       <Star
-                        className={`h-3 w-3 ${selectedItem.pinned ? "fill-amber-400 text-amber-400" : ""}`}
+                        className={`h-3.5 w-3.5 ${selectedItem.pinned ? "fill-amber-400 text-amber-400" : ""}`}
                       />
-                      <span>{selectedItem.pinned ? "已收藏" : "收藏"}</span>
                     </button>
                     <button
                       type="button"
-                      title="删除记录"
+                      title="删除记录 (⌘⌫)"
                       aria-label="删除记录"
                       onClick={() => void handleDelete(selectedItem)}
                       className={`inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-full border-none bg-transparent transition-colors ${
                         isDark
-                          ? "text-white/50 hover:bg-rose-500/15 hover:text-rose-400"
-                          : "text-black/48 hover:bg-rose-500/10 hover:text-rose-600"
+                          ? "text-white/48 hover:bg-white/10 hover:text-white/92"
+                          : "text-black/46 hover:bg-black/[0.06] hover:text-black/88"
                       }`}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -1230,10 +1254,8 @@ export default function ClipboardTool() {
                           </div>
                         )}
                         <pre
-                          className={`m-0 flex-1 rounded-xl border p-3.5 font-mono text-[12px] leading-[1.55] break-words whitespace-pre-wrap ${
-                            isDark
-                              ? "border-white/[0.08] bg-[#181818] text-white/88"
-                              : "border-black/[0.06] bg-[#FAFAF5] text-black/86"
+                          className={`m-0 flex-1 font-mono text-[12px] leading-[1.6] break-words whitespace-pre-wrap ${
+                            isDark ? "text-white/88" : "text-black/86"
                           }`}
                         >
                           {selectedItem.content}
@@ -1435,6 +1457,7 @@ export default function ClipboardTool() {
                 )}
               </>
             )}
+            </div>
           </div>
         </div>
       </div>

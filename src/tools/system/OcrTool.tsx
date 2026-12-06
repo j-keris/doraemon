@@ -16,6 +16,7 @@ import {
   Button,
   CopyButton,
   NativeOnlyNotice,
+  PermissionNotice,
   ToolShell,
 } from "@/components/ui";
 import { api, isTauri } from "@/lib/tauri";
@@ -284,6 +285,11 @@ export default function OcrTool() {
     >
       <div className="flex h-full min-h-0 flex-col gap-3">
         <NativeOnlyNotice message="浏览器预览模式不支持调用本地 OCR 引擎；通过 pnpm tauri dev 启动桌面端即可完全离线高精度识别。" />
+        <PermissionNotice
+          kind="screen_recording"
+          message="未授予 macOS「屏幕录制」权限，截图 OCR 可能失败（粘贴或上传本地图片不受影响）。"
+          className="shrink-0"
+        />
 
         {/* Language multi-select bar */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2 [box-shadow:var(--card-shadow)]">

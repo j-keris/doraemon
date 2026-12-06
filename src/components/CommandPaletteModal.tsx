@@ -6,6 +6,7 @@ import {
   Copy,
   CornerDownLeft,
   FileCode2,
+  Languages,
   Pin,
   Pipette,
   ScanText,
@@ -237,14 +238,15 @@ export function CommandPaletteContent({
         keywords: ["screenshot", "capture", "snip", "截图", "框选"],
         icon: <Scissors className="h-4 w-4 text-sky-500" />,
         run: async () => {
-          onClose?.();
           if (isTauri()) {
+            if (!isWindow) onClose?.();
             try {
               await api.openCaptureWindow("screenshot");
             } catch (e) {
               toast(`打开截图失败: ${String(e)}`, "error");
             }
           } else {
+            onClose?.();
             setActiveTool("screenshot");
             triggerAction("screenshot");
           }
@@ -257,14 +259,15 @@ export function CommandPaletteContent({
         keywords: ["color", "eyedropper", "picker", "取色", "吸管", "颜色"],
         icon: <Pipette className="h-4 w-4 text-violet-500" />,
         run: async () => {
-          onClose?.();
           if (isTauri()) {
+            if (!isWindow) onClose?.();
             try {
               await api.openCaptureWindow("color");
             } catch (e) {
               toast(`打开取色失败: ${String(e)}`, "error");
             }
           } else {
+            onClose?.();
             setActiveTool("color-picker");
           }
         },
@@ -276,15 +279,36 @@ export function CommandPaletteContent({
         keywords: ["ocr", "text", "vision", "识字", "识别", "文字"],
         icon: <ScanText className="h-4 w-4 text-emerald-500" />,
         run: async () => {
-          onClose?.();
           if (isTauri()) {
+            if (!isWindow) onClose?.();
             try {
               await api.openCaptureWindow("ocr");
             } catch (e) {
               toast(`打开 OCR 截图失败: ${String(e)}`, "error");
             }
           } else {
+            onClose?.();
             setActiveTool("ocr");
+          }
+        },
+      },
+      {
+        id: "act-screen-translate",
+        title: "整页截屏翻译",
+        subtitle: "悬停单击窗口、框选区域或空格全屏原位覆盖翻译",
+        keywords: ["translate", "screen", "page", "ocr", "ai", "翻译", "整页", "截屏", "屏译"],
+        icon: <Languages className="h-4 w-4 text-[#417CDD]" />,
+        run: async () => {
+          if (isTauri()) {
+            if (!isWindow) onClose?.();
+            try {
+              await api.openCaptureWindow("translate");
+            } catch (e) {
+              toast(`打开整页翻译失败: ${String(e)}`, "error");
+            }
+          } else {
+            onClose?.();
+            setActiveTool("translator");
           }
         },
       },
@@ -390,7 +414,7 @@ export function CommandPaletteContent({
       .filter((x) => x.score > 0)
       .sort((a, b) => b.score - a.score)
       .map((x) => x.action);
-  }, [navigateTool, onClose, query, resolvedTheme, setActiveTool, toast, triggerAction, updateSettings]);
+  }, [isWindow, navigateTool, onClose, query, resolvedTheme, setActiveTool, toast, triggerAction, updateSettings]);
 
   const entries = useMemo<PaletteEntry[]>(() => {
     const out: PaletteEntry[] = [];

@@ -5,6 +5,7 @@
 #import <math.h>
 #import <stdbool.h>
 #import <stdint.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -205,10 +206,33 @@ static bool sel_copy_ax_string(AXUIElementRef el, CFStringRef attr, NSString **o
     return false;
 }
 
+static const float kSelAxTimeoutSec = 0.08f;
+
+static void sel_apply_ax_timeout(AXUIElementRef el) {
+    if (el) {
+        AXUIElementSetMessagingTimeout(el, kSelAxTimeoutSec);
+    }
+}
+
+static dispatch_queue_t sel_ax_queue(void) {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL,
+            QOS_CLASS_USER_INITIATED,
+            0
+        );
+        queue = dispatch_queue_create("com.doraemon.selection.ax", attr);
+    });
+    return queue;
+}
+
 static AXUIElementRef sel_copy_focused_element(int32_t pid) {
     AXUIElementRef sysWide = AXUIElementCreateSystemWide();
     AXUIElementRef focused = NULL;
     if (sysWide) {
+        sel_apply_ax_timeout(sysWide);
         CFTypeRef ref = NULL;
         if (AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute, &ref) == kAXErrorSuccess && ref) {
             if (CFGetTypeID(ref) == AXUIElementGetTypeID()) {
@@ -222,6 +246,7 @@ static AXUIElementRef sel_copy_focused_element(int32_t pid) {
     if (!focused && pid > 0) {
         AXUIElementRef appEl = AXUIElementCreateApplication((pid_t)pid);
         if (appEl) {
+            sel_apply_ax_timeout(appEl);
             CFTypeRef ref = NULL;
             if (AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute, &ref) == kAXErrorSuccess && ref) {
                 if (CFGetTypeID(ref) == AXUIElementGetTypeID()) {
@@ -232,6 +257,9 @@ static AXUIElementRef sel_copy_focused_element(int32_t pid) {
             }
             CFRelease(appEl);
         }
+    }
+    if (focused) {
+        sel_apply_ax_timeout(focused);
     }
     return focused;
 }
@@ -446,8 +474,13 @@ static double g_downX = 0.0;
 static double g_downY = 0.0;
 static double g_downTimeSec = 0.0;
 static int32_t g_downPid = 0;
-static bool g_downHasWinFrame = false;
-static CGRect g_downWinFrame;
+static uint64_t g_downSeq = 0;
+static _Atomic uint64_t g_latestDownSeq = 0;
+
+// Owned exclusively by `sel_ax_queue()` to keep blocking AX IPC off the main RunLoop.
+static uint64_t g_axDownSeq = 0;
+static bool g_axDownHasWinFrame = false;
+static CGRect g_axDownWinFrame;
 
 static bool g_popupVisible = false;
 static CGRect g_popupFrame;
@@ -456,11 +489,13 @@ static bool sel_try_get_focused_window_frame(int32_t pid, CGRect *outRect) {
     if (!AXIsProcessTrusted() || pid <= 0) return false;
     AXUIElementRef appEl = AXUIElementCreateApplication((pid_t)pid);
     if (!appEl) return false;
+    sel_apply_ax_timeout(appEl);
     CFTypeRef winRef = NULL;
     bool ok = false;
     if (AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute, &winRef) == kAXErrorSuccess && winRef) {
         if (CFGetTypeID(winRef) == AXUIElementGetTypeID()) {
             AXUIElementRef winEl = (AXUIElementRef)winRef;
+            sel_apply_ax_timeout(winEl);
             CFTypeRef posRef = NULL;
             CFTypeRef sizeRef = NULL;
             CGPoint pos = CGPointZero;
@@ -506,6 +541,7 @@ void doraemon_sel_set_popup_frame(double x, double y, double w, double h, bool v
 }
 
 void doraemon_sel_stop_mouse_monitor(void) {
+    atomic_fetch_add(&g_latestDownSeq, 1);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_mouseMonitor) {
             [NSEvent removeMonitor:g_mouseMonitor];
@@ -542,6 +578,7 @@ void doraemon_sel_start_mouse_monitor(DoraemonSelTriggerFn trigger_cb, DoraemonS
                 type == NSEventTypeScrollWheel ||
                 type == NSEventTypeKeyDown) {
                 g_downActive = false;
+                atomic_fetch_add(&g_latestDownSeq, 1);
                 if (g_popupVisible && g_dismissCb) {
                     g_dismissCb();
                 }
@@ -558,36 +595,60 @@ void doraemon_sel_start_mouse_monitor(DoraemonSelTriggerFn trigger_cb, DoraemonS
                 pid_t frontPid = front ? front.processIdentifier : 0;
                 if (frontPid <= 0 || frontPid == selfPid) {
                     g_downActive = false;
+                    atomic_fetch_add(&g_latestDownSeq, 1);
                     return;
                 }
                 NSEventModifierFlags mods = event.modifierFlags &
                     (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption);
                 if (mods != 0) {
                     g_downActive = false;
+                    atomic_fetch_add(&g_latestDownSeq, 1);
                     return;
                 }
+                uint64_t seq = atomic_fetch_add(&g_latestDownSeq, 1) + 1;
                 g_downActive = true;
                 g_downX = pt.x;
                 g_downY = pt.y;
                 g_downTimeSec = [NSDate timeIntervalSinceReferenceDate];
                 g_downPid = (int32_t)frontPid;
-                g_downHasWinFrame = sel_try_get_focused_window_frame(g_downPid, &g_downWinFrame);
+                g_downSeq = seq;
+                if (AXIsProcessTrusted()) {
+                    int32_t capturedPid = g_downPid;
+                    dispatch_async(sel_ax_queue(), ^{
+                        if (atomic_load(&g_latestDownSeq) != seq) return;
+                        CGRect frame = CGRectZero;
+                        bool ok = sel_try_get_focused_window_frame(capturedPid, &frame);
+                        g_axDownSeq = seq;
+                        g_axDownHasWinFrame = ok;
+                        g_axDownWinFrame = frame;
+                    });
+                }
                 return;
             }
 
             if (type == NSEventTypeLeftMouseUp) {
                 if (!g_downActive) return;
                 g_downActive = false;
+                uint64_t seq = g_downSeq;
 
-                if (sel_point_in_popup(pt)) return;
+                if (sel_point_in_popup(pt)) {
+                    atomic_fetch_add(&g_latestDownSeq, 1);
+                    return;
+                }
 
                 NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
                 pid_t frontPid = front ? front.processIdentifier : 0;
-                if (frontPid <= 0 || frontPid == selfPid) return;
+                if (frontPid <= 0 || frontPid == selfPid) {
+                    atomic_fetch_add(&g_latestDownSeq, 1);
+                    return;
+                }
 
                 NSEventModifierFlags mods = event.modifierFlags &
                     (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption);
-                if (mods != 0) return;
+                if (mods != 0) {
+                    atomic_fetch_add(&g_latestDownSeq, 1);
+                    return;
+                }
 
                 double elapsedMs = ([NSDate timeIntervalSinceReferenceDate] - g_downTimeSec) * 1000.0;
                 double dist = hypot(pt.x - g_downX, pt.y - g_downY);
@@ -595,24 +656,41 @@ void doraemon_sel_start_mouse_monitor(DoraemonSelTriggerFn trigger_cb, DoraemonS
 
                 bool isDragSelect = (dist >= 12.0 && elapsedMs >= 60.0 && elapsedMs <= 10000.0);
                 bool isMultiClickSelect = (clickCount == 2 || clickCount == 3) && dist < 12.0;
-                if (!isDragSelect && !isMultiClickSelect) return;
+                if (!isDragSelect && !isMultiClickSelect) {
+                    atomic_fetch_add(&g_latestDownSeq, 1);
+                    return;
+                }
 
-                // Ignore window move / resize drags so repositioning a window never fires selection capture.
-                if (isDragSelect && g_downHasWinFrame) {
-                    CGRect upWinFrame;
-                    if (sel_try_get_focused_window_frame((int32_t)frontPid, &upWinFrame)) {
-                        if (fabs(upWinFrame.origin.x - g_downWinFrame.origin.x) > 1.5 ||
-                            fabs(upWinFrame.origin.y - g_downWinFrame.origin.y) > 1.5 ||
-                            fabs(upWinFrame.size.width - g_downWinFrame.size.width) > 1.5 ||
-                            fabs(upWinFrame.size.height - g_downWinFrame.size.height) > 1.5) {
-                            return;
+                DoraemonSelTriggerFn cb = g_triggerCb;
+                if (!cb) return;
+
+                if (!isDragSelect || !AXIsProcessTrusted()) {
+                    cb(pt.x, pt.y, (int32_t)frontPid, (int32_t)clickCount);
+                    return;
+                }
+
+                // Ignore window move / resize drags off the main thread so slow AX apps never freeze the UI.
+                int32_t upPid = (int32_t)frontPid;
+                double upX = pt.x;
+                double upY = pt.y;
+                int32_t clicks = (int32_t)clickCount;
+                dispatch_async(sel_ax_queue(), ^{
+                    if (atomic_load(&g_latestDownSeq) != seq) return;
+                    if (g_axDownSeq == seq && g_axDownHasWinFrame) {
+                        CGRect upWinFrame = CGRectZero;
+                        if (sel_try_get_focused_window_frame(upPid, &upWinFrame)) {
+                            if (fabs(upWinFrame.origin.x - g_axDownWinFrame.origin.x) > 1.5 ||
+                                fabs(upWinFrame.origin.y - g_axDownWinFrame.origin.y) > 1.5 ||
+                                fabs(upWinFrame.size.width - g_axDownWinFrame.size.width) > 1.5 ||
+                                fabs(upWinFrame.size.height - g_axDownWinFrame.size.height) > 1.5) {
+                                return;
+                            }
                         }
                     }
-                }
-
-                if (g_triggerCb) {
-                    g_triggerCb(pt.x, pt.y, (int32_t)frontPid, (int32_t)clickCount);
-                }
+                    if (atomic_load(&g_latestDownSeq) == seq) {
+                        cb(upX, upY, upPid, clicks);
+                    }
+                });
             }
         }];
     });

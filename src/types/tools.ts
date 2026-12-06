@@ -1,7 +1,7 @@
 export type ToolCategory = "system" | "media" | "dev" | "daily";
 
 export type ToolId =
-  // System Core (1-7)
+  // System Core (1-7, 32-33)
   | "clipboard"
   | "screenshot"
   | "pin"
@@ -9,6 +9,8 @@ export type ToolId =
   | "ocr"
   | "command-palette"
   | "snippets"
+  | "menubar"
+  | "vpn"
   // Media & Files (8-13)
   | "image-converter"
   | "qrcode"
@@ -39,16 +41,22 @@ export type ToolId =
   // Settings
   | "settings";
 
+export type PermissionKind =
+  | "screen_recording"
+  | "accessibility"
+  | "input_monitoring"
+  | "notifications";
+
 export interface ToolMeta {
   id: ToolId;
-  number: number; // 1..29, 0 for settings
+  number: number; // 1..32, 0 for settings
   name: string;
   enName: string;
   description: string;
   category: ToolCategory | "app";
   icon: string;
   keywords: string[];
-  requiresMacPermission?: ("screen_recording" | "accessibility")[];
+  requiresMacPermission?: PermissionKind[];
   nativeEnhanced?: boolean;
 }
 
@@ -57,6 +65,14 @@ export interface TranslatorConfig {
   apiUrl: string;
   apiKey: string;
   model: string;
+}
+
+export interface TranslatorApiKeyStatus {
+  provider: string;
+  hasKey: boolean;
+  masked: string;
+  storage: "keychain" | "local" | string;
+  configuredProviders: string[];
 }
 
 export interface MenubarConfig {
@@ -183,6 +199,7 @@ export interface AiPopupOpenedPayload {
 export interface AppSettings {
   theme: "system" | "light" | "dark";
   launchAtLogin: boolean;
+  autoConnectVpn: boolean;
   minimizeToTray: boolean;
   startMinimized: boolean;
   clipboardMaxItems: number;
@@ -199,6 +216,7 @@ export interface AppSettings {
 export interface PermissionStatus {
   screenRecording: "granted" | "denied" | "unknown" | "not_required" | string;
   accessibility: "granted" | "denied" | "unknown" | "not_required" | string;
+  inputMonitoring: "granted" | "denied" | "unknown" | "not_required" | string;
 }
 
 export interface PlatformInfo {
@@ -299,6 +317,17 @@ export interface PinItem {
   createdAt: number;
 }
 
+export interface ScreenTranslateItem {
+  id: string;
+  windowLabel: string;
+  dataUrl: string;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  createdAt: number;
+}
+
 export interface ColorHistoryItem {
   id: string;
   hex: string;
@@ -306,9 +335,18 @@ export interface ColorHistoryItem {
   createdAt: number;
 }
 
+export interface OcrBlock {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface OcrResult {
   text: string;
   lines: string[];
+  blocks?: OcrBlock[];
   engine: string;
   durationMs: number;
 }
@@ -753,6 +791,90 @@ export interface MenubarStatusSnapshot {
   sync: SyncOverviewStatus;
 }
 
+export interface VpnFile {
+  name: string;
+  content: string;
+}
+
+export interface VpnInput {
+  id?: string;
+  name: string;
+  files?: VpnFile[];
+  username?: string;
+  password?: string;
+  routes: string[];
+  autoReconnect: boolean;
+  autoConnect?: boolean;
+}
+
+export interface VpnTrafficPoint {
+  time: number;
+  download: number;
+  upload: number;
+}
+
+export interface VpnConnection {
+  id: string;
+  name: string;
+  routes: string[];
+  autoReconnect: boolean;
+  autoConnect: boolean;
+  status: string;
+  phase: string;
+  detail: string;
+  error: string;
+  received: number;
+  sent: number;
+  upload: number;
+  download: number;
+  connectedAt: number | null;
+  disconnectedAt: number | null;
+  warnings: string[];
+  logs?: string[];
+  logCount: number;
+  discoveredRoutes: string[];
+  trafficSession: number;
+  sampleCount: number;
+  history: VpnTrafficPoint[];
+}
+
+export interface VpnTrafficUpdate extends Pick<
+  VpnConnection,
+  "id" | "trafficSession" | "sampleCount" | "received" | "sent" | "upload" | "download" | "logCount"
+> {
+  samples: VpnTrafficPoint[];
+}
+
+export interface VpnEditPayload {
+  files: VpnFile[];
+  username: string;
+}
+
+export interface VpnHelperStatus {
+  installed: boolean;
+  version: string | null;
+  outdated: boolean;
+}
+
+export interface VpnBinaryInfo {
+  binary?: string | null;
+  version?: string | null;
+  error?: string | null;
+}
+
+export interface VpnDiagnostics {
+  binary: VpnBinaryInfo;
+  defaultRoute: string;
+  routeTable: string;
+  helper: VpnHelperStatus;
+}
+
+export interface VpnLogLinePayload {
+  id: string;
+  line: string;
+  logCount: number;
+}
+
 export interface ToolHandoff {
   target: ToolId;
   imageDataUrl?: string;
@@ -764,6 +886,7 @@ export interface ToolHandoff {
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: "system",
   launchAtLogin: false,
+  autoConnectVpn: false,
   minimizeToTray: true,
   startMinimized: false,
   clipboardMaxItems: 500,
@@ -784,6 +907,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     screenshot: "CmdOrCtrl+Shift+A",
     color_picker: "CmdOrCtrl+Shift+C",
     ocr: "CmdOrCtrl+Shift+O",
+    screen_translate: "CmdOrCtrl+Alt+T",
     pin_clipboard: "CmdOrCtrl+Shift+P",
     win_left: "Alt+Ctrl+Left",
     win_right: "Alt+Ctrl+Right",

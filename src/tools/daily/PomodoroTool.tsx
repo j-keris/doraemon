@@ -11,7 +11,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { Badge, Button, SectionCard, ToolShell } from "@/components/ui";
+import { Badge, Button, PermissionNotice, SectionCard, ToolShell } from "@/components/ui";
 import { api, isTauri, sendDesktopNotification } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type { PomodoroStats } from "@/types/tools";
@@ -207,6 +207,22 @@ const MODE_META: Record<
 
 export default function PomodoroTool() {
   const toast = useAppStore((s) => s.toast);
+  const activeTool = useAppStore((s) => s.activeTool);
+  const [notifMissing, setNotifMissing] = useState(false);
+
+  useEffect(() => {
+    if (!isTauri() || activeTool !== "pomodoro") return;
+    let alive = true;
+    void import("@tauri-apps/plugin-notification")
+      .then((mod) => mod.isPermissionGranted())
+      .then((granted) => {
+        if (alive) setNotifMissing(!granted);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [activeTool]);
 
   const [prefs, setPrefs] = useState<PomodoroPrefs>(loadPrefs);
   const [mode, setMode] = useState<TimerMode>("focus");
@@ -467,7 +483,13 @@ export default function PomodoroTool() {
         </>
       }
     >
-      <div className="mx-auto grid max-w-5xl gap-5 lg:grid-cols-[1.25fr_1fr]">
+      <div className="mx-auto max-w-5xl space-y-4">
+        <PermissionNotice
+          kind="notifications"
+          when={notifMissing}
+          message="尚未开启系统通知权限，专注结束与久坐提醒可能无法弹出系统通知。"
+        />
+        <div className="grid gap-5 lg:grid-cols-[1.25fr_1fr]">
         {/* Left: Main Timer Card */}
         <div className="flex flex-col items-center rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-6">
           {/* Mode Tabs */}
@@ -823,6 +845,7 @@ export default function PomodoroTool() {
               })}
             </div>
           </SectionCard>
+        </div>
         </div>
       </div>
     </ToolShell>

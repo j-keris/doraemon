@@ -62,17 +62,39 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function sortJsonKeysDeep(value: unknown): unknown {
+export function sortJsonKeysDeep(value: unknown, seen: WeakSet<object> = new WeakSet()): unknown {
   if (Array.isArray(value)) {
-    return value.map((item) => sortJsonKeysDeep(item));
+    if (seen.has(value)) {
+      throw new Error("检测到循环引用，无法递归排序键");
+    }
+    seen.add(value);
+    try {
+      return value.map((item) => sortJsonKeysDeep(item, seen));
+    } finally {
+      seen.delete(value);
+    }
   }
   if (isPlainObject(value)) {
-    const sorted: Record<string, unknown> = {};
-    const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    for (const key of keys) {
-      sorted[key] = sortJsonKeysDeep(value[key]);
+    if (seen.has(value)) {
+      throw new Error("检测到循环引用，无法递归排序键");
     }
-    return sorted;
+    seen.add(value);
+    try {
+      const sorted: Record<string, unknown> = {};
+      const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      for (const key of keys) {
+        // Use defineProperty so literal keys like "__proto__" stay own enumerable properties.
+        Object.defineProperty(sorted, key, {
+          value: sortJsonKeysDeep(value[key], seen),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return sorted;
+    } finally {
+      seen.delete(value);
+    }
   }
   return value;
 }
@@ -112,6 +134,7 @@ export function jsonToTypeScript(value: unknown, rootName = "Root"): string {
   const interfaces: { name: string; body: string }[] = [];
   const usedNames = new Set<string>();
   const bodyToName = new Map<string, string>();
+  const seen = new WeakSet<object>();
 
   function reserveName(preferred: string): string {
     const base = toPascalCase(preferred, "Item");
@@ -145,10 +168,15 @@ export function jsonToTypeScript(value: unknown, rootName = "Root"): string {
     preferredName: string,
     forceName = false,
   ): string {
+    const freshObjects = objects.filter((obj) => !seen.has(obj));
+    if (freshObjects.length === 0) {
+      return "unknown";
+    }
     const fieldMap = new Map<string, MergedField>();
-    const total = objects.length;
+    const total = freshObjects.length;
 
-    for (const obj of objects) {
+    for (const obj of freshObjects) {
+      seen.add(obj);
       for (const [k, v] of Object.entries(obj)) {
         const entry = fieldMap.get(k);
         if (entry) {
@@ -160,21 +188,27 @@ export function jsonToTypeScript(value: unknown, rootName = "Root"): string {
       }
     }
 
-    if (fieldMap.size === 0) {
-      if (forceName) {
-        return registerInterface(preferredName, "{\n  [key: string]: unknown;\n}", true);
+    try {
+      if (fieldMap.size === 0) {
+        if (forceName) {
+          return registerInterface(preferredName, "{\n  [key: string]: unknown;\n}", true);
+        }
+        return "Record<string, unknown>";
       }
-      return "Record<string, unknown>";
-    }
 
-    const lines: string[] = ["{"];
-    for (const [k, field] of fieldMap.entries()) {
-      const optional = field.count < total;
-      const typeStr = inferUnionType(field.values, toPascalCase(k, "Field"));
-      lines.push(`  ${formatTsKey(k)}${optional ? "?" : ""}: ${typeStr};`);
+      const lines: string[] = ["{"];
+      for (const [k, field] of fieldMap.entries()) {
+        const optional = field.count < total;
+        const typeStr = inferUnionType(field.values, toPascalCase(k, "Field"));
+        lines.push(`  ${formatTsKey(k)}${optional ? "?" : ""}: ${typeStr};`);
+      }
+      lines.push("}");
+      return registerInterface(preferredName, lines.join("\n"), forceName);
+    } finally {
+      for (const obj of freshObjects) {
+        seen.delete(obj);
+      }
     }
-    lines.push("}");
-    return registerInterface(preferredName, lines.join("\n"), forceName);
   }
 
   function inferUnionType(values: unknown[], hint: string): string {
@@ -196,16 +230,35 @@ export function jsonToTypeScript(value: unknown, rootName = "Root"): string {
 
     const parts: string[] = [];
     if (objects.length > 0) {
-      parts.push(buildObjectInterface(objects, hint));
+      const hasCyclicObject = objects.some((obj) => seen.has(obj));
+      const freshObjects = hasCyclicObject ? objects.filter((obj) => !seen.has(obj)) : objects;
+      if (freshObjects.length > 0) {
+        parts.push(buildObjectInterface(freshObjects, hint));
+      }
+      if (hasCyclicObject) {
+        parts.push("unknown");
+      }
     }
     if (arrays.length > 0) {
-      const flatItems = arrays.flat();
-      const itemHint = toPascalCase(singularize(hint), "Item");
-      if (flatItems.length === 0) {
+      const hasCyclicArray = arrays.some((arr) => seen.has(arr));
+      const freshArrays = hasCyclicArray ? arrays.filter((arr) => !seen.has(arr)) : arrays;
+      if (freshArrays.length > 0) {
+        for (const arr of freshArrays) seen.add(arr);
+        try {
+          const flatItems = freshArrays.flat();
+          const itemHint = toPascalCase(singularize(hint), "Item");
+          if (flatItems.length === 0) {
+            parts.push("unknown[]");
+          } else {
+            const inner = inferUnionType(flatItems, itemHint);
+            parts.push(inner.includes(" | ") ? `(${inner})[]` : `${inner}[]`);
+          }
+        } finally {
+          for (const arr of freshArrays) seen.delete(arr);
+        }
+      }
+      if (hasCyclicArray) {
         parts.push("unknown[]");
-      } else {
-        const inner = inferUnionType(flatItems, itemHint);
-        parts.push(inner.includes(" | ") ? `(${inner})[]` : `${inner}[]`);
       }
     }
     for (const p of primitives) {

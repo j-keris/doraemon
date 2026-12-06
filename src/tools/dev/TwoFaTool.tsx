@@ -23,7 +23,6 @@ import {
 import {
   Badge,
   Button,
-  CopyButton,
   EmptyState,
   SectionCard,
   ToolShell,
@@ -39,7 +38,7 @@ import {
   type OtpAlgorithm,
   type OtpType,
 } from "@/lib/otpUtils";
-import { api, copyText, isTauri, pickFiles } from "@/lib/tauri";
+import { api, copySensitiveText, isTauri, pickFiles } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 
 interface BarcodeDetectorLike {
@@ -105,6 +104,56 @@ function getTotpProgress(nowMs: number, period: number): {
   };
 }
 
+function SensitiveCopyButton({
+  text,
+  label = "复制",
+  copiedLabel = "已复制",
+  toastLabel,
+  onCopied,
+  disabled = false,
+}: {
+  text: string;
+  label?: string;
+  copiedLabel?: string;
+  toastLabel: string;
+  onCopied: (value: string, label: string) => Promise<boolean>;
+  disabled?: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const handleClick = async () => {
+    if (!text || disabled) return;
+    const ok = await onCopied(text, toastLabel);
+    if (!ok) return;
+    setCopied(true);
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setCopied(false), 1400);
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={() => void handleClick()}
+      disabled={disabled || !text}
+      className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-color)] bg-black/[0.03] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--cindy-border-strong)] hover:bg-black/[0.06] hover:text-[var(--text-primary)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-38 dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
+    >
+      {copied ? (
+        <Check className="h-3.5 w-3.5 text-emerald-500" />
+      ) : (
+        <Copy className="h-3.5 w-3.5 opacity-80" />
+      )}
+      <span>{copied ? copiedLabel : label}</span>
+    </button>
+  );
+}
+
 function OtpAccountCard({
   account,
   nowMs,
@@ -114,7 +163,7 @@ function OtpAccountCard({
   account: OtpAccount;
   nowMs: number;
   defaultExpanded: boolean;
-  onCopyCode: (value: string, label: string) => void;
+  onCopyCode: (value: string, label: string) => Promise<boolean>;
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [showSecret, setShowSecret] = useState(false);
@@ -226,11 +275,23 @@ function OtpAccountCard({
 
   const handleQuickCopy = (value: string, key: "code" | "next", label: string) => {
     if (!value) return;
-    onCopyCode(value, label);
-    setCopiedKey(key);
-    window.setTimeout(() => {
-      setCopiedKey((prev) => (prev === key ? null : prev));
-    }, 1200);
+    void onCopyCode(value, label).then((ok) => {
+      if (!ok) return;
+      setCopiedKey(key);
+      window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 1200);
+    });
+  };
+
+  const handleInterceptCopy = (e: React.ClipboardEvent<HTMLElement>, fallbackText: string, label: string) => {
+    if (!isTauri()) return;
+    e.preventDefault();
+    const selected = window.getSelection()?.toString() ?? "";
+    const payload = selected || fallbackText;
+    if (payload) {
+      void onCopyCode(payload, label);
+    }
   };
 
   const expiringSoon = totpTiming !== null && totpTiming.remaining <= 5;
@@ -394,8 +455,18 @@ function OtpAccountCard({
         {/* Action footer */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
-            <CopyButton text={account.secretBase32} label="复制密钥" size="xs" />
-            <CopyButton text={canonicalUri} label="复制 otpauth URI" size="xs" />
+            <SensitiveCopyButton
+              text={account.secretBase32}
+              label="复制密钥"
+              toastLabel="密钥"
+              onCopied={onCopyCode}
+            />
+            <SensitiveCopyButton
+              text={canonicalUri}
+              label="复制 otpauth URI"
+              toastLabel="otpauth URI"
+              onCopied={onCopyCode}
+            />
             <Button
               size="xs"
               variant={showQr ? "primary" : "secondary"}
@@ -478,14 +549,37 @@ function OtpAccountCard({
                     )}
                   </button>
                 </div>
-                <div className="mt-1 font-mono text-[12px] break-all text-[var(--text-primary)] select-all">
+                <div
+                  onCopy={(e) =>
+                    handleInterceptCopy(
+                      e,
+                      showSecret ? account.secretBase32 : maskSecret(account.secretBase32),
+                      "密钥",
+                    )
+                  }
+                  className="mt-1 font-mono text-[12px] break-all text-[var(--text-primary)] select-all"
+                >
                   {showSecret ? account.secretBase32 : maskSecret(account.secretBase32)}
                 </div>
               </div>
 
               <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2">
                 <div className="text-[10.5px] text-[var(--text-muted)]">标准 otpauth:// URI</div>
-                <div className="mt-1 font-mono text-[11.5px] break-all text-[var(--text-secondary)] select-all">
+                <div
+                  onCopy={(e) =>
+                    handleInterceptCopy(
+                      e,
+                      showSecret
+                        ? canonicalUri
+                        : canonicalUri.replace(
+                            /secret=[^&]+/i,
+                            `secret=${encodeURIComponent(maskSecret(account.secretBase32))}`,
+                          ),
+                      "otpauth URI",
+                    )
+                  }
+                  className="mt-1 font-mono text-[11.5px] break-all text-[var(--text-secondary)] select-all"
+                >
                   {showSecret
                     ? canonicalUri
                     : canonicalUri.replace(
@@ -699,12 +793,23 @@ export default function TwoFaTool() {
   };
 
   const handleCopyCode = useCallback(
-    (value: string, label: string) => {
-      void copyText(value)
-        .then(() => toast(`已复制${label}`, "success"))
-        .catch((err) => toast(`复制失败: ${String(err)}`, "error"));
+    async (value: string, label: string): Promise<boolean> => {
+      try {
+        const concealed = await copySensitiveText(value);
+        if (native && concealed) {
+          toast(`已安全复制${label}（不写入剪贴板历史）`, "success");
+        } else if (native) {
+          toast(`已复制${label}`, "info");
+        } else {
+          toast(`已复制${label}`, "success");
+        }
+        return true;
+      } catch (err) {
+        toast(`复制失败: ${String(err)}`, "error");
+        return false;
+      }
     },
-    [toast],
+    [native, toast],
   );
 
   const allCanonicalUris = useMemo(
@@ -801,6 +906,15 @@ export default function TwoFaTool() {
             <textarea
               value={rawInput}
               onChange={(e) => setRawInput(e.target.value)}
+              onCopy={(e) => {
+                if (!native) return;
+                const el = e.currentTarget;
+                const start = el.selectionStart ?? 0;
+                const end = el.selectionEnd ?? 0;
+                if (end <= start) return;
+                e.preventDefault();
+                void handleCopyCode(el.value.slice(start, end), "密钥内容");
+              }}
               rows={3}
               spellCheck={false}
               placeholder={
@@ -928,10 +1042,11 @@ export default function TwoFaTool() {
                 <Badge tone="green">{parsed.accounts.length} 个账户</Badge>
               </div>
               {parsed.accounts.length > 1 && (
-                <CopyButton
+                <SensitiveCopyButton
                   text={allCanonicalUris}
                   label="复制全部 otpauth:// URI"
-                  size="xs"
+                  toastLabel="全部 otpauth:// URI"
+                  onCopied={handleCopyCode}
                 />
               )}
             </div>

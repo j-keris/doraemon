@@ -362,15 +362,10 @@ export default function FileSyncTool() {
   }, [refreshData]);
 
   const handleToggleService = async (enabled: boolean) => {
-    await updateSettings({ sync: { ...settings.sync, enabled } });
     try {
-      const addr = await api.restartSyncServer();
+      await updateSettings({ sync: { ...settings.sync, enabled } });
       toast(
-        enabled
-          ? addr
-            ? `同步服务已监听 ${addr}`
-            : "已启用同步服务，等待 Tailscale 上线"
-          : "已停止同步服务",
+        enabled ? "已启用同步服务，正在启动监听…" : "已停止同步服务",
         "success",
       );
     } catch (e) {
@@ -1295,7 +1290,9 @@ export default function FileSyncTool() {
                               ? { label: "触发删除保护", tone: "red" as const }
                               : f.lastStatus === "error"
                                 ? { label: "异常", tone: "red" as const }
-                                : { label: "待首次同步", tone: "neutral" as const };
+                                : f.lastStatus === "interrupted"
+                                  ? { label: "上次已中断", tone: "amber" as const }
+                                  : { label: "待首次同步", tone: "neutral" as const };
                     const modeMeta = MODE_OPTIONS.find((m) => m.value === f.mode) ?? MODE_OPTIONS[0];
                     const ModeIcon =
                       f.mode === "send_only"

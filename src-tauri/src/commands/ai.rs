@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
-const BAR_WIDTH: f64 = 452.0;
+const BAR_WIDTH: f64 = 524.0;
 const BAR_HEIGHT: f64 = 56.0;
 const PANEL_WIDTH: f64 = 480.0;
 const PANEL_HEIGHT: f64 = 560.0;
@@ -19,12 +19,8 @@ const CURSOR_GAP_BELOW: f64 = 18.0;
 const MAX_SELECTION_CHARS: usize = 24_000;
 const BLUR_DEBOUNCE_MS: i64 = 240;
 
-#[cfg(target_os = "macos")]
-const KEYCHAIN_SERVICE: &str = "com.doraemon.toolbox";
-#[cfg(target_os = "macos")]
-const KEYCHAIN_ACCOUNT: &str = "ai_openai_api_key";
-#[cfg(not(target_os = "macos"))]
-const LOCAL_KEY_DB_SLOT: &str = "ai_openai_api_key";
+const AI_KEY_ACCOUNT: &str = "ai_openai_api_key";
+const TRANSLATOR_OPENAI_KEY_ACCOUNT: &str = "translator_api_key_openai";
 
 static GLOBAL_APP_HANDLE: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
 static LAST_POPUP_PAYLOAD: OnceLock<Mutex<Option<AiPopupOpenedPayload>>> = OnceLock::new();
@@ -42,19 +38,6 @@ static SUPPRESS_BLUR_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
 #[cfg(target_os = "macos")]
 extern "C" {
     fn doraemon_sel_free_str(ptr: *mut std::ffi::c_char);
-    fn doraemon_keychain_set(
-        service: *const std::ffi::c_char,
-        account: *const std::ffi::c_char,
-        secret: *const std::ffi::c_char,
-    ) -> bool;
-    fn doraemon_keychain_get(
-        service: *const std::ffi::c_char,
-        account: *const std::ffi::c_char,
-    ) -> *mut std::ffi::c_char;
-    fn doraemon_keychain_delete(
-        service: *const std::ffi::c_char,
-        account: *const std::ffi::c_char,
-    ) -> bool;
     fn doraemon_sel_app_info_json(pid: i32) -> *mut std::ffi::c_char;
     fn doraemon_sel_order_front_inactive(ns_win_ptr: *mut std::ffi::c_void);
     fn doraemon_sel_inspect_ax_json(pid: i32) -> *mut std::ffi::c_char;
@@ -148,83 +131,31 @@ pub fn mask_api_key(key: &str) -> String {
 }
 
 fn read_stored_api_key(state: &AppState) -> String {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = state;
-        let Ok(svc) = std::ffi::CString::new(KEYCHAIN_SERVICE) else {
-            return String::new();
-        };
-        let Ok(acct) = std::ffi::CString::new(KEYCHAIN_ACCOUNT) else {
-            return String::new();
-        };
-        unsafe { take_c_string(doraemon_keychain_get(svc.as_ptr(), acct.as_ptr())) }
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        // shortcut: non-macOS builds store AI API key in a dedicated SQLite row excluded from app_settings JSON; upgrade to `keyring` crate if OS vault encryption is needed on Windows/Linux.
-        let Ok(conn) = state.db.conn.lock() else {
-            return String::new();
-        };
-        conn.query_row(
-            "SELECT value FROM settings WHERE key = ?1",
-            rusqlite::params![LOCAL_KEY_DB_SLOT],
-            |r| r.get::<_, String>(0),
-        )
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
-    }
+    crate::db::secret_get_with_db(
+        state,
+        AI_KEY_ACCOUNT,
+        crate::db::KEYCHAIN_SERVICE,
+        AI_KEY_ACCOUNT,
+    )
+    .unwrap_or_default()
 }
 
 fn write_stored_api_key(state: &AppState, raw: &str) -> Result<(), String> {
-    let trimmed = raw.trim();
-    #[cfg(target_os = "macos")]
-    {
-        let _ = state;
-        let svc = std::ffi::CString::new(KEYCHAIN_SERVICE).map_err(|e| e.to_string())?;
-        let acct = std::ffi::CString::new(KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
-        let ok = if trimmed.is_empty() {
-            unsafe { doraemon_keychain_delete(svc.as_ptr(), acct.as_ptr()) }
-        } else {
-            let sec = std::ffi::CString::new(trimmed)
-                .map_err(|_| "API Key 包含无效空字符".to_string())?;
-            unsafe { doraemon_keychain_set(svc.as_ptr(), acct.as_ptr(), sec.as_ptr()) }
-        };
-        if !ok {
-            return Err("写入 macOS 钥匙串失败，请检查系统钥匙串访问权限".to_string());
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        if trimmed.is_empty() {
-            conn.execute(
-                "DELETE FROM settings WHERE key = ?1",
-                rusqlite::params![LOCAL_KEY_DB_SLOT],
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-            conn.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-                rusqlite::params![LOCAL_KEY_DB_SLOT, trimmed],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
+    crate::db::secret_set_with_db(
+        state,
+        AI_KEY_ACCOUNT,
+        crate::db::KEYCHAIN_SERVICE,
+        AI_KEY_ACCOUNT,
+        raw,
+    )?;
+    Ok(())
 }
 
 fn build_key_status(key: &str) -> AiKeyStatus {
     AiKeyStatus {
         has_key: !key.is_empty(),
         masked: mask_api_key(key),
-        storage: if cfg!(target_os = "macos") {
-            "keychain".to_string()
-        } else {
-            "local".to_string()
-        },
+        storage: crate::db::secret_storage_kind().to_string(),
     }
 }
 
@@ -238,6 +169,23 @@ pub fn get_ai_key_status(state: State<'_, AppState>) -> AiKeyStatus {
 pub fn save_ai_api_key(state: State<'_, AppState>, api_key: String) -> Result<AiKeyStatus, String> {
     write_stored_api_key(&state, &api_key)?;
     let key = read_stored_api_key(&state);
+    Ok(build_key_status(&key))
+}
+
+#[tauri::command]
+pub fn import_ai_key_from_translator(state: State<'_, AppState>) -> Result<AiKeyStatus, String> {
+    // Ensure any legacy plaintext translator.api_key is migrated first.
+    let mut settings = state.db.load_settings();
+    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
+
+    let key = crate::db::secret_get_with_db(
+        &state,
+        TRANSLATOR_OPENAI_KEY_ACCOUNT,
+        crate::db::KEYCHAIN_SERVICE,
+        TRANSLATOR_OPENAI_KEY_ACCOUNT,
+    )
+    .ok_or_else(|| "翻译工具中未找到已保存的 OpenAI API Key".to_string())?;
+    write_stored_api_key(&state, &key)?;
     Ok(build_key_status(&key))
 }
 
@@ -434,23 +382,40 @@ pub fn parse_sse_line(line: &str) -> ParsedSseLine {
     }
 }
 
-pub fn cancel_all_streams_in_map(map: &Mutex<HashMap<String, Arc<tokio::sync::Notify>>>) {
-    if let Ok(mut guard) = map.lock() {
-        for (_, notify) in guard.drain() {
-            notify.notify_waiters();
+pub type StreamCancelSender = Arc<tokio::sync::watch::Sender<bool>>;
+
+async fn wait_stream_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
         }
     }
 }
 
-#[tauri::command]
-pub fn cancel_ai_stream(state: State<'_, AppState>, request_id: String) -> bool {
-    if let Ok(mut guard) = state.ai_streams.lock() {
-        if let Some(notify) = guard.remove(&request_id) {
-            notify.notify_waiters();
+pub fn cancel_all_streams_in_map(map: &Mutex<HashMap<String, StreamCancelSender>>) {
+    if let Ok(mut guard) = map.lock() {
+        for (_, tx) in guard.drain() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+fn cancel_stream_in_map(map: &Mutex<HashMap<String, StreamCancelSender>>, request_id: &str) -> bool {
+    if let Ok(mut guard) = map.lock() {
+        if let Some(tx) = guard.remove(request_id) {
+            let _ = tx.send(true);
             return true;
         }
     }
     false
+}
+
+#[tauri::command]
+pub fn cancel_ai_stream(state: State<'_, AppState>, request_id: String) -> bool {
+    cancel_stream_in_map(&state.ai_streams, &request_id)
 }
 
 #[tauri::command]
@@ -606,11 +571,12 @@ pub async fn start_ai_chat_stream(
     }
     let api_key = resolve_effective_api_key(&state, &base, None)?;
 
-    let cancel = Arc::new(tokio::sync::Notify::new());
+    let (cancel_tx_raw, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let cancel_tx = Arc::new(cancel_tx_raw);
     {
         let mut guard = state.ai_streams.lock().map_err(|e| e.to_string())?;
-        if let Some(prev) = guard.insert(req_id.clone(), cancel.clone()) {
-            prev.notify_waiters();
+        if let Some(prev) = guard.insert(req_id.clone(), cancel_tx.clone()) {
+            let _ = prev.send(true);
         }
     }
 
@@ -624,7 +590,9 @@ pub async fn start_ai_chat_stream(
         .collect();
     if sanitized_msgs.is_empty() {
         if let Ok(mut guard) = state.ai_streams.lock() {
-            guard.remove(&req_id);
+            if guard.get(&req_id).is_some_and(|v| Arc::ptr_eq(v, &cancel_tx)) {
+                guard.remove(&req_id);
+            }
         }
         return Err("没有有效的对话消息".to_string());
     }
@@ -649,7 +617,7 @@ pub async fn start_ai_chat_stream(
             Ok(c) => c,
             Err(e) => {
                 emit_event("error", None, Some(format!("初始化请求失败: {e}")));
-                remove_stream_entry(&app_clone, &req_id, &cancel);
+                remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                 return;
             }
         };
@@ -669,9 +637,9 @@ pub async fn start_ai_chat_stream(
         }
 
         let resp_res = tokio::select! {
-            _ = cancel.notified() => {
+            _ = wait_stream_cancelled(&mut cancel_rx) => {
                 emit_event("aborted", None, None);
-                remove_stream_entry(&app_clone, &req_id, &cancel);
+                remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                 return;
             }
             r = tokio::time::timeout(Duration::from_secs(35), req.send()) => r,
@@ -681,12 +649,12 @@ pub async fn start_ai_chat_stream(
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 emit_event("error", None, Some(format!("网络请求失败: {e}")));
-                remove_stream_entry(&app_clone, &req_id, &cancel);
+                remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                 return;
             }
             Err(_) => {
                 emit_event("error", None, Some("请求超时，请检查接口地址与网络".to_string()));
-                remove_stream_entry(&app_clone, &req_id, &cancel);
+                remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                 return;
             }
         };
@@ -700,15 +668,45 @@ pub async fn start_ai_chat_stream(
             .to_ascii_lowercase();
 
         if !status.is_success() {
-            let err_body = resp.text().await.unwrap_or_default();
+            let err_body = tokio::select! {
+                _ = wait_stream_cancelled(&mut cancel_rx) => {
+                    emit_event("aborted", None, None);
+                    remove_stream_entry(&app_clone, &req_id, &cancel_tx);
+                    return;
+                }
+                t = tokio::time::timeout(Duration::from_secs(30), resp.text()) => {
+                    t.ok().and_then(Result::ok).unwrap_or_default()
+                }
+            };
             emit_event("error", None, Some(extract_api_error_message(status, &err_body)));
-            remove_stream_entry(&app_clone, &req_id, &cancel);
+            remove_stream_entry(&app_clone, &req_id, &cancel_tx);
             return;
         }
 
         // Graceful fallback if an OpenAI-compatible proxy returns plain JSON instead of SSE.
         if content_type.contains("application/json") {
-            let raw_text = resp.text().await.unwrap_or_default();
+            let raw_text = tokio::select! {
+                _ = wait_stream_cancelled(&mut cancel_rx) => {
+                    emit_event("aborted", None, None);
+                    remove_stream_entry(&app_clone, &req_id, &cancel_tx);
+                    return;
+                }
+                t = tokio::time::timeout(Duration::from_secs(30), resp.text()) => {
+                    match t {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
+                            emit_event("error", None, Some(format!("读取响应失败: {e}")));
+                            remove_stream_entry(&app_clone, &req_id, &cancel_tx);
+                            return;
+                        }
+                        Err(_) => {
+                            emit_event("error", None, Some("读取模型响应超时".to_string()));
+                            remove_stream_entry(&app_clone, &req_id, &cancel_tx);
+                            return;
+                        }
+                    }
+                }
+            };
             if let Ok(json) = serde_json::from_str::<Value>(&raw_text) {
                 if let Some(msg) = json
                     .pointer("/choices/0/message/content")
@@ -716,17 +714,17 @@ pub async fn start_ai_chat_stream(
                 {
                     emit_event("delta", Some(msg.to_string()), None);
                     emit_event("done", None, None);
-                    remove_stream_entry(&app_clone, &req_id, &cancel);
+                    remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                     return;
                 }
                 if let Some(err_msg) = json.pointer("/error/message").and_then(|v| v.as_str()) {
                     emit_event("error", None, Some(err_msg.to_string()));
-                    remove_stream_entry(&app_clone, &req_id, &cancel);
+                    remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                     return;
                 }
             }
             emit_event("error", None, Some("模型返回了无法解析的 JSON 响应".to_string()));
-            remove_stream_entry(&app_clone, &req_id, &cancel);
+            remove_stream_entry(&app_clone, &req_id, &cancel_tx);
             return;
         }
 
@@ -735,9 +733,9 @@ pub async fn start_ai_chat_stream(
 
         loop {
             let next_chunk = tokio::select! {
-                _ = cancel.notified() => {
+                _ = wait_stream_cancelled(&mut cancel_rx) => {
                     emit_event("aborted", None, None);
-                    remove_stream_entry(&app_clone, &req_id, &cancel);
+                    remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                     return;
                 }
                 c = tokio::time::timeout(Duration::from_secs(60), resp.chunk()) => c,
@@ -762,7 +760,7 @@ pub async fn start_ai_chat_stream(
                             }
                             ParsedSseLine::Error(msg) => {
                                 emit_event("error", None, Some(msg));
-                                remove_stream_entry(&app_clone, &req_id, &cancel);
+                                remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                                 return;
                             }
                         }
@@ -786,25 +784,25 @@ pub async fn start_ai_chat_stream(
                 }
                 Ok(Err(e)) => {
                     emit_event("error", None, Some(format!("读取流式响应中断: {e}")));
-                    remove_stream_entry(&app_clone, &req_id, &cancel);
+                    remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                     return;
                 }
                 Err(_) => {
                     emit_event("error", None, Some("模型响应超时（超过 60 秒无输出）".to_string()));
-                    remove_stream_entry(&app_clone, &req_id, &cancel);
+                    remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                     return;
                 }
             }
         }
 
         emit_event("done", None, None);
-        remove_stream_entry(&app_clone, &req_id, &cancel);
+        remove_stream_entry(&app_clone, &req_id, &cancel_tx);
     });
 
     Ok(())
 }
 
-fn remove_stream_entry(app: &AppHandle, req_id: &str, expected: &Arc<tokio::sync::Notify>) {
+fn remove_stream_entry(app: &AppHandle, req_id: &str, expected: &StreamCancelSender) {
     let state = app.state::<AppState>();
     if let Ok(mut guard) = state.ai_streams.lock() {
         if guard.get(req_id).is_some_and(|v| Arc::ptr_eq(v, expected)) {
@@ -1081,7 +1079,7 @@ pub fn get_ai_popup_state() -> Option<AiPopupOpenedPayload> {
 }
 
 #[tauri::command]
-pub fn open_ai_popup_with_text(
+pub async fn open_ai_popup_with_text(
     app: AppHandle,
     text: String,
     action: Option<String>,
@@ -1093,15 +1091,39 @@ pub fn open_ai_popup_with_text(
         Some("bar") => "bar",
         _ => "panel",
     };
-    show_ai_popup_internal(
-        &app,
-        text,
-        source_app.unwrap_or_else(|| "Doraemon".to_string()),
-        front,
-        resolved_mode,
-        action,
-        None,
-    )
+    let source = source_app.unwrap_or_else(|| "Doraemon".to_string());
+
+    #[cfg(target_os = "macos")]
+    {
+        // Dispatch AppKit work-area & window construction onto the main thread asynchronously
+        // so the IPC command never blocks main/Tokio threads and NSScreen stays main-thread safe.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app_main = app.clone();
+        app.run_on_main_thread(move || {
+            let res = show_ai_popup_internal(
+                &app_main,
+                text,
+                source,
+                front,
+                resolved_mode,
+                action,
+                None,
+            );
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("调度打开 AI 浮窗失败: {e}"))?;
+        rx.await
+            .map_err(|_| "打开 AI 浮窗任务已中断".to_string())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Avoid Windows WebView2 deadlock by building the window from a blocking worker thread.
+        tauri::async_runtime::spawn_blocking(move || {
+            show_ai_popup_internal(&app, text, source, front, resolved_mode, action, None)
+        })
+        .await
+        .map_err(|e| format!("打开 AI 浮窗任务异常中断: {e}"))?
+    }
 }
 
 #[tauri::command]
@@ -1142,15 +1164,17 @@ pub fn set_ai_popup_pinned(pinned: bool) -> bool {
 }
 
 #[tauri::command]
-pub fn paste_ai_result(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    text: String,
-) -> Result<bool, String> {
+pub async fn paste_ai_result(app: AppHandle, text: String) -> Result<bool, String> {
     if text.is_empty() {
         return Ok(false);
     }
-    crate::commands::clipboard::write_text_to_clipboard(&state, &text)?;
+    let app_for_copy = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_for_copy.state::<AppState>();
+        crate::commands::clipboard::write_text_to_clipboard(&state, &text)
+    })
+    .await
+    .map_err(|e| format!("写入剪贴板任务异常中断: {e}"))??;
 
     #[cfg(target_os = "macos")]
     {
@@ -1160,13 +1184,16 @@ pub fn paste_ai_result(
         }
         hide_ai_popup_internal(&app, false);
         let _ = crate::commands::clipboard::macos_activate_pid(pid);
-        std::thread::sleep(Duration::from_millis(90));
-        let posted = unsafe { doraemon_cb_post_cmd_v(pid) };
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let posted = tauri::async_runtime::spawn_blocking(move || unsafe {
+            doraemon_cb_post_cmd_v(pid)
+        })
+        .await
+        .map_err(|e| format!("发送粘贴按键失败: {e}"))?;
         Ok(posted)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = app;
         Ok(false)
     }
 }
@@ -1552,5 +1579,45 @@ mod tests {
         assert_eq!(mask_api_key(""), "");
         assert_eq!(mask_api_key("short"), "••••••");
         assert_eq!(mask_api_key("sk-1234567890abcd"), "sk-1••••••••abcd");
+    }
+
+    #[test]
+    fn watch_cancel_preserves_early_signal_and_cancels_all_streams() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let map: Mutex<HashMap<String, StreamCancelSender>> = Mutex::new(HashMap::new());
+            let (tx1, mut rx1) = tokio::sync::watch::channel(false);
+            let tx1 = Arc::new(tx1);
+            map.lock().unwrap().insert("req-1".to_string(), tx1.clone());
+
+            // Cancel BEFORE the consumer enters `wait_stream_cancelled` (used to lose signal with Notify::notify_waiters).
+            assert!(cancel_stream_in_map(&map, "req-1"));
+            assert!(!cancel_stream_in_map(&map, "req-1"));
+            tokio::time::timeout(Duration::from_millis(100), wait_stream_cancelled(&mut rx1))
+                .await
+                .expect("early cancel signal must not be lost");
+
+            let (tx2, mut rx2) = tokio::sync::watch::channel(false);
+            let (tx3, mut rx3) = tokio::sync::watch::channel(false);
+            let tx2 = Arc::new(tx2);
+            let tx3 = Arc::new(tx3);
+            {
+                let mut guard = map.lock().unwrap();
+                guard.insert("req-2".to_string(), tx2.clone());
+                guard.insert("req-3".to_string(), tx3.clone());
+            }
+            cancel_all_streams_in_map(&map);
+            assert!(map.lock().unwrap().is_empty());
+            tokio::time::timeout(Duration::from_millis(100), wait_stream_cancelled(&mut rx2))
+                .await
+                .expect("req-2 should cancel");
+            tokio::time::timeout(Duration::from_millis(100), wait_stream_cancelled(&mut rx3))
+                .await
+                .expect("req-3 should cancel");
+        });
     }
 }

@@ -219,6 +219,9 @@ fn trigger_shortcut_action(app: &AppHandle, action: &str) {
             let _ = app.emit("doraemon://navigate", "ocr");
             let _ = app.emit("doraemon://trigger-action", "ocr");
         }
+        "screen_translate" => {
+            let _ = app.emit("doraemon://trigger-action", "screen-translate");
+        }
         "pin_clipboard" => {
             let _ = commands::system::show_main_window_internal(app, Some("pin".to_string()));
             let _ = app.emit("doraemon://trigger-action", "pin-clipboard");

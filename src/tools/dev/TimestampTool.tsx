@@ -470,7 +470,7 @@ export default function TimestampTool() {
 
           {diffResult ? (
             <div className="mt-3 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-500/20 bg-blue-500/6 px-4 py-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--accent)]/25 bg-[var(--accent-soft)] px-4 py-3">
                 <span className="font-mono text-[15px] font-semibold text-[var(--text-primary)]">
                   {diffResult.sign}
                   {diffResult.days} 天 {diffResult.hours} 小时 {diffResult.minutes} 分{" "}

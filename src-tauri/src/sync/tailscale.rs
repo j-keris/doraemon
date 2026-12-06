@@ -1,8 +1,19 @@
+use crate::db::{hidden_command, resolve_command_path};
 use crate::models::TailscalePeerCandidate;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
-use crate::db::hidden_command;
+use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const WHOIS_CACHE_TTL: Duration = Duration::from_secs(60);
+const WHOIS_TIMEOUT: Duration = Duration::from_secs(5);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(8);
+
+static TAILSCALE_CLI_CACHE: OnceLock<String> = OnceLock::new();
+static WHOIS_CACHE: OnceLock<Mutex<HashMap<IpAddr, (String, Instant)>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Default)]
 pub struct TailscaleCliSnapshot {
@@ -54,12 +65,119 @@ pub fn pick_preferred_tailscale_ip(ips: &[String]) -> Option<String> {
         .cloned()
 }
 
-pub fn find_tailscale_cli() -> Option<String> {
+/// Validate and normalize a Tailscale peer address or callback URL.
+/// Accepts:
+/// - Tailscale IPv4 (`100.64.0.0/10`) or IPv6 (`fd7a:115c:a1e0::/48`)
+/// - Tailscale MagicDNS hostname (`*.ts.net`)
+/// - Full `http://` / `https://` URLs with NO userinfo, path, query, or fragment (returns bare host)
+/// - Loopback (`127.0.0.1` / `::1`) ONLY when `allow_loopback` is true (tests).
+pub fn normalize_and_validate_tailnet_address(
+    raw: &str,
+    allow_loopback: bool,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("对端地址不能为空".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("对端地址包含非法空白或控制字符".to_string());
+    }
+
+    let host_raw = if trimmed.contains("://") {
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|_| format!("回调地址 URL 格式无效: {trimmed}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(format!("仅允许 http/https 协议: {trimmed}"));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("拒绝包含认证信息 (userinfo) 的回调地址".to_string());
+        }
+        if (!parsed.path().is_empty() && parsed.path() != "/")
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err("拒绝包含多余路径、查询或锚点的回调地址".to_string());
+        }
+        parsed
+            .host_str()
+            .ok_or_else(|| "回调地址缺少主机名".to_string())?
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_string()
+    } else {
+        if trimmed.contains('@')
+            || trimmed.contains('/')
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+            || trimmed.contains('\\')
+        {
+            return Err(format!("对端地址包含非法字符: {trimmed}"));
+        }
+        let bare = trimmed.trim_matches(|c| c == '[' || c == ']');
+        let probe = if bare.contains(':') {
+            format!("http://[{bare}]:39421")
+        } else {
+            format!("http://{bare}:39421")
+        };
+        let parsed =
+            reqwest::Url::parse(&probe).map_err(|_| format!("对端地址格式无效: {trimmed}"))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("拒绝包含认证信息的对端地址".to_string());
+        }
+        parsed
+            .host_str()
+            .ok_or_else(|| format!("对端地址缺少主机名: {trimmed}"))?
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_string()
+    };
+
+    if let Ok(ip) = host_raw.parse::<IpAddr>() {
+        if is_tailscale_ip(ip) || (allow_loopback && ip.is_loopback()) {
+            return Ok(ip.to_string());
+        }
+        return Err(format!("拒绝非 Tailscale IP 地址: {ip}"));
+    }
+
+    let lower = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if is_valid_ts_net_hostname(&lower) {
+        return Ok(lower);
+    }
+
+    Err(format!(
+        "仅允许 Tailscale IP（100.64.0.0/10、fd7a:115c:a1e0::/48）或 .ts.net 域名: {trimmed}"
+    ))
+}
+
+fn is_valid_ts_net_hostname(lower: &str) -> bool {
+    if lower.is_empty() || lower.len() > 253 || !lower.ends_with(".ts.net") {
+        return false;
+    }
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 3 {
+        return false;
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn probe_tailscale_cli() -> Option<String> {
+    if let Some(resolved) = resolve_command_path("tailscale") {
+        if resolved.is_file() {
+            return Some(resolved.to_string_lossy().to_string());
+        }
+    }
+
     #[cfg(target_os = "macos")]
     let candidates = [
-        "/usr/local/bin/tailscale",
-        "/opt/homebrew/bin/tailscale",
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
     ];
     #[cfg(target_os = "windows")]
     let candidates = [
@@ -69,35 +187,84 @@ pub fn find_tailscale_cli() -> Option<String> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let candidates = ["/usr/bin/tailscale", "/usr/local/bin/tailscale"];
 
-    if let Ok(out) = {
-        #[cfg(target_os = "windows")]
-        {
-            hidden_command("where").arg("tailscale").output()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            hidden_command("which").arg("tailscale").output()
-        }
-    } {
-        if out.status.success() {
-            if let Some(first) = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-            {
-                if Path::new(first).exists() {
-                    return Some(first.to_string());
-                }
-            }
-        }
-    }
-
     for path in candidates {
-        if Path::new(path).exists() {
+        if Path::new(path).is_file() {
             return Some(path.to_string());
         }
     }
     None
+}
+
+pub fn find_tailscale_cli() -> Option<String> {
+    if let Some(cached) = TAILSCALE_CLI_CACHE.get() {
+        if Path::new(cached).is_file() {
+            return Some(cached.clone());
+        }
+    }
+    let found = probe_tailscale_cli()?;
+    let _ = TAILSCALE_CLI_CACHE.set(found.clone());
+    Some(found)
+}
+
+fn run_command_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = out_pipe.take() {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = err_pipe.take() {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!("命令执行超时（>{}s）", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(e.to_string());
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 pub fn query_tailscale_status(
@@ -113,10 +280,9 @@ pub fn query_tailscale_status(
         };
     };
 
-    let output = match hidden_command(&cli_path)
-        .args(["status", "--json"])
-        .output()
-    {
+    let mut cmd = hidden_command(&cli_path);
+    cmd.args(["status", "--json"]);
+    let output = match run_command_with_timeout(&mut cmd, STATUS_TIMEOUT) {
         Ok(o) => o,
         Err(e) => {
             return TailscaleCliSnapshot {
@@ -300,22 +466,57 @@ fn extract_string_array(v: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Optional defense-in-depth identity check via `tailscale whois --json`.
-pub fn whois_peer_node_id(remote: SocketAddr) -> Option<String> {
-    let cli = find_tailscale_cli()?;
-    let out = hidden_command(cli)
-        .args(["whois", "--json", &remote.to_string()])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+/// Defense-in-depth identity check via `tailscale whois --json` with 60s TTL cache and 5s timeout.
+/// Returns `Err(reason)` when Tailscale CLI is unavailable, times out, or returns an invalid payload
+/// so callers can enforce fail-closed authentication.
+pub fn whois_peer_node_id_checked(remote: SocketAddr) -> Result<String, String> {
+    let ip = remote.ip();
+    let now = Instant::now();
+    let cache = WHOIS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some((node_id, exp)) = guard.get(&ip) {
+            if *exp > now {
+                return Ok(node_id.clone());
+            }
+        }
+        guard.remove(&ip);
     }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    val["Node"]["StableID"]
+
+    let cli = find_tailscale_cli().ok_or_else(|| "未检测到 Tailscale CLI".to_string())?;
+    let mut cmd = hidden_command(cli);
+    cmd.args(["whois", "--json", &remote.to_string()]);
+    let out = run_command_with_timeout(&mut cmd, WHOIS_TIMEOUT)
+        .map_err(|e| format!("tailscale whois 执行失败: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("tailscale whois 返回错误状态 {}", out.status)
+        } else {
+            format!("tailscale whois 失败: {stderr}")
+        });
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("解析 tailscale whois JSON 失败: {e}"))?;
+    let node_id = val["Node"]["StableID"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
+        .ok_or_else(|| "tailscale whois 缺少 Node.StableID".to_string())?;
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.retain(|_, (_, exp)| *exp > now);
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(ip, (node_id.clone(), now + WHOIS_CACHE_TTL));
+    }
+    Ok(node_id)
+}
+
+/// Convenience wrapper returning `Option<String>` (e.g. best-effort pairing lookup).
+pub fn whois_peer_node_id(remote: SocketAddr) -> Option<String> {
+    whois_peer_node_id_checked(remote).ok()
 }
 
 #[cfg(test)]
@@ -379,5 +580,39 @@ mod tests {
         assert!(snap.peers[0].direct);
         assert!(snap.peers[0].already_paired);
         assert!(!snap.peers[1].already_paired);
+    }
+
+    #[test]
+    fn validates_tailnet_addresses_and_rejects_injection() {
+        assert_eq!(
+            normalize_and_validate_tailnet_address("100.64.0.2", false).unwrap(),
+            "100.64.0.2"
+        );
+        assert_eq!(
+            normalize_and_validate_tailnet_address("fd7a:115c:a1e0::1", false).unwrap(),
+            "fd7a:115c:a1e0::1"
+        );
+        assert_eq!(
+            normalize_and_validate_tailnet_address("mac.tail123.ts.net.", false).unwrap(),
+            "mac.tail123.ts.net"
+        );
+        assert_eq!(
+            normalize_and_validate_tailnet_address("https://100.72.1.5", false).unwrap(),
+            "100.72.1.5"
+        );
+        assert!(normalize_and_validate_tailnet_address("127.0.0.1", false).is_err());
+        assert_eq!(
+            normalize_and_validate_tailnet_address("127.0.0.1", true).unwrap(),
+            "127.0.0.1"
+        );
+        assert!(normalize_and_validate_tailnet_address("192.168.1.10", false).is_err());
+        assert!(normalize_and_validate_tailnet_address("169.254.169.254", false).is_err());
+        assert!(normalize_and_validate_tailnet_address("evil.example.com", false).is_err());
+        assert!(normalize_and_validate_tailnet_address("ts.net", false).is_err());
+        assert!(normalize_and_validate_tailnet_address("ftp://100.64.0.1", false).is_err());
+        assert!(normalize_and_validate_tailnet_address("http://user@100.64.0.1", false).is_err());
+        assert!(normalize_and_validate_tailnet_address("http://100.64.0.1/ssrf", false).is_err());
+        assert!(normalize_and_validate_tailnet_address("http://100.64.0.1?x=1", false).is_err());
+        assert!(normalize_and_validate_tailnet_address("100.64.0.1:8080", false).is_err());
     }
 }

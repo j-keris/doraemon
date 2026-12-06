@@ -14,6 +14,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Languages,
   MessageSquare,
   Pencil,
   Pin,
@@ -34,7 +35,7 @@ import {
   type AiActionId,
 } from "@/lib/aiPresets";
 import { renderSafeMarkdown } from "@/lib/safeMarkdown";
-import { api, copyText, isTauri } from "@/lib/tauri";
+import { api, copyText, isTauri, openExternalUrl } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type { AiChatMessage, AiPopupOpenedPayload, AiStreamEvent } from "@/types/tools";
 
@@ -403,83 +404,93 @@ export default function AiPopupWindow() {
     const unlisteners: Array<() => void> = [];
 
     void (async () => {
-      const { listen } = await import("@tauri-apps/api/event");
-      if (disposed) return;
-
-      const u1 = await listen<AiPopupOpenedPayload>("doraemon://ai-popup-opened", (ev) => {
-        applyOpenedPayload(ev.payload);
-      });
-      const u2 = await listen<AiStreamEvent>("doraemon://ai-stream", (ev) => {
-        const data = ev.payload;
-        if (data.requestId !== activeReqIdRef.current) return;
-        const asstId = activeAssistantIdRef.current;
-        if (!asstId) return;
-
-        if (data.kind === "delta" && data.text) {
-          const piece = data.text;
-          setTurns((prev) =>
-            prev.map((t) =>
-              t.id === asstId
-                ? { ...t, content: t.content + piece, apiContent: t.apiContent + piece }
-                : t,
-            ),
-          );
-        } else if (data.kind === "reasoning" && data.text) {
-          const piece = data.text;
-          setTurns((prev) =>
-            prev.map((t) =>
-              t.id === asstId ? { ...t, reasoning: (t.reasoning ?? "") + piece } : t,
-            ),
-          );
-        } else if (data.kind === "done") {
-          activeReqIdRef.current = null;
-          setStreamingReqId(null);
-          setTurns((prev) =>
-            prev.map((t) => (t.id === asstId ? { ...t, status: "done" } : t)),
-          );
-        } else if (data.kind === "aborted") {
-          activeReqIdRef.current = null;
-          setStreamingReqId(null);
-          setTurns((prev) =>
-            prev.map((t) => (t.id === asstId ? { ...t, status: "aborted" } : t)),
-          );
-        } else if (data.kind === "error") {
-          activeReqIdRef.current = null;
-          setStreamingReqId(null);
-          setTurns((prev) =>
-            prev.map((t) =>
-              t.id === asstId
-                ? { ...t, status: "error", error: data.error || "请求失败" }
-                : t,
-            ),
-          );
-        }
-      });
-      const u3 = await listen("doraemon://settings-changed", async () => {
-        const [st, s] = await Promise.all([
-          api.getAiKeyStatus().catch(() => null),
-          api.getSettings().catch(() => null),
-        ]);
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
         if (disposed) return;
-        if (st) setHasApiKey(st.hasKey);
-        if (s?.ai) {
-          setModelName(s.ai.model || "gpt-4o-mini");
-          const lower = s.ai.baseUrl.toLowerCase();
-          setIsLocalEndpoint(
-            lower.includes("://127.0.0.1") ||
-              lower.includes("://localhost") ||
-              lower.includes("://[::1]"),
-          );
-        }
-      });
 
-      if (disposed) {
-        u1();
-        u2();
-        u3();
-        return;
+        const bind = async <T,>(
+          event: string,
+          handler: (ev: { payload: T }) => void | Promise<void>,
+        ) => {
+          const unlisten = await listen<T>(event, handler);
+          if (disposed) {
+            unlisten();
+          } else {
+            unlisteners.push(unlisten);
+          }
+        };
+
+        await bind<AiPopupOpenedPayload>("doraemon://ai-popup-opened", (ev) => {
+          applyOpenedPayload(ev.payload);
+        });
+        await bind<AiStreamEvent>("doraemon://ai-stream", (ev) => {
+          const data = ev.payload;
+          if (data.requestId !== activeReqIdRef.current) return;
+          const asstId = activeAssistantIdRef.current;
+          if (!asstId) return;
+
+          if (data.kind === "delta" && data.text) {
+            const piece = data.text;
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.id === asstId
+                  ? { ...t, content: t.content + piece, apiContent: t.apiContent + piece }
+                  : t,
+              ),
+            );
+          } else if (data.kind === "reasoning" && data.text) {
+            const piece = data.text;
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.id === asstId ? { ...t, reasoning: (t.reasoning ?? "") + piece } : t,
+              ),
+            );
+          } else if (data.kind === "done") {
+            activeReqIdRef.current = null;
+            setStreamingReqId(null);
+            setTurns((prev) =>
+              prev.map((t) => (t.id === asstId ? { ...t, status: "done" } : t)),
+            );
+          } else if (data.kind === "aborted") {
+            activeReqIdRef.current = null;
+            setStreamingReqId(null);
+            setTurns((prev) =>
+              prev.map((t) => (t.id === asstId ? { ...t, status: "aborted" } : t)),
+            );
+          } else if (data.kind === "error") {
+            activeReqIdRef.current = null;
+            setStreamingReqId(null);
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.id === asstId
+                  ? { ...t, status: "error", error: data.error || "请求失败" }
+                  : t,
+              ),
+            );
+          }
+        });
+        await bind("doraemon://settings-changed", async () => {
+          const [st, s] = await Promise.all([
+            api.getAiKeyStatus().catch(() => null),
+            api.getSettings().catch(() => null),
+          ]);
+          if (disposed) return;
+          if (st) setHasApiKey(st.hasKey);
+          if (s?.ai) {
+            setModelName(s.ai.model || "gpt-4o-mini");
+            const lower = s.ai.baseUrl.toLowerCase();
+            setIsLocalEndpoint(
+              lower.includes("://127.0.0.1") ||
+                lower.includes("://localhost") ||
+                lower.includes("://[::1]"),
+            );
+          }
+        });
+      } catch (err) {
+        console.warn("[ai-popup] failed to register event listeners:", err);
       }
-      unlisteners.push(u1, u2, u3);
+
+      if (disposed) return;
 
       const initial = await api.getAiPopupState().catch(() => null);
       if (!disposed && initial) {
@@ -553,6 +564,19 @@ export default function AiPopupWindow() {
     await api.openAiSettings().catch(() => {});
   };
 
+  const handleScreenTranslate = async () => {
+    if (!native) {
+      flashToast("整页截屏翻译需要在桌面端运行");
+      return;
+    }
+    await stopActiveStream();
+    try {
+      await api.openCaptureWindow("translate");
+    } catch (err) {
+      flashToast(`打开整页翻译失败: ${String(err)}`);
+    }
+  };
+
   const handlePasteReplace = async (text: string) => {
     if (!text) return;
     if (!native) {
@@ -562,7 +586,7 @@ export default function AiPopupWindow() {
     try {
       const posted = await api.pasteAiResult(text);
       if (!posted) {
-        flashToast("已复制结果（需辅助功能权限才能自动粘贴）");
+        flashToast("已复制结果（自动粘贴需在偏好设置 → 系统权限开启「辅助功能」）");
       }
     } catch (err) {
       flashToast(`粘贴失败: ${String(err)}`);
@@ -576,13 +600,27 @@ export default function AiPopupWindow() {
     }
   };
 
+  const handleMarkdownClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    const anchor = (e.target as HTMLElement | null)?.closest("a");
+    if (!anchor) return;
+    const href = anchor.getAttribute("href");
+    if (!href || href.startsWith("#")) return;
+    e.preventDefault();
+    if (/^(https?:|mailto:)/i.test(href)) {
+      void openExternalUrl(href).catch(() => {});
+    }
+  };
+
   const missingKey = !hasApiKey && !isLocalEndpoint;
   const charCount = sourceText.trim().length;
   const renderedTurns = useMemo(
     () =>
       turns.map((turn) => ({
         ...turn,
-        html: turn.role === "assistant" && turn.content ? renderSafeMarkdown(turn.content) : "",
+        html:
+          turn.role === "assistant" && turn.content
+            ? renderSafeMarkdown(turn.content, { blockRemoteImages: true })
+            : "",
       })),
     [turns],
   );
@@ -618,6 +656,16 @@ export default function AiPopupWindow() {
               {preset.shortLabel}
             </button>
           ))}
+
+          <button
+            type="button"
+            onClick={() => void handleScreenTranslate()}
+            title="整页截屏原位翻译（选窗 / 框选 / 空格全屏）"
+            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-emerald-500/14 px-2.5 text-[11.5px] font-medium whitespace-nowrap text-emerald-700 transition-colors hover:bg-emerald-500/22 dark:bg-emerald-500/22 dark:text-emerald-300 dark:hover:bg-emerald-500/32"
+          >
+            <Languages className="h-3 w-3" />
+            整页翻
+          </button>
 
           <button
             type="button"
@@ -1049,6 +1097,7 @@ export default function AiPopupWindow() {
 
                     {turn.html ? (
                       <div
+                        onClick={handleMarkdownClick}
                         className={`ai-md text-[12.5px] leading-[1.65] break-words ${
                           isStreaming ? "ai-md-streaming" : ""
                         }`}

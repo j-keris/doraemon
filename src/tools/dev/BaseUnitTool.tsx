@@ -391,7 +391,7 @@ export default function BaseUnitTool() {
                     <div
                       key={u.id}
                       className={`flex items-center justify-between gap-2 px-2 py-2 ${
-                        active ? "rounded-lg bg-blue-500/8" : ""
+                        active ? "rounded-lg bg-[var(--accent-soft)]" : ""
                       }`}
                     >
                       <span className="text-[12px] font-medium text-[var(--text-secondary)]">
@@ -513,7 +513,7 @@ export default function BaseUnitTool() {
                     key={u}
                     className={`rounded-xl border p-3 transition ${
                       isSource
-                        ? "border-[var(--accent)] bg-blue-500/6"
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)]"
                         : "border-[var(--border-color)] bg-[var(--bg-subtle)]/60"
                     }`}
                   >

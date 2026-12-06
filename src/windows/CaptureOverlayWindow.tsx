@@ -19,6 +19,7 @@ import {
   Droplet,
   Grid2x2,
   Highlighter,
+  Languages,
   ListOrdered,
   Minus,
   Pencil,
@@ -714,7 +715,7 @@ export default function CaptureOverlayWindow({
   mode,
   displayLabel,
 }: {
-  mode: "screenshot" | "color" | "ocr" | "qr";
+  mode: "screenshot" | "color" | "ocr" | "translate" | "qr";
   displayLabel?: string;
 }) {
   const isDark = useAppStore((s) => s.resolvedTheme === "dark");
@@ -906,6 +907,7 @@ export default function CaptureOverlayWindow({
         snap.mode === "screenshot" ||
         snap.mode === "color" ||
         snap.mode === "ocr" ||
+        snap.mode === "translate" ||
         snap.mode === "qr"
       ) {
         setActiveMode(snap.mode);
@@ -1315,7 +1317,7 @@ export default function CaptureOverlayWindow({
   );
 
   const runAction = useCallback(
-    async (action: "copy" | "save" | "pin" | "ocr" | "qr", rectOverride?: Rect) => {
+    async (action: "copy" | "save" | "pin" | "ocr" | "translate" | "qr", rectOverride?: Rect) => {
       const rect = rectOverride ?? selection;
       if (!rect || rect.w < MIN_SELECTION || rect.h < MIN_SELECTION || busy) return;
       const list = commitEditing();
@@ -1370,6 +1372,20 @@ export default function CaptureOverlayWindow({
         } else if (action === "ocr") {
           await emitHandoffAndOpen("ocr", { imageDataUrl: cropped.dataUrl });
           await closeOverlay(false);
+        } else if (action === "translate") {
+          if (isTauri()) {
+            await api.createScreenTranslateWindow({
+              imageDataUrl: cropped.dataUrl,
+              x: (snapshot?.displayX ?? 0) + rect.x,
+              y: (snapshot?.displayY ?? 0) + rect.y,
+              width: Math.max(1, rect.w),
+              height: Math.max(1, rect.h),
+            });
+            await closeOverlay(false);
+          } else {
+            flashStatus("已启动原位翻译（桌面端会弹出覆盖浮窗）");
+            setBusy(false);
+          }
         } else if (action === "qr") {
           await emitHandoffAndOpen("qrcode", { imageDataUrl: cropped.dataUrl });
           await closeOverlay(false);
@@ -1388,6 +1404,8 @@ export default function CaptureOverlayWindow({
       flashStatus,
       resolvedLabel,
       selection,
+      snapshot?.displayX,
+      snapshot?.displayY,
     ],
   );
 
@@ -1435,6 +1453,7 @@ export default function CaptureOverlayWindow({
       setSelection(normalized);
       notifySelectionStarted();
       if (activeMode === "ocr") void runAction("ocr", normalized);
+      else if (activeMode === "translate") void runAction("translate", normalized);
       else if (activeMode === "qr") void runAction("qr", normalized);
     },
     [activeMode, notifySelectionStarted, runAction, snapshot?.scaleFactor, viewport],
@@ -1592,6 +1611,11 @@ export default function CaptureOverlayWindow({
       if (!e.altKey && !e.shiftKey && k === "o") {
         e.preventDefault();
         void runAction("ocr");
+        return;
+      }
+      if (!e.altKey && !e.shiftKey && k === "g") {
+        e.preventDefault();
+        void runAction("translate");
         return;
       }
       if (!e.altKey && !e.shiftKey && k === "q") {
@@ -1889,6 +1913,7 @@ export default function CaptureOverlayWindow({
       const norm = normalizeSelectionToPixelGrid(selection, viewport, scale) ?? selection;
       setSelection(norm);
       if (activeMode === "ocr") void runAction("ocr", norm);
+      else if (activeMode === "translate") void runAction("translate", norm);
       else if (activeMode === "qr") void runAction("qr", norm);
     } else if (current.kind === "move" || current.kind === "resize") {
       if (selection) {
@@ -2149,7 +2174,11 @@ export default function CaptureOverlayWindow({
             ? "移动放大镜取色 · 点击复制 HEX · Shift+点击复制 RGB · Esc 退出"
             : activeMode === "ocr"
               ? "拖拽框选或单击窗口识字 · 滚轮切换层级 · 空格全屏 · Esc 退出"
-              : activeMode === "qr"
+              : activeMode === "translate"
+                ? lastRegion
+                  ? "拖拽框选或单击窗口原位翻译 · 滚轮切换层级 · R 重复上次区域 · 空格全屏 · Esc 退出"
+                  : "拖拽框选或单击窗口原位翻译 · 滚轮切换层级 · 空格全屏 · Esc 退出"
+                : activeMode === "qr"
                 ? "拖拽框选或单击窗口扫码 · 滚轮切换层级 · 空格全屏 · Esc 退出"
                 : lastRegion
                   ? "拖拽框选或单击窗口 · 滚轮切换层级 · R 重复上次区域 · 空格全屏 · Esc 退出"
@@ -2271,6 +2300,14 @@ export default function CaptureOverlayWindow({
               onClick={() => void runAction("ocr")}
             >
               <ScanText className="h-[15px] w-[15px]" strokeWidth={1.75} />
+            </ToolbarIconButton>
+            <ToolbarIconButton
+              isDark={isDark}
+              placeBelow={toolbarPlacement.tooltipBelow}
+              label="原位翻译 (G)"
+              onClick={() => void runAction("translate")}
+            >
+              <Languages className="h-[15px] w-[15px]" strokeWidth={1.75} />
             </ToolbarIconButton>
             <ToolbarIconButton
               isDark={isDark}

@@ -31,8 +31,9 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  CLIP_CARD_HEIGHT,
   DEVELOPER_TRANSFORMS,
-  KIND_LABELS,
+  KIND_BADGE_STYLES,
   estimateItemByteSize,
   formatByteMetric,
   formatCardTimestamp,
@@ -113,7 +114,7 @@ const KIND_TABS: readonly KindTabItem[] = [
 ];
 
 const VIRTUALIZE_THRESHOLD = 50;
-const CARD_GAP = 8;
+const CARD_GAP = 6;
 const OVERSCAN_COUNT = 8;
 const DEFAULT_VIEWPORT_HEIGHT = 640;
 
@@ -182,17 +183,8 @@ const DEMO_ITEMS: ClipboardItem[] = [
   },
 ];
 
-function estimateClipCardHeight(item: ClipboardItem): number {
-  const kind = inferDisplayKind(item);
-  switch (kind) {
-    case "image":
-      return 116;
-    case "color":
-    case "file":
-      return 68;
-    default:
-      return 80;
-  }
+function estimateClipCardHeight(_item: ClipboardItem): number {
+  return CLIP_CARD_HEIGHT;
 }
 
 function findIndexForOffset(offsets: readonly number[], targetOffset: number): number {
@@ -396,7 +388,7 @@ const ClipCard = memo<ClipCardProps>(
     }, []);
 
     const displayKind = inferDisplayKind(item);
-    const kindLabel = KIND_LABELS[displayKind];
+    const kindBadge = KIND_BADGE_STYLES[displayKind];
     const parsedColor = displayKind === "color" ? parseColorString(item.content || item.preview) : null;
     const metricLabel = formatItemMetric(item, displayKind);
     const timeLabel = formatCardTimestamp(item.updatedAt || item.createdAt);
@@ -441,27 +433,27 @@ const ClipCard = memo<ClipCardProps>(
         onClick={() => onSelect(item)}
         onKeyDown={handleKeyDown}
         onDoubleClick={() => onPaste(item)}
-        className={`group relative flex shrink-0 items-start gap-2.5 w-full rounded-2xl px-3 py-2.5 cursor-pointer transition-all duration-120 border select-none focus-visible:outline-2 focus-visible:outline-[#417CDD] ${
-          deferRendering ? "[content-visibility:auto] [contain-intrinsic-size:auto_none_auto_80px]" : ""
+        className={`group relative flex h-[82px] min-h-[82px] max-h-[82px] shrink-0 items-start gap-2 w-full overflow-hidden rounded-[14px] px-2.5 py-2 cursor-pointer transition-all duration-120 border select-none focus-visible:outline-2 focus-visible:outline-[#417CDD] ${
+          deferRendering ? "[content-visibility:auto] [contain-intrinsic-size:auto_none_auto_82px]" : ""
         } ${
           isDark
             ? selected
-              ? "bg-[#272727] border-white/[0.18] text-white/90"
-              : "bg-[#1F1F1F] border-white/[0.08] hover:border-white/[0.16] hover:bg-[#262626] text-white/88"
+              ? "bg-[#272727] border-white/[0.18] text-white/92 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]"
+              : "bg-[#1F1F1F] border-white/[0.08] hover:border-white/[0.16] hover:bg-[#252525] text-white/88"
             : selected
-              ? "bg-[#FAFAF5] border-black/[0.16] text-black/88 shadow-2xs"
-              : "bg-[#FDFDF8] border-black/[0.08] hover:border-black/[0.15] hover:bg-[#FAFAF5] text-black/88 shadow-2xs"
+              ? "bg-[#FFFFFF] border-black/[0.16] text-black/90 shadow-[0_2px_8px_-3px_rgba(0,0,0,0.08)]"
+              : "bg-[#FDFDF8] border-black/[0.075] hover:border-black/[0.14] hover:bg-[#FAFAF5] text-black/88 shadow-[0_1px_2px_rgba(0,0,0,0.025)]"
         }`}
       >
         {/* Left shortcut slot (⌘1-⌘9) or paste stack order */}
-        <div className="w-6.5 shrink-0 flex items-center justify-center pt-0.5">
+        <div className="w-5.5 h-[18px] shrink-0 flex items-center justify-center">
           {stackOrder > 0 ? (
-            <span className="min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold bg-emerald-500 text-white flex items-center justify-center font-mono">
+            <span className="min-w-[17px] h-[17px] px-1 rounded-full text-[9.5px] font-bold bg-emerald-500 text-white flex items-center justify-center font-mono">
               #{stackOrder}
             </span>
           ) : shortcutSlot !== null ? (
             <span
-              className={`text-[13.5px] font-bold font-mono leading-none tracking-tight tabular-nums ${
+              className={`text-[12.5px] font-bold font-mono leading-none tracking-tight tabular-nums ${
                 isDark ? "text-[#56B3A8]" : "text-[#4DAAA0]"
               }`}
             >
@@ -469,7 +461,7 @@ const ClipCard = memo<ClipCardProps>(
             </span>
           ) : (
             <span
-              className={`w-1.5 h-1.5 rounded-full mt-1.5 ${
+              className={`w-1.5 h-1.5 rounded-full ${
                 isDark ? "bg-white/22" : "bg-black/20"
               }`}
             />
@@ -477,20 +469,20 @@ const ClipCard = memo<ClipCardProps>(
         </div>
 
         {/* Right content column */}
-        <div className="flex-1 min-w-0 flex flex-col gap-1.5">
-          {/* Header row */}
-          <div className="flex items-center justify-between gap-1.5">
+        <div className="flex-1 min-w-0 h-full flex flex-col gap-1 overflow-hidden">
+          {/* Compact header row */}
+          <div className="flex h-[18px] shrink-0 items-center justify-between gap-1.5">
             <div className="flex items-center gap-1.5 min-w-0">
               {sourceIconDataUrl ? (
                 <img
                   src={sourceIconDataUrl}
                   alt=""
                   draggable={false}
-                  className="w-4 h-4 rounded-[3px] shrink-0 object-contain"
+                  className="w-3.5 h-3.5 rounded-[3px] shrink-0 object-contain"
                 />
               ) : (
                 <span
-                  className={`w-4 h-4 rounded-[3px] inline-flex items-center justify-center text-[9px] font-bold shrink-0 ${
+                  className={`w-3.5 h-3.5 rounded-[3px] inline-flex items-center justify-center text-[8.5px] font-bold shrink-0 ${
                     isDark ? "bg-white/10 text-white/70" : "bg-black/[0.07] text-black/72"
                   }`}
                 >
@@ -499,17 +491,19 @@ const ClipCard = memo<ClipCardProps>(
               )}
 
               <span
-                className={`text-[12px] font-semibold shrink-0 ${
-                  isDark ? "text-white/90" : "text-black/88"
-                }`}
+                className="inline-flex h-[16px] shrink-0 items-center rounded-full px-1.5 text-[10px] leading-none font-semibold"
+                style={{
+                  backgroundColor: isDark ? kindBadge.bgDark : kindBadge.bgLight,
+                  color: isDark ? kindBadge.textDark : kindBadge.textLight,
+                }}
               >
-                {kindLabel}
+                {kindBadge.label}
               </span>
 
               <span
-                className={`text-[11px] truncate ${isDark ? "text-white/45" : "text-black/48"}`}
+                className={`text-[10.5px] leading-none truncate tabular-nums ${isDark ? "text-white/44" : "text-black/46"}`}
               >
-                {metricLabel} {timeLabel}
+                {metricLabel} · {timeLabel}
               </span>
 
               {item.pinned && (
@@ -527,11 +521,9 @@ const ClipCard = memo<ClipCardProps>(
                 onClick={handleCopyClick}
                 title="仅复制 (⌘C)"
                 aria-label="仅复制"
-                className={`w-5.5 h-5.5 rounded-md inline-flex items-center justify-center cursor-pointer border-none bg-transparent transition-colors focus-visible:outline-2 focus-visible:outline-[#417CDD] ${
+                className={`w-[18px] h-[18px] rounded-[5px] inline-flex items-center justify-center cursor-pointer border-none bg-transparent transition-colors focus-visible:outline-2 focus-visible:outline-[#417CDD] ${
                   copiedFeedback
-                    ? isDark
-                      ? "text-emerald-400"
-                      : "text-emerald-600"
+                    ? "cindy-status-neutral"
                     : isDark
                       ? "text-white/45 hover:text-white hover:bg-white/10"
                       : "text-black/44 hover:text-black/88 hover:bg-black/[0.06]"
@@ -540,7 +532,7 @@ const ClipCard = memo<ClipCardProps>(
                 {copiedFeedback ? (
                   <Check className="h-2.5 w-2.5" strokeWidth={2.5} />
                 ) : (
-                  <Copy className="h-[11px] w-[11px]" />
+                  <Copy className="h-[10.5px] w-[10.5px]" />
                 )}
               </button>
 
@@ -553,15 +545,17 @@ const ClipCard = memo<ClipCardProps>(
                 title={item.pinned ? "取消收藏 (⌘D)" : "收藏 (⌘D)"}
                 aria-label={item.pinned ? "取消收藏" : "收藏"}
                 aria-pressed={item.pinned}
-                className={`w-5.5 h-5.5 rounded-md hidden group-hover:inline-flex group-focus-within:inline-flex items-center justify-center cursor-pointer border-none bg-transparent transition-colors focus-visible:outline-2 focus-visible:outline-[#417CDD] ${
+                className={`w-[18px] h-[18px] rounded-[5px] hidden group-hover:inline-flex group-focus-within:inline-flex items-center justify-center cursor-pointer border-none bg-transparent transition-colors focus-visible:outline-2 focus-visible:outline-[#417CDD] ${
                   item.pinned
-                    ? "text-amber-400 hover:bg-white/10"
+                    ? isDark
+                      ? "text-amber-400 hover:bg-white/10"
+                      : "text-amber-500 hover:bg-black/[0.06]"
                     : isDark
                       ? "text-white/45 hover:text-amber-400 hover:bg-white/10"
                       : "text-black/44 hover:text-amber-600 hover:bg-black/[0.06]"
                 }`}
               >
-                <Star className={`h-[11px] w-[11px] ${item.pinned ? "fill-amber-400" : ""}`} />
+                <Star className={`h-[10.5px] w-[10.5px] ${item.pinned ? "fill-amber-400" : ""}`} />
               </button>
 
               <button
@@ -572,13 +566,13 @@ const ClipCard = memo<ClipCardProps>(
                 }}
                 title="大窗预览 / 转换 / 编辑 (Space)"
                 aria-label="大窗预览"
-                className={`w-5.5 h-5.5 rounded-md hidden group-hover:inline-flex group-focus-within:inline-flex items-center justify-center cursor-pointer border-none bg-transparent transition-colors focus-visible:outline-2 focus-visible:outline-[#417CDD] ${
+                className={`w-[18px] h-[18px] rounded-[5px] hidden group-hover:inline-flex group-focus-within:inline-flex items-center justify-center cursor-pointer border-none bg-transparent transition-colors focus-visible:outline-2 focus-visible:outline-[#417CDD] ${
                   isDark
                     ? "text-white/45 hover:text-white hover:bg-white/10"
                     : "text-black/44 hover:text-black/88 hover:bg-black/[0.06]"
                 }`}
               >
-                <Maximize2 className="h-[11px] w-[11px]" />
+                <Maximize2 className="h-[10.5px] w-[10.5px]" />
               </button>
 
               <button
@@ -589,22 +583,22 @@ const ClipCard = memo<ClipCardProps>(
                 }}
                 title="删除记录 (⌘⌫)"
                 aria-label="删除记录"
-                className={`w-5.5 h-5.5 rounded-md hidden group-hover:inline-flex group-focus-within:inline-flex items-center justify-center cursor-pointer border-none bg-transparent transition-colors focus-visible:outline-2 focus-visible:outline-[#417CDD] ${
+                className={`w-[18px] h-[18px] rounded-[5px] hidden group-hover:inline-flex group-focus-within:inline-flex items-center justify-center cursor-pointer border-none bg-transparent transition-colors focus-visible:outline-2 focus-visible:outline-[#417CDD] ${
                   isDark
                     ? "text-white/45 hover:text-white hover:bg-white/10"
                     : "text-black/44 hover:text-black/88 hover:bg-black/[0.06]"
                 }`}
               >
-                <Trash2 className="h-[11px] w-[11px]" />
+                <Trash2 className="h-[10.5px] w-[10.5px]" />
               </button>
             </div>
           </div>
 
-          {/* Preview body */}
-          <div className="w-full overflow-hidden">
+          {/* Fixed-height preview body */}
+          <div className="flex-1 min-h-0 w-full overflow-hidden">
             {displayKind === "image" ? (
               <div
-                className={`rounded-lg overflow-hidden flex items-center justify-center max-h-[70px] border ${
+                className={`h-full rounded-md overflow-hidden flex items-center justify-center border ${
                   isDark ? "bg-black/25 border-white/[0.06]" : "bg-black/[0.03] border-black/[0.06]"
                 }`}
               >
@@ -613,20 +607,20 @@ const ClipCard = memo<ClipCardProps>(
                     src={thumbDataUrl}
                     alt={item.preview || "图片预览"}
                     draggable={false}
-                    className="max-h-[70px] max-w-full object-contain"
+                    className="max-h-full max-w-full object-contain"
                   />
                 ) : (
                   <span
-                    className={`text-[11px] py-2 ${isDark ? "text-white/40" : "text-black/44"}`}
+                    className={`text-[10.5px] ${isDark ? "text-white/40" : "text-black/44"}`}
                   >
                     图片缩略图加载中…
                   </span>
                 )}
               </div>
             ) : displayKind === "color" && parsedColor ? (
-              <div className="flex items-center gap-2 py-1">
+              <div className="flex h-full items-center gap-2">
                 <div
-                  className="w-4.5 h-4.5 rounded-md border border-black/10 shadow-xs shrink-0"
+                  className="w-5 h-5 rounded-[5px] border border-black/10 shadow-xs shrink-0"
                   style={{ backgroundColor: parsedColor.colorCss }}
                 />
                 <span
@@ -638,9 +632,9 @@ const ClipCard = memo<ClipCardProps>(
                 </span>
               </div>
             ) : displayKind === "file" ? (
-              <div className="flex items-center gap-1.5 py-1 text-[11px] truncate">
+              <div className="flex h-full items-center gap-1.5 text-[11.5px] truncate">
                 <FolderOpen
-                  className={`shrink-0 h-3 w-3 ${isDark ? "text-[#7CA8F0]" : "text-[#417CDD]"}`}
+                  className={`shrink-0 h-3.5 w-3.5 ${isDark ? "text-[#C4B5FD]" : "text-[#6D28D9]"}`}
                 />
                 <span
                   className={`truncate font-medium ${isDark ? "text-white/85" : "text-black/82"}`}
@@ -649,18 +643,22 @@ const ClipCard = memo<ClipCardProps>(
                 </span>
               </div>
             ) : displayKind === "code" ? (
-              <pre
-                className={`${CLIP_MONO_CLASS} m-0 text-[11.5px] leading-[1.40] whitespace-pre-wrap break-words line-clamp-2 px-2.5 py-1 rounded-md border overflow-hidden ${
+              <div
+                className={`flex h-full items-center overflow-hidden rounded-md border px-2 ${
                   isDark
                     ? "bg-[#141414] border-white/[0.06] text-emerald-200"
                     : "bg-[#F2F2ED] border-black/[0.06] text-black/85"
                 }`}
               >
-                {item.content || item.preview}
-              </pre>
+                <pre
+                  className={`${CLIP_MONO_CLASS} m-0 w-full min-w-0 text-[11px] leading-[1.38] whitespace-pre-wrap break-words line-clamp-2 overflow-hidden`}
+                >
+                  {item.content || item.preview}
+                </pre>
+              </div>
             ) : (
               <div
-                className={`text-[12px] leading-[1.44] whitespace-pre-wrap break-words line-clamp-2 ${
+                className={`text-[12px] leading-[1.42] whitespace-pre-wrap break-words line-clamp-2 ${
                   isDark ? "text-white/85" : "text-black/84"
                 }`}
               >
@@ -733,7 +731,7 @@ const PreviewPane: React.FC<PreviewPaneProps> = ({
     >
       {/* Mode switch bar */}
       <div
-        className={`flex items-center justify-between gap-2 px-3.5 py-2 border-b shrink-0 ${
+        className={`flex h-[36px] items-center justify-between gap-2 px-3 border-b shrink-0 ${
           isDark ? "border-white/[0.08]" : "border-black/[0.06]"
         }`}
       >
@@ -1521,18 +1519,18 @@ export default function ClipboardWindow() {
     await hidePanel(false);
   }, [hidePanel]);
 
-  const handleRequestAccessibility = useCallback(() => {
+  const handleRequestAccessibility = useCallback(async () => {
     if (!isTauri()) return;
-    void api
-      .checkClipboardPastePermission({ prompt: true, openSettings: true })
-      .then((trusted) => setAccessibilityTrusted(Boolean(trusted)))
-      .catch((err: unknown) => {
-        showToast(
-          "warning",
-          err instanceof Error ? err.message : "无法获取自动粘贴权限状态",
-        );
-      });
-  }, [showToast]);
+    try {
+      await api.openPermissionsPage("accessibility");
+      await hidePanel(false);
+    } catch (err: unknown) {
+      showToast(
+        "warning",
+        err instanceof Error ? err.message : "无法打开系统权限设置页",
+      );
+    }
+  }, [hidePanel, showToast]);
 
   const handleToggleFavorite = useCallback(
     (item: ClipboardItem) => {
@@ -1741,25 +1739,25 @@ export default function ClipboardWindow() {
   }, [pasteStackIds]);
 
   return (
-    <div className="clip-dock-shell box-border w-full h-dvh min-h-0 select-none p-2 flex flex-col bg-transparent overflow-hidden">
+    <div className="clip-dock-shell box-border w-full h-dvh min-h-0 select-none px-3 pt-2.5 pb-3.5 flex flex-col bg-transparent overflow-hidden">
       <div
         key={openAnimKey}
         className={`clip-dock-animate relative flex-1 min-h-0 w-full flex flex-col rounded-[20px] overflow-hidden isolate backdrop-blur-[32px] backdrop-saturate-[160%] border border-solid ${
           isDark
-            ? "bg-[rgba(24,24,24,0.96)] border-white/10 shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_24px_60px_-15px_rgba(0,0,0,0.65),0_6px_20px_rgba(0,0,0,0.40)]"
-            : "bg-[#F2F2ED] border-black/[0.08] shadow-[0_24px_60px_-15px_rgba(0,0,0,0.24),0_6px_20px_rgba(0,0,0,0.08)]"
+            ? "bg-[rgba(24,24,24,0.96)] border-white/10 shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_12px_28px_-8px_rgba(0,0,0,0.58),0_3px_10px_rgba(0,0,0,0.34)]"
+            : "bg-[#F2F2ED] border-black/[0.08] shadow-[inset_0_1px_0_rgba(255,255,255,0.7),0_10px_24px_-8px_rgba(0,0,0,0.18),0_2px_8px_rgba(0,0,0,0.06)]"
         }`}
       >
         {/* Top FilterBar matching devoo/src/features/clipboard/FilterBar.tsx */}
         <div
-          className={`flex flex-col gap-2 px-3 pt-2.5 pb-2 border-b shrink-0 select-none ${
+          className={`flex flex-col gap-1.5 px-3 pt-2 pb-1.5 border-b shrink-0 select-none ${
             isDark ? "border-white/[0.08]" : "border-black/[0.08]"
           }`}
         >
           {/* Row 1: macOS traffic lights + drag region + [T] / Paste Stack / Settings / Pin */}
           <div
             onMouseDown={handleDragMouseDown}
-            className="flex items-center justify-between gap-2 h-7 cursor-default"
+            className="flex items-center justify-between gap-2 h-6 cursor-default"
           >
             <div className="flex items-center gap-2 pl-0.5 shrink-0">
               <button
@@ -1868,7 +1866,7 @@ export default function ClipboardWindow() {
 
           {/* Row 2: Colored pill category tabs + right capsule search box */}
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 flex-1 min-w-0">
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-1 min-w-0">
               {KIND_TABS.map((tab) => {
                 const active = filterKind === tab.key;
                 return (
@@ -1876,7 +1874,7 @@ export default function ClipboardWindow() {
                     key={tab.key}
                     type="button"
                     onClick={() => setFilterKind(tab.key)}
-                    className={`inline-flex items-center justify-center h-6 px-2.5 rounded-full text-[11.5px] font-semibold whitespace-nowrap cursor-pointer transition-all border-none shrink-0 ${
+                    className={`inline-flex items-center justify-center h-[22px] px-2 rounded-full text-[11px] font-semibold whitespace-nowrap cursor-pointer transition-all border-none shrink-0 ${
                       active
                         ? isDark
                           ? "shadow-xs ring-1 ring-white/15"
@@ -1907,7 +1905,7 @@ export default function ClipboardWindow() {
             </div>
 
             <div
-              className={`relative flex items-center h-6.5 w-32 shrink-0 rounded-full border px-2 transition-colors ${
+              className={`relative flex items-center h-6 w-32 focus-within:w-38 shrink-0 rounded-full border px-2 transition-[width,border-color,background-color] duration-150 ${
                 isDark
                   ? "bg-white/[0.05] border-white/[0.10] focus-within:border-[#417CDD] focus-within:bg-white/[0.09]"
                   : "bg-black/[0.04] border-black/[0.09] focus-within:border-[#417CDD] focus-within:bg-[#FDFDF8]"
@@ -1970,10 +1968,10 @@ export default function ClipboardWindow() {
               </div>
               <button
                 type="button"
-                onClick={handleRequestAccessibility}
+                onClick={() => void handleRequestAccessibility()}
                 className="text-[10.5px] font-medium text-current hover:underline border-none bg-transparent cursor-pointer shrink-0 ml-2"
               >
-                检查权限
+                前往权限设置
               </button>
             </div>
           )}
@@ -2094,7 +2092,7 @@ export default function ClipboardWindow() {
           <div
             ref={stripRef}
             onScroll={handleListScroll}
-            className="clip-list-scroll flex-1 min-h-0 flex flex-col gap-2 p-2.5 overflow-y-auto overflow-x-hidden"
+            className="clip-list-scroll flex-1 min-h-0 flex flex-col gap-1.5 p-2 overflow-y-auto overflow-x-hidden"
           >
             {filteredItems.length === 0 ? (
               <div className="w-full h-full min-h-[260px] flex flex-col items-center justify-center gap-2">
@@ -2159,7 +2157,7 @@ export default function ClipboardWindow() {
               aria-live={toast.level === "error" ? "assertive" : "polite"}
               data-clipboard-toast={toast.level}
               onClick={dismissToast}
-              className={`pointer-events-auto max-w-full cursor-pointer rounded-xl border px-3 py-1.5 text-[11.5px] leading-snug shadow-lg backdrop-blur-md transition-opacity ${
+              className={`pointer-events-auto max-w-full cursor-pointer rounded-full border px-3.5 py-1.5 text-[11.5px] leading-snug shadow-lg backdrop-blur-md transition-opacity ${
                 toast.level === "error"
                   ? isDark
                     ? "border-rose-400/35 bg-[#2A1519]/95 text-rose-200"

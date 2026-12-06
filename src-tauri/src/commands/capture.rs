@@ -1,7 +1,9 @@
 use crate::db::AppState;
 #[cfg(target_os = "macos")]
 use crate::models::DetectedWindow;
-use crate::models::{CaptureRect, CaptureSnapshot, ColorHistoryItem, PinItem, ScreenRegion};
+use crate::models::{
+    CaptureRect, CaptureSnapshot, ColorHistoryItem, PinItem, ScreenRegion, ScreenTranslateItem,
+};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
@@ -1448,6 +1450,145 @@ pub fn close_pin_window(
     };
     if let Some(win) = app.get_webview_window(&label) {
         win.close().map_err(|e| format!("关闭贴图窗口失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn create_screen_translate_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    image_data_url: String,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Result<String, String> {
+    let (image_data_url, raw_w, raw_h) = tokio::task::spawn_blocking(move || {
+        let raw_bytes = decode_data_url(&image_data_url)?;
+        let (w, h) = match (
+            width.filter(|v| v.is_finite() && *v > 0.0),
+            height.filter(|v| v.is_finite() && *v > 0.0),
+        ) {
+            (Some(w), Some(h)) => (w, h),
+            _ => {
+                let img = image::load_from_memory(&raw_bytes)
+                    .map_err(|e| format!("无法解析翻译截图: {e}"))?;
+                (img.width() as f64, img.height() as f64)
+            }
+        };
+        Ok::<(String, f64, f64), String>((image_data_url, w, h))
+    })
+    .await
+    .map_err(|e| format!("解析翻译截图任务异常中断: {e}"))??;
+
+    // Preserve exact 1:1 dimensions for pages/windows while enforcing a minimal usable box for tiny strips.
+    let win_w = raw_w.clamp(240.0, 16_384.0);
+    let win_h = raw_h.clamp(96.0, 16_384.0);
+    let has_pos = x.is_some_and(f64::is_finite) && y.is_some_and(f64::is_finite);
+    let win_x = x.filter(|v| v.is_finite()).unwrap_or(0.0);
+    let win_y = y.filter(|v| v.is_finite()).unwrap_or(0.0);
+
+    let id = Uuid::new_v4().to_string();
+    let window_label = format!("translate-{id}");
+    let item = ScreenTranslateItem {
+        id: id.clone(),
+        window_label: window_label.clone(),
+        data_url: image_data_url,
+        width: win_w,
+        height: win_h,
+        x: win_x,
+        y: win_y,
+        created_at: chrono::Utc::now().timestamp_millis(),
+    };
+
+    {
+        let mut map = state.screen_translations.lock().map_err(|e| e.to_string())?;
+        map.insert(id.clone(), item);
+    }
+
+    let url = WebviewUrl::App(format!("index.html?window=screen-translate&id={id}").into());
+    let mut builder = WebviewWindowBuilder::new(&app, &window_label, url)
+        .title("整页翻译")
+        .inner_size(win_w, win_h)
+        .min_inner_size(240.0, 96.0)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(true)
+        .shadow(true);
+    builder = if has_pos {
+        builder.position(win_x, win_y)
+    } else {
+        builder.center()
+    };
+
+    let win = match builder.build() {
+        Ok(w) => w,
+        Err(e) => {
+            if let Ok(mut map) = state.screen_translations.lock() {
+                map.remove(&id);
+            }
+            return Err(format!("创建翻译浮窗失败: {e}"));
+        }
+    };
+
+    if has_pos {
+        let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(
+            win_x, win_y,
+        )));
+    }
+    let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(win_w, win_h)));
+    let _ = win.set_visible_on_all_workspaces(true);
+    let _ = win.set_focus();
+
+    let app_for_event = app.clone();
+    let id_for_event = id.clone();
+    win.on_window_event(move |event| {
+        if matches!(
+            event,
+            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+        ) {
+            if let Ok(mut map) = app_for_event
+                .state::<AppState>()
+                .screen_translations
+                .lock()
+            {
+                map.remove(&id_for_event);
+            }
+        }
+    });
+
+    Ok(id)
+}
+
+#[tauri::command]
+pub fn get_screen_translate_item(
+    state: State<'_, AppState>,
+    id: String,
+) -> Option<ScreenTranslateItem> {
+    state
+        .screen_translations
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&id).cloned())
+}
+
+#[tauri::command]
+pub fn close_screen_translate_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    let label = {
+        let mut map = state.screen_translations.lock().map_err(|e| e.to_string())?;
+        map.remove(&id)
+            .map(|item| item.window_label)
+            .unwrap_or_else(|| format!("translate-{id}"))
+    };
+    if let Some(win) = app.get_webview_window(&label) {
+        win.close().map_err(|e| format!("关闭翻译浮窗失败: {e}"))?;
     }
     Ok(())
 }

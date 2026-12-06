@@ -512,7 +512,7 @@ export default function IconGeneratorTool() {
                       onClick={() => toggleSize(size)}
                       className={`inline-flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 font-mono text-[11.5px] transition ${
                         checked
-                          ? "border-[var(--accent)] bg-blue-500/10 font-medium text-[var(--accent)]"
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
                           : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                       }`}
                     >

@@ -35,6 +35,7 @@ import type {
   RemoteFolderOffer,
   RenamePair,
   ScreenRegion,
+  ScreenTranslateItem,
   SnippetInput,
   SnippetItem,
   StartRecordingRequest,
@@ -56,6 +57,12 @@ import type {
   TranslateRequest,
   TranslateResult,
   TranslationHistoryItem,
+  TranslatorApiKeyStatus,
+  VpnConnection,
+  VpnDiagnostics,
+  VpnEditPayload,
+  VpnHelperStatus,
+  VpnInput,
 } from "@/types/tools";
 
 export function isTauri(): boolean {
@@ -71,6 +78,23 @@ export async function copyText(text: string): Promise<void> {
     return;
   }
   await navigator.clipboard.writeText(text);
+}
+
+export async function copySensitiveText(text: string): Promise<boolean> {
+  try {
+    if (isTauri()) {
+      await api.copySensitiveText(text);
+      return true;
+    }
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+    return false;
+  } catch (err) {
+    console.warn("copySensitiveText failed:", err);
+    return false;
+  }
 }
 
 export async function copyImageDataUrl(dataUrl: string): Promise<void> {
@@ -150,8 +174,12 @@ export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings) => invoke<AppSettings>("save_settings", { settings }),
   getPlatformInfo: () => invoke<PlatformInfo>("get_platform_info"),
-  openPermissionSettings: (kind: "screen_recording" | "accessibility" | "notifications") =>
-    invoke<void>("open_permission_settings", { kind }),
+  openPermissionSettings: (
+    kind: "screen_recording" | "accessibility" | "input_monitoring" | "notifications",
+  ) => invoke<void>("open_permission_settings", { kind }),
+  openPermissionsPage: (
+    kind?: "screen_recording" | "accessibility" | "input_monitoring" | "notifications",
+  ) => invoke<void>("open_permissions_page", { kind: kind ?? null }),
   applyWindowPreset: (preset: string) => invoke<string>("apply_window_preset", { preset }),
   showMainWindow: (toolId?: string | null) => invoke<void>("show_main_window", { toolId: toolId ?? null }),
   togglePaletteWindow: () => invoke<void>("toggle_palette_window"),
@@ -167,7 +195,7 @@ export const api = {
   toggleMenubarWindow: () => invoke<void>("toggle_menubar_window"),
   toggleMenubarHiddenIcons: () => invoke<boolean>("toggle_menubar_hidden_icons"),
   getMenubarStatus: () => invoke<MenubarStatusSnapshot>("get_menubar_status"),
-  openCaptureWindow: (mode: "screenshot" | "color" | "ocr" | "qr") =>
+  openCaptureWindow: (mode: "screenshot" | "color" | "ocr" | "translate" | "qr") =>
     invoke<CaptureSnapshot>("open_capture_window", { mode }),
   getLastCapture: () => invoke<CaptureSnapshot | null>("get_last_capture"),
   getCaptureSnapshot: (label?: string | null) =>
@@ -185,7 +213,13 @@ export const api = {
   }) => invoke<CaptureRect[]>("inspect_capture_element", params),
   closeWindowByLabel: (label: string) => invoke<void>("close_window_by_label", { label }),
   exportAppData: () => invoke<string>("export_app_data"),
-  importAppData: (json: string) => invoke<void>("import_app_data", { json }),
+  importAppData: (json: string, allowAiBaseUrlChange?: boolean) =>
+    invoke<void>("import_app_data", {
+      json,
+      allowAiBaseUrlChange: allowAiBaseUrlChange ?? null,
+    }),
+  saveTextFile: (path: string, content: string) =>
+    invoke<string>("save_text_file", { path, content }),
 
   // Clipboard (#1)
   listClipboard: (params?: {
@@ -207,6 +241,7 @@ export const api = {
   clearClipboardHistory: (keepPinned: boolean) =>
     invoke<number>("clear_clipboard_history", { keepPinned }),
   copyTextToClipboard: (text: string) => invoke<void>("copy_text_to_clipboard", { text }),
+  copySensitiveText: (text: string) => invoke<void>("copy_sensitive_text", { text }),
   copyImageBase64ToClipboard: (dataUrl: string) =>
     invoke<void>("copy_image_base64_to_clipboard", { dataUrl }),
   copyClipboardItem: (id: string, plainText = false) =>
@@ -256,6 +291,24 @@ export const api = {
   closePinWindow: (id: string) => invoke<void>("close_pin_window", { id }),
   setPinClickThrough: (id: string, enabled: boolean) =>
     invoke<void>("set_pin_click_through", { id, enabled }),
+  createScreenTranslateWindow: (params: {
+    imageDataUrl: string;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+  }) =>
+    invoke<string>("create_screen_translate_window", {
+      imageDataUrl: params.imageDataUrl,
+      x: params.x ?? null,
+      y: params.y ?? null,
+      width: params.width ?? null,
+      height: params.height ?? null,
+    }),
+  getScreenTranslateItem: (id: string) =>
+    invoke<ScreenTranslateItem | null>("get_screen_translate_item", { id }),
+  closeScreenTranslateWindow: (id: string) =>
+    invoke<void>("close_screen_translate_window", { id }),
   listColorHistory: () => invoke<ColorHistoryItem[]>("list_color_history"),
   addColorHistory: (hex: string, label?: string | null) =>
     invoke<ColorHistoryItem>("add_color_history", { hex, label: label ?? null }),
@@ -263,10 +316,16 @@ export const api = {
   clearColorHistory: () => invoke<void>("clear_color_history"),
 
   // OCR (#5)
-  runOcr: (params: { imageDataUrl?: string; imagePath?: string; languages?: string[] }) =>
+  runOcr: (params: {
+    imageDataUrl?: string;
+    imagePath?: string;
+    screenTranslateId?: string;
+    languages?: string[];
+  }) =>
     invoke<OcrResult>("run_ocr", {
       imageDataUrl: params.imageDataUrl ?? null,
       imagePath: params.imagePath ?? null,
+      screenTranslateId: params.screenTranslateId ?? null,
       languages: params.languages ?? null,
     }),
 
@@ -314,6 +373,12 @@ export const api = {
   deleteStickyNote: (id: string) => invoke<void>("delete_sticky_note", { id }),
   openStickyNoteWindow: (id: string) => invoke<void>("open_sticky_note_window", { id }),
   translateText: (req: TranslateRequest) => invoke<TranslateResult>("translate_text", { req }),
+  getTranslatorApiKeyStatus: (provider: string) =>
+    invoke<TranslatorApiKeyStatus>("get_translator_api_key_status", { provider }),
+  saveTranslatorApiKey: (provider: string, apiKey: string) =>
+    invoke<TranslatorApiKeyStatus>("save_translator_api_key", { provider, apiKey }),
+  deleteTranslatorApiKey: (provider: string) =>
+    invoke<TranslatorApiKeyStatus>("delete_translator_api_key", { provider }),
   listTranslationHistory: (limit = 50) =>
     invoke<TranslationHistoryItem[]>("list_translation_history", { limit }),
   clearTranslationHistory: () => invoke<void>("clear_translation_history"),
@@ -399,6 +464,7 @@ export const api = {
   // AI selection analysis & OpenAI-compatible streaming
   getAiKeyStatus: () => invoke<AiKeyStatus>("get_ai_key_status"),
   saveAiApiKey: (apiKey: string) => invoke<AiKeyStatus>("save_ai_api_key", { apiKey }),
+  importAiKeyFromTranslator: () => invoke<AiKeyStatus>("import_ai_key_from_translator"),
   fetchAiModels: (baseUrl?: string, apiKeyOverride?: string) =>
     invoke<string[]>("fetch_ai_models", {
       baseUrl: baseUrl ?? null,
@@ -452,4 +518,36 @@ export const api = {
   expandIbarForReorder: (seconds = 20) =>
     invoke<void>("expand_ibar_for_reorder", { seconds }),
   openMenubarSettings: () => invoke<void>("open_menubar_settings"),
+
+  // Local OpenVPN (#33)
+  vpnList: (options?: { includeLogs?: boolean }) =>
+    invoke<VpnConnection[]>("vpn_list", { includeLogs: options?.includeLogs ?? false }),
+  vpnLogs: (id: string) => invoke<string[]>("vpn_logs", { id }),
+  vpnLogsSubscribe: (id?: string) => invoke<string[]>("vpn_logs_subscribe", { id: id ?? null }),
+  vpnLogsUnsubscribe: (id?: string) =>
+    invoke<boolean>("vpn_logs_unsubscribe", { id: id ?? null }),
+  vpnSave: (input: VpnInput) =>
+    invoke<VpnConnection>("vpn_save", {
+      input: {
+        id: input.id ?? null,
+        name: input.name,
+        files: input.files ?? null,
+        username: input.username ?? null,
+        password: input.password ?? null,
+        routes: input.routes ?? [],
+        autoReconnect: input.autoReconnect,
+        autoConnect: input.autoConnect ?? null,
+      },
+    }),
+  vpnSetAutoConnect: (id: string, autoConnect: boolean) =>
+    invoke<VpnConnection>("vpn_set_auto_connect", { id, autoConnect }),
+  vpnEdit: (id: string) => invoke<VpnEditPayload | null>("vpn_edit", { id }),
+  vpnDelete: (id: string) => invoke<void>("vpn_delete", { id }),
+  vpnAction: (
+    action: "connect" | "disconnect" | "reconnect" | "connectAll" | "connectAllSilent" | "disconnectAll",
+    id?: string,
+  ) => invoke<string[]>("vpn_action", { action, id: id ?? null }),
+  vpnDiagnostics: () => invoke<VpnDiagnostics>("vpn_diagnostics"),
+  vpnHelper: (action: "status" | "install" | "uninstall") =>
+    invoke<VpnHelperStatus>("vpn_helper", { action }),
 };

@@ -1,8 +1,9 @@
 import React, { Suspense, lazy, useEffect, useState } from "react";
 import { Sidebar } from "@/components/Sidebar";
 import { CommandPaletteModal } from "@/components/CommandPaletteModal";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { ToastHost } from "@/components/ui";
-import { isTauri } from "@/lib/tauri";
+import { api, isTauri } from "@/lib/tauri";
 import { applyThemeClass, useAppStore } from "@/store/useAppStore";
 import type { AppSettings, ToolId } from "@/types/tools";
 
@@ -13,6 +14,7 @@ const ClipboardWindow = lazy(() => import("@/windows/ClipboardWindow"));
 const AiPopupWindow = lazy(() => import("@/windows/AiPopupWindow"));
 const CaptureOverlayWindow = lazy(() => import("@/windows/CaptureOverlayWindow"));
 const PinWindow = lazy(() => import("@/windows/PinWindow"));
+const ScreenTranslateWindow = lazy(() => import("@/windows/ScreenTranslateWindow"));
 const StickyNoteWindow = lazy(() => import("@/windows/StickyNoteWindow"));
 
 const TOOL_COMPONENTS: Record<ToolId, React.LazyExoticComponent<React.ComponentType>> = {
@@ -24,6 +26,8 @@ const TOOL_COMPONENTS: Record<ToolId, React.LazyExoticComponent<React.ComponentT
   ocr: lazy(() => import("@/tools/system/OcrTool")),
   "command-palette": lazy(() => import("@/tools/system/CommandPaletteTool")),
   snippets: lazy(() => import("@/tools/system/SnippetsTool")),
+  menubar: lazy(() => import("@/tools/system/MenubarTool")),
+  vpn: lazy(() => import("@/tools/system/VpnTool")),
   // Media & Files (8-13)
   "image-converter": lazy(() => import("@/tools/media/ImageConverterTool")),
   qrcode: lazy(() => import("@/tools/media/QrCodeTool")),
@@ -101,6 +105,7 @@ export default function App() {
       windowKind === "ai-popup" ||
       windowKind === "capture" ||
       windowKind === "pin" ||
+      windowKind === "screen-translate" ||
       windowKind === "note"
     ) {
       document.documentElement.classList.add("window-transparent");
@@ -132,6 +137,22 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [windowKind, setPaletteOpen, setActiveTool]);
+
+  // Prevent WKWebView / WebView2 from navigating to file:// when files are dropped outside a dropzone.
+  useEffect(() => {
+    if (windowKind) return;
+    const blockFileNav = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes("Files")) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("dragover", blockFileNav);
+    window.addEventListener("drop", blockFileNav);
+    return () => {
+      window.removeEventListener("dragover", blockFileNav);
+      window.removeEventListener("drop", blockFileNav);
+    };
+  }, [windowKind]);
 
   // Keep settings & theme synced across all windows (fixes stale floating palette overwriting settings).
   useEffect(() => {
@@ -170,6 +191,12 @@ export default function App() {
           }
         });
         await bind<string>("doraemon://trigger-action", (payload) => {
+          if (payload === "screen-translate") {
+            void api.openCaptureWindow("translate").catch((e) => {
+              toast(`打开整页翻译失败: ${String(e)}`, "error");
+            });
+            return;
+          }
           if (payload) triggerAction(payload);
         });
         await bind<{
@@ -241,7 +268,10 @@ export default function App() {
     return (
       <Suspense fallback={null}>
         <CaptureOverlayWindow
-          mode={(params.get("mode") as "screenshot" | "color" | "ocr" | "qr") || "screenshot"}
+          mode={
+            (params.get("mode") as "screenshot" | "color" | "ocr" | "translate" | "qr") ||
+            "screenshot"
+          }
           displayLabel={params.get("label") || "capture-0"}
         />
       </Suspense>
@@ -251,6 +281,13 @@ export default function App() {
     return (
       <Suspense fallback={null}>
         <PinWindow pinId={params.get("id") || ""} />
+      </Suspense>
+    );
+  }
+  if (windowKind === "screen-translate") {
+    return (
+      <Suspense fallback={null}>
+        <ScreenTranslateWindow itemId={params.get("id") || ""} />
       </Suspense>
     );
   }
@@ -265,30 +302,40 @@ export default function App() {
   const ActiveComponent = TOOL_COMPONENTS[activeTool] ?? TOOL_COMPONENTS.clipboard;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-sidebar)] text-[var(--text-primary)]">
+    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)]">
       <Sidebar />
-      <div className="flex min-w-0 flex-1 overflow-hidden p-2 pl-0">
-        <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-[16px] border border-[var(--border-color)] bg-[var(--bg-app)] [box-shadow:var(--panel-shadow)]">
-          {pomodoroMounted && (
-            <div
-              className={
-                activeTool === "pomodoro"
-                  ? "flex h-full min-h-0 flex-1 flex-col overflow-hidden"
-                  : "hidden"
-              }
+      <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-app)]">
+        {pomodoroMounted && (
+          <div
+            className={
+              activeTool === "pomodoro"
+                ? "flex h-full min-h-0 flex-1 flex-col overflow-hidden"
+                : "hidden"
+            }
+          >
+            <ErrorBoundary
+              key="pomodoro"
+              scope="pomodoro"
+              onGoHome={() => setActiveTool("clipboard")}
             >
               <Suspense fallback={<LoadingFallback />}>
                 <PomodoroToolComponent />
               </Suspense>
-            </div>
-          )}
-          {activeTool !== "pomodoro" && (
+            </ErrorBoundary>
+          </div>
+        )}
+        {activeTool !== "pomodoro" && (
+          <ErrorBoundary
+            key={activeTool}
+            scope={activeTool}
+            onGoHome={() => setActiveTool("clipboard")}
+          >
             <Suspense fallback={<LoadingFallback />}>
               <ActiveComponent />
             </Suspense>
-          )}
-        </main>
-      </div>
+          </ErrorBoundary>
+        )}
+      </main>
       <CommandPaletteModal />
       <ToastHost />
     </div>

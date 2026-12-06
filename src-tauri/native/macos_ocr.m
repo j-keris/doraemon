@@ -214,6 +214,17 @@ char *doraemon_macos_vision_ocr(const char *image_path_utf8, const char *languag
         if (@available(macOS 13.0, *)) {
             request.revision = VNRecognizeTextRequestRevision3;
         }
+        if (@available(macOS 12.0, *)) {
+            NSArray<NSString *> *supported = [request supportedRecognitionLanguagesAndReturnError:nil];
+            if (supported.count > 0) {
+                NSSet<NSString *> *supportedSet = [NSSet setWithArray:supported];
+                NSMutableArray<NSString *> *filtered = [NSMutableArray array];
+                for (NSString *lang in languages) {
+                    if ([supportedSet containsObject:lang]) [filtered addObject:lang];
+                }
+                if (filtered.count > 0) languages = filtered;
+            }
+        }
         request.recognitionLanguages = languages;
 
         VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImage orientation:orientation options:@{}];
@@ -230,10 +241,21 @@ char *doraemon_macos_vision_ocr(const char *image_path_utf8, const char *languag
         }
 
         NSArray<NSString *> *ordered = layoutReadingOrder(captured);
+        NSMutableArray<NSDictionary *> *blocksPayload = [NSMutableArray arrayWithCapacity:captured.count];
+        for (DoraOcrBlock *b in captured) {
+            [blocksPayload addObject:@{
+                @"text": b.text,
+                @"x": @(b.x),
+                @"y": @(b.y),
+                @"width": @(b.width),
+                @"height": @(b.height),
+            }];
+        }
         return encodeJson(@{
             @"ok": @YES,
             @"text": [ordered componentsJoinedByString:@"\n"],
             @"lines": ordered,
+            @"blocks": blocksPayload,
         });
     }
 }

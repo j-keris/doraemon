@@ -8,7 +8,6 @@ import {
   Loader2,
   Monitor,
   Scan,
-  ShieldAlert,
   Square,
   Video,
 } from "lucide-react";
@@ -17,6 +16,7 @@ import {
   Button,
   CopyButton,
   NativeOnlyNotice,
+  PermissionNotice,
   SectionCard,
   ToolShell,
   formatBytes,
@@ -359,10 +359,6 @@ export default function ScreenRecorderTool() {
   };
 
   const hasFfmpeg = status.hasFfmpeg || Boolean(platformInfo?.hasFfmpeg);
-  const screenDenied =
-    native &&
-    platformInfo?.os === "macos" &&
-    platformInfo.permissions.screenRecording === "denied";
 
   return (
     <ToolShell
@@ -379,21 +375,11 @@ export default function ScreenRecorderTool() {
     >
       <NativeOnlyNotice message="屏幕录制需要原生系统录屏权限与编码器，请通过 pnpm tauri dev 在桌面端使用。" />
 
-      {screenDenied && (
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/8 px-4 py-2.5 text-[12px] text-amber-800 dark:text-amber-200">
-          <span className="flex items-center gap-2">
-            <ShieldAlert className="h-4 w-4 shrink-0" />
-            未授予 macOS「屏幕录制」权限，录屏可能仅捕获桌面壁纸或启动失败。
-          </span>
-          <Button
-            size="xs"
-            variant="secondary"
-            onClick={() => void api.openPermissionSettings("screen_recording")}
-          >
-            打开系统设置
-          </Button>
-        </div>
-      )}
+      <PermissionNotice
+        kind="screen_recording"
+        message="未授予 macOS「屏幕录制」权限，录屏可能仅捕获桌面壁纸或启动失败。"
+        className="mb-4"
+      />
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
         {/* Left: Controls & Completed Result */}
@@ -419,7 +405,7 @@ export default function ScreenRecorderTool() {
                     onClick={() => handleFormatChange("gif")}
                     className={`flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-left transition disabled:opacity-50 ${
                       format === "gif"
-                        ? "border-[var(--accent)] bg-blue-500/10"
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)]"
                         : "border-[var(--border-color)] bg-[var(--bg-subtle)] hover:border-[var(--accent)]/40"
                     }`}
                   >
@@ -443,7 +429,7 @@ export default function ScreenRecorderTool() {
                     onClick={() => handleFormatChange("mp4")}
                     className={`flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-left transition disabled:opacity-50 ${
                       format === "mp4"
-                        ? "border-[var(--accent)] bg-blue-500/10"
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)]"
                         : "border-[var(--border-color)] bg-[var(--bg-subtle)] hover:border-[var(--accent)]/40"
                     }`}
                   >
@@ -615,7 +601,7 @@ export default function ScreenRecorderTool() {
                         onClick={() => setMaxWidth(opt.value)}
                         className={`rounded-md border px-2 py-1 font-mono text-[11px] font-medium transition disabled:opacity-45 ${
                           maxWidth === opt.value
-                            ? "border-[var(--accent)] bg-blue-500/10 text-[var(--accent)]"
+                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                             : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                         }`}
                       >
@@ -637,7 +623,7 @@ export default function ScreenRecorderTool() {
                         onClick={() => setMaxSeconds(opt.value)}
                         className={`rounded-md border px-2.5 py-1 font-mono text-[11px] font-medium transition disabled:opacity-45 ${
                           maxSeconds === opt.value
-                            ? "border-[var(--accent)] bg-blue-500/10 text-[var(--accent)]"
+                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                             : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                         }`}
                       >
@@ -715,6 +701,31 @@ export default function ScreenRecorderTool() {
                         className="max-h-64 rounded-lg object-contain"
                       />
                     )}
+                  </div>
+                )}
+
+                {previewUrl && previewFailed && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3.5 py-3 text-[12px] text-amber-800 dark:text-amber-200">
+                    <div className="flex min-w-0 items-start gap-2">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                      <div>
+                        <p className="font-medium">
+                          应用内无法加载
+                          {lastResult.format.toLowerCase() === "gif" ? " GIF " : "视频"}预览
+                        </p>
+                        <p className="mt-0.5 text-[11px] opacity-85">
+                          录屏文件已保存到本地，可点击右侧按钮在系统文件管理器中打开播放。
+                        </p>
+                      </div>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={() => handleReveal(lastResult.outputPath)}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      {platformInfo?.os === "macos" ? "在访达中打开" : "在文件夹中打开"}
+                    </Button>
                   </div>
                 )}
               </div>

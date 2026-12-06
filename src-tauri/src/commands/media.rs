@@ -1,4 +1,4 @@
-use crate::db::{command_exists, AppState};
+use crate::db::{resolve_command_path, AppState};
 use crate::models::{
     IconGenRequest, IconGenResult, ImageConvertRequest, ImageConvertResult, RecorderStatus,
     RecordingResult, ScreenRegion, StartRecordingRequest,
@@ -26,10 +26,23 @@ use std::time::{Duration, Instant};
 use tauri::State;
 
 const MAX_RESIZE_PIXELS: u64 = 200_000_000;
-static HAS_FFMPEG: OnceLock<bool> = OnceLock::new();
+static FFMPEG_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-fn cached_has_ffmpeg() -> bool {
-    *HAS_FFMPEG.get_or_init(|| command_exists("ffmpeg"))
+/// Resolve absolute path to `ffmpeg`. Caches only verified existing binaries so installing
+/// `ffmpeg` after app startup is detected without requiring a restart.
+fn resolve_ffmpeg_path() -> Option<PathBuf> {
+    if let Some(cached) = FFMPEG_PATH.get() {
+        if cached.is_file() {
+            return Some(cached.clone());
+        }
+    }
+    let found = resolve_command_path("ffmpeg")?;
+    let _ = FFMPEG_PATH.set(found.clone());
+    Some(found)
+}
+
+fn has_ffmpeg_available() -> bool {
+    resolve_ffmpeg_path().is_some()
 }
 
 // ── Image Converter (#8) ────────────────────────────────────────────────────
@@ -361,6 +374,8 @@ pub fn generate_qr_svg(
     fg: String,
     bg: String,
     ec_level: String,
+    size: Option<u32>,
+    margin: Option<u32>,
 ) -> Result<String, String> {
     if text.is_empty() {
         return Err("二维码内容不能为空".into());
@@ -382,10 +397,12 @@ pub fn generate_qr_svg(
     let code = QrCode::with_error_correction_level(text.as_bytes(), level)
         .map_err(|e| format!("生成二维码失败: {e}"))?;
 
+    let dim = size.unwrap_or(256).clamp(64, 4096);
+    let use_quiet_zone = margin.unwrap_or(4) > 0;
     let svg_markup = code
         .render::<svg::Color>()
-        .min_dimensions(256, 256)
-        .quiet_zone(true)
+        .min_dimensions(dim, dim)
+        .quiet_zone(use_quiet_zone)
         .dark_color(svg::Color(&fg_safe))
         .light_color(svg::Color(&bg_safe))
         .build();
@@ -660,7 +677,7 @@ pub(crate) fn build_icns_bytes(chunks: &[([u8; 4], Vec<u8>)]) -> Result<Vec<u8>,
 
 #[tauri::command]
 pub fn get_recorder_status(app: tauri::AppHandle, state: State<'_, AppState>) -> RecorderStatus {
-    let has_ffmpeg = cached_has_ffmpeg();
+    let has_ffmpeg = has_ffmpeg_available();
     let Ok(mut rec) = state.recorder.lock() else {
         return RecorderStatus {
             recording: false,
@@ -749,13 +766,14 @@ pub fn start_screen_recording(
         let _ = old_worker.join();
     }
 
-    let has_ffmpeg = cached_has_ffmpeg();
+    let ffmpeg_bin = resolve_ffmpeg_path();
+    let has_ffmpeg = ffmpeg_bin.is_some();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let frame_count = Arc::new(Mutex::new(0u32));
     let started_at = chrono::Utc::now().timestamp_millis();
 
     if format == "mp4" {
-        let (child, engine) = spawn_mp4_recorder(&output_path, &req, has_ffmpeg)?;
+        let (child, engine) = spawn_mp4_recorder(&output_path, &req, ffmpeg_bin.as_deref())?;
         rec.recording = true;
         rec.format = Some("mp4".to_string());
         rec.output_path = Some(output_path.clone());
@@ -906,11 +924,11 @@ pub async fn stop_screen_recording(
 fn spawn_mp4_recorder(
     output_path: &str,
     req: &StartRecordingRequest,
-    has_ffmpeg: bool,
+    ffmpeg_bin: Option<&Path>,
 ) -> Result<(Child, &'static str), String> {
     #[cfg(target_os = "macos")]
     {
-        let _ = has_ffmpeg;
+        let _ = ffmpeg_bin;
         let mut cmd = Command::new("/usr/sbin/screencapture");
         cmd.args(["-v", "-x"]);
         if let Some(r) = &req.region {
@@ -932,11 +950,11 @@ fn spawn_mp4_recorder(
 
     #[cfg(target_os = "windows")]
     {
-        if !has_ffmpeg {
+        let Some(ffmpeg_path) = ffmpeg_bin else {
             return Err(missing_ffmpeg_message());
-        }
+        };
         let fps = req.fps.clamp(1, 60);
-        let mut cmd = crate::db::hidden_command("ffmpeg");
+        let mut cmd = crate::db::hidden_command(ffmpeg_path);
         cmd.args(["-y", "-f", "gdigrab", "-framerate", &fps.to_string()]);
         if let Some(r) = &req.region {
             // libx264 + yuv420p requires even dimensions; round down to >= 2.
@@ -975,13 +993,13 @@ fn spawn_mp4_recorder(
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        if !has_ffmpeg {
+        let Some(ffmpeg_path) = ffmpeg_bin else {
             return Err(missing_ffmpeg_message());
-        }
+        };
         // shortcut: Linux MP4 recording uses ffmpeg x11grab on DISPLAY; add PipeWire/xdg-desktop-portal capture for Wayland-only sessions
         let fps = req.fps.clamp(1, 60);
         let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(ffmpeg_path);
         cmd.args(["-y", "-f", "x11grab", "-framerate", &fps.to_string()]);
         let input = if let Some(r) = &req.region {
             cmd.args(["-video_size", &format!("{}x{}", r.width, r.height)]);
@@ -1093,7 +1111,8 @@ fn capture_single_png_frame(tmp_path: &Path, region: Option<&ScreenRegion>) -> R
 
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = crate::db::hidden_command("ffmpeg");
+        let ffmpeg_path = resolve_ffmpeg_path().ok_or_else(missing_ffmpeg_message)?;
+        let mut cmd = crate::db::hidden_command(ffmpeg_path);
         cmd.args(["-y", "-f", "gdigrab"]);
         if let Some(r) = region {
             cmd.args([
@@ -1121,8 +1140,9 @@ fn capture_single_png_frame(tmp_path: &Path, region: Option<&ScreenRegion>) -> R
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
+        let ffmpeg_path = resolve_ffmpeg_path().ok_or_else(missing_ffmpeg_message)?;
         let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".to_string());
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(ffmpeg_path);
         cmd.args(["-y", "-f", "x11grab"]);
         let input = if let Some(r) = region {
             cmd.args(["-video_size", &format!("{}x{}", r.width, r.height)]);
@@ -1297,17 +1317,34 @@ mod tests {
             "#111827".to_string(),
             "#ffffff".to_string(),
             "M".to_string(),
+            None,
+            None,
         )
         .unwrap();
         assert!(svg.contains("<svg"));
         assert!(svg.contains("#111827"));
         assert!(svg.contains("#ffffff"));
 
+        let svg_custom = generate_qr_svg(
+            "https://doraemon.dev".to_string(),
+            "#000000".to_string(),
+            "#ffffff".to_string(),
+            "M".to_string(),
+            Some(512),
+            Some(0),
+        )
+        .unwrap();
+        assert!(svg_custom.contains("<svg"));
+        // Verify custom size and margin=0 produce distinct dimensions from default 256 + quiet_zone.
+        assert_ne!(svg_custom, svg);
+
         assert!(generate_qr_svg(
             "".to_string(),
             "#000000".to_string(),
             "#ffffff".to_string(),
-            "M".to_string()
+            "M".to_string(),
+            None,
+            None,
         )
         .is_err());
 
@@ -1315,7 +1352,9 @@ mod tests {
             "hello".to_string(),
             "#000\"/><script>alert(1)</script>".to_string(),
             "#ffffff".to_string(),
-            "M".to_string()
+            "M".to_string(),
+            None,
+            None,
         )
         .is_err());
 
@@ -1323,7 +1362,9 @@ mod tests {
             "hello".to_string(),
             "#000".to_string(),
             "#fff".to_string(),
-            "X".to_string()
+            "X".to_string(),
+            None,
+            None,
         )
         .is_err());
     }

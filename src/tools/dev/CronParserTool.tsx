@@ -253,7 +253,7 @@ export default function CronParserTool() {
                   onClick={() => setActiveFieldIdx(idx)}
                   className={`cursor-pointer rounded-xl border p-2.5 transition ${
                     active
-                      ? "border-[var(--accent)] bg-blue-500/6"
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)]"
                       : "border-[var(--border-color)] bg-[var(--bg-subtle)]/50 hover:bg-[var(--bg-subtle)]"
                   }`}
                 >
@@ -316,7 +316,7 @@ export default function CronParserTool() {
                   }}
                   className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition ${
                     expr.trim() === preset.expr
-                      ? "border-[var(--accent)] bg-blue-500/8"
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)]"
                       : "border-[var(--border-color)] bg-[var(--bg-subtle)]/40 hover:bg-[var(--bg-subtle)]"
                   }`}
                 >

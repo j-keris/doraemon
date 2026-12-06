@@ -66,9 +66,9 @@ export function Sidebar() {
   return (
     <aside
       aria-label="工具导航"
-      style={{ background: "var(--bg-sidebar-gradient)" }}
-      className={`flex h-full shrink-0 flex-col select-none transition-[width] duration-200 ease-out ${
-        collapsed ? "w-[64px]" : "w-[234px]"
+      style={{ background: "var(--bg-sidebar)" }}
+      className={`flex h-full shrink-0 flex-col border-r border-[var(--border-color)] select-none transition-[width] duration-200 ease-out ${
+        collapsed ? "w-[64px]" : "w-[232px]"
       }`}
     >
       {/* Top drag region / macOS Overlay traffic-light inset */}
@@ -154,13 +154,13 @@ export function Sidebar() {
                               onClick={() => setActiveTool(tool.id)}
                               title={collapsed ? `${tool.name} — ${tool.description}` : tool.description}
                               aria-current={active ? "page" : undefined}
-                              className={`group flex w-full cursor-pointer items-center rounded-full transition-all duration-150 ${
+                              className={`group flex w-full cursor-pointer items-center rounded-full transition-colors duration-150 ${
                                 collapsed
                                   ? "mx-auto h-8 w-8 justify-center"
                                   : "gap-2.5 px-3 py-[6.5px] text-left"
                               } ${
                                 active
-                                  ? "bg-[var(--nav-active-bg)] font-medium text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
+                                  ? "bg-[var(--nav-active-bg)] font-medium text-[var(--text-primary)]"
                                   : "text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
                               }`}
                             >
@@ -168,7 +168,7 @@ export function Sidebar() {
                                 name={tool.icon}
                                 className={`h-[15px] w-[15px] shrink-0 transition-colors ${
                                   active
-                                    ? "text-[var(--accent)]"
+                                    ? "text-[var(--text-primary)]"
                                     : "text-[var(--text-muted)] group-hover:text-[var(--text-primary)]"
                                 }`}
                               />
@@ -202,17 +202,17 @@ export function Sidebar() {
           title={`偏好设置 (${modSymbol},)`}
           aria-label="偏好设置"
           aria-current={activeTool === "settings" ? "page" : undefined}
-          className={`flex cursor-pointer items-center rounded-full text-[12px] transition-all duration-150 ${
+          className={`flex cursor-pointer items-center rounded-full text-[12px] transition-colors duration-150 ${
             collapsed ? "h-8 w-8 justify-center" : "min-w-0 flex-1 gap-2 px-3 py-1.5"
           } ${
             activeTool === "settings"
-              ? "bg-[var(--nav-active-bg)] font-medium text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
+              ? "bg-[var(--nav-active-bg)] font-medium text-[var(--text-primary)]"
               : "text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
           }`}
         >
           <Settings
-            className={`h-[15px] w-[15px] shrink-0 ${
-              activeTool === "settings" ? "text-[var(--accent)]" : "text-[var(--text-muted)]"
+            className={`h-[15px] w-[15px] shrink-0 transition-colors ${
+              activeTool === "settings" ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
             }`}
           />
           {!collapsed && <span className="truncate">偏好设置</span>}

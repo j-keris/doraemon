@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Eye, EyeOff, Pencil, X } from "lucide-react";
 import { renderSafeMarkdown } from "@/lib/safeMarkdown";
-import { api, isTauri } from "@/lib/tauri";
+import { api, isTauri, openExternalUrl } from "@/lib/tauri";
 import type { StickyNote } from "@/types/tools";
 
 const LOCAL_NOTES_KEY = "doraemon.sticky_notes.v1";
@@ -226,6 +226,17 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
     void getCurrentWindow().startDragging().catch(() => {});
   };
 
+  const handlePreviewClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const anchor = (e.target as HTMLElement | null)?.closest("a");
+    if (!anchor) return;
+    const href = anchor.getAttribute("href");
+    if (!href || href.startsWith("#")) return;
+    e.preventDefault();
+    if (/^(https?:|mailto:)/i.test(href)) {
+      void openExternalUrl(href).catch(() => {});
+    }
+  };
+
   return (
     <div
       style={{
@@ -294,6 +305,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
           <div className="text-[12px] opacity-55">加载中…</div>
         ) : previewMode ? (
           <div
+            onClick={handlePreviewClick}
             onDoubleClick={() => setPreviewMode(false)}
             className="space-y-1.5 text-[13px] leading-relaxed [&_blockquote]:border-l-2 [&_blockquote]:border-current/30 [&_blockquote]:pl-2.5 [&_blockquote]:opacity-80 [&_code]:rounded [&_code]:bg-black/10 [&_code]:px-1 [&_code]:font-mono [&_code]:text-[11.5px] [&_h1]:text-[16px] [&_h1]:font-bold [&_h2]:text-[14.5px] [&_h2]:font-semibold [&_li]:ml-4 [&_ol]:list-decimal [&_pre]:overflow-x-auto [&_pre]:rounded-md [&_pre]:bg-black/10 [&_pre]:p-2 [&_ul]:list-disc"
             dangerouslySetInnerHTML={{ __html: renderedHtml }}

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   Copy,
   Download,
@@ -17,13 +18,17 @@ import {
   X,
 } from "lucide-react";
 import { ToolIcon } from "@/components/ToolIcon";
-import { Badge, Button, SectionCard, ToolShell } from "@/components/ui";
+import { Badge, Button, PermissionNotice, SectionCard, Toggle, ToolShell } from "@/components/ui";
 import { AiSettingsSection } from "@/tools/settings/AiSettingsSection";
-import { IBarSettingsSection } from "@/tools/settings/IBarSettingsSection";
-import { api, copyText, isTauri, revealInFileManager } from "@/lib/tauri";
+import { api, copyText, isTauri, pickSavePath, revealInFileManager } from "@/lib/tauri";
 import { CATEGORY_LABELS, CATEGORY_ORDER, TOOL_REGISTRY } from "@/lib/toolRegistry";
 import { useAppStore } from "@/store/useAppStore";
-import { DEFAULT_SETTINGS, type AppSettings, type ToolCategory } from "@/types/tools";
+import {
+  DEFAULT_SETTINGS,
+  type AppSettings,
+  type PermissionKind,
+  type ToolCategory,
+} from "@/types/tools";
 
 type SettingsTab =
   | "general"
@@ -35,6 +40,18 @@ type SettingsTab =
   | "permissions"
   | "backup";
 
+const PERMISSION_KIND_SET = new Set<string>([
+  "screen_recording",
+  "accessibility",
+  "input_monitoring",
+  "notifications",
+]);
+
+function isDoubleTapShortcut(value: string): boolean {
+  const parts = value.split("+").map((p) => p.trim().toLowerCase());
+  return parts.length === 2 && parts[0].length > 0 && parts[0] === parts[1];
+}
+
 const SHORTCUT_ITEMS: Array<{ key: string; label: string; desc: string }> = [
   { key: "palette", label: "全局命令面板", desc: "呼出 / 隐藏悬浮 Spotlight 搜索框" },
   { key: "clipboard", label: "剪贴板悬浮窗", desc: "呼出 / 隐藏独立剪贴板历史小窗" },
@@ -43,6 +60,7 @@ const SHORTCUT_ITEMS: Array<{ key: string; label: string; desc: string }> = [
   { key: "screenshot", label: "区域截图与标注", desc: "打开全屏截图遮罩并框选" },
   { key: "color_picker", label: "屏幕取色器", desc: "启动像素放大镜吸管取色" },
   { key: "ocr", label: "截图 OCR 识字", desc: "框选区域离线提取文字" },
+  { key: "screen_translate", label: "整页截屏翻译", desc: "选窗、框选或空格全屏进行 AI 原位覆盖翻译" },
   { key: "pin_clipboard", label: "贴图剪贴板图片", desc: "将剪贴板图片置顶悬浮在屏幕" },
   { key: "win_left", label: "窗口左半屏", desc: "将当前活动窗口贴靠左半边" },
   { key: "win_right", label: "窗口右半屏", desc: "将当前活动窗口贴靠右半边" },
@@ -187,7 +205,7 @@ function MiniWindow({ bg, sidebar, bar, card, dot }: MiniWindowProps) {
           <div className="h-1 w-3/4 rounded-xs" style={{ background: bar }} />
           <div className="h-1 w-1/2 rounded-xs" style={{ background: bar }} />
         </div>
-        <div className="h-3.5 w-full rounded-[4px]" style={{ background: card }} />
+        <div className="h-3 w-full rounded-[3px]" style={{ background: card }} />
       </div>
     </div>
   );
@@ -202,22 +220,22 @@ function ModeThumbnail({
 }) {
   if (mode === "light") {
     return (
-      <div className="h-[64px] w-full overflow-hidden rounded-[10px] border border-black/10">
+      <div className="h-[58px] w-[92px] overflow-hidden rounded-[9px] border border-black/10">
         <MiniWindow {...CINDY_LIGHT_MINI} />
       </div>
     );
   }
   if (mode === "dark") {
     return (
-      <div className="h-[64px] w-full overflow-hidden rounded-[10px] border border-white/12">
+      <div className="h-[58px] w-[92px] overflow-hidden rounded-[9px] border border-white/10">
         <MiniWindow {...CINDY_DARK_MINI} />
       </div>
     );
   }
   return (
     <div
-      className={`relative h-[64px] w-full overflow-hidden rounded-[10px] border ${
-        isDark ? "border-white/12" : "border-black/10"
+      className={`relative h-[58px] w-[92px] overflow-hidden rounded-[9px] border ${
+        isDark ? "border-white/10" : "border-black/10"
       }`}
     >
       <div className="absolute inset-0">
@@ -231,39 +249,10 @@ function ModeThumbnail({
       </div>
       <div
         className={`pointer-events-none absolute inset-y-0 left-1/2 w-px ${
-          isDark ? "bg-white/18" : "bg-black/15"
+          isDark ? "bg-white/15" : "bg-black/15"
         }`}
       />
     </div>
-  );
-}
-
-function Toggle({
-  checked,
-  onChange,
-  label,
-}: {
-  checked: boolean;
-  onChange: (next: boolean) => void;
-  label?: string;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-[22px] w-[38px] shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors ${
-        checked ? "bg-[var(--accent)]" : "bg-black/15 dark:bg-white/18"
-      }`}
-    >
-      <span
-        className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform ${
-          checked ? "translate-x-[18px]" : "translate-x-[2px]"
-        }`}
-      />
-    </button>
   );
 }
 
@@ -301,18 +290,46 @@ export default function SettingsTool() {
   const platformInfo = useAppStore((s) => s.platformInfo);
   const refreshPlatformInfo = useAppStore((s) => s.refreshPlatformInfo);
   const toast = useAppStore((s) => s.toast);
+  const setActiveTool = useAppStore((s) => s.setActiveTool);
   const handoff = useAppStore((s) => s.handoff);
   const consumeHandoff = useAppStore((s) => s.consumeHandoff);
 
   const [tab, setTab] = useState<SettingsTab>("general");
+  const [focusedPerm, setFocusedPerm] = useState<PermissionKind | null>(null);
+
+  const jumpToPermission = useCallback((kind?: PermissionKind) => {
+    setTab("permissions");
+    setFocusedPerm(kind ?? null);
+  }, []);
 
   useEffect(() => {
     if (!handoff || handoff.target !== "settings") return;
     const item = consumeHandoff("settings");
-    if (item?.text === "ai" || item?.text === "menubar") {
-      setTab(item.text);
+    const target = item?.text;
+    if (!target) return;
+    if (target === "ai" || target === "menubar") {
+      setTab(target);
+    } else if (target === "permissions") {
+      jumpToPermission();
+    } else if (target.startsWith("permissions:")) {
+      const kind = target.slice("permissions:".length);
+      jumpToPermission(PERMISSION_KIND_SET.has(kind) ? (kind as PermissionKind) : undefined);
     }
-  }, [handoff, consumeHandoff]);
+  }, [handoff, consumeHandoff, jumpToPermission]);
+
+  useEffect(() => {
+    if (tab !== "permissions" || !focusedPerm) return;
+    const raf = requestAnimationFrame(() => {
+      document
+        .querySelector<HTMLElement>(`[data-perm-kind="${focusedPerm}"]`)
+        ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    });
+    const timer = window.setTimeout(() => setFocusedPerm(null), 2600);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [tab, focusedPerm]);
   const [recordingKey, setRecordingKey] = useState<string | null>(null);
   const [pendingTapMod, setPendingTapMod] = useState<string | null>(null);
   const tapStateRef = useRef<TapRecordState | null>(null);
@@ -375,6 +392,32 @@ export default function SettingsTool() {
   useEffect(() => {
     void checkNotifPermission();
   }, [checkNotifPermission]);
+
+  useEffect(() => {
+    if (tab !== "permissions") return;
+    const syncQuietly = () => {
+      void Promise.all([refreshPlatformInfo(), checkNotifPermission()]);
+    };
+    syncQuietly();
+    window.addEventListener("focus", syncQuietly);
+    return () => window.removeEventListener("focus", syncQuietly);
+  }, [tab, refreshPlatformInfo, checkNotifPermission]);
+
+  const handleRequestNotifPermission = async () => {
+    try {
+      if (isTauri()) {
+        const mod = await import("@tauri-apps/plugin-notification");
+        const granted = (await mod.requestPermission()) === "granted";
+        setNotifStatus(granted ? "granted" : "denied");
+        toast(granted ? "系统通知权限已开启" : "未获得通知权限，可在系统设置中手动开启", granted ? "success" : "info");
+      } else if (typeof Notification !== "undefined") {
+        const res = await Notification.requestPermission();
+        setNotifStatus(res === "granted" ? "granted" : res === "denied" ? "denied" : "unknown");
+      }
+    } catch (e) {
+      toast(`请求通知权限失败: ${String(e)}`, "error");
+    }
+  };
 
   const handleRefreshPerms = async () => {
     setRefreshingPerms(true);
@@ -446,10 +489,14 @@ export default function SettingsTool() {
 
   const buildBackupJson = async (): Promise<string> => {
     if (isTauri()) return api.exportAppData();
+    const safeSettings: AppSettings = {
+      ...settings,
+      translator: { ...settings.translator, apiKey: "" },
+    };
     return JSON.stringify(
       {
         exportedAt: new Date().toISOString(),
-        settings,
+        settings: safeSettings,
         snippets: JSON.parse(localStorage.getItem("doraemon.snippets.v1") || "[]"),
         stickyNotes: JSON.parse(localStorage.getItem("doraemon.sticky_notes.v1") || "[]"),
       },
@@ -461,12 +508,23 @@ export default function SettingsTool() {
   const handleExport = async () => {
     try {
       const json = await buildBackupJson();
-      // shortcut: uses Blob download because tauri.ts does not expose a save_text_file IPC yet; upgrade when adding native text-file save command
+      const defaultName = `doraemon-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      if (isTauri()) {
+        const targetPath = await pickSavePath({
+          title: "导出配置与数据备份",
+          defaultPath: defaultName,
+          filters: [{ name: "JSON 备份文件", extensions: ["json"] }],
+        });
+        if (!targetPath) return;
+        await api.saveTextFile(targetPath, json);
+        toast("备份 JSON 已保存", "success");
+        return;
+      }
       const blob = new Blob([json], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `doraemon-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = defaultName;
       a.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       toast("备份 JSON 已下载", "success");
@@ -493,7 +551,23 @@ export default function SettingsTool() {
       const text = await file.text();
       const parsed = JSON.parse(text);
       if (isTauri()) {
-        await api.importAppData(text);
+        try {
+          await api.importAppData(text);
+        } catch (importErr) {
+          const msg = importErr instanceof Error ? importErr.message : String(importErr);
+          if (!msg.includes("AI_BASE_URL_CHANGED:")) {
+            throw importErr;
+          }
+          const detail = msg.replace(/^.*AI_BASE_URL_CHANGED:\s*/, "");
+          const confirmed = window.confirm(
+            `${detail}\n\n确认允许修改 AI 接口地址并继续导入吗？`,
+          );
+          if (!confirmed) {
+            toast("已取消导入（保留当前 AI 接口地址）", "info");
+            return;
+          }
+          await api.importAppData(text, true);
+        }
         await useAppStore.getState().loadBootstrap();
       } else {
         if (parsed.settings) await updateSettings(parsed.settings);
@@ -525,25 +599,49 @@ export default function SettingsTool() {
     }
   };
 
-  const TABS: Array<{ id: SettingsTab; label: string; warn?: boolean }> = [
+  const hasMissingPerm =
+    isTauri() &&
+    isMac &&
+    (platformInfo?.permissions.screenRecording === "denied" ||
+      platformInfo?.permissions.accessibility === "denied");
+
+  const needsDoubleTapPerm =
+    isTauri() &&
+    isMac &&
+    platformInfo?.permissions.accessibility === "denied" &&
+    platformInfo?.permissions.inputMonitoring === "denied" &&
+    Object.values(settings.shortcuts).some((v) => isDoubleTapShortcut(v));
+
+  const hasShortcutPermWarning = shortcutWarnings.some((w) => w.includes("权限"));
+
+  const TABS: Array<{ id: SettingsTab; label: string; warn?: boolean; warnTitle?: string }> = [
     { id: "general", label: "外观与常规" },
     { id: "ai", label: "AI 模型" },
-    { id: "menubar", label: "菜单栏" },
-    { id: "shortcuts", label: "全局快捷键", warn: shortcutWarnings.length > 0 },
+    { id: "menubar", label: isMac ? "菜单栏" : "系统托盘" },
+    {
+      id: "shortcuts",
+      label: "全局快捷键",
+      warn: shortcutWarnings.length > 0,
+      warnTitle: "存在快捷键冲突或注册警告",
+    },
     { id: "clipboard", label: "剪贴板" },
     { id: "modules", label: `模块管理 (${enabledCount}/${TOOL_REGISTRY.length})` },
-    { id: "permissions", label: "系统权限" },
+    {
+      id: "permissions",
+      label: "系统权限",
+      warn: hasMissingPerm,
+      warnTitle: "存在未授予的 macOS 系统权限",
+    },
     { id: "backup", label: "数据与备份" },
   ];
 
   const themeOptions: Array<{
     value: AppSettings["theme"];
     label: string;
-    desc: string;
   }> = [
-    { value: "light", label: "浅色 · 暖象牙", desc: "柔和温润的 Cindy 纸白日间外观" },
-    { value: "dark", label: "深色 · 中性炭黑", desc: "低眩光纯中性炭黑夜间外观" },
-    { value: "system", label: "跟随系统", desc: "自动同步 macOS 系统外观" },
+    { value: "light", label: "浅色" },
+    { value: "dark", label: "深色" },
+    { value: "system", label: "跟随系统" },
   ];
 
   return (
@@ -553,7 +651,7 @@ export default function SettingsTool() {
     >
       <div className="mx-auto flex max-w-4xl flex-col gap-4">
         {/* Segmented nav */}
-        <div className="flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-sidebar)] p-1 dark:bg-white/[0.05]">
+        <div className="flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-black/[0.035] p-1 dark:bg-white/[0.04]">
           {TABS.map((item) => (
             <button
               key={item.id}
@@ -562,9 +660,9 @@ export default function SettingsTool() {
                 setTab(item.id);
                 setRecordingKey(null);
               }}
-              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition-all ${
+              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition-colors ${
                 tab === item.id
-                  ? "bg-[var(--nav-active-bg)] text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
+                  ? "bg-[var(--nav-active-bg)] text-[var(--text-primary)]"
                   : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
@@ -572,7 +670,7 @@ export default function SettingsTool() {
               {item.warn && (
                 <span
                   className="h-1.5 w-1.5 rounded-full bg-amber-500"
-                  title="存在快捷键冲突或注册警告"
+                  title={item.warnTitle}
                 />
               )}
             </button>
@@ -584,84 +682,108 @@ export default function SettingsTool() {
           <AiSettingsSection
             isMac={isMac}
             accessibilityStatus={platformInfo?.permissions.accessibility}
-            onOpenAccessibility={() => {
-              if (isTauri()) {
-                void api.openPermissionSettings("accessibility").catch(() => {});
-              }
-            }}
+            onOpenAccessibility={() => jumpToPermission("accessibility")}
           />
         )}
 
-        {/* Appearance & General */}
+        {/* Appearance & General (aligned with devoo Cindy AppearanceSettingsTab) */}
         {tab === "general" && (
-          <div className="space-y-4">
-            <SectionCard title="外观主题">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                {themeOptions.map((opt) => {
-                  const active = settings.theme === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={(e) =>
-                        void setThemeWithTransition(opt.value, {
-                          clientX: e.clientX,
-                          clientY: e.clientY,
-                        })
-                      }
-                      className={`flex cursor-pointer flex-col gap-2.5 rounded-2xl border p-3 text-left transition ${
-                        active
-                          ? "border-[var(--accent)] bg-[var(--cindy-surface-selected)]/60 ring-1 ring-[var(--accent)]/35"
-                          : "border-[var(--border-color)] bg-[var(--cindy-surface-hover-soft)] hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover)]"
-                      }`}
-                    >
-                      <ModeThumbnail mode={opt.value} isDark={isDark} />
-                      <div className="flex items-center justify-between gap-2 px-0.5">
-                        <div className="min-w-0">
-                          <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                            {opt.label}
-                          </div>
-                          <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                            {opt.desc}
-                          </div>
-                        </div>
-                        <span
-                          className={`h-2 w-2 shrink-0 rounded-full transition ${
-                            active ? "bg-[var(--accent)]" : "bg-transparent"
-                          }`}
-                        />
-                      </div>
-                    </button>
-                  );
-                })}
+          <div className="flex flex-col gap-6 py-1">
+            <section className="flex flex-col gap-2.5">
+              <div className="px-0.5">
+                <h2 className="m-0 text-[15px] font-medium text-[var(--text-primary)]">主题</h2>
               </div>
 
-              <div className="mt-4 flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] pt-3.5">
-                <div>
-                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                    性能 / 低功耗模式
+              <div className="cindy-settings-card overflow-hidden rounded-xl border [box-shadow:var(--card-shadow)]">
+                <div className="flex flex-col gap-3 px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] font-normal text-[var(--text-primary)]">
+                      显示模式
+                    </div>
+                    <div className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-muted)]">
+                      切换浅色（暖象牙）、深色（中性炭黑）或跟随系统外观
+                    </div>
                   </div>
-                  <div className="text-[11.5px] text-[var(--text-muted)]">
-                    关闭毛玻璃模糊、脉冲动效与主题扩散过渡动画，降低 GPU 与电量占用
+
+                  <div
+                    role="radiogroup"
+                    aria-label="显示模式"
+                    className="flex shrink-0 items-center gap-2.5"
+                  >
+                    {themeOptions.map((opt) => {
+                      const active = settings.theme === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          onClick={(e) =>
+                            void setThemeWithTransition(opt.value, {
+                              clientX: e.clientX,
+                              clientY: e.clientY,
+                            })
+                          }
+                          className="group flex cursor-pointer flex-col items-center gap-1.5 rounded-xl text-left"
+                        >
+                          <div
+                            className={`rounded-xl border-2 p-[2px] transition-colors ${
+                              active
+                                ? "border-[#417CDD]"
+                                : isDark
+                                  ? "border-transparent group-hover:border-white/20"
+                                  : "border-transparent group-hover:border-black/15"
+                            }`}
+                          >
+                            <ModeThumbnail mode={opt.value} isDark={isDark} />
+                          </div>
+                          <span
+                            className={`text-[12px] transition-colors ${
+                              active
+                                ? "font-medium text-[var(--text-primary)]"
+                                : "text-[var(--text-muted)] group-hover:text-[var(--text-secondary)]"
+                            }`}
+                          >
+                            {opt.label}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
-                <Toggle
-                  label="性能 / 低功耗模式"
-                  checked={performanceMode}
-                  onChange={setPerformanceMode}
-                />
-              </div>
-            </SectionCard>
 
-            <SectionCard title="常规行为">
-              <div className="divide-y divide-[var(--border-subtle)]">
-                <div className="flex items-center justify-between gap-4 py-3 first:pt-0">
-                  <div>
-                    <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                <div className="mx-4 h-px bg-[var(--border-subtle)]" />
+
+                <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] font-normal text-[var(--text-primary)]">
+                      低功耗性能模式
+                    </div>
+                    <div className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-muted)]">
+                      关闭半透明毛玻璃、脉冲动效与主题扩散过渡动画，降低 GPU 负载与发热
+                    </div>
+                  </div>
+                  <Toggle
+                    label="低功耗性能模式"
+                    checked={performanceMode}
+                    onChange={setPerformanceMode}
+                  />
+                </div>
+              </div>
+            </section>
+
+            <section className="flex flex-col gap-2.5">
+              <div className="px-0.5">
+                <h2 className="m-0 text-[15px] font-medium text-[var(--text-primary)]">常规行为</h2>
+              </div>
+
+              <div className="cindy-settings-card overflow-hidden rounded-xl border [box-shadow:var(--card-shadow)]">
+                <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] font-normal text-[var(--text-primary)]">
                       开机自动启动
                     </div>
-                    <div className="text-[11.5px] text-[var(--text-muted)]">
+                    <div className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-muted)]">
                       登录系统后自动在后台启动 Doraemon 并保持快捷键与剪贴板监听可用
                     </div>
                   </div>
@@ -671,12 +793,47 @@ export default function SettingsTool() {
                     onChange={(v) => void updateSettings({ launchAtLogin: v })}
                   />
                 </div>
-                <div className="flex items-center justify-between gap-4 py-3">
-                  <div>
-                    <div className="text-[13px] font-medium text-[var(--text-primary)]">
+
+                <div className="mx-4 h-px bg-[var(--border-subtle)]" />
+
+                <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] font-normal text-[var(--text-primary)]">
+                      自动连接 VPN
+                    </div>
+                    <div className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-muted)]">
+                      开启后尝试免密连接未连接的 VPN，并在启动时自动连接已启用跟随的隧道（需安装 macOS VPN 服务，可在 VPN 页面单独设置不跟随）
+                    </div>
+                  </div>
+                  <Toggle
+                    label="自动连接 VPN"
+                    checked={settings.autoConnectVpn}
+                    onChange={(v) => {
+                      void (async () => {
+                        await updateSettings({ autoConnectVpn: v });
+                        if (v && isTauri()) {
+                          try {
+                            const errors = await api.vpnAction("connectAllSilent");
+                            if (Array.isArray(errors) && errors.length > 0) {
+                              useAppStore.getState().toast(`部分 VPN 自动连接失败：${errors[0]}`, "error");
+                            }
+                          } catch (e) {
+                            useAppStore.getState().toast(`自动连接 VPN 失败：${String(e)}`, "error");
+                          }
+                        }
+                      })();
+                    }}
+                  />
+                </div>
+
+                <div className="mx-4 h-px bg-[var(--border-subtle)]" />
+
+                <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] font-normal text-[var(--text-primary)]">
                       关闭主窗口时最小化到托盘
                     </div>
-                    <div className="text-[11.5px] text-[var(--text-muted)]">
+                    <div className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-muted)]">
                       点击关闭按钮仅隐藏窗口，不退出应用进程
                     </div>
                   </div>
@@ -686,12 +843,15 @@ export default function SettingsTool() {
                     onChange={(v) => void updateSettings({ minimizeToTray: v })}
                   />
                 </div>
-                <div className="flex items-center justify-between gap-4 py-3 last:pb-0">
-                  <div>
-                    <div className="text-[13px] font-medium text-[var(--text-primary)]">
+
+                <div className="mx-4 h-px bg-[var(--border-subtle)]" />
+
+                <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] font-normal text-[var(--text-primary)]">
                       启动时隐藏主窗口
                     </div>
-                    <div className="text-[11.5px] text-[var(--text-muted)]">
+                    <div className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-muted)]">
                       静默驻留在菜单栏 / 系统托盘，按快捷键随时呼出
                     </div>
                   </div>
@@ -702,15 +862,15 @@ export default function SettingsTool() {
                   />
                 </div>
               </div>
-            </SectionCard>
+            </section>
           </div>
         )}
 
-        {/* Menu Bar */}
+        {/* App Menu Bar / Tray Settings (Doraemon own icon only) */}
         {tab === "menubar" && (
           <div className="space-y-4">
             <SectionCard
-              title={isMac ? "macOS 菜单栏与 Dock 显示" : "系统托盘显示"}
+              title={isMac ? "本应用菜单栏与 Dock 显示" : "本应用系统托盘显示"}
               extra={
                 isTauri() ? (
                   <Button
@@ -728,7 +888,7 @@ export default function SettingsTool() {
                 <div className="flex items-center justify-between gap-4 py-3 first:pt-0">
                   <div>
                     <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                      {isMac ? "在顶部菜单栏显示图标" : "在系统托盘显示图标"}
+                      {isMac ? "在顶部菜单栏显示本应用图标" : "在系统托盘显示本应用图标"}
                     </div>
                     <div className="text-[11.5px] text-[var(--text-muted)]">
                       {isMac
@@ -737,7 +897,7 @@ export default function SettingsTool() {
                     </div>
                   </div>
                   <Toggle
-                    label="在顶部菜单栏显示图标"
+                    label="在顶部菜单栏显示本应用图标"
                     checked={settings.menubar.enabled}
                     onChange={(v) =>
                       void updateSettings({
@@ -878,116 +1038,116 @@ export default function SettingsTool() {
             </SectionCard>
 
             {isMac && (
-              <IBarSettingsSection
-                onOpenPermission={(kind) => {
-                  if (isTauri()) {
-                    void api.openPermissionSettings(kind).catch(() => {});
-                  }
-                }}
-              />
+              <SectionCard title="本应用菜单栏实时状态文字">
+                <div className="divide-y divide-[var(--border-subtle)]">
+                  <div className="flex flex-wrap items-center justify-between gap-4 py-3 first:pt-0">
+                    <div>
+                      <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                        文字展示模式
+                      </div>
+                      <div className="text-[11.5px] text-[var(--text-muted)]">
+                        在本应用图标右侧紧凑显示运行中的状态（空闲时自动隐藏）
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
+                      {(
+                        [
+                          { value: "compact", label: "紧凑状态" },
+                          { value: "icon_only", label: "仅显示图标" },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() =>
+                            void updateSettings({
+                              menubar: { ...settings.menubar, titleMode: opt.value },
+                            })
+                          }
+                          className={`cursor-pointer rounded-full px-3 py-1 text-[11.5px] font-medium transition ${
+                            settings.menubar.titleMode === opt.value
+                              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                              : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {settings.menubar.titleMode === "compact" && (
+                    <>
+                      <div className="flex items-center justify-between gap-4 py-2.5">
+                        <span className="text-[12.5px] text-[var(--text-primary)]">
+                          录屏进行中提示（REC）
+                        </span>
+                        <Toggle
+                          label="显示录屏提示"
+                          checked={settings.menubar.titleShowRecorder}
+                          onChange={(v) =>
+                            void updateSettings({
+                              menubar: { ...settings.menubar, titleShowRecorder: v },
+                            })
+                          }
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-4 py-2.5">
+                        <span className="text-[12.5px] text-[var(--text-primary)]">
+                          番茄钟实时倒计时（如 24:10）
+                        </span>
+                        <Toggle
+                          label="显示番茄钟倒计时"
+                          checked={settings.menubar.titleShowPomodoro}
+                          onChange={(v) =>
+                            void updateSettings({
+                              menubar: { ...settings.menubar, titleShowPomodoro: v },
+                            })
+                          }
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-4 py-2.5">
+                        <span className="text-[12.5px] text-[var(--text-primary)]">
+                          文件同步徽章（↻ 同步中 / ! 冲突 / ⚠ 异常）
+                        </span>
+                        <Toggle
+                          label="显示文件同步徽章"
+                          checked={settings.menubar.titleShowSync}
+                          onChange={(v) =>
+                            void updateSettings({
+                              menubar: { ...settings.menubar, titleShowSync: v },
+                            })
+                          }
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-4 py-2.5 last:pb-0">
+                        <span className="text-[12.5px] text-[var(--text-primary)]">
+                          防休眠常亮图标（☕）
+                        </span>
+                        <Toggle
+                          label="显示防休眠图标"
+                          checked={settings.menubar.titleShowKeepAwake}
+                          onChange={(v) =>
+                            void updateSettings({
+                              menubar: { ...settings.menubar, titleShowKeepAwake: v },
+                            })
+                          }
+                        />
+                      </div>
+                    </>
+                  )}
+                </div>
+              </SectionCard>
             )}
 
             {isMac && (
-            <SectionCard title="菜单栏实时状态文字">
-              <div className="divide-y divide-[var(--border-subtle)]">
-                <div className="flex flex-wrap items-center justify-between gap-4 py-3 first:pt-0">
-                  <div>
-                    <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                      文字展示模式
-                    </div>
-                    <div className="text-[11.5px] text-[var(--text-muted)]">
-                      在菜单栏图标右侧紧凑显示运行中的状态（空闲时自动隐藏）
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
-                    {(
-                      [
-                        { value: "compact", label: "紧凑状态" },
-                        { value: "icon_only", label: "仅显示图标" },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() =>
-                          void updateSettings({
-                            menubar: { ...settings.menubar, titleMode: opt.value },
-                          })
-                        }
-                        className={`cursor-pointer rounded-full px-3 py-1 text-[11.5px] font-medium transition ${
-                          settings.menubar.titleMode === opt.value
-                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                            : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {settings.menubar.titleMode === "compact" && (
-                  <>
-                    <div className="flex items-center justify-between gap-4 py-2.5">
-                      <span className="text-[12.5px] text-[var(--text-primary)]">
-                        录屏进行中提示（REC）
-                      </span>
-                      <Toggle
-                        label="显示录屏提示"
-                        checked={settings.menubar.titleShowRecorder}
-                        onChange={(v) =>
-                          void updateSettings({
-                            menubar: { ...settings.menubar, titleShowRecorder: v },
-                          })
-                        }
-                      />
-                    </div>
-                    <div className="flex items-center justify-between gap-4 py-2.5">
-                      <span className="text-[12.5px] text-[var(--text-primary)]">
-                        番茄钟实时倒计时（如 24:10）
-                      </span>
-                      <Toggle
-                        label="显示番茄钟倒计时"
-                        checked={settings.menubar.titleShowPomodoro}
-                        onChange={(v) =>
-                          void updateSettings({
-                            menubar: { ...settings.menubar, titleShowPomodoro: v },
-                          })
-                        }
-                      />
-                    </div>
-                    <div className="flex items-center justify-between gap-4 py-2.5">
-                      <span className="text-[12.5px] text-[var(--text-primary)]">
-                        文件同步徽章（↻ 同步中 / ! 冲突 / ⚠ 异常）
-                      </span>
-                      <Toggle
-                        label="显示文件同步徽章"
-                        checked={settings.menubar.titleShowSync}
-                        onChange={(v) =>
-                          void updateSettings({
-                            menubar: { ...settings.menubar, titleShowSync: v },
-                          })
-                        }
-                      />
-                    </div>
-                    <div className="flex items-center justify-between gap-4 py-2.5 last:pb-0">
-                      <span className="text-[12.5px] text-[var(--text-primary)]">
-                        防休眠常亮图标（☕）
-                      </span>
-                      <Toggle
-                        label="显示防休眠图标"
-                        checked={settings.menubar.titleShowKeepAwake}
-                        onChange={(v) =>
-                          void updateSettings({
-                            menubar: { ...settings.menubar, titleShowKeepAwake: v },
-                          })
-                        }
-                      />
-                    </div>
-                  </>
-                )}
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--cindy-surface-hover-soft)] px-4 py-3 text-[12px] text-[var(--text-secondary)]">
+                <span>如需查看、搜索和收纳系统顶部菜单栏的所有应用图标（iBar），请使用独立模块。</span>
+                <Button size="xs" variant="secondary" onClick={() => setActiveTool("menubar")}>
+                  打开菜单栏管理
+                  <ArrowRight className="h-3 w-3" />
+                </Button>
               </div>
-            </SectionCard>
             )}
           </div>
         )}
@@ -1027,6 +1187,15 @@ export default function SettingsTool() {
                   </ul>
                 </div>
               </div>
+            )}
+
+            {(needsDoubleTapPerm || hasShortcutPermWarning) && (
+              <PermissionNotice
+                kind="input_monitoring"
+                when
+                message="双击修饰键全局快捷键（如 Ctrl+Ctrl）需要 macOS「辅助功能」或「输入监控」权限。"
+                className="mb-3.5"
+              />
             )}
 
             <p className="mb-3 text-[12px] text-[var(--text-muted)]">
@@ -1416,55 +1585,114 @@ export default function SettingsTool() {
                 </Button>
               }
             >
-              <div className="divide-y divide-[var(--border-subtle)]">
+              <div className="space-y-1">
                 {[
                   {
-                    kind: "screen_recording" as const,
+                    kind: "screen_recording" as PermissionKind,
                     title: "屏幕录制权限 (Screen Recording)",
-                    desc: "用于区域截图、屏幕放大镜取色、OCR 识字与区域录屏。",
+                    desc: "用于捕获屏幕画面、像素颜色与菜单栏原生状态图标。",
+                    modules: [
+                      "截图与标注",
+                      "屏幕取色器",
+                      "OCR 文字识别",
+                      "区域录屏 / GIF",
+                      "二维码扫码",
+                      "菜单栏管理 (iBar)",
+                    ],
                     status: platformInfo?.permissions.screenRecording ?? "unknown",
                   },
                   {
-                    kind: "accessibility" as const,
+                    kind: "accessibility" as PermissionKind,
                     title: "辅助功能权限 (Accessibility)",
-                    desc: "用于窗口分屏管理（调整其他应用窗口位置与尺寸）。",
+                    desc: "用于调整其他应用窗口、剪贴板自动粘贴、AI 划词与转发菜单栏点击。",
+                    modules: [
+                      "窗口分屏管理",
+                      "剪贴板自动粘贴",
+                      "AI 划词分析",
+                      "菜单栏管理 (iBar)",
+                      "双击修饰键快捷键",
+                    ],
                     status: platformInfo?.permissions.accessibility ?? "unknown",
                   },
                   {
-                    kind: "notifications" as const,
+                    kind: "input_monitoring" as PermissionKind,
+                    title: "输入监控权限 (Input Monitoring)",
+                    desc: "用于监听双击单个修饰键（如 Ctrl+Ctrl）快捷键；已授「辅助功能」时可替代。",
+                    modules: ["全局快捷键（双击修饰键）"],
+                    status: platformInfo?.permissions.inputMonitoring ?? "unknown",
+                  },
+                  {
+                    kind: "notifications" as PermissionKind,
                     title: "系统通知权限 (Notifications)",
                     desc: "用于番茄钟倒计时结束、久坐喝水提醒与任务完成通知。",
+                    modules: ["番茄钟 / 倒计时"],
                     status: notifStatus,
                   },
-                ].map((row) => (
-                  <div
-                    key={row.kind}
-                    className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                          {row.title}
-                        </span>
-                        {permBadge(row.status)}
-                      </div>
-                      <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">{row.desc}</p>
-                    </div>
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      disabled={!isTauri()}
-                      onClick={() =>
-                        void api.openPermissionSettings(row.kind).catch((e) => {
-                          toast(`无法打开系统设置: ${String(e)}`, "error");
-                        })
-                      }
+                ].map((row) => {
+                  const highlighted = focusedPerm === row.kind;
+                  const coveredByAx =
+                    row.kind === "input_monitoring" &&
+                    row.status === "denied" &&
+                    platformInfo?.permissions.accessibility === "granted";
+                  return (
+                    <div
+                      key={row.kind}
+                      data-perm-kind={row.kind}
+                      className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3 py-3 transition-colors ${
+                        highlighted
+                          ? "border-[var(--accent)]/50 bg-[var(--accent-soft)]/60 ring-1 ring-[var(--accent)]/30"
+                          : "border-transparent border-b-[var(--border-subtle)] last:border-b-transparent"
+                      }`}
                     >
-                      <ExternalLink className="h-3 w-3" />
-                      打开系统设置
-                    </Button>
-                  </div>
-                ))}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                            {row.title}
+                          </span>
+                          {coveredByAx ? (
+                            <Badge tone="green">已由辅助功能覆盖</Badge>
+                          ) : (
+                            permBadge(row.status)
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">{row.desc}</p>
+                        <div className="mt-1.5 flex flex-wrap gap-1">
+                          {row.modules.map((mod) => (
+                            <Badge key={mod} tone="neutral" className="text-[10px]">
+                              {mod}
+                            </Badge>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {row.kind === "notifications" &&
+                          isTauri() &&
+                          row.status !== "granted" && (
+                            <Button
+                              size="xs"
+                              variant="primary"
+                              onClick={() => void handleRequestNotifPermission()}
+                            >
+                              请求授权
+                            </Button>
+                          )}
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          disabled={!isTauri()}
+                          onClick={() =>
+                            void api.openPermissionSettings(row.kind).catch((e) => {
+                              toast(`无法打开系统设置: ${String(e)}`, "error");
+                            })
+                          }
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                          打开系统设置
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </SectionCard>
 
@@ -1509,7 +1737,9 @@ export default function SettingsTool() {
               </div>
               <div className="mt-3 flex items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
                 <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
-                <span>授权 macOS 屏幕录制权限后，若状态未更新请完全退出并重启应用。</span>
+                <span>
+                  授权 macOS 屏幕录制 / 辅助功能 / 输入监控权限后，切回本页会自动刷新；若状态仍未更新请完全退出并重启应用。
+                </span>
               </div>
             </SectionCard>
           </div>

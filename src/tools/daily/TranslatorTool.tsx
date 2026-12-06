@@ -5,10 +5,14 @@ import {
   ChevronUp,
   ClipboardPaste,
   Eraser,
+  Eye,
+  EyeOff,
   History,
+  KeyRound,
   Languages,
   Loader2,
   Settings2,
+  ShieldCheck,
   StickyNote,
   Trash2,
 } from "lucide-react";
@@ -25,6 +29,7 @@ import { useAppStore } from "@/store/useAppStore";
 import type {
   TranslateResult,
   TranslationHistoryItem,
+  TranslatorApiKeyStatus,
   TranslatorConfig,
 } from "@/types/tools";
 
@@ -54,9 +59,16 @@ const PROVIDERS = [
   {
     id: "openai",
     name: "OpenAI 兼容",
-    hint: "支持 OpenAI / DeepSeek / 本地 Ollama 等 Chat Completions 接口",
+    hint: "支持 OpenAI / DeepSeek 等 Chat Completions 接口",
     defaultUrl: "https://api.openai.com/v1/chat/completions",
     defaultModel: "gpt-4o-mini",
+  },
+  {
+    id: "ollama",
+    name: "Ollama 本地",
+    hint: "本地 Ollama OpenAI 兼容端点（默认无需 API Key）",
+    defaultUrl: "http://127.0.0.1:11434/v1/chat/completions",
+    defaultModel: "qwen2.5:7b",
   },
   {
     id: "deepl",
@@ -166,11 +178,84 @@ export default function TranslatorTool() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [history, setHistory] = useState<TranslationHistoryItem[]>([]);
 
-  const [draftConfig, setDraftConfig] = useState<TranslatorConfig>(settings.translator);
+  const [draftConfig, setDraftConfig] = useState<TranslatorConfig>(() => ({
+    ...settings.translator,
+    apiKey: "",
+  }));
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [showKey, setShowKey] = useState(false);
+  const [savingKey, setSavingKey] = useState(false);
+  const [keyStatus, setKeyStatus] = useState<TranslatorApiKeyStatus>(() => ({
+    provider: settings.translator.provider || "mymemory",
+    hasKey: false,
+    masked: "",
+    storage: "local",
+    configuredProviders: [],
+  }));
 
   useEffect(() => {
-    setDraftConfig(settings.translator);
+    setDraftConfig({ ...settings.translator, apiKey: "" });
   }, [settings.translator]);
+
+  const refreshKeyStatus = useCallback(async (provider: string) => {
+    const normalized = provider || "mymemory";
+    if (!isTauri()) {
+      setKeyStatus({
+        provider: normalized,
+        hasKey: false,
+        masked: "",
+        storage: "local",
+        configuredProviders: [],
+      });
+      return;
+    }
+    try {
+      const status = await api.getTranslatorApiKeyStatus(normalized);
+      setKeyStatus(status);
+    } catch {
+      setKeyStatus((prev) => ({
+        provider: normalized,
+        hasKey: false,
+        masked: "",
+        storage: prev.storage,
+        configuredProviders: prev.configuredProviders,
+      }));
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const provider = draftConfig.provider || "mymemory";
+    if (!isTauri()) {
+      setKeyStatus({
+        provider,
+        hasKey: false,
+        masked: "",
+        storage: "local",
+        configuredProviders: [],
+      });
+      return;
+    }
+    void api
+      .getTranslatorApiKeyStatus(provider)
+      .then((status) => {
+        if (!cancelled) setKeyStatus(status);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setKeyStatus((prev) => ({
+            provider,
+            hasKey: false,
+            masked: "",
+            storage: prev.storage,
+            configuredProviders: prev.configuredProviders,
+          }));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [draftConfig.provider]);
 
   const loadHistory = useCallback(async () => {
     try {
@@ -201,14 +286,19 @@ export default function TranslatorTool() {
       setLoading(true);
       setError(null);
       try {
+        const requestConfig: TranslatorConfig = {
+          ...draftConfig,
+          // Never pass a key for MyMemory or reuse a previous provider's key.
+          apiKey: draftConfig.provider === "mymemory" ? "" : apiKeyDraft.trim(),
+        };
         const res = isTauri()
           ? await api.translateText({
               text,
               sourceLang: src,
               targetLang: tgt,
-              config: draftConfig,
+              config: requestConfig,
             })
-          : await translateInBrowserPreview(text, src, tgt, draftConfig);
+          : await translateInBrowserPreview(text, src, tgt, requestConfig);
 
         setResult(res);
         if (isTauri()) {
@@ -235,7 +325,7 @@ export default function TranslatorTool() {
         setLoading(false);
       }
     },
-    [draftConfig, loadHistory, sourceLang, sourceText, targetLang, toast],
+    [apiKeyDraft, draftConfig, loadHistory, sourceLang, sourceText, targetLang, toast],
   );
 
   // Consume handoff text -> populate & auto translate
@@ -290,16 +380,90 @@ export default function TranslatorTool() {
 
   const handleProviderChange = (providerId: string) => {
     const meta = PROVIDERS.find((p) => p.id === providerId);
+    // Clear key input immediately so a previous provider's secret can never carry over.
+    setApiKeyDraft("");
+    setShowKey(false);
     setDraftConfig((prev) => ({
       ...prev,
       provider: providerId,
+      apiKey: "",
       apiUrl: meta ? meta.defaultUrl : prev.apiUrl,
-      model: meta && meta.defaultModel ? prev.model || meta.defaultModel : prev.model,
+      model: meta && meta.defaultModel ? meta.defaultModel : "",
     }));
   };
 
+  const handleSaveApiKey = async () => {
+    const provider = draftConfig.provider;
+    if (provider === "mymemory") return;
+    const trimmed = apiKeyDraft.trim();
+    if (!trimmed) {
+      toast("请输入要保存的 API Key", "info");
+      return;
+    }
+    if (!isTauri()) {
+      toast("安全存储 API Key 仅在桌面端可用；浏览器预览仅保留当前内存草稿", "info");
+      return;
+    }
+    setSavingKey(true);
+    try {
+      const status = await api.saveTranslatorApiKey(provider, trimmed);
+      setKeyStatus(status);
+      setApiKeyDraft("");
+      setShowKey(false);
+      toast(
+        status.storage === "keychain"
+          ? `${currentProvider.name} API Key 已保存到 macOS 钥匙串`
+          : `${currentProvider.name} API Key 已保存到独立本地存储`,
+        "success",
+      );
+    } catch (e) {
+      toast(`保存 API Key 失败: ${String(e)}`, "error");
+    } finally {
+      setSavingKey(false);
+    }
+  };
+
+  const handleDeleteApiKey = async () => {
+    const provider = draftConfig.provider;
+    if (provider === "mymemory" || !isTauri()) return;
+    setSavingKey(true);
+    try {
+      const status = await api.deleteTranslatorApiKey(provider);
+      setKeyStatus(status);
+      setApiKeyDraft("");
+      setShowKey(false);
+      toast(`已清除 ${currentProvider.name} 的 API Key`, "info");
+    } catch (e) {
+      toast(`清除 API Key 失败: ${String(e)}`, "error");
+    } finally {
+      setSavingKey(false);
+    }
+  };
+
   const handleSaveConfig = async () => {
-    await updateSettings({ translator: draftConfig });
+    if (isTauri() && draftConfig.provider !== "mymemory" && apiKeyDraft.trim()) {
+      setSavingKey(true);
+      try {
+        const status = await api.saveTranslatorApiKey(
+          draftConfig.provider,
+          apiKeyDraft.trim(),
+        );
+        setKeyStatus(status);
+        setApiKeyDraft("");
+        setShowKey(false);
+      } catch (e) {
+        toast(`保存 API Key 失败: ${String(e)}`, "error");
+        setSavingKey(false);
+        return;
+      } finally {
+        setSavingKey(false);
+      }
+    }
+    // Never persist apiKey into app_settings or localStorage.
+    await updateSettings({ translator: { ...draftConfig, apiKey: "" } });
+    if (isTauri()) {
+      void refreshKeyStatus(draftConfig.provider);
+    }
     toast("翻译引擎配置已保存", "success");
     setConfigOpen(false);
   };
@@ -328,6 +492,19 @@ export default function TranslatorTool() {
       actions={
         <>
           <Badge tone="blue">{currentProvider.name}</Badge>
+          {isTauri() && (
+            <Button
+              variant="secondary"
+              onClick={() =>
+                void api.openCaptureWindow("translate").catch((e) => {
+                  toast(`打开整页翻译失败: ${String(e)}`, "error");
+                })
+              }
+            >
+              <Languages className="h-3.5 w-3.5" />
+              整页截屏翻译
+            </Button>
+          )}
           <Button
             variant={configOpen ? "primary" : "secondary"}
             onClick={() => setConfigOpen((v) => !v)}
@@ -361,26 +538,36 @@ export default function TranslatorTool() {
               </Button>
             }
           >
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              {PROVIDERS.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => handleProviderChange(p.id)}
-                  className={`rounded-xl border p-2.5 text-left transition ${
-                    draftConfig.provider === p.id
-                      ? "border-[var(--accent)] bg-[var(--accent)]/8"
-                      : "border-[var(--border-color)] hover:bg-[var(--bg-subtle)]"
-                  }`}
-                >
-                  <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                    {p.name}
-                  </div>
-                  <div className="mt-0.5 line-clamp-2 text-[11px] text-[var(--text-muted)]">
-                    {p.hint}
-                  </div>
-                </button>
-              ))}
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+              {PROVIDERS.map((p) => {
+                const hasStoredKey =
+                  p.id !== "mymemory" && keyStatus.configuredProviders.includes(p.id);
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => handleProviderChange(p.id)}
+                    className={`rounded-xl border p-2.5 text-left transition ${
+                      draftConfig.provider === p.id
+                        ? "border-[var(--accent)] bg-[var(--accent)]/8"
+                        : "border-[var(--border-color)] hover:bg-[var(--bg-subtle)]"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 text-[12.5px] font-semibold text-[var(--text-primary)]">
+                      <span className="truncate">{p.name}</span>
+                      {hasStoredKey && (
+                        <span
+                          title="已配置独立 API Key"
+                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
+                        />
+                      )}
+                    </div>
+                    <div className="mt-0.5 line-clamp-2 text-[11px] text-[var(--text-muted)]">
+                      {p.hint}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
 
             {draftConfig.provider === "mymemory" ? (
@@ -420,16 +607,10 @@ export default function TranslatorTool() {
                     </button>
                     <button
                       type="button"
-                      onClick={() =>
-                        setDraftConfig((c) => ({
-                          ...c,
-                          apiUrl: "http://127.0.0.1:11434/v1/chat/completions",
-                          model: "qwen2.5:7b",
-                        }))
-                      }
+                      onClick={() => handleProviderChange("ollama")}
                       className="rounded-md border border-[var(--border-color)] px-2 py-0.5 hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                     >
-                      本地 Ollama
+                      切换至本地 Ollama
                     </button>
                   </div>
                 )}
@@ -447,36 +628,118 @@ export default function TranslatorTool() {
                       className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                     />
                   </label>
-                  <label className="block text-[12px]">
-                    <span className="mb-1 block text-[var(--text-secondary)]">
-                      API Key {draftConfig.provider !== "deepl" && "(本地/公共端点可留空)"}
-                    </span>
-                    <input
-                      type="password"
-                      value={draftConfig.apiKey}
-                      onChange={(e) =>
-                        setDraftConfig((c) => ({ ...c, apiKey: e.target.value }))
-                      }
-                      placeholder="sk-..."
-                      className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                    />
-                  </label>
+                  {(draftConfig.provider === "openai" || draftConfig.provider === "ollama") && (
+                    <label className="block text-[12px]">
+                      <span className="mb-1 block text-[var(--text-secondary)]">模型名称 (Model)</span>
+                      <input
+                        type="text"
+                        value={draftConfig.model}
+                        onChange={(e) =>
+                          setDraftConfig((c) => ({ ...c, model: e.target.value }))
+                        }
+                        placeholder={currentProvider.defaultModel || "gpt-4o-mini"}
+                        className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                      />
+                    </label>
+                  )}
                 </div>
 
-                {draftConfig.provider === "openai" && (
-                  <label className="block text-[12px] sm:max-w-xs">
-                    <span className="mb-1 block text-[var(--text-secondary)]">模型名称 (Model)</span>
-                    <input
-                      type="text"
-                      value={draftConfig.model}
-                      onChange={(e) =>
-                        setDraftConfig((c) => ({ ...c, model: e.target.value }))
-                      }
-                      placeholder="gpt-4o-mini"
-                      className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                    />
-                  </label>
-                )}
+                {/* Per-provider API Key stored securely (never written to app_settings or localStorage) */}
+                <div className="space-y-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/50 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <KeyRound className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                      <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                        {currentProvider.name} API Key
+                      </span>
+                      {isTauri() ? (
+                        keyStatus.provider === draftConfig.provider && keyStatus.hasKey ? (
+                          <Badge tone="green" className="gap-1">
+                            <ShieldCheck className="h-3 w-3" />
+                            已配置 ({keyStatus.masked})
+                          </Badge>
+                        ) : draftConfig.provider === "ollama" ||
+                          draftConfig.provider === "libretranslate" ? (
+                          <Badge tone="blue">本地/公共端点可留空</Badge>
+                        ) : (
+                          <Badge tone="amber">未配置</Badge>
+                        )
+                      ) : (
+                        <Badge tone="neutral">仅内存草稿（预览模式）</Badge>
+                      )}
+                    </div>
+                    <Badge tone="neutral">
+                      {!isTauri()
+                        ? "桌面端支持安全存储"
+                        : keyStatus.storage === "keychain"
+                          ? "macOS 钥匙串加密"
+                          : "独立本地存储"}
+                    </Badge>
+                  </div>
+
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <div className="relative min-w-[200px] flex-1">
+                      <input
+                        type={showKey ? "text" : "password"}
+                        value={apiKeyDraft}
+                        onChange={(e) => setApiKeyDraft(e.target.value)}
+                        placeholder={
+                          keyStatus.provider === draftConfig.provider && keyStatus.hasKey
+                            ? "输入新密钥以覆盖当前引擎 Key…"
+                            : draftConfig.provider === "deepl"
+                              ? "xxxxxxxx-xxxx-...:fx"
+                              : "sk-..."
+                        }
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-1.5 pr-9 font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowKey((v) => !v)}
+                        aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
+                        className="absolute top-1/2 right-2.5 -translate-y-1/2 cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        {showKey ? (
+                          <EyeOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <Eye className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
+                    {isTauri() && (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          disabled={savingKey || !apiKeyDraft.trim()}
+                          onClick={() => void handleSaveApiKey()}
+                        >
+                          {savingKey ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            "保存密钥"
+                          )}
+                        </Button>
+                        {keyStatus.provider === draftConfig.provider && keyStatus.hasKey && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={savingKey}
+                            onClick={() => void handleDeleteApiKey()}
+                            className="text-rose-500 hover:bg-rose-500/10 hover:text-rose-600"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            清除
+                          </Button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    各翻译引擎密钥相互独立存储，切换引擎不会串用，且不会写入 localStorage 或备份 JSON。
+                  </p>
+                </div>
               </div>
             )}
           </SectionCard>

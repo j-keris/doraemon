@@ -630,7 +630,7 @@ export default function BatchRenameTool() {
                           isBad
                             ? "bg-rose-500/8"
                             : row.changed
-                              ? "bg-blue-500/5"
+                              ? "bg-[var(--accent-soft)]/50"
                               : "hover:bg-[var(--bg-subtle)]/60"
                         }
                       >
@@ -656,7 +656,7 @@ export default function BatchRenameTool() {
                               isBad
                                 ? "font-semibold text-rose-600 dark:text-rose-400"
                                 : row.changed
-                                  ? "font-semibold text-blue-600 dark:text-blue-400"
+                                  ? "font-semibold text-[var(--accent-text)]"
                                   : "text-[var(--text-muted)]"
                             }`}
                             title={row.newName}

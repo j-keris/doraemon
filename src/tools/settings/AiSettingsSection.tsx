@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  ArrowRight,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -72,6 +73,7 @@ export function AiSettingsSection({
     masked: "",
     storage: isMac ? "keychain" : "local",
   });
+  const [hasTranslatorOpenAiKey, setHasTranslatorOpenAiKey] = useState(false);
   const [savingKey, setSavingKey] = useState(false);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [modelList, setModelList] = useState<string[]>([]);
@@ -87,8 +89,12 @@ export function AiSettingsSection({
   const refreshKeyStatus = useCallback(async () => {
     if (!native) return;
     try {
-      const st = await api.getAiKeyStatus();
+      const [st, trSt] = await Promise.all([
+        api.getAiKeyStatus(),
+        api.getTranslatorApiKeyStatus("openai").catch(() => null),
+      ]);
       setKeyStatus(st);
+      setHasTranslatorOpenAiKey(Boolean(trSt?.hasKey));
     } catch {
       // Keep default status on preview/error.
     }
@@ -170,9 +176,14 @@ export function AiSettingsSection({
         model: importedModel,
       },
     });
-    if (native && tr.apiKey?.trim()) {
-      const st = await api.saveAiApiKey(tr.apiKey.trim());
-      setKeyStatus(st);
+    if (native && hasTranslatorOpenAiKey) {
+      try {
+        const st = await api.importAiKeyFromTranslator();
+        setKeyStatus(st);
+      } catch (err) {
+        toast(`导入翻译 OpenAI API Key 失败: ${String(err)}`, "error");
+        return;
+      }
     }
     toast("已从翻译工具导入 OpenAI 配置", "success");
   };
@@ -271,7 +282,9 @@ export function AiSettingsSection({
   };
 
   const endpointDirty = baseUrl.trim() !== ai.baseUrl || model.trim() !== ai.model;
-  const hasTranslatorOpenAi = Boolean(settings.translator.apiKey?.trim());
+  const hasTranslatorOpenAi = native
+    ? hasTranslatorOpenAiKey
+    : Boolean(settings.translator.apiKey?.trim());
   const isLocal =
     /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i.test(baseUrl.trim());
   const shortcutText = settings.shortcuts.ai_analyze || "CmdOrCtrl+Shift+E";
@@ -520,8 +533,9 @@ export function AiSettingsSection({
                 <ShieldAlert className="h-4 w-4 shrink-0" />
                 macOS 全局划词取词与自动粘贴需要「辅助功能」权限
               </span>
-              <Button size="xs" variant="primary" onClick={onOpenAccessibility}>
-                前往授权
+              <Button size="xs" variant="secondary" onClick={onOpenAccessibility}>
+                前往权限设置
+                <ArrowRight className="h-3 w-3" />
               </Button>
             </div>
           )}

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 pub struct AppSettings {
     pub theme: String, // "system" | "light" | "dark"
     pub launch_at_login: bool,
+    pub auto_connect_vpn: bool,
     pub minimize_to_tray: bool,
     pub start_minimized: bool,
     pub clipboard_max_items: u32,
@@ -145,8 +146,19 @@ impl Default for SyncGlobalConfig {
 pub struct TranslatorConfig {
     pub provider: String, // "mymemory" | "openai" | "deepl" | "libretranslate"
     pub api_url: String,
+    #[serde(default)]
     pub api_key: String,
     pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslatorApiKeyStatus {
+    pub provider: String,
+    pub has_key: bool,
+    pub masked: String,
+    pub storage: String,
+    pub configured_providers: Vec<String>,
 }
 
 impl Default for TranslatorConfig {
@@ -252,6 +264,7 @@ impl Default for AppSettings {
         shortcuts.insert("screenshot".to_string(), "CmdOrCtrl+Shift+A".to_string());
         shortcuts.insert("color_picker".to_string(), "CmdOrCtrl+Shift+C".to_string());
         shortcuts.insert("ocr".to_string(), "CmdOrCtrl+Shift+O".to_string());
+        shortcuts.insert("screen_translate".to_string(), "CmdOrCtrl+Alt+T".to_string());
         shortcuts.insert("pin_clipboard".to_string(), "CmdOrCtrl+Shift+P".to_string());
         shortcuts.insert("win_left".to_string(), "Alt+Ctrl+Left".to_string());
         shortcuts.insert("win_right".to_string(), "Alt+Ctrl+Right".to_string());
@@ -261,6 +274,7 @@ impl Default for AppSettings {
         Self {
             theme: "system".to_string(),
             launch_at_login: false,
+            auto_connect_vpn: false,
             minimize_to_tray: true,
             start_minimized: false,
             clipboard_max_items: 500,
@@ -287,6 +301,7 @@ impl Default for AppSettings {
 pub struct PermissionStatus {
     pub screen_recording: String, // "granted" | "denied" | "unknown" | "not_required"
     pub accessibility: String,    // "granted" | "denied" | "unknown" | "not_required"
+    pub input_monitoring: String, // "granted" | "denied" | "unknown" | "not_required"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -416,6 +431,19 @@ pub struct PinItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ScreenTranslateItem {
+    pub id: String,
+    pub window_label: String,
+    pub data_url: String,
+    pub width: f64,
+    pub height: f64,
+    pub x: f64,
+    pub y: f64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ColorHistoryItem {
     pub id: String,
     pub hex: String,
@@ -425,11 +453,23 @@ pub struct ColorHistoryItem {
 
 // ── OCR (#5) ────────────────────────────────────────────────────────────────
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrBlock {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OcrResult {
     pub text: String,
     pub lines: Vec<String>,
+    #[serde(default)]
+    pub blocks: Vec<OcrBlock>,
     pub engine: String,
     pub duration_ms: u64,
 }
@@ -972,4 +1012,122 @@ pub struct MenubarStatusSnapshot {
     pub recorder: RecorderStatus,
     pub pomodoro_title: Option<String>,
     pub sync: SyncOverviewStatus,
+}
+
+// ── Local OpenVPN (#33) ─────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnFile {
+    pub name: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub files: Option<Vec<VpnFile>>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    #[serde(default)]
+    pub routes: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+    pub auto_connect: Option<bool>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnTrafficPoint {
+    pub time: i64,
+    pub download: f64,
+    pub upload: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnTrafficUpdate {
+    pub id: String,
+    pub traffic_session: u64,
+    pub sample_count: u64,
+    pub received: u64,
+    pub sent: u64,
+    pub upload: f64,
+    pub download: f64,
+    pub log_count: usize,
+    pub samples: Vec<VpnTrafficPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnConnection {
+    pub id: String,
+    pub name: String,
+    pub routes: Vec<String>,
+    pub auto_reconnect: bool,
+    pub auto_connect: bool,
+    pub status: String,
+    pub phase: String,
+    pub detail: String,
+    pub error: String,
+    pub received: u64,
+    pub sent: u64,
+    pub upload: f64,
+    pub download: f64,
+    pub connected_at: Option<i64>,
+    pub disconnected_at: Option<i64>,
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logs: Option<Vec<String>>,
+    pub log_count: usize,
+    pub discovered_routes: Vec<String>,
+    pub traffic_session: u64,
+    pub sample_count: u64,
+    pub history: Vec<VpnTrafficPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnEditPayload {
+    pub files: Vec<VpnFile>,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnHelperStatus {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub outdated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnBinaryInfo {
+    pub binary: Option<String>,
+    pub version: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnDiagnostics {
+    pub binary: VpnBinaryInfo,
+    pub default_route: String,
+    pub route_table: String,
+    pub helper: VpnHelperStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnLogLinePayload {
+    pub id: String,
+    pub line: String,
+    pub log_count: usize,
 }

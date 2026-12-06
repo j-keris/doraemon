@@ -1,6 +1,6 @@
 use crate::commands::capture::decode_data_url;
-use crate::db::{command_exists, hidden_command, AppState};
-use crate::models::OcrResult;
+use crate::db::{hidden_command, resolve_command_path, AppState};
+use crate::models::{OcrBlock, OcrResult};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tauri::State;
@@ -39,7 +39,7 @@ pub(crate) fn has_real_swift_toolchain() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        command_exists("powershell")
+        resolve_command_path("powershell").is_some()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -150,8 +150,52 @@ pub fn map_tesseract_languages(languages: &[String]) -> String {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn parse_normalized_blocks(val: &serde_json::Value) -> Vec<OcrBlock> {
+    let items: Vec<&serde_json::Value> = match val.as_array() {
+        Some(arr) => arr.iter().collect(),
+        None if val.is_object() => vec![val],
+        None => return Vec::new(),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(text) = item.get("text").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let (Some(x), Some(y), Some(w), Some(h)) = (
+            item.get("x").and_then(|v| v.as_f64()),
+            item.get("y").and_then(|v| v.as_f64()),
+            item.get("width").and_then(|v| v.as_f64()),
+            item.get("height").and_then(|v| v.as_f64()),
+        ) else {
+            continue;
+        };
+        if ![x, y, w, h].iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let cx = x.clamp(0.0, 1.0);
+        let cy = y.clamp(0.0, 1.0);
+        let cw = w.clamp(0.0, 1.0 - cx);
+        let ch = h.clamp(0.0, 1.0 - cy);
+        if cw <= 0.0 || ch <= 0.0 {
+            continue;
+        }
+        out.push(OcrBlock {
+            text: text.to_string(),
+            x: cx,
+            y: cy,
+            width: cw,
+            height: ch,
+        });
+    }
+    out
+}
+
 #[cfg(any(target_os = "macos", test))]
-fn parse_vision_json(stdout: &[u8]) -> Result<(String, Vec<String>), String> {
+fn parse_vision_json(stdout: &[u8]) -> Result<(String, Vec<String>, Vec<OcrBlock>), String> {
     let raw = String::from_utf8_lossy(stdout);
     let line = raw
         .lines()
@@ -177,14 +221,15 @@ fn parse_vision_json(stdout: &[u8]) -> Result<(String, Vec<String>), String> {
         .as_str()
         .map(ToString::to_string)
         .unwrap_or_else(|| lines.join("\n"));
-    Ok((text, lines))
+    let blocks = parse_normalized_blocks(&val["blocks"]);
+    Ok((text, lines, blocks))
 }
 
 #[cfg(target_os = "macos")]
 fn run_macos_vision_ocr(
     img_path: &Path,
     languages: &[String],
-) -> Result<(String, Vec<String>, String), String> {
+) -> Result<(String, Vec<String>, Vec<OcrBlock>, String), String> {
     use std::ffi::{CStr, CString};
 
     let path_str = img_path
@@ -200,27 +245,27 @@ fn run_macos_vision_ocr(
     }
     let guard = OwnedCStr(raw_ptr);
     let bytes = unsafe { CStr::from_ptr(guard.0) }.to_bytes();
-    let (text, lines) = parse_vision_json(bytes)?;
-    Ok((text, lines, "Apple Vision".to_string()))
+    let (text, lines, blocks) = parse_vision_json(bytes)?;
+    Ok((text, lines, blocks, "Apple Vision".to_string()))
 }
 
 fn run_tesseract_ocr(
     img_path: &Path,
     languages: &[String],
     allow_eng_fallback: bool,
-) -> Result<(String, Vec<String>, String), String> {
-    if !command_exists("tesseract") {
+) -> Result<(String, Vec<String>, Vec<OcrBlock>, String), String> {
+    let Some(tesseract_bin) = resolve_command_path("tesseract") else {
         return Err("未安装 tesseract".to_string());
-    }
+    };
     let tess_langs = map_tesseract_languages(languages);
-    let mut out = hidden_command("tesseract")
+    let mut out = hidden_command(&tesseract_bin)
         .arg(img_path)
         .args(["stdout", "-l", &tess_langs])
         .output()
         .map_err(|e| format!("调用 tesseract 失败: {e}"))?;
 
     if !out.status.success() && allow_eng_fallback && tess_langs != "eng" {
-        out = hidden_command("tesseract")
+        out = hidden_command(&tesseract_bin)
             .arg(img_path)
             .args(["stdout", "-l", "eng"])
             .output()
@@ -241,7 +286,41 @@ fn run_tesseract_ocr(
         .map(ToString::to_string)
         .collect();
     let text = lines.join("\n");
-    Ok((text, lines, "Tesseract".to_string()))
+    // shortcut: tesseract plain stdout omits bounding boxes; overlay falls back to text list, switch to tesseract TSV if needed
+    Ok((text, lines, Vec::new(), "Tesseract".to_string()))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_ocr_output(stdout: &[u8]) -> (Vec<String>, Vec<OcrBlock>) {
+    let raw = String::from_utf8_lossy(stdout).replace("\r\n", "\n");
+    if let Some(last) = raw.lines().rev().find(|l| !l.trim().is_empty()) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(last) {
+            let mut blocks = parse_normalized_blocks(&val["blocks"]);
+            for blk in &mut blocks {
+                blk.text = compact_cjk_spaces(&blk.text);
+            }
+            let lines: Vec<String> = match val.get("lines") {
+                Some(serde_json::Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|l| compact_cjk_spaces(l.trim()))
+                    .filter(|l| !l.is_empty())
+                    .collect(),
+                Some(serde_json::Value::String(s)) => {
+                    let t = compact_cjk_spaces(s.trim());
+                    if t.is_empty() { Vec::new() } else { vec![t] }
+                }
+                _ => blocks.iter().map(|b| b.text.clone()).collect(),
+            };
+            return (lines, blocks);
+        }
+    }
+    let lines = raw
+        .lines()
+        .map(|l| compact_cjk_spaces(l.trim()))
+        .filter(|l| !l.is_empty())
+        .collect();
+    (lines, Vec::new())
 }
 
 #[cfg(target_os = "windows")]
@@ -256,7 +335,7 @@ fn winrt_friendly_path(path: &Path) -> String {
 fn run_windows_media_ocr(
     img_path: &Path,
     languages: &[String],
-) -> Result<(String, Vec<String>, String), String> {
+) -> Result<(String, Vec<String>, Vec<OcrBlock>, String), String> {
     // shortcut: uses Windows PowerShell 5.1 WinRT Windows.Media.Ocr to avoid pulling the full `windows` crate
     let script = r#"
 $ErrorActionPreference = 'Stop'
@@ -320,7 +399,36 @@ try {
     $bitmap = $conv
   }
   $res = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-  $res.Lines | ForEach-Object { $_.Text }
+  $pw = [double][Math]::Max(1, $bitmap.PixelWidth)
+  $ph = [double][Math]::Max(1, $bitmap.PixelHeight)
+  $outLines = New-Object System.Collections.ArrayList
+  $outBlocks = New-Object System.Collections.ArrayList
+  foreach ($ln in $res.Lines) {
+    $t = $ln.Text.Trim()
+    if (-not $t) { continue }
+    [void]$outLines.Add($t)
+    if ($ln.Words.Count -gt 0) {
+      $minX = [double]::PositiveInfinity; $minY = [double]::PositiveInfinity
+      $maxX = 0.0; $maxY = 0.0
+      foreach ($w in $ln.Words) {
+        $r = $w.BoundingRect
+        if ($r.X -lt $minX) { $minX = $r.X }
+        if ($r.Y -lt $minY) { $minY = $r.Y }
+        if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
+        if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
+      }
+      if ($maxX -gt $minX -and $maxY -gt $minY) {
+        [void]$outBlocks.Add(@{
+          text = $t
+          x = $minX / $pw
+          y = $minY / $ph
+          width = ($maxX - $minX) / $pw
+          height = ($maxY - $minY) / $ph
+        })
+      }
+    }
+  }
+  @{ lines = @($outLines); blocks = @($outBlocks) } | ConvertTo-Json -Compress -Depth 4
 } finally {
   if ($bitmap) { $bitmap.Dispose() }
   if ($stream) { $stream.Dispose() }
@@ -340,13 +448,8 @@ try {
             stderr
         });
     }
-    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .replace("\r\n", "\n")
-        .lines()
-        .map(|l| compact_cjk_spaces(l.trim()))
-        .filter(|l| !l.is_empty())
-        .collect();
-    Ok((lines.join("\n"), lines, "Windows.Media.Ocr".to_string()))
+    let (lines, blocks) = parse_windows_ocr_output(&out.stdout);
+    Ok((lines.join("\n"), lines, blocks, "Windows.Media.Ocr".to_string()))
 }
 
 fn run_ocr_sync(
@@ -392,7 +495,7 @@ fn run_ocr_sync(
     let outcome = match run_macos_vision_ocr(&resolved_path, &languages) {
         Ok(res) => Ok(res),
         Err(vision_err) => {
-            if command_exists("tesseract") {
+            if resolve_command_path("tesseract").is_some() {
                 run_tesseract_ocr(&resolved_path, &languages, true)
             } else {
                 Err(format!(
@@ -403,7 +506,7 @@ fn run_ocr_sync(
     };
 
     #[cfg(target_os = "windows")]
-    let outcome = if command_exists("tesseract") {
+    let outcome = if resolve_command_path("tesseract").is_some() {
         // Try exact requested Tesseract languages first; before falling back to English-only,
         // prefer built-in Windows.Media.Ocr so CJK images don't degrade into garbled Latin.
         match run_tesseract_ocr(&resolved_path, &languages, false) {
@@ -425,10 +528,11 @@ fn run_ocr_sync(
         format!("{e}。请安装 Tesseract（例如 `sudo apt install tesseract-ocr tesseract-ocr-chi-sim`）")
     });
 
-    let (text, lines, engine) = outcome?;
+    let (text, lines, blocks, engine) = outcome?;
     Ok(OcrResult {
         text,
         lines,
+        blocks,
         engine,
         duration_ms: started.elapsed().as_millis() as u64,
     })
@@ -439,8 +543,21 @@ pub async fn run_ocr(
     state: State<'_, AppState>,
     image_data_url: Option<String>,
     image_path: Option<String>,
+    screen_translate_id: Option<String>,
     languages: Option<Vec<String>>,
 ) -> Result<OcrResult, String> {
+    let image_data_url = match screen_translate_id {
+        Some(id) => Some(
+            state
+                .screen_translations
+                .lock()
+                .map_err(|e| e.to_string())?
+                .get(&id)
+                .map(|item| item.data_url.clone())
+                .ok_or_else(|| "翻译截图已过期或不存在".to_string())?,
+        ),
+        None => image_data_url,
+    };
     let data_dir = state.db.data_dir.clone();
     let langs = sanitize_languages(languages);
     tokio::task::spawn_blocking(move || run_ocr_sync(&data_dir, image_data_url, image_path, langs))
@@ -478,12 +595,28 @@ mod tests {
 
     #[test]
     fn parses_vision_json_payload() {
-        let ok = br#"{"ok":true,"text":"Hello\nWorld","lines":["Hello","World"]}"#;
-        let (text, lines) = parse_vision_json(ok).unwrap();
+        let ok = br#"{"ok":true,"text":"Hello\nWorld","lines":["Hello","World"],"blocks":[{"text":"Hello","x":0.1,"y":0.2,"width":0.3,"height":0.05},{"text":"bad","x":0.5,"y":0.5,"width":0,"height":0.1}]}"#;
+        let (text, lines, blocks) = parse_vision_json(ok).unwrap();
         assert_eq!(text, "Hello\nWorld");
         assert_eq!(lines, vec!["Hello", "World"]);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text, "Hello");
+        assert!((blocks[0].x - 0.1).abs() < 1e-9);
+
+        let legacy = br#"{"ok":true,"text":"Only","lines":["Only"]}"#;
+        let (_, _, legacy_blocks) = parse_vision_json(legacy).unwrap();
+        assert!(legacy_blocks.is_empty());
 
         let err = br#"{"ok":false,"error":"failed-to-decode-image","lines":[]}"#;
         assert!(parse_vision_json(err).unwrap_err().contains("failed-to-decode-image"));
+    }
+
+    #[test]
+    fn parses_windows_ocr_json_with_single_and_array_entries() {
+        let single = r#"{"lines":"你 好","blocks":{"text":"你 好","x":0.1,"y":0.2,"width":0.4,"height":0.1}}"#.as_bytes();
+        let (lines, blocks) = parse_windows_ocr_output(single);
+        assert_eq!(lines, vec!["你好"]);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text, "你好");
     }
 }

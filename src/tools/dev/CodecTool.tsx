@@ -22,6 +22,8 @@ import {
   utf8ToBase64,
   verifyJwtHs256,
 } from "@/lib/devUtils";
+import { api, isTauri, pickSavePath } from "@/lib/tauri";
+import { useAppStore } from "@/store/useAppStore";
 
 type CodecTab = "base64" | "base64-image" | "url" | "unicode" | "html" | "jwt";
 
@@ -107,7 +109,48 @@ async function createSampleHs256Token(secret: string): Promise<string> {
   return `${header}.${payload}.${b64Sig}`;
 }
 
+const RASTER_SAVE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp"]);
+
+function resolveImageDownloadMeta(dataUrl: string, originalName?: string): {
+  isSvg: boolean;
+  base64Body: string;
+  ext: string;
+  defaultName: string;
+} {
+  const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]*)$/i);
+  const mime = match ? match[1].toLowerCase() : "image/png";
+  const base64Body = match ? match[2] : "";
+  const isSvg = mime === "image/svg+xml";
+
+  let ext = "png";
+  if (isSvg) {
+    ext = "svg";
+  } else if (mime === "image/jpeg") {
+    ext = "jpg";
+  } else if (mime === "image/bmp" || mime === "image/x-ms-bmp") {
+    ext = "bmp";
+  } else if (mime === "image/webp") {
+    ext = "webp";
+  } else if (mime === "image/gif") {
+    ext = "gif";
+  } else if (mime === "image/png") {
+    ext = "png";
+  }
+
+  let defaultName = originalName?.trim() || `decoded-image.${ext}`;
+  const dotIdx = defaultName.lastIndexOf(".");
+  const currentExt = dotIdx >= 0 ? defaultName.slice(dotIdx + 1).toLowerCase() : "";
+  const validExt = isSvg ? currentExt === "svg" : RASTER_SAVE_EXTS.has(currentExt);
+  if (!validExt) {
+    const stem = dotIdx > 0 ? defaultName.slice(0, dotIdx) : defaultName;
+    defaultName = `${stem}.${ext}`;
+  }
+
+  return { isSvg, base64Body, ext, defaultName };
+}
+
 export default function CodecTool() {
+  const toast = useAppStore((s) => s.toast);
   const [tab, setTab] = useState<CodecTab>("base64");
 
   // Base64 text
@@ -238,13 +281,39 @@ export default function CodecTool() {
     return "";
   }, [imgDataUrl]);
 
-  const handleDownloadImage = () => {
+  const handleDownloadImage = async () => {
     if (!normalizedImgSrc) return;
-    const extMatch = normalizedImgSrc.match(/^data:image\/([a-zA-Z0-9]+);/i);
-    const ext = extMatch ? extMatch[1].replace("jpeg", "jpg") : "png";
+    const { isSvg, base64Body, defaultName } = resolveImageDownloadMeta(
+      normalizedImgSrc,
+      imgMeta.name,
+    );
+
+    if (isTauri()) {
+      try {
+        const path = await pickSavePath({
+          title: isSvg ? "保存 SVG 图片" : "保存图片",
+          defaultPath: defaultName,
+          filters: isSvg
+            ? [{ name: "SVG 图片", extensions: ["svg"] }]
+            : [{ name: "图片文件", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"] }],
+        });
+        if (!path) return;
+        if (isSvg) {
+          const svgText = base64ToUtf8(base64Body);
+          await api.saveTextFile(path, svgText);
+        } else {
+          await api.saveDataUrlImage(normalizedImgSrc, path);
+        }
+        toast("图片已保存", "success");
+      } catch (e) {
+        toast(`保存图片失败: ${e instanceof Error ? e.message : String(e)}`, "error");
+      }
+      return;
+    }
+
     const a = document.createElement("a");
     a.href = normalizedImgSrc;
-    a.download = imgMeta.name || `decoded-image.${ext}`;
+    a.download = defaultName;
     a.click();
   };
 
@@ -371,7 +440,7 @@ export default function CodecTool() {
             title="图片上传 / 预览"
             extra={
               normalizedImgSrc && (
-                <Button size="xs" onClick={handleDownloadImage}>
+                <Button size="xs" onClick={() => void handleDownloadImage()}>
                   <Download className="h-3.5 w-3.5" />
                   下载图片
                 </Button>

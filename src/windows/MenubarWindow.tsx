@@ -7,6 +7,7 @@ import {
   Coffee,
   Command,
   FolderSync,
+  Languages,
   Pause,
   Pin,
   Pipette,
@@ -169,9 +170,9 @@ export default function MenubarWindow() {
     await api.showMainWindow(toolId ?? null).catch(() => {});
   };
 
-  const triggerCapture = async (mode: "screenshot" | "color" | "ocr") => {
+  const triggerCapture = async (mode: "screenshot" | "color" | "ocr" | "translate") => {
     if (!isTauri()) return;
-    await hidePopover();
+    // Let open_capture_window hide the popover after suppressing main-window focus promotion on macOS.
     try {
       await api.openCaptureWindow(mode);
     } catch (e) {
@@ -305,6 +306,15 @@ export default function MenubarWindow() {
       active: false,
       accent: false,
       onClick: () => void triggerCapture("ocr"),
+    },
+    {
+      id: "translate",
+      label: "整页翻译",
+      icon: Languages,
+      active: false,
+      accent: false,
+      title: `选窗 / 框选 / 全屏 AI 原位翻译 (${settings.shortcuts.screen_translate || "⌘⌥T"})`,
+      onClick: () => void triggerCapture("translate"),
     },
     {
       id: "color",
@@ -464,8 +474,8 @@ export default function MenubarWindow() {
                 </div>
               )}
 
-              {/* 4x2 Quick Action Grid */}
-              <div className="grid grid-cols-4 gap-1.5">
+              {/* 3x3 Quick Action Grid */}
+              <div className="grid grid-cols-3 gap-1.5">
                 {quickActions.map((act) => {
                   const Icon = act.icon;
                   return (

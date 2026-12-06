@@ -90,6 +90,29 @@ export const TOOL_REGISTRY: ToolMeta[] = [
     icon: "FileCode2",
     keywords: ["template", "phrase", "shortcut", "短语", "模板", "话术", "片段"],
   },
+  {
+    id: "menubar",
+    number: 32,
+    name: "菜单栏管理",
+    enName: "Menu Bar",
+    description: "读取并管理顶部菜单栏的全部应用图标（含本应用），支持 iBar 分区收纳与点击转发",
+    category: "system",
+    icon: "PanelTop",
+    keywords: ["menubar", "ibar", "tray", "status", "hidden", "icon", "菜单栏", "图标", "收纳", "隐藏图标", "副栏"],
+    requiresMacPermission: ["screen_recording", "accessibility"],
+    nativeEnhanced: true,
+  },
+  {
+    id: "vpn",
+    number: 33,
+    name: "VPN 网络",
+    enName: "Local OpenVPN",
+    description: "独立 OpenVPN 隧道、RFC1918 内网分流、实时流量波形与 macOS 免密守护服务",
+    category: "system",
+    icon: "Shield",
+    keywords: ["vpn", "openvpn", "ovpn", "tunnel", "route", "cidr", "helper", "隧道", "内网", "分流", "网络"],
+    nativeEnhanced: true,
+  },
 
   // 二、图片与文件处理 (8-13)
   {

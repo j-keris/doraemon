@@ -1,9 +1,14 @@
 use crate::db::Database;
 use crate::sync::diff::{
-    compute_file_sha256, metadata_is_executable, metadata_mtime_ms, normalize_and_validate_rel_path,
-    resolve_safe_path, scan_local_folder, set_file_mtime_and_exec, FileEntry,
+    compile_ignore_matcher, compute_file_sha256, has_exact_case_entry, is_same_file_identity,
+    metadata_is_executable, metadata_mtime_ms, move_distinct_file, normalize_and_validate_rel_path,
+    resolve_safe_path, scan_local_folder, set_file_mtime_and_exec, strip_sync_conflict_suffix,
+    two_stage_case_rename, FileEntry,
 };
-use crate::sync::tailscale::{is_tailscale_ip, whois_peer_node_id};
+use crate::sync::tailscale::{
+    is_tailscale_ip, normalize_and_validate_tailnet_address, whois_peer_node_id,
+    whois_peer_node_id_checked,
+};
 use crate::sync::trash::{ensure_disk_space, move_to_trash};
 use crate::sync::{
     delete_manifest_entry, load_folder_row, load_manifest_map, record_sync_log,
@@ -28,6 +33,7 @@ use tauri::AppHandle;
 const MAX_HTTP_CHUNK_BYTES: usize = 8 * 1024 * 1024; // 8 MiB hard cap (client sends 4 MiB chunks)
 const MAX_PAIR_ATTEMPTS: u32 = 5;
 const LEASE_TTL_MS: i64 = 60_000;
+pub const SYNC_SESSION_HEADER: &str = "x-sync-session";
 
 #[derive(Clone)]
 pub struct ServerContext {
@@ -113,7 +119,27 @@ fn check_source_ip(remote: SocketAddr, allow_loopback: bool) -> Result<(), ApiEr
     ))
 }
 
-fn authenticate(
+fn verify_expected_node_id(
+    expected_node: Option<&str>,
+    whois_result: Result<String, String>,
+) -> Result<(), ApiError> {
+    let Some(expected) = expected_node.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    match whois_result {
+        Ok(actual) if actual == expected => Ok(()),
+        Ok(_) => Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "Tailscale 节点身份与已配对设备不匹配",
+        )),
+        Err(reason) => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("无法校验 Tailscale 节点身份（fail-closed）: {reason}"),
+        )),
+    }
+}
+
+async fn authenticate(
     ctx: &ServerContext,
     headers: &HeaderMap,
     remote: SocketAddr,
@@ -157,17 +183,19 @@ fn authenticate(
     }
     let peer = matched.ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "无效配对令牌"))?;
 
-    // Optional defense-in-depth: if peer has bound Tailscale node ID and `tailscale whois` succeeds, verify match.
+    // Fail-closed defense-in-depth: when a peer has a bound Tailscale node ID (non-loopback),
+    // verify via cached/timed-out `tailscale whois --json` on a blocking worker thread.
     if !ctx.allow_loopback {
         if let Some(expected_node) = peer.tailscale_node_id.as_deref().filter(|s| !s.is_empty()) {
-            if let Some(actual_node) = whois_peer_node_id(remote) {
-                if actual_node != expected_node {
-                    return Err(ApiError::new(
-                        StatusCode::FORBIDDEN,
-                        "Tailscale 节点身份与已配对设备不匹配",
-                    ));
-                }
-            }
+            let lookup = tokio::task::spawn_blocking(move || whois_peer_node_id_checked(remote))
+                .await
+                .map_err(|e| {
+                    ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("校验 Tailscale 节点身份任务异常: {e}"),
+                    )
+                })?;
+            verify_expected_node_id(Some(expected_node), lookup)?;
         }
     }
 
@@ -198,6 +226,101 @@ fn ensure_folder_owned_by_peer(
     Ok(row)
 }
 
+fn ensure_folder_writable(folder: &crate::sync::FolderRow) -> Result<(), ApiError> {
+    if folder.paused {
+        return Err(ApiError::new(
+            StatusCode::LOCKED,
+            format!("对端目录「{}」已暂停同步", folder.name),
+        ));
+    }
+    if folder.mode == "send_only" {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("对端目录「{}」为仅发送模式，拒绝写入变更", folder.name),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_valid_lease(
+    ctx: &ServerContext,
+    folder_id: &str,
+    peer: &AuthenticatedPeer,
+    headers: &HeaderMap,
+) -> Result<(), ApiError> {
+    let session_id = headers
+        .get(SYNC_SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "缺少同步租约头 X-Sync-Session，请先获取目录锁",
+            )
+        })?;
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut locks = ctx
+        .runtime
+        .locks
+        .lock()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let Some(lease) = locks.get(folder_id) else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "目录未持有有效同步租约，请重新发起同步",
+        ));
+    };
+    if lease.expires_at <= now {
+        locks.remove(folder_id);
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "同步租约已过期，请重新获取目录锁",
+        ));
+    }
+    if lease.device_id != peer.id
+        || !constant_time_eq(lease.session_id.as_bytes(), session_id.as_bytes())
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "同步租约 X-Sync-Session 不匹配或已被其他会话占用",
+        ));
+    }
+    Ok(())
+}
+
+fn is_path_blocked_by_matcher(
+    matcher: &globset::GlobSet,
+    rel: &str,
+    allow_conflict_copy: bool,
+) -> bool {
+    if !matcher.is_match(rel) {
+        return false;
+    }
+    if allow_conflict_copy {
+        if let Some(base_rel) = strip_sync_conflict_suffix(rel) {
+            return matcher.is_match(&base_rel);
+        }
+    }
+    true
+}
+
+fn ensure_path_not_ignored(
+    folder: &crate::sync::FolderRow,
+    rel: &str,
+    allow_conflict_copy: bool,
+) -> Result<(), ApiError> {
+    let matcher = compile_ignore_matcher(Some(Path::new(&folder.local_path)), &folder.ignore_patterns);
+    if is_path_blocked_by_matcher(&matcher, rel, allow_conflict_copy) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("路径命中忽略规则，拒绝访问: {rel}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Atomically replace `dst` with `src_temp`, staging inside `dst`'s parent when crossing filesystems.
 pub fn atomic_install_file(src_temp: &Path, dst: &Path) -> Result<(), String> {
     let parent = dst
@@ -216,6 +339,30 @@ pub fn atomic_install_file(src_temp: &Path, dst: &Path) -> Result<(), String> {
     }
     let _ = fs::remove_file(src_temp);
     Ok(())
+}
+
+/// Installs `src_temp` at `dst`, staging away any existing case-folded alias on APFS/NTFS
+/// so direct rename does not retain the old directory-entry casing when content hashes match.
+pub fn install_file_exact_case(
+    root: &Path,
+    rel_path: &str,
+    src_temp: &Path,
+    dst: &Path,
+) -> Result<(), String> {
+    if dst.exists() && !has_exact_case_entry(root, rel_path) {
+        let parent = dst
+            .parent()
+            .ok_or_else(|| "目标文件路径缺少父目录".to_string())?;
+        let displaced = parent.join(format!(".doraemon-tmp-case-{}", uuid::Uuid::new_v4()));
+        fs::rename(dst, &displaced).map_err(|e| format!("暂存旧大小写文件失败: {e}"))?;
+        if let Err(e) = atomic_install_file(src_temp, dst) {
+            let _ = fs::rename(&displaced, dst);
+            return Err(e);
+        }
+        let _ = fs::remove_file(&displaced);
+        return Ok(());
+    }
+    atomic_install_file(src_temp, dst)
 }
 
 // ── Wire payloads ───────────────────────────────────────────────────────────
@@ -398,6 +545,15 @@ async fn handle_pair(
     if req.callback_port < 1024 {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "对端端口无效"));
     }
+    let raw_callback = req.callback_address.trim();
+    if !raw_callback.is_empty() {
+        normalize_and_validate_tailnet_address(raw_callback, ctx.allow_loopback).map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("无效的 callback_address: {e}"),
+            )
+        })?;
+    }
 
     let now = chrono::Utc::now().timestamp_millis();
     {
@@ -438,13 +594,37 @@ async fn handle_pair(
         *guard = None;
     }
 
+    let req_node_id = req
+        .tailscale_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let verified_node_id = if ctx.allow_loopback {
+        None
+    } else {
+        tokio::task::spawn_blocking(move || whois_peer_node_id(remote))
+            .await
+            .ok()
+            .flatten()
+    };
+    if let (Some(actual), Some(claimed)) = (verified_node_id.as_deref(), req_node_id.as_deref()) {
+        if actual != claimed {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "声明的 Tailscale 节点 ID 与本端 whois 校验结果不一致",
+            ));
+        }
+    }
+    // Prefer locally verified `tailscale whois` node ID over self-declared payload.
+    let bound_node_id = verified_node_id.or(req_node_id);
+
     let shared_token = generate_shared_token();
     let settings = ctx.db.load_settings();
-    let peer_addr = if req.callback_address.trim().is_empty() {
-        remote.ip().to_string()
-    } else {
-        req.callback_address.trim().to_string()
-    };
+    // Always bind peer callback IP to the verified TCP connection source address.
+    let peer_addr = remote.ip().to_string();
+    let device_id = req.device_id.trim();
+    let device_name = req.device_name.trim();
 
     {
         let conn = ctx
@@ -452,27 +632,49 @@ async fn handle_pair(
             .conn
             .lock()
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let existing: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT shared_token, tailscale_node_id FROM sync_peers WHERE id = ?1",
+                params![device_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if let Some((existing_token, existing_node)) = existing {
+            let diff_node = existing_node
+                .as_deref()
+                .zip(bound_node_id.as_deref())
+                .is_some_and(|(a, b)| a != b);
+            if diff_node || !existing_token.is_empty() {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "该设备 ID 已配对，请先移除旧配对记录后再重新配对",
+                ));
+            }
+        }
         conn.execute(
             "INSERT INTO sync_peers (id, name, tailscale_node_id, address, port, shared_token, last_seen_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
-             ON CONFLICT(id) DO UPDATE SET
-               name = excluded.name,
-               tailscale_node_id = COALESCE(excluded.tailscale_node_id, sync_peers.tailscale_node_id),
-               address = excluded.address,
-               port = excluded.port,
-               shared_token = excluded.shared_token,
-               last_seen_at = excluded.last_seen_at",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
             params![
-                req.device_id.trim(),
-                req.device_name.trim(),
-                req.tailscale_node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                device_id,
+                device_name,
+                bound_node_id.as_deref(),
                 peer_addr,
                 req.callback_port as i64,
                 shared_token,
                 now
             ],
         )
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("保存配对设备失败: {e}")))?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("UNIQUE") {
+                ApiError::new(
+                    StatusCode::CONFLICT,
+                    "该设备 ID 已配对，请先移除旧配对记录后再重新配对",
+                )
+            } else {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("保存配对设备失败: {e}"))
+            }
+        })?;
     }
 
     let self_node_id = ctx
@@ -500,7 +702,7 @@ async fn handle_ping(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<PingResponse>, ApiError> {
-    let _peer = authenticate(&ctx, &headers, remote)?;
+    let _peer = authenticate(&ctx, &headers, remote).await?;
     let s = ctx.db.load_settings().sync;
     Ok(Json(PingResponse {
         device_id: s.device_id,
@@ -514,7 +716,7 @@ async fn handle_list_folders(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<RemoteFolderDto>>, ApiError> {
-    let peer = authenticate(&ctx, &headers, remote)?;
+    let peer = authenticate(&ctx, &headers, remote).await?;
     let conn = ctx
         .db
         .conn
@@ -549,39 +751,46 @@ async fn handle_lock(
     headers: HeaderMap,
     Json(req): Json<LockRequest>,
 ) -> Result<Json<LockResponse>, ApiError> {
-    let peer = authenticate(&ctx, &headers, remote)?;
-    let _folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
+    let peer = authenticate(&ctx, &headers, remote).await?;
+    let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
+    if folder.paused {
+        return Err(ApiError::new(
+            StatusCode::LOCKED,
+            format!("对端目录「{}」已暂停同步", folder.name),
+        ));
+    }
     let now = chrono::Utc::now().timestamp_millis();
 
-    // If local side is simultaneously running an active sync on this folder, use deterministic device_id tie-breaker.
-    let local_running = ctx
-        .runtime
-        .active_syncs
-        .lock()
-        .map(|m| m.contains_key(&folder_id))
-        .unwrap_or(false);
-    if local_running {
-        let self_id = ctx.db.load_settings().sync.device_id;
-        if self_id < req.device_id {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "对端正在同步该目录（本轮由对端主导）",
-            ));
-        }
-    }
-
+    // Strict mutual exclusion: acquire `locks` then `active_syncs` in the same order as
+    // `execute_folder_sync` (`sync/mod.rs`) and hold both across the check and lease insert.
     let mut locks = ctx
         .runtime
         .locks
         .lock()
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let active = ctx
+        .runtime
+        .active_syncs
+        .lock()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if active.contains_key(&folder_id) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "对端正在同步该目录，请稍后重试",
+        ));
+    }
 
     if let Some(existing) = locks.get(&folder_id) {
         if existing.expires_at > now {
-            let same_session = req
-                .session_id
-                .as_deref()
-                .is_some_and(|sid| sid == existing.session_id);
+            let same_session = existing.device_id == peer.id
+                && req
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|sid| {
+                        constant_time_eq(sid.as_bytes(), existing.session_id.as_bytes())
+                    });
             if !same_session {
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
@@ -591,16 +800,18 @@ async fn handle_lock(
         }
     }
 
+    let _ = req.device_id;
     let session_id = req
         .session_id
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let expires_at = now + LEASE_TTL_MS;
     locks.insert(
         folder_id,
         FolderLease {
             session_id: session_id.clone(),
-            device_id: req.device_id,
+            device_id: peer.id,
             expires_at,
         },
     );
@@ -617,16 +828,33 @@ async fn handle_unlock(
     headers: HeaderMap,
     Json(req): Json<LockRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let peer = authenticate(&ctx, &headers, remote)?;
+    let peer = authenticate(&ctx, &headers, remote).await?;
     let _folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
-    if let Ok(mut locks) = ctx.runtime.locks.lock() {
-        let should_remove = locks.get(&folder_id).is_some_and(|l| {
-            req.session_id
-                .as_deref()
-                .is_none_or(|sid| sid == l.session_id)
-        });
-        if should_remove {
+    let _ = req.device_id;
+    let sid = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "解锁必须提供有效的 sessionId"))?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut locks = ctx
+        .runtime
+        .locks
+        .lock()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some(existing) = locks.get(&folder_id) {
+        if existing.expires_at <= now {
             locks.remove(&folder_id);
+        } else if existing.device_id == peer.id
+            && constant_time_eq(sid.as_bytes(), existing.session_id.as_bytes())
+        {
+            locks.remove(&folder_id);
+        } else {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "sessionId 不匹配，拒绝释放其他会话的同步租约",
+            ));
         }
     }
     Ok(StatusCode::NO_CONTENT)
@@ -638,7 +866,7 @@ async fn handle_snapshot(
     AxumPath(folder_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<Json<SnapshotResponse>, ApiError> {
-    let peer = authenticate(&ctx, &headers, remote)?;
+    let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
     let db = Arc::clone(&ctx.db);
     let device_name = db.load_settings().sync.device_name;
@@ -686,10 +914,11 @@ async fn handle_get_file(
     Query(q): Query<FilePathQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let peer = authenticate(&ctx, &headers, remote)?;
+    let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
     let rel = normalize_and_validate_rel_path(&q.path)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    ensure_path_not_ignored(&folder, &rel, false)?;
     let abs = resolve_safe_path(Path::new(&folder.local_path), &rel)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     let range_hdr = headers
@@ -778,10 +1007,14 @@ async fn handle_put_file(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let peer = authenticate(&ctx, &headers, remote)?;
+    let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
+    ensure_folder_writable(&folder)?;
+    ensure_valid_lease(&ctx, &folder_id, &peer, &headers)?;
     let rel = normalize_and_validate_rel_path(&q.path)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    let skip_manifest = q.skip_manifest.unwrap_or(false);
+    ensure_path_not_ignored(&folder, &rel, skip_manifest)?;
     let expected_sha = q
         .sha256
         .as_deref()
@@ -801,7 +1034,6 @@ async fn handle_put_file(
     let mtime_ms = q.mtime_ms.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
     let executable = q.executable.unwrap_or(false);
     let base_sha = q.base_sha256.clone();
-    let skip_manifest = q.skip_manifest.unwrap_or(false);
     let db = Arc::clone(&ctx.db);
     let rt = Arc::clone(&ctx.runtime);
     let peer_name = peer.name.clone();
@@ -842,7 +1074,7 @@ async fn handle_put_file(
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
         rt.suppress_echo(&folder.id, &rel, &actual_sha);
-        if let Err(e) = atomic_install_file(&tmp, &dst) {
+        if let Err(e) = install_file_exact_case(root, &rel, &tmp, &dst) {
             let _ = fs::remove_file(&tmp);
             return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e));
         }
@@ -890,10 +1122,13 @@ async fn handle_init_upload(
     headers: HeaderMap,
     Json(req): Json<InitUploadRequest>,
 ) -> Result<Json<InitUploadResponse>, ApiError> {
-    let peer = authenticate(&ctx, &headers, remote)?;
+    let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
+    ensure_folder_writable(&folder)?;
+    ensure_valid_lease(&ctx, &folder_id, &peer, &headers)?;
     let rel = normalize_and_validate_rel_path(&req.rel_path)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    ensure_path_not_ignored(&folder, &rel, req.skip_manifest.unwrap_or(false))?;
     let expected_sha = req.expected_sha256.trim().to_ascii_lowercase();
     if expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "SHA-256 格式无效"));
@@ -959,8 +1194,11 @@ async fn handle_put_upload_chunk(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let peer = authenticate(&ctx, &headers, remote)?;
-    let (part_path, total_size) = {
+    let peer = authenticate(&ctx, &headers, remote).await?;
+    let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
+    ensure_folder_writable(&folder)?;
+    ensure_valid_lease(&ctx, &folder_id, &peer, &headers)?;
+    let (part_path, total_size, rel_path, skip_manifest) = {
         let mut map = ctx
             .runtime
             .uploads
@@ -971,8 +1209,9 @@ async fn handle_put_upload_chunk(
             .filter(|u| u.folder_id == folder_id && u.peer_id == peer.id)
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "上传会话不存在或已过期"))?;
         u.updated_at = chrono::Utc::now().timestamp_millis();
-        (u.part_path.clone(), u.total_size)
+        (u.part_path.clone(), u.total_size, u.rel_path.clone(), u.skip_manifest)
     };
+    ensure_path_not_ignored(&folder, &rel_path, skip_manifest)?;
 
     let end = q.offset.saturating_add(body.len() as u64);
     if end > total_size {
@@ -1005,20 +1244,23 @@ async fn handle_commit_upload(
     AxumPath((folder_id, upload_id)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let peer = authenticate(&ctx, &headers, remote)?;
+    let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
+    ensure_folder_writable(&folder)?;
+    ensure_valid_lease(&ctx, &folder_id, &peer, &headers)?;
     let session = {
         let mut map = ctx
             .runtime
             .uploads
             .lock()
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let matches = map
+        let Some(entry) = map
             .get(&upload_id)
-            .is_some_and(|u| u.folder_id == folder_id && u.peer_id == peer.id);
-        if !matches {
+            .filter(|u| u.folder_id == folder_id && u.peer_id == peer.id)
+        else {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "上传会话不存在"));
-        }
+        };
+        ensure_path_not_ignored(&folder, &entry.rel_path, entry.skip_manifest)?;
         map.remove(&upload_id).unwrap()
     };
 
@@ -1066,8 +1308,13 @@ async fn handle_commit_upload(
         }
 
         rt.suppress_echo(&folder.id, &session.rel_path, &actual_sha);
-        atomic_install_file(&session.part_path, &dst)
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        install_file_exact_case(
+            Path::new(&folder.local_path),
+            &session.rel_path,
+            &session.part_path,
+            &dst,
+        )
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         set_file_mtime_and_exec(&dst, session.mtime_ms, session.executable);
         let final_mtime = fs::metadata(&dst)
             .map(|m| metadata_mtime_ms(&m))
@@ -1112,19 +1359,23 @@ async fn handle_delete_file(
     Query(q): Query<FilePathQuery>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    let peer = authenticate(&ctx, &headers, remote)?;
+    let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
+    ensure_folder_writable(&folder)?;
+    ensure_valid_lease(&ctx, &folder_id, &peer, &headers)?;
     let rel = normalize_and_validate_rel_path(&q.path)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    ensure_path_not_ignored(&folder, &rel, false)?;
     let expected = q.expected_sha256.clone();
     let db = Arc::clone(&ctx.db);
     let rt = Arc::clone(&ctx.runtime);
     let peer_name = peer.name.clone();
 
     tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-        let dst = resolve_safe_path(Path::new(&folder.local_path), &rel)
+        let root = Path::new(&folder.local_path);
+        let dst = resolve_safe_path(root, &rel)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
-        if dst.exists() {
+        if dst.exists() && has_exact_case_entry(root, &rel) {
             if let Some(exp) = expected.as_deref().filter(|s| !s.is_empty()) {
                 let cur = compute_file_sha256(&dst)
                     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -1165,12 +1416,17 @@ async fn handle_copy_by_hash(
     headers: HeaderMap,
     Json(req): Json<CopyByHashRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let peer = authenticate(&ctx, &headers, remote)?;
+    let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
+    ensure_folder_writable(&folder)?;
+    ensure_valid_lease(&ctx, &folder_id, &peer, &headers)?;
     let from_rel = normalize_and_validate_rel_path(&req.from_path)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     let to_rel = normalize_and_validate_rel_path(&req.to_path)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    ensure_path_not_ignored(&folder, &from_rel, false)?;
+    let allow_conflict_dst = !req.move_file && req.skip_manifest.unwrap_or(false);
+    ensure_path_not_ignored(&folder, &to_rel, allow_conflict_dst)?;
     let db = Arc::clone(&ctx.db);
     let rt = Arc::clone(&ctx.runtime);
 
@@ -1194,18 +1450,56 @@ async fn handle_copy_by_hash(
                 .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         }
         rt.suppress_echo(&folder.id, &to_rel, &actual);
+
+        let dst_meta = match fs::symlink_metadata(&dst) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        };
+        let same_identity = dst_meta.is_some() && is_same_file_identity(&src, &dst);
+
         if req.move_file {
             rt.suppress_echo(&folder.id, &from_rel, "");
-            if fs::rename(&src, &dst).is_err() {
-                fs::copy(&src, &dst)
-                    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let _ = fs::remove_file(&src);
+            if same_identity {
+                // Case-only rename on APFS/NTFS (or hardlink): two-stage rename; NEVER copy+remove.
+                two_stage_case_rename(&src, &dst)
+                    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            } else {
+                if let Some(meta) = dst_meta {
+                    if !meta.is_file() {
+                        return Err(ApiError::new(
+                            StatusCode::CONFLICT,
+                            format!("目标路径已存在非普通文件: {to_rel}"),
+                        ));
+                    }
+                    // Preserve colliding distinct file in sync_trash instead of silent unlink.
+                    move_to_trash(&db, &folder.id, &folder.name, &to_rel, &dst, "overwrite")
+                        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                }
+                move_distinct_file(&src, &dst)
+                    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
             }
             if !req.skip_manifest.unwrap_or(false) {
                 delete_manifest_entry(&db, &folder.id, &from_rel)
                     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
             }
         } else {
+            if same_identity {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    format!("源与目标指向同一物理文件: {to_rel}"),
+                ));
+            }
+            if let Some(meta) = dst_meta {
+                if !meta.is_file() {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        format!("目标路径已存在非普通文件: {to_rel}"),
+                    ));
+                }
+                move_to_trash(&db, &folder.id, &folder.name, &to_rel, &dst, "overwrite")
+                    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            }
             let parent = dst.parent().unwrap_or(root);
             let tmp = parent.join(format!(".doraemon-tmp-{}", uuid::Uuid::new_v4()));
             fs::copy(&src, &tmp)
@@ -1256,10 +1550,13 @@ async fn handle_mkdir(
     Query(q): Query<FilePathQuery>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    let peer = authenticate(&ctx, &headers, remote)?;
+    let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
+    ensure_folder_writable(&folder)?;
+    ensure_valid_lease(&ctx, &folder_id, &peer, &headers)?;
     let rel = normalize_and_validate_rel_path(&q.path)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    ensure_path_not_ignored(&folder, &rel, false)?;
     let abs = resolve_safe_path(Path::new(&folder.local_path), &rel)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     ctx.runtime.suppress_echo(&folder.id, &rel, "");
@@ -1288,10 +1585,13 @@ async fn handle_rmdir(
     Query(q): Query<FilePathQuery>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    let peer = authenticate(&ctx, &headers, remote)?;
+    let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
+    ensure_folder_writable(&folder)?;
+    ensure_valid_lease(&ctx, &folder_id, &peer, &headers)?;
     let rel = normalize_and_validate_rel_path(&q.path)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    ensure_path_not_ignored(&folder, &rel, false)?;
     let abs = resolve_safe_path(Path::new(&folder.local_path), &rel)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     ctx.runtime.suppress_echo(&folder.id, &rel, "");
@@ -1310,18 +1610,32 @@ async fn handle_ack(
     headers: HeaderMap,
     Json(req): Json<AckRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let peer = authenticate(&ctx, &headers, remote)?;
-    let _folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
+    let peer = authenticate(&ctx, &headers, remote).await?;
+    let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
+    ensure_folder_writable(&folder)?;
+    ensure_valid_lease(&ctx, &folder_id, &peer, &headers)?;
+    let matcher =
+        compile_ignore_matcher(Some(Path::new(&folder.local_path)), &folder.ignore_patterns);
+    let mut normalized_entries: Vec<(String, AckEntry)> = Vec::with_capacity(req.entries.len());
+    for e in req.entries {
+        let rel = normalize_and_validate_rel_path(&e.rel_path)
+            .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
+        if is_path_blocked_by_matcher(&matcher, &rel, false) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!("路径命中忽略规则，拒绝写入同步清单: {rel}"),
+            ));
+        }
+        normalized_entries.push((rel, e));
+    }
+
     let now = chrono::Utc::now().timestamp_millis();
     let conn = ctx
         .db
         .conn
         .lock()
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    for e in req.entries {
-        let Ok(rel) = normalize_and_validate_rel_path(&e.rel_path) else {
-            continue;
-        };
+    for (rel, e) in normalized_entries {
         if e.deleted {
             let _ = conn.execute(
                 "DELETE FROM sync_manifest WHERE folder_id = ?1 AND rel_path = ?2",
@@ -1368,10 +1682,28 @@ async fn handle_notify(
     AxumPath(folder_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    let peer = authenticate(&ctx, &headers, remote)?;
+    let peer = authenticate(&ctx, &headers, remote).await?;
     let _folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
     if let Some(app) = ctx.app.clone() {
         crate::sync::schedule_debounced_folder_sync(app, folder_id);
     }
     Ok(StatusCode::ACCEPTED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_expected_node_id_is_fail_closed() {
+        assert!(verify_expected_node_id(None, Err("cli missing".to_string())).is_ok());
+        assert!(verify_expected_node_id(Some("nNodeA"), Ok("nNodeA".to_string())).is_ok());
+
+        let mismatch = verify_expected_node_id(Some("nNodeA"), Ok("nNodeB".to_string())).unwrap_err();
+        assert_eq!(mismatch.status, StatusCode::UNAUTHORIZED);
+
+        let unavailable =
+            verify_expected_node_id(Some("nNodeA"), Err("timeout".to_string())).unwrap_err();
+        assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+    }
 }

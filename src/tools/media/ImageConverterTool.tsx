@@ -500,7 +500,7 @@ export default function ImageConverterTool() {
                     onClick={() => setResizeMode(mode)}
                     className={`rounded-lg border px-2 py-1.5 text-[12px] font-medium transition ${
                       resizeMode === mode
-                        ? "border-[var(--accent)] bg-blue-500/10 text-[var(--accent)]"
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                         : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                     }`}
                   >

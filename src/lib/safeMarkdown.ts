@@ -17,9 +17,12 @@ export function isSafeMarkdownUrl(rawUrl: string): boolean {
   // Strip ASCII control characters and whitespace before scheme inspection
   const cleaned = rawUrl.replace(/[\u0000-\u0020\u007f]+/g, "").trim();
   if (!cleaned) return false;
+  if (cleaned.startsWith("\\\\") || cleaned.startsWith("\\/")) {
+    return false;
+  }
   if (cleaned.startsWith("#") || cleaned.startsWith("/")) {
-    // Reject protocol-relative URLs like //evil.com
-    return !cleaned.startsWith("//");
+    // Reject protocol-relative URLs like //evil.com and backslash variants like /\evil.com
+    return !cleaned.startsWith("//") && !cleaned.startsWith("/\\");
   }
   const schemeMatch = cleaned.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
   if (!schemeMatch) {
@@ -30,7 +33,17 @@ export function isSafeMarkdownUrl(rawUrl: string): boolean {
   return scheme === "http" || scheme === "https" || scheme === "mailto";
 }
 
-function createSafeRenderer(): RendererObject {
+function isRemoteHttpUrl(rawUrl: string): boolean {
+  const cleaned = rawUrl.replace(/[\u0000-\u0020\u007f]+/g, "").trim();
+  return /^https?:/i.test(cleaned);
+}
+
+export interface RenderSafeMarkdownOptions {
+  blockRemoteImages?: boolean;
+}
+
+function createSafeRenderer(options?: RenderSafeMarkdownOptions): RendererObject {
+  const blockRemoteImages = Boolean(options?.blockRemoteImages);
   return {
     html({ text }) {
       return escapeHtml(text);
@@ -51,6 +64,10 @@ function createSafeRenderer(): RendererObject {
       }
       const safeHref = escapeHtml(href);
       const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+      if (blockRemoteImages && isRemoteHttpUrl(href)) {
+        const label = alt ? `[图片: ${alt}]` : "[图片]";
+        return `<a href="${safeHref}"${titleAttr} target="_blank" rel="noopener noreferrer" class="text-[var(--accent)] underline underline-offset-2 hover:opacity-80">${label}</a>`;
+      }
       return `<img src="${safeHref}" alt="${alt}"${titleAttr} loading="lazy" class="my-1.5 max-w-full rounded-lg border border-black/10 dark:border-white/10" />`;
     },
     checkbox({ checked }) {
@@ -65,12 +82,24 @@ const safeMarked = new Marked({
   renderer: createSafeRenderer(),
 });
 
+const safeMarkedNoRemoteImages = new Marked({
+  gfm: true,
+  breaks: true,
+  renderer: createSafeRenderer({ blockRemoteImages: true }),
+});
+
 /**
  * Converts Markdown into sanitized HTML with raw HTML escaped
  * and unsafe URL schemes (javascript:, data:, vbscript:) blocked.
+ * When `options.blockRemoteImages` is true, http(s) images are downgraded to
+ * safe clickable links so external URLs are never auto-fetched.
  */
-export function renderSafeMarkdown(markdown: string): string {
+export function renderSafeMarkdown(
+  markdown: string,
+  options?: RenderSafeMarkdownOptions,
+): string {
   if (!markdown) return "";
-  const rendered = safeMarked.parse(markdown, { async: false });
+  const parser = options?.blockRemoteImages ? safeMarkedNoRemoteImages : safeMarked;
+  const rendered = parser.parse(markdown, { async: false });
   return typeof rendered === "string" ? rendered : "";
 }

@@ -11,6 +11,57 @@ export const KIND_LABELS: Record<DisplayClipKind, string> = {
   file: "文件",
 };
 
+export interface KindBadgeStyle {
+  label: string;
+  bgLight: string;
+  textLight: string;
+  bgDark: string;
+  textDark: string;
+}
+
+const TEXT_BADGE_STYLE: KindBadgeStyle = {
+  label: "文本",
+  bgLight: "rgba(16, 185, 129, 0.13)",
+  textLight: "#047857",
+  bgDark: "rgba(16, 185, 129, 0.20)",
+  textDark: "#6EE7B7",
+};
+
+export const KIND_BADGE_STYLES: Record<DisplayClipKind, KindBadgeStyle> = {
+  text: TEXT_BADGE_STYLE,
+  code: TEXT_BADGE_STYLE,
+  link: {
+    label: "链接",
+    bgLight: "rgba(65, 124, 221, 0.13)",
+    textLight: "#2B59A8",
+    bgDark: "rgba(65, 124, 221, 0.22)",
+    textDark: "#7CA8F0",
+  },
+  color: {
+    label: "颜色",
+    bgLight: "rgba(244, 63, 94, 0.12)",
+    textLight: "#BE123C",
+    bgDark: "rgba(244, 63, 94, 0.20)",
+    textDark: "#FDA4AF",
+  },
+  image: {
+    label: "图片",
+    bgLight: "rgba(245, 158, 11, 0.15)",
+    textLight: "#B45309",
+    bgDark: "rgba(245, 158, 11, 0.20)",
+    textDark: "#FCD34D",
+  },
+  file: {
+    label: "文件",
+    bgLight: "rgba(139, 92, 246, 0.12)",
+    textLight: "#6D28D9",
+    bgDark: "rgba(139, 92, 246, 0.22)",
+    textDark: "#C4B5FD",
+  },
+};
+
+export const CLIP_CARD_HEIGHT = 82;
+
 export interface DeveloperTransformOption {
   id:
     | "json-pretty"

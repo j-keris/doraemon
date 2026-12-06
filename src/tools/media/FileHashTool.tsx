@@ -295,7 +295,7 @@ export default function FileHashTool() {
             title="切换十六进制大小写"
             className={`rounded-lg border px-2.5 py-1.5 font-mono text-[11.5px] font-medium transition ${
               uppercase
-                ? "border-[var(--accent)] bg-blue-500/10 text-[var(--accent)]"
+                ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                 : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
             }`}
           >

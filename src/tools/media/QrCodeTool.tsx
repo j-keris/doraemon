@@ -22,6 +22,7 @@ import {
   Button,
   CopyButton,
   EmptyState,
+  PermissionNotice,
   SectionCard,
   ToolShell,
 } from "@/components/ui";
@@ -196,6 +197,7 @@ export default function QrCodeTool() {
           }),
           QRCode.toString(payload, {
             type: "svg",
+            width: size,
             margin,
             errorCorrectionLevel: ecLevel,
             color: { dark: fgColor, light: bgColor },
@@ -333,19 +335,21 @@ export default function QrCodeTool() {
   };
 
   const handleDownloadSvg = async () => {
-    if (!payload.trim()) return;
+    if (!payload.trim() || !svgMarkup) return;
     try {
-      let svg = svgMarkup;
       if (native) {
-        try {
-          svg = await api.generateQrSvg(payload, fgColor, bgColor, ecLevel);
-        } catch {
-          // fallback to client SVG if backend rejects unusual options
-        }
+        const path = await pickSavePath({
+          title: "保存二维码 SVG",
+          defaultPath: "qrcode.svg",
+          filters: [{ name: "SVG 矢量图", extensions: ["svg"] }],
+        });
+        if (!path) return;
+        await api.saveTextFile(path, svgMarkup);
+        toast("已导出 SVG 二维码", "success");
+      } else {
+        downloadBlob(new Blob([svgMarkup], { type: "image/svg+xml;charset=utf-8" }), "qrcode.svg");
+        toast("已导出 SVG 二维码", "success");
       }
-      if (!svg) return;
-      downloadBlob(new Blob([svg], { type: "image/svg+xml;charset=utf-8" }), "qrcode.svg");
-      toast("已导出 SVG 二维码", "success");
     } catch (err) {
       toast(`导出 SVG 失败: ${String(err)}`, "error");
     }
@@ -705,6 +709,10 @@ export default function QrCodeTool() {
         </div>
       ) : (
         <div className="space-y-4">
+          <PermissionNotice
+            kind="screen_recording"
+            message="未授予 macOS「屏幕录制」权限，「截图扫码」可能无法捕获屏幕（本地/粘贴图片不受影响）。"
+          />
           <input
             ref={fileInputRef}
             type="file"

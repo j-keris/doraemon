@@ -94,6 +94,53 @@ describe("devUtils - JSON helpers", () => {
     expect(sorted.a[1]).toEqual({ x: 8, y: 9 });
   });
 
+  it("preserves literal __proto__ keys without mutating prototypes in sortJsonKeysDeep", () => {
+    const parsed = JSON.parse('{"z":1,"__proto__":{"b":2,"a":1},"a":0,"nested":{"__proto__":42,"k":true}}');
+    const sorted = sortJsonKeysDeep(parsed) as Record<string, unknown>;
+    expect(Object.getPrototypeOf(sorted)).toBe(Object.prototype);
+    expect(Object.keys(sorted)).toEqual(["__proto__", "a", "nested", "z"]);
+    expect(JSON.stringify(sorted)).toBe(
+      '{"__proto__":{"a":1,"b":2},"a":0,"nested":{"__proto__":42,"k":true},"z":1}',
+    );
+  });
+
+  it("rejects circular references in sortJsonKeysDeep while keeping shared acyclic refs", () => {
+    const shared = { z: 1, a: 2 };
+    const dag = { second: shared, first: shared };
+    const sorted = sortJsonKeysDeep(dag) as { first: Record<string, number>; second: Record<string, number> };
+    expect(Object.keys(sorted)).toEqual(["first", "second"]);
+    expect(Object.keys(sorted.first)).toEqual(["a", "z"]);
+    expect(Object.keys(sorted.second)).toEqual(["a", "z"]);
+
+    const cyclicObj: Record<string, unknown> = { name: "node" };
+    cyclicObj.self = cyclicObj;
+    expect(() => sortJsonKeysDeep(cyclicObj)).toThrow(/循环引用/);
+
+    const cyclicArr: unknown[] = [1];
+    cyclicArr.push(cyclicArr);
+    expect(() => sortJsonKeysDeep(cyclicArr)).toThrow(/循环引用/);
+  });
+
+  it("handles circular and shared acyclic references safely in jsonToTypeScript", () => {
+    const shared = { id: 1, label: "ok" };
+    const dagTs = jsonToTypeScript({ left: shared, right: shared }, "Pair");
+    expect(dagTs).toContain("left: Left;");
+    expect(dagTs).toContain("right: Left;");
+    expect(dagTs).not.toContain("unknown");
+
+    const cyclicNode: Record<string, unknown> = { id: 1 };
+    cyclicNode.self = cyclicNode;
+    const cyclicTs = jsonToTypeScript({ root: cyclicNode }, "Tree");
+    expect(cyclicTs).toContain("id: number;");
+    expect(cyclicTs).toContain("self: unknown;");
+
+    const cyclicArr: unknown[] = [1];
+    cyclicArr.push(cyclicArr);
+    const arrTs = jsonToTypeScript({ items: cyclicArr }, "List");
+    expect(arrTs).toContain("items:");
+    expect(arrTs).toContain("unknown[]");
+  });
+
   it("generates TypeScript interfaces with optional keys, unions, and nested objects", () => {
     const sample = {
       request_id: "abc",

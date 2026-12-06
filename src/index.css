@@ -27,13 +27,13 @@
   --cindy-surface-sidebar: #eaeae4;
   --cindy-surface-elevated: #fdfdf8;
   --cindy-surface-elevated-soft: #fafaf5;
-  --cindy-surface-chip: rgba(0, 0, 0, 0.048);
-  --cindy-surface-hover: rgba(0, 0, 0, 0.055);
-  --cindy-surface-hover-soft: rgba(0, 0, 0, 0.03);
+  --cindy-surface-chip: rgba(0, 0, 0, 0.05);
+  --cindy-surface-hover: rgba(0, 0, 0, 0.05);
+  --cindy-surface-hover-soft: rgba(0, 0, 0, 0.035);
   --cindy-surface-selected: rgba(0, 0, 0, 0.08);
   --cindy-border: rgba(0, 0, 0, 0.08);
-  --cindy-border-subtle: rgba(0, 0, 0, 0.055);
-  --cindy-border-strong: rgba(0, 0, 0, 0.15);
+  --cindy-border-subtle: rgba(0, 0, 0, 0.05);
+  --cindy-border-strong: rgba(0, 0, 0, 0.16);
   --cindy-accent-blue: #417cdd;
   --cindy-accent-blue-hover: #5289e3;
   --cindy-accent-blue-active: #356cc7;
@@ -43,20 +43,21 @@
   --cindy-cta-fg: #ffffff;
   --cindy-neutral-cta-bg: #3c3f43;
   --cindy-neutral-cta-fg: #fcfcfc;
+  --cindy-card-bg: var(--cindy-surface-elevated);
 
   --bg-app: var(--cindy-surface);
   --bg-sidebar: var(--cindy-surface-sidebar);
   --bg-sidebar-gradient: #eaeae4;
   --bg-surface: var(--cindy-surface-elevated);
   --bg-subtle: var(--cindy-surface-elevated-soft);
-  --bg-glass: rgba(242, 242, 237, 0.94);
-  --bg-header-glass: rgba(242, 242, 237, 0.88);
-  --nav-active-bg: #fdfdf8;
-  --nav-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+  --bg-glass: rgba(242, 242, 237, 0.96);
+  --bg-header-glass: var(--cindy-surface);
+  --nav-active-bg: var(--cindy-surface-selected);
+  --nav-active-shadow: none;
   --border-color: var(--cindy-border);
   --border-subtle: var(--cindy-border-subtle);
   --text-primary: rgba(0, 0, 0, 0.88);
-  --text-secondary: rgba(0, 0, 0, 0.62);
+  --text-secondary: rgba(0, 0, 0, 0.58);
   --text-muted: rgba(0, 0, 0, 0.44);
   --accent: var(--cindy-accent-blue);
   --accent-hover: var(--cindy-accent-blue-hover);
@@ -66,9 +67,9 @@
   --cta-bg-hover: var(--cindy-cta-bg-hover);
   --cta-bg-active: var(--cindy-cta-bg-active);
   --cta-fg: var(--cindy-cta-fg);
-  --cta-shadow: 0 1px 2px rgba(65, 124, 221, 0.22);
-  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
-  --panel-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 10px 28px -12px rgba(0, 0, 0, 0.07);
+  --cta-shadow: none;
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.025);
+  --panel-shadow: 0 20px 44px -16px rgba(0, 0, 0, 0.14);
   --scrollbar-thumb: rgba(0, 0, 0, 0.12);
   --scrollbar-thumb-hover: rgba(0, 0, 0, 0.22);
   --checker-a: #f1f1ec;
@@ -85,11 +86,11 @@
   --cindy-surface-elevated: #1f1f1f;
   --cindy-surface-elevated-soft: #1d1d1d;
   --cindy-surface-chip: rgba(255, 255, 255, 0.06);
-  --cindy-surface-hover: rgba(255, 255, 255, 0.065);
-  --cindy-surface-hover-soft: rgba(255, 255, 255, 0.035);
+  --cindy-surface-hover: rgba(255, 255, 255, 0.06);
+  --cindy-surface-hover-soft: rgba(255, 255, 255, 0.04);
   --cindy-surface-selected: rgba(255, 255, 255, 0.1);
   --cindy-border: rgba(255, 255, 255, 0.1);
-  --cindy-border-subtle: rgba(255, 255, 255, 0.065);
+  --cindy-border-subtle: rgba(255, 255, 255, 0.06);
   --cindy-border-strong: rgba(255, 255, 255, 0.18);
   --cindy-accent-blue: #417cdd;
   --cindy-accent-blue-hover: #5289e3;
@@ -100,20 +101,21 @@
   --cindy-cta-fg: #ffffff;
   --cindy-neutral-cta-bg: #eeeeee;
   --cindy-neutral-cta-fg: #151515;
+  --cindy-card-bg: var(--cindy-surface-elevated);
 
   --bg-app: var(--cindy-surface);
   --bg-sidebar: var(--cindy-surface-sidebar);
   --bg-sidebar-gradient: #141414;
   --bg-surface: var(--cindy-surface-elevated);
   --bg-subtle: var(--cindy-surface-elevated-soft);
-  --bg-glass: rgba(24, 24, 24, 0.94);
-  --bg-header-glass: rgba(24, 24, 24, 0.88);
-  --nav-active-bg: rgba(255, 255, 255, 0.1);
-  --nav-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 0.5px rgba(255, 255, 255, 0.1);
+  --bg-glass: rgba(24, 24, 24, 0.96);
+  --bg-header-glass: var(--cindy-surface);
+  --nav-active-bg: var(--cindy-surface-selected);
+  --nav-active-shadow: none;
   --border-color: var(--cindy-border);
   --border-subtle: var(--cindy-border-subtle);
-  --text-primary: rgba(255, 255, 255, 0.9);
-  --text-secondary: rgba(255, 255, 255, 0.64);
+  --text-primary: rgba(255, 255, 255, 0.88);
+  --text-secondary: rgba(255, 255, 255, 0.58);
   --text-muted: rgba(255, 255, 255, 0.42);
   --accent: var(--cindy-accent-blue);
   --accent-hover: var(--cindy-accent-blue-hover);
@@ -123,9 +125,9 @@
   --cta-bg-hover: var(--cindy-cta-bg-hover);
   --cta-bg-active: var(--cindy-cta-bg-active);
   --cta-fg: var(--cindy-cta-fg);
-  --cta-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
-  --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 1px 3px rgba(0, 0, 0, 0.22);
-  --panel-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 14px 36px rgba(0, 0, 0, 0.46);
+  --cta-shadow: none;
+  --card-shadow: none;
+  --panel-shadow: 0 24px 64px -16px rgba(0, 0, 0, 0.65);
   --scrollbar-thumb: rgba(255, 255, 255, 0.13);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
   --checker-a: #181818;
@@ -141,12 +143,12 @@ body,
   padding: 0;
   overflow: hidden;
   font-family:
+    "Inter Variable",
+    Inter,
     -apple-system,
     BlinkMacSystemFont,
     "SF Pro Text",
     "SF Pro Display",
-    "Inter Variable",
-    Inter,
     "PingFang SC",
     "Hiragino Sans GB",
     "HarmonyOS Sans SC",
@@ -157,7 +159,7 @@ body,
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   color: var(--text-primary);
-  background: var(--bg-sidebar);
+  background: var(--bg-app);
 }
 
 /* Transparent secondary windows (palette / capture overlay / floating pin / sticky note) */
@@ -192,7 +194,67 @@ html.window-transparent #root {
 }
 
 .font-mono {
-  font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* Cindy neutral utility primitives aligned with devoo */
+.cindy-status-neutral {
+  background-color: var(--cindy-surface-chip);
+  border-color: transparent;
+  color: var(--text-secondary);
+}
+
+.cindy-icon-neutral {
+  color: var(--text-secondary);
+}
+
+.cindy-dot-neutral {
+  background-color: var(--text-secondary);
+}
+
+.cindy-settings-card {
+  background-color: var(--cindy-card-bg);
+  border-color: var(--cindy-border);
+}
+
+/* Global Cindy capsule geometry for bordered single-line inputs & selects */
+:is(
+    input:not([type]),
+    input[type="text"],
+    input[type="search"],
+    input[type="number"],
+    input[type="password"],
+    input[type="url"],
+    input[type="email"],
+    input[type="tel"],
+    input[type="date"],
+    input[type="time"],
+    input[type="datetime-local"]
+  ):not(.bg-transparent):not([data-cindy-shape="rect"]),
+select:not([multiple]):not([size]):not(.bg-transparent):not([data-cindy-shape="rect"]) {
+  border-radius: 9999px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+}
+
+:is(
+    input:not([type]),
+    input[type="text"],
+    input[type="search"],
+    input[type="number"],
+    input[type="password"],
+    input[type="url"],
+    input[type="email"],
+    input[type="tel"],
+    input[type="date"],
+    input[type="time"],
+    input[type="datetime-local"]
+  ):not(.bg-transparent):hover:not(:disabled):not(:focus) {
+  border-color: var(--cindy-border-strong);
+}
+
+/* Keep multiline textareas crisp rounded-rect rather than capsule */
+textarea:not(.bg-transparent):not([data-cindy-shape="rect"]) {
+  border-radius: 10px;
 }
 
 /* Match native <select> trigger chrome to text <input> across WKWebView / WebView2 */
@@ -201,9 +263,9 @@ select:not([multiple]):not([size]) {
   appearance: none;
   background-image: var(--select-chevron);
   background-repeat: no-repeat;
-  background-position: right 0.55rem center;
+  background-position: right 0.65rem center;
   background-size: 0.875rem 0.875rem;
-  padding-right: 1.85rem;
+  padding-right: 2rem;
   text-overflow: ellipsis;
   cursor: pointer;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
@@ -220,14 +282,14 @@ select optgroup {
   color: var(--text-primary);
 }
 
-/* Smooth focus rings on interactive form inputs */
-input:focus-visible,
-textarea:focus-visible,
-select:focus-visible,
-select:not([multiple]):not([size]):focus {
+/* Smooth focus rings on bordered interactive form inputs (transparent inputs rely on wrapper focus-within) */
+input:not(.bg-transparent):focus-visible,
+textarea:not(.bg-transparent):focus-visible,
+select:not(.bg-transparent):focus-visible,
+select:not([multiple]):not([size]):not(.bg-transparent):focus {
   outline: none;
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(65, 124, 221, 0.18);
+  box-shadow: 0 0 0 3px rgba(65, 124, 221, 0.16);
 }
 
 /* Keyboard-only focus outline matching devoo */

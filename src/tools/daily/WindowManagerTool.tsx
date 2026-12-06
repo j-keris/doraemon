@@ -1,18 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  CheckCircle2,
   Clock,
-  ExternalLink,
   Info,
   Keyboard,
-  RefreshCw,
-  ShieldAlert,
   X,
 } from "lucide-react";
 import {
   Badge,
   Button,
   NativeOnlyNotice,
+  PermissionNotice,
   SectionCard,
   ToolShell,
 } from "@/components/ui";
@@ -260,8 +257,6 @@ function MonitorTilePreview({
 }
 
 export default function WindowManagerTool() {
-  const platformInfo = useAppStore((s) => s.platformInfo);
-  const refreshPlatformInfo = useAppStore((s) => s.refreshPlatformInfo);
   const shortcuts = useAppStore((s) => s.settings.shortcuts);
   const setActiveTool = useAppStore((s) => s.setActiveTool);
   const toast = useAppStore((s) => s.toast);
@@ -271,7 +266,6 @@ export default function WindowManagerTool() {
     null,
   );
   const [lastApplied, setLastApplied] = useState<string | null>(null);
-  const [refreshingPerm, setRefreshingPerm] = useState(false);
 
   const timerRef = useRef<number | null>(null);
   const intervalRef = useRef<number | null>(null);
@@ -328,25 +322,6 @@ export default function WindowManagerTool() {
     }, 2000);
   };
 
-  const handleOpenAccessibility = async () => {
-    if (!isTauri()) return;
-    try {
-      await api.openPermissionSettings("accessibility");
-    } catch (e) {
-      toast(`打开系统设置失败: ${String(e)}`, "error");
-    }
-  };
-
-  const handleRefreshPerm = async () => {
-    setRefreshingPerm(true);
-    await refreshPlatformInfo();
-    setRefreshingPerm(false);
-  };
-
-  const isMac = platformInfo?.os === "macos";
-  const axStatus = platformInfo?.permissions.accessibility ?? "unknown";
-  const showAxWarning = isTauri() && isMac && axStatus !== "granted";
-
   return (
     <ToolShell
       title="窗口分屏管理"
@@ -370,55 +345,10 @@ export default function WindowManagerTool() {
       <div className="mx-auto flex max-w-5xl flex-col gap-4">
         <NativeOnlyNotice message="当前运行在浏览器预览模式，全局窗口分屏（macOS Accessibility API）需通过 pnpm tauri dev 在桌面端使用。" />
 
-        {/* macOS Accessibility Permission Banner */}
-        {isTauri() && isMac && (
-          <div
-            className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-[12.5px] ${
-              showAxWarning
-                ? "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200"
-                : "border-emerald-500/30 bg-emerald-500/8 text-emerald-700 dark:text-emerald-300"
-            }`}
-          >
-            <div className="flex items-center gap-2.5">
-              {showAxWarning ? (
-                <ShieldAlert className="h-4.5 w-4.5 shrink-0" />
-              ) : (
-                <CheckCircle2 className="h-4.5 w-4.5 shrink-0" />
-              )}
-              <div>
-                <span className="font-semibold">
-                  {showAxWarning ? "需要 macOS 辅助功能权限" : "辅助功能权限已授权"}
-                </span>
-                <span className="ml-2 text-[12px] opacity-90">
-                  {showAxWarning
-                    ? "请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 Doraemon 后再调整其他应用窗口。"
-                    : "可以正常调整任意前台应用窗口的位置与尺寸。"}
-                </span>
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              <Button
-                size="xs"
-                variant="secondary"
-                disabled={refreshingPerm}
-                onClick={() => void handleRefreshPerm()}
-              >
-                <RefreshCw className={`h-3 w-3 ${refreshingPerm ? "animate-spin" : ""}`} />
-                刷新状态
-              </Button>
-              {showAxWarning && (
-                <Button
-                  size="xs"
-                  variant="primary"
-                  onClick={() => void handleOpenAccessibility()}
-                >
-                  <ExternalLink className="h-3 w-3" />
-                  打开辅助功能设置
-                </Button>
-              )}
-            </div>
-          </div>
-        )}
+        <PermissionNotice
+          kind="accessibility"
+          message="需要 macOS「辅助功能」权限才能移动和调整其他应用窗口的位置与尺寸。"
+        />
 
         {/* Active 2-second delayed trigger banner */}
         {pending && (

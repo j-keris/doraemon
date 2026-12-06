@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use tauri::{LogicalPosition, LogicalSize, WebviewUrl, WebviewWindowBuilder};
 use tauri::{
     image::Image,
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, Rect,
 };
@@ -145,6 +145,7 @@ mod hidden_bar {
                 std::thread::spawn(move || {
                     let state = app.state::<AppState>();
                     let mut settings = state.db.load_settings();
+                    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
                     if !settings.menubar.hidden_bar_collapsed {
                         settings.menubar.hidden_bar_collapsed = true;
                         let _ = state.db.save_settings(&settings);
@@ -178,6 +179,7 @@ mod hidden_bar {
                 std::thread::spawn(move || {
                     let state = app.state::<AppState>();
                     let mut settings = state.db.load_settings();
+                    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
                     if settings.menubar.hidden_bar_collapsed != collapsed {
                         settings.menubar.hidden_bar_collapsed = collapsed;
                         let _ = state.db.save_settings(&settings);
@@ -254,8 +256,13 @@ mod hidden_bar {
                 temporary_expand,
             ))
         };
-        raw.and_then(|s| serde_json::from_str::<IBarScanSnapshot>(&s).ok())
-            .unwrap_or_default()
+        match raw {
+            Some(s) => serde_json::from_str::<IBarScanSnapshot>(&s).unwrap_or_else(|e| {
+                eprintln!("[ibar] failed to parse scan_items JSON: {e}");
+                IBarScanSnapshot::default()
+            }),
+            None => IBarScanSnapshot::default(),
+        }
     }
 
     pub fn click_item(window_id: u32, right_click: bool, recollapse_secs: i32) -> bool {
@@ -459,6 +466,7 @@ pub fn toggle_hidden_bar(app: &AppHandle) -> Result<bool, String> {
     {
         let state = app.state::<AppState>();
         let mut settings = state.db.load_settings();
+        crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
         if !settings.menubar.hidden_bar_enabled {
             // Enable in expanded state first so the user can Cmd-drag icons left of `|`.
             settings.menubar.hidden_bar_enabled = true;
@@ -635,6 +643,20 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let open_sync = MenuItem::with_id(app, "open_sync", "Tailscale 文件同步", true, None::<&str>)
         .map_err(|e| e.to_string())?;
+    let vpn_open = MenuItem::with_id(app, "vpn_open", "打开 VPN 管理", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let vpn_connect_all = MenuItem::with_id(app, "vpn_connect_all", "连接全部", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let vpn_disconnect_all =
+        MenuItem::with_id(app, "vpn_disconnect_all", "断开全部", true, None::<&str>)
+            .map_err(|e| e.to_string())?;
+    let vpn_submenu = Submenu::with_items(
+        app,
+        "VPN 网络",
+        true,
+        &[&vpn_open, &vpn_connect_all, &vpn_disconnect_all],
+    )
+    .map_err(|e| e.to_string())?;
     let sep2 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
     let palette = MenuItem::with_id(app, "palette", "命令面板", true, None::<&str>)
         .map_err(|e| e.to_string())?;
@@ -649,6 +671,9 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let ocr = MenuItem::with_id(app, "ocr", "截图 OCR 识别", true, None::<&str>)
         .map_err(|e| e.to_string())?;
+    let screen_translate =
+        MenuItem::with_id(app, "screen_translate", "整页截屏翻译", true, None::<&str>)
+            .map_err(|e| e.to_string())?;
     let pin = MenuItem::with_id(app, "pin", "贴图当前剪贴板图片", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let sep3 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
@@ -672,6 +697,7 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
             &sep1,
             &sync_now,
             &open_sync,
+            &vpn_submenu,
             &sep2,
             &palette,
             &clipboard_popup,
@@ -679,6 +705,7 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
             &screenshot,
             &color,
             &ocr,
+            &screen_translate,
             &pin,
             &sep3,
             &note,
@@ -727,7 +754,10 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
                     });
                 }
                 "toggle_hidden_icons" => {
-                    let _ = toggle_hidden_bar(app);
+                    let handle = app.clone();
+                    std::thread::spawn(move || {
+                        let _ = toggle_hidden_bar(&handle);
+                    });
                 }
                 "sync_now" => {
                     commands::sync::trigger_sync_all_background(app.clone());
@@ -737,6 +767,32 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
                         app,
                         Some("file-sync".to_string()),
                     );
+                }
+                "vpn_open" => {
+                    let _ = commands::system::show_main_window_internal(
+                        app,
+                        Some("vpn".to_string()),
+                    );
+                }
+                "vpn_connect_all" => {
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let state = handle.state::<AppState>();
+                        let errors = state
+                            .vpn_runtime
+                            .start_all_vpns(&handle, &state.db, false, false)
+                            .await;
+                        if !errors.is_empty() {
+                            eprintln!("[doraemon][vpn] connectAll errors: {}", errors.join("; "));
+                        }
+                    });
+                }
+                "vpn_disconnect_all" => {
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let state = handle.state::<AppState>();
+                        state.vpn_runtime.stop_all_vpns(&handle, &state.db).await;
+                    });
                 }
                 "palette" => {
                     let handle = app.clone();
@@ -767,6 +823,9 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
                 "ocr" => {
                     let _ = app.emit("doraemon://navigate", "ocr");
                     let _ = app.emit("doraemon://trigger-action", "ocr");
+                }
+                "screen_translate" => {
+                    let _ = app.emit("doraemon://trigger-action", "screen-translate");
                 }
                 "pin" => {
                     let _ = app.emit("doraemon://trigger-action", "pin-clipboard");

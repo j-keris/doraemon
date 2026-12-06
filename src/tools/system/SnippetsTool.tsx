@@ -18,7 +18,7 @@ import {
   EmptyState,
   ToolShell,
 } from "@/components/ui";
-import { api, copyText, isTauri } from "@/lib/tauri";
+import { api, copyText, isTauri, pickSavePath } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type { SnippetItem } from "@/types/tools";
 
@@ -362,13 +362,29 @@ export default function SnippetsTool() {
     });
   };
 
-  const handleExportJson = () => {
+  const handleExportJson = async () => {
     const json = JSON.stringify(snippets, null, 2);
+    const filename = `doraemon-snippets-${new Date().toISOString().slice(0, 10)}.json`;
+    if (isTauri()) {
+      try {
+        const path = await pickSavePath({
+          title: "导出文本片段",
+          defaultPath: filename,
+          filters: [{ name: "JSON", extensions: ["json"] }],
+        });
+        if (!path) return;
+        await api.saveTextFile(path, json);
+        toast(`已导出 ${snippets.length} 条片段`, "success");
+      } catch (err) {
+        toast(`导出失败: ${String(err)}`, "error");
+      }
+      return;
+    }
     const blob = new Blob([json], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `doraemon-snippets-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = filename;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     toast(`已导出 ${snippets.length} 条片段`, "success");
@@ -431,7 +447,7 @@ export default function SnippetsTool() {
       fullHeight
       actions={
         <>
-          <Button size="sm" variant="secondary" onClick={handleExportJson}>
+          <Button size="sm" variant="secondary" onClick={() => void handleExportJson()}>
             <Download className="h-3.5 w-3.5" />
             导出
           </Button>

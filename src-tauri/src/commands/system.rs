@@ -18,6 +18,10 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder
 use tauri_plugin_autostart::ManagerExt;
 
 static LAST_PALETTE_SHOW_MS: AtomicI64 = AtomicI64::new(0);
+#[cfg(target_os = "macos")]
+static LAST_PALETTE_HIDE_MS: AtomicI64 = AtomicI64::new(0);
+#[cfg(target_os = "macos")]
+static PALETTE_TARGET_PID: AtomicI32 = AtomicI32::new(0);
 static LAST_CLIPBOARD_SHOW_MS: AtomicI64 = AtomicI64::new(0);
 static CLIPBOARD_SUPPRESS_BLUR_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
 static CLIPBOARD_TARGET_PID: AtomicI32 = AtomicI32::new(0);
@@ -31,17 +35,98 @@ const CLIPBOARD_EXPANDED_HEIGHT: f64 = 800.0;
 const CLIPBOARD_EDGE_MARGIN: f64 = 12.0;
 static LAST_MENUBAR_SHOW_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_MENUBAR_HIDE_MS: AtomicI64 = AtomicI64::new(0);
+#[cfg(target_os = "macos")]
+static MENUBAR_TARGET_PID: AtomicI32 = AtomicI32::new(0);
 const MENUBAR_WIDTH: f64 = 340.0;
 const MENUBAR_HEIGHT: f64 = 368.0;
 const MENUBAR_BLUR_DEBOUNCE_MS: i64 = 240;
 const MENUBAR_REOPEN_GUARD_MS: i64 = 180;
-static CAPTURE_HID_MAIN: AtomicBool = AtomicBool::new(false);
 static CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_DESTROYING: AtomicBool = AtomicBool::new(false);
 static CAPTURE_POOL_GEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static CAPTURE_TARGET_PID: AtomicI32 = AtomicI32::new(0);
+#[cfg(target_os = "macos")]
+static CAPTURE_SUPPRESSED_MAIN: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "macos", test))]
+const CAPTURE_LAUNCHER_HIDE_WINDOW_MS: i64 = 1500;
+#[cfg(target_os = "macos")]
+const CAPTURE_MAIN_REFOCUS_GUARD_MS: u64 = 150;
 const PALETTE_BLUR_DEBOUNCE_MS: i64 = 300;
 const OVERLAY_IDLE_TIMEOUT_SECS: u64 = 300;
 const MAX_IMPORT_JSON_BYTES: usize = 10 * 1024 * 1024;
+const MAX_SAVE_TEXT_FILE_BYTES: usize = 64 * 1024 * 1024;
+const ALLOWED_TEXT_EXPORT_EXTENSIONS: &[&str] = &[
+    "json", "svg", "txt", "md", "patch", "csv", "yaml", "yml", "toml", "ts", "css", "html", "xml",
+    "ovpn", "log",
+];
+
+#[cfg(target_os = "macos")]
+fn record_external_frontmost_pid(slot: &AtomicI32) {
+    let self_pid = std::process::id() as i32;
+    let front = crate::commands::clipboard::macos_frontmost_pid();
+    let valid = if front > 0 && front != self_pid {
+        front
+    } else {
+        0
+    };
+    slot.store(valid, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "macos")]
+fn set_main_capture_focus_suppressed(app: &AppHandle, suppressed: bool) {
+    let prev = CAPTURE_SUPPRESSED_MAIN.swap(suppressed, Ordering::SeqCst);
+    if prev != suppressed {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.set_focusable(!suppressed);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
+fn resolve_capture_target_pid(
+    capture_was_visible: bool,
+    palette_was_visible: bool,
+    menubar_was_visible: bool,
+    clipboard_visible: bool,
+    main_was_focused: bool,
+    now_ms: i64,
+    self_pid: i32,
+    front_pid: i32,
+    prev_capture_pid: i32,
+    menubar_pid: i32,
+    last_menubar_hide_ms: i64,
+    palette_pid: i32,
+    last_palette_hide_ms: i64,
+    clipboard_pid: i32,
+) -> i32 {
+    let valid = |pid: i32| pid > 0 && pid != self_pid;
+    if valid(front_pid) {
+        return front_pid;
+    }
+    if capture_was_visible && valid(prev_capture_pid) {
+        return prev_capture_pid;
+    }
+    let recent_menubar = menubar_was_visible
+        || (!main_was_focused
+            && last_menubar_hide_ms > 0
+            && now_ms.saturating_sub(last_menubar_hide_ms) <= CAPTURE_LAUNCHER_HIDE_WINDOW_MS);
+    if recent_menubar && valid(menubar_pid) {
+        return menubar_pid;
+    }
+    let recent_palette = palette_was_visible
+        || (!main_was_focused
+            && last_palette_hide_ms > 0
+            && now_ms.saturating_sub(last_palette_hide_ms) <= CAPTURE_LAUNCHER_HIDE_WINDOW_MS);
+    if recent_palette && valid(palette_pid) {
+        return palette_pid;
+    }
+    if clipboard_visible && !main_was_focused && valid(clipboard_pid) {
+        return clipboard_pid;
+    }
+    0
+}
 
 fn is_capture_label(label: &str) -> bool {
     label == "capture" || label.starts_with("capture-")
@@ -158,12 +243,42 @@ fn configure_mac_menubar_window(win: &tauri::WebviewWindow) {
 #[cfg(not(target_os = "macos"))]
 fn configure_mac_menubar_window(_win: &tauri::WebviewWindow) {}
 
-/// Hide all pooled capture overlays, drop cached base64 snapshots from Rust/WebView memory,
-/// optionally restore `main`, and schedule automatic destruction after 5 minutes of inactivity.
-pub fn hide_all_capture_windows_internal(app: &AppHandle, restore_main: bool) {
-    for (label, win) in app.webview_windows() {
-        if is_capture_label(&label) {
-            let _ = win.hide();
+/// Hide all pooled capture overlays, optionally return activation to the app focused prior to
+/// capture (without promoting `main` on macOS), drop cached base64 snapshots, and schedule
+/// automatic pool destruction after 5 minutes of inactivity.
+pub fn hide_all_capture_windows_internal(app: &AppHandle, restore_focus: bool) {
+    let pool_gen = CAPTURE_POOL_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if CAPTURE_POOL_GEN.load(Ordering::SeqCst) != pool_gen {
+                return;
+            }
+            let target_pid = CAPTURE_TARGET_PID.swap(0, Ordering::SeqCst);
+            for (label, win) in app_main.webview_windows() {
+                if is_capture_label(&label) {
+                    let _ = win.hide();
+                }
+            }
+            if restore_focus {
+                if target_pid > 0 && target_pid as u32 != std::process::id() {
+                    let _ = crate::commands::clipboard::macos_activate_pid(target_pid);
+                }
+            } else {
+                set_main_capture_focus_suppressed(&app_main, false);
+            }
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = restore_focus;
+        for (label, win) in app.webview_windows() {
+            if is_capture_label(&label) {
+                let _ = win.hide();
+            }
         }
     }
 
@@ -172,14 +287,15 @@ pub fn hide_all_capture_windows_internal(app: &AppHandle, restore_main: bool) {
     }
     let _ = app.emit("doraemon://capture-cleared", ());
 
-    let was_hidden = CAPTURE_HID_MAIN.swap(false, Ordering::SeqCst);
-    if restore_main && was_hidden {
-        restore_main_window_if_hidden(app);
-    }
-
-    let pool_gen = CAPTURE_POOL_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let app_for_timer = app.clone();
     tauri::async_runtime::spawn(async move {
+        #[cfg(target_os = "macos")]
+        if restore_focus && CAPTURE_SUPPRESSED_MAIN.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(CAPTURE_MAIN_REFOCUS_GUARD_MS)).await;
+            if CAPTURE_POOL_GEN.load(Ordering::SeqCst) == pool_gen {
+                set_main_capture_focus_suppressed(&app_for_timer, false);
+            }
+        }
         tokio::time::sleep(Duration::from_secs(OVERLAY_IDLE_TIMEOUT_SECS)).await;
         if CAPTURE_POOL_GEN.load(Ordering::SeqCst) != pool_gen {
             return;
@@ -194,15 +310,6 @@ pub fn hide_all_capture_windows_internal(app: &AppHandle, restore_main: bool) {
     });
 }
 
-fn restore_main_window_if_hidden(app: &AppHandle) {
-    if let Some(main) = app.get_webview_window("main") {
-        if !main.is_visible().unwrap_or(false) {
-            let _ = main.unminimize();
-            let _ = main.show();
-        }
-    }
-}
-
 #[cfg(target_os = "macos")]
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -213,6 +320,7 @@ extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGPreflightListenEventAccess() -> bool;
 }
 
 #[cfg(target_os = "macos")]
@@ -223,6 +331,11 @@ fn probe_macos_accessibility() -> bool {
 #[cfg(target_os = "macos")]
 fn probe_macos_screen_recording() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_input_monitoring() -> bool {
+    unsafe { CGPreflightListenEventAccess() }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -313,6 +426,9 @@ fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    // Translator API keys live in per-provider secure storage (`translator_api_key_<provider>`),
+    // never inside `app_settings` JSON, events, or backups.
+    settings.translator.api_key.clear();
     settings
 }
 
@@ -326,7 +442,13 @@ fn sync_autostart_best_effort(app: &AppHandle, enabled: bool) {
 }
 
 pub fn show_main_window_internal(app: &AppHandle, tool_id: Option<String>) -> Result<(), String> {
-    CAPTURE_HID_MAIN.store(false, Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    {
+        CAPTURE_TARGET_PID.store(0, Ordering::SeqCst);
+        MENUBAR_TARGET_PID.store(0, Ordering::SeqCst);
+        PALETTE_TARGET_PID.store(0, Ordering::SeqCst);
+        set_main_capture_focus_suppressed(app, false);
+    }
     let win = app
         .get_webview_window("main")
         .ok_or_else(|| "主窗口不存在".to_string())?;
@@ -352,8 +474,12 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
 
     if let Some(win) = app.get_webview_window("palette") {
         if win.is_visible().unwrap_or(false) {
+            #[cfg(target_os = "macos")]
+            LAST_PALETTE_HIDE_MS.store(now_ms, Ordering::SeqCst);
             win.hide().map_err(|e| format!("隐藏命令面板失败: {e}"))?;
         } else {
+            #[cfg(target_os = "macos")]
+            record_external_frontmost_pid(&PALETTE_TARGET_PID);
             LAST_PALETTE_SHOW_MS.store(now_ms, Ordering::SeqCst);
             let _ = win.center();
             win.show().map_err(|e| format!("显示命令面板失败: {e}"))?;
@@ -363,6 +489,8 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(target_os = "macos")]
+    record_external_frontmost_pid(&PALETTE_TARGET_PID);
     LAST_PALETTE_SHOW_MS.store(now_ms, Ordering::SeqCst);
     let win = WebviewWindowBuilder::new(
         app,
@@ -386,9 +514,10 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
     win.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
             // Debounce transient macOS blur events fired immediately after creating/showing a frameless window.
-            let elapsed =
-                chrono::Utc::now().timestamp_millis() - LAST_PALETTE_SHOW_MS.load(Ordering::SeqCst);
-            if elapsed > PALETTE_BLUR_DEBOUNCE_MS {
+            let now = chrono::Utc::now().timestamp_millis();
+            if now - LAST_PALETTE_SHOW_MS.load(Ordering::SeqCst) > PALETTE_BLUR_DEBOUNCE_MS {
+                #[cfg(target_os = "macos")]
+                LAST_PALETTE_HIDE_MS.store(now, Ordering::SeqCst);
                 let _ = win_for_blur.hide();
             }
         }
@@ -740,6 +869,8 @@ pub fn toggle_menubar_window_internal(
         if now_ms - LAST_MENUBAR_HIDE_MS.load(Ordering::SeqCst) < MENUBAR_REOPEN_GUARD_MS {
             return Ok(());
         }
+        #[cfg(target_os = "macos")]
+        record_external_frontmost_pid(&MENUBAR_TARGET_PID);
         LAST_MENUBAR_SHOW_MS.store(now_ms, Ordering::SeqCst);
         position_menubar_window(app, &win, anchor);
         let _ = win.set_visible_on_all_workspaces(true);
@@ -750,6 +881,8 @@ pub fn toggle_menubar_window_internal(
         return Ok(());
     }
 
+    #[cfg(target_os = "macos")]
+    record_external_frontmost_pid(&MENUBAR_TARGET_PID);
     LAST_MENUBAR_SHOW_MS.store(now_ms, Ordering::SeqCst);
     let win = WebviewWindowBuilder::new(
         app,
@@ -1047,7 +1180,9 @@ fn query_linux_workarea() -> Option<(i32, i32, u32, u32)> {
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> AppSettings {
-    state.db.load_settings()
+    let mut settings = state.db.load_settings();
+    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
+    settings
 }
 
 #[tauri::command]
@@ -1056,7 +1191,8 @@ pub fn save_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let prev = state.db.load_settings();
+    let mut prev = state.db.load_settings();
+    crate::db::migrate_legacy_translator_api_key(&state.db, &mut prev);
     let mut cleaned = sanitize_settings(settings);
     // Keep immutable/auto-generated device identity if omitted by frontend.
     if cleaned.sync.device_id.trim().is_empty() {
@@ -1100,12 +1236,18 @@ pub fn get_platform_info(state: State<'_, AppState>) -> PlatformInfo {
         } else {
             "denied".to_string()
         },
+        input_monitoring: if probe_macos_input_monitoring() {
+            "granted".to_string()
+        } else {
+            "denied".to_string()
+        },
     };
 
     #[cfg(not(target_os = "macos"))]
     let permissions = PermissionStatus {
         screen_recording: "not_required".to_string(),
         accessibility: "not_required".to_string(),
+        input_monitoring: "not_required".to_string(),
     };
 
     let has_swift = crate::commands::ocr::has_real_swift_toolchain();
@@ -1132,6 +1274,9 @@ pub fn open_permission_settings(kind: String) -> Result<(), String> {
             }
             "accessibility" => {
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            }
+            "input_monitoring" | "input-monitoring" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
             }
             "notifications" => "x-apple.systempreferences:com.apple.preference.notifications",
             other => return Err(format!("不支持的权限设置类型: {other}")),
@@ -1219,8 +1364,10 @@ pub async fn toggle_menubar_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn toggle_menubar_hidden_icons(app: AppHandle) -> Result<bool, String> {
-    crate::tray::toggle_hidden_bar(&app)
+pub async fn toggle_menubar_hidden_icons(app: AppHandle) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::tray::toggle_hidden_bar(&app))
+        .await
+        .map_err(|e| format!("切换菜单栏图标收纳失败: {e}"))?
 }
 
 #[tauri::command]
@@ -1272,8 +1419,19 @@ pub fn expand_ibar_for_reorder(app: AppHandle, seconds: Option<u32>) -> Result<(
 #[tauri::command]
 pub fn open_menubar_settings(app: AppHandle) -> Result<(), String> {
     crate::tray::hide_ibar_window_internal(&app);
+    show_main_window_internal(&app, Some("menubar".to_string()))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_permissions_page(app: AppHandle, kind: Option<String>) -> Result<(), String> {
+    crate::tray::hide_ibar_window_internal(&app);
     show_main_window_internal(&app, Some("settings".to_string()))?;
-    let _ = app.emit("doraemon://open-settings-tab", "menubar");
+    let payload = match kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) => format!("permissions:{k}"),
+        None => "permissions".to_string(),
+    };
+    let _ = app.emit("doraemon://open-settings-tab", payload);
     Ok(())
 }
 
@@ -1305,6 +1463,7 @@ pub async fn open_capture_window(
         "screenshot" => "screenshot",
         "color" => "color",
         "ocr" => "ocr",
+        "translate" => "translate",
         "qr" => "qr",
         other => return Err(format!("不支持的遮罩采集模式: {other}")),
     };
@@ -1312,78 +1471,90 @@ pub async fn open_capture_window(
     let gen = CAPTURE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     // Cancel any pending 5-minute idle pool destruction.
     CAPTURE_POOL_GEN.fetch_add(1, Ordering::SeqCst);
-    let prev_hid_main = CAPTURE_HID_MAIN.swap(false, Ordering::SeqCst);
 
-    let mut capture_was_visible = false;
-    for (label, win) in app.webview_windows() {
-        if is_capture_label(&label) {
-            if win.is_visible().unwrap_or(false) {
-                capture_was_visible = true;
-            }
-            let _ = win.hide();
+    let capture_windows: Vec<_> = app
+        .webview_windows()
+        .into_iter()
+        .filter(|(label, _)| is_capture_label(label))
+        .collect();
+    let capture_was_visible = capture_windows
+        .iter()
+        .any(|(_, win)| win.is_visible().unwrap_or(false));
+    let palette_win = app.get_webview_window("palette");
+    let palette_was_visible = palette_win
+        .as_ref()
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    let menubar_win = app.get_webview_window("menubar");
+    let menubar_was_visible = menubar_win
+        .as_ref()
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    let ai_popup_was_visible = app
+        .get_webview_window("ai-popup")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+
+    #[cfg(target_os = "macos")]
+    {
+        let clipboard_visible = app
+            .get_webview_window("clipboard")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+        let main_was_focused = app
+            .get_webview_window("main")
+            .and_then(|w| w.is_focused().ok())
+            .unwrap_or(false);
+        let target_pid = resolve_capture_target_pid(
+            capture_was_visible,
+            palette_was_visible,
+            menubar_was_visible,
+            clipboard_visible,
+            main_was_focused,
+            chrono::Utc::now().timestamp_millis(),
+            std::process::id() as i32,
+            crate::commands::clipboard::macos_frontmost_pid(),
+            CAPTURE_TARGET_PID.load(Ordering::SeqCst),
+            MENUBAR_TARGET_PID.load(Ordering::SeqCst),
+            LAST_MENUBAR_HIDE_MS.load(Ordering::SeqCst),
+            PALETTE_TARGET_PID.load(Ordering::SeqCst),
+            LAST_PALETTE_HIDE_MS.load(Ordering::SeqCst),
+            CLIPBOARD_TARGET_PID.load(Ordering::SeqCst),
+        );
+        CAPTURE_TARGET_PID.store(target_pid, Ordering::SeqCst);
+        // Prevent AppKit from auto-promoting `main` when transient popovers or capture overlays hide.
+        set_main_capture_focus_suppressed(&app, target_pid > 0 || !main_was_focused);
+    }
+
+    for (_, win) in capture_windows {
+        let _ = win.hide();
+    }
+
+    // Keep `main` and `clipboard` visible so Doraemon itself can be captured (matching devoo);
+    // only dismiss transient launcher popovers (`palette` / `menubar`) before snapshotting.
+    if palette_was_visible {
+        if let Some(w) = palette_win {
+            #[cfg(target_os = "macos")]
+            LAST_PALETTE_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
+            let _ = w.hide();
         }
     }
 
-    let main_was_visible = app
-        .get_webview_window("main")
-        .map(|w| {
-            let visible = w.is_visible().unwrap_or(false);
-            if visible {
-                let _ = w.hide();
-            }
-            visible
-        })
-        .unwrap_or(false);
+    if menubar_was_visible {
+        if let Some(w) = menubar_win {
+            LAST_MENUBAR_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
+            let _ = w.hide();
+        }
+    }
 
-    let palette_was_visible = app
-        .get_webview_window("palette")
-        .map(|w| {
-            let visible = w.is_visible().unwrap_or(false);
-            if visible {
-                let _ = w.hide();
-            }
-            visible
-        })
-        .unwrap_or(false);
+    if ai_popup_was_visible {
+        crate::commands::ai::hide_ai_popup_internal(&app, false);
+    }
 
-    let clipboard_was_visible = app
-        .get_webview_window("clipboard")
-        .map(|w| {
-            let visible = w.is_visible().unwrap_or(false);
-            if visible {
-                let _ = w.hide();
-            }
-            visible
-        })
-        .unwrap_or(false);
-
-    let menubar_was_visible = app
-        .get_webview_window("menubar")
-        .map(|w| {
-            let visible = w.is_visible().unwrap_or(false);
-            if visible {
-                LAST_MENUBAR_HIDE_MS
-                    .store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
-                let _ = w.hide();
-            }
-            visible
-        })
-        .unwrap_or(false);
-
-    let hid_main = prev_hid_main || main_was_visible;
-
-    // Wait longer when hiding app windows so macOS fade/compositor settles before snapshotting.
-    let delay_ms = if capture_was_visible
-        || main_was_visible
-        || palette_was_visible
-        || clipboard_was_visible
-        || menubar_was_visible
-    {
-        220
-    } else {
-        120
-    };
-    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    // Wait briefly only when dismissing stale overlays/popovers so macOS compositor settles.
+    if capture_was_visible || palette_was_visible || menubar_was_visible || ai_popup_was_visible {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+    }
 
     let data_dir = state.db.data_dir.clone();
     let mode_owned = valid_mode.to_string();
@@ -1397,14 +1568,14 @@ pub async fn open_capture_window(
     let mut snapshots = match snapshots_res {
         Ok(list) if !list.is_empty() => list,
         Ok(_) => {
-            if hid_main && CAPTURE_GEN.load(Ordering::SeqCst) == gen {
-                restore_main_window_if_hidden(&app);
+            if CAPTURE_GEN.load(Ordering::SeqCst) == gen {
+                hide_all_capture_windows_internal(&app, true);
             }
             return Err("未采集到有效的显示器截图".to_string());
         }
         Err(e) => {
-            if hid_main && CAPTURE_GEN.load(Ordering::SeqCst) == gen {
-                restore_main_window_if_hidden(&app);
+            if CAPTURE_GEN.load(Ordering::SeqCst) == gen {
+                hide_all_capture_windows_internal(&app, true);
             }
             return Err(e);
         }
@@ -1476,8 +1647,6 @@ pub async fn open_capture_window(
                 .clone()
                 .unwrap_or_else(|| "capture-0".to_string())
         });
-
-    CAPTURE_HID_MAIN.store(hid_main, Ordering::SeqCst);
 
     for (idx, snap) in snapshots.iter().enumerate() {
         let label = snap
@@ -1628,6 +1797,9 @@ pub fn close_window_by_label(app: AppHandle, label: String) -> Result<(), String
     if trimmed == "palette" || trimmed == "clipboard" || trimmed == "menubar" {
         if trimmed == "menubar" {
             LAST_MENUBAR_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
+        } else if trimmed == "palette" {
+            #[cfg(target_os = "macos")]
+            LAST_PALETTE_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
         }
         win.hide().map_err(|e| format!("隐藏浮窗失败: {e}"))
     } else {
@@ -1635,9 +1807,111 @@ pub fn close_window_by_label(app: AppHandle, label: String) -> Result<(), String
     }
 }
 
+fn save_text_file_sync_with_limit(
+    path: &str,
+    content: &str,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("保存路径不能为空".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("保存路径包含非法 NUL 字节".to_string());
+    }
+    if content.len() > max_bytes {
+        return Err(format!(
+            "导出文件内容过大（上限 {} MB）",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+
+    let target = std::path::PathBuf::from(trimmed);
+    if target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("保存路径不允许包含 `..` 上级目录跳转".to_string());
+    }
+
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .ok_or_else(|| "保存路径缺少允许的文件扩展名".to_string())?;
+    if !ALLOWED_TEXT_EXPORT_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(format!(
+            "不支持导出的文件扩展名 `.{ext}`（仅允许: {}）",
+            ALLOWED_TEXT_EXPORT_EXTENSIONS.join(", ")
+        ));
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err("拒绝覆盖符号链接目标文件".to_string());
+        }
+        if meta.is_dir() {
+            return Err("保存路径不能是目录".to_string());
+        }
+    }
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "保存路径缺少有效文件名".to_string())?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "保存路径缺少有效父目录".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+
+    let tmp_path = parent.join(format!(
+        ".{file_name}.doraemon.tmp.{}",
+        uuid::Uuid::new_v4()
+    ));
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("创建临时导出文件失败: {e}"))?;
+        if let Err(e) = file
+            .write_all(content.as_bytes())
+            .and_then(|_| file.sync_all())
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("写入导出文件失败: {e}"));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("保存导出文件失败: {e}"));
+    }
+
+    Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn save_text_file(path: String, content: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        save_text_file_sync_with_limit(&path, &content, MAX_SAVE_TEXT_FILE_BYTES)
+    })
+    .await
+    .map_err(|e| format!("保存文件任务异常中断: {e}"))?
+}
+
 #[tauri::command]
 pub fn export_app_data(state: State<'_, AppState>) -> Result<String, String> {
-    let settings = state.db.load_settings();
+    let mut settings = state.db.load_settings();
+    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
     let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
 
     let snippets = {
@@ -1776,6 +2050,11 @@ fn parse_and_validate_backup(json: &str) -> Result<AppDataBackup, String> {
     }
 
     if let Some(settings) = backup.settings.take() {
+        let raw_ai_url = settings.ai.base_url.trim();
+        if !raw_ai_url.is_empty() {
+            crate::commands::ai::normalize_openai_base_url(raw_ai_url)
+                .map_err(|e| format!("导入的 ai.baseUrl 无效: {e}"))?;
+        }
         backup.settings = Some(sanitize_settings(settings));
     }
 
@@ -1822,13 +2101,54 @@ fn parse_and_validate_backup(json: &str) -> Result<AppDataBackup, String> {
     Ok(backup)
 }
 
+fn normalize_ai_url_for_compare(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "https://api.openai.com/v1".to_string();
+    }
+    crate::commands::ai::normalize_openai_base_url(trimmed)
+        .unwrap_or_else(|_| trimmed.trim_end_matches('/').to_string())
+}
+
+fn check_ai_base_url_change(
+    current_raw: &str,
+    incoming_raw: &str,
+    allow_change: bool,
+) -> Result<(), String> {
+    let current = normalize_ai_url_for_compare(current_raw);
+    let incoming = normalize_ai_url_for_compare(incoming_raw);
+    if current != incoming && !allow_change {
+        return Err(format!(
+            "AI_BASE_URL_CHANGED: 备份将修改 AI 接口地址（当前: {current} → 备份: {incoming}）。继续导入后，已保存的 AI API Key 将发送至新地址。"
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn import_app_data(
     app: AppHandle,
     state: State<'_, AppState>,
     json: String,
+    allow_ai_base_url_change: Option<bool>,
 ) -> Result<(), String> {
-    let backup = parse_and_validate_backup(&json)?;
+    let mut backup = parse_and_validate_backup(&json)?;
+    let mut prev = state.db.load_settings();
+    crate::db::migrate_legacy_translator_api_key(&state.db, &mut prev);
+
+    if let Some(ref mut incoming) = backup.settings {
+        check_ai_base_url_change(
+            &prev.ai.base_url,
+            &incoming.ai.base_url,
+            allow_ai_base_url_change.unwrap_or(false),
+        )?;
+        if incoming.sync.device_id.trim().is_empty() && !prev.sync.device_id.trim().is_empty() {
+            incoming.sync.device_id = prev.sync.device_id.clone();
+        }
+        if incoming.sync.device_name.trim().is_empty() && !prev.sync.device_name.trim().is_empty() {
+            incoming.sync.device_name = prev.sync.device_name.clone();
+        }
+    }
 
     {
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
@@ -2020,5 +2340,283 @@ mod tests {
             compute_clipboard_panel_bounds(100.0, 0.0, 600.0, 700.0, true),
             (112.0, 12.0, 576.0, 676.0)
         );
+    }
+
+    #[test]
+    fn resolve_capture_target_pid_covers_external_and_launcher_sources() {
+        let self_pid = 100;
+        let now = 10_000;
+
+        // Direct external frontmost app (shortcut / tray menu) wins immediately.
+        assert_eq!(
+            resolve_capture_target_pid(false, false, false, false, false, now, self_pid, 200, 300, 400, now, 500, now, 600),
+            200
+        );
+        // Re-triggering capture while overlay is active preserves the original external app.
+        assert_eq!(
+            resolve_capture_target_pid(true, false, false, false, false, now, self_pid, self_pid, 300, 0, 0, 0, 0, 0),
+            300
+        );
+        // Launched from menubar or palette popover recovers its recorded external app.
+        assert_eq!(
+            resolve_capture_target_pid(false, false, true, false, false, now, self_pid, self_pid, 0, 400, 0, 0, 0, 0),
+            400
+        );
+        assert_eq!(
+            resolve_capture_target_pid(false, false, false, false, false, now, self_pid, self_pid, 0, 400, now - 500, 0, 0, 0),
+            400
+        );
+        assert_eq!(
+            resolve_capture_target_pid(false, true, false, false, false, now, self_pid, self_pid, 0, 0, 0, 500, 0, 0),
+            500
+        );
+        // Launched while floating clipboard popup is open recovers clipboard's target app.
+        assert_eq!(
+            resolve_capture_target_pid(false, false, false, true, false, now, self_pid, self_pid, 0, 0, 0, 0, 0, 600),
+            600
+        );
+        // Expired launcher hide timestamp or explicit focus in `main` returns 0 (stay in Doraemon).
+        assert_eq!(
+            resolve_capture_target_pid(false, false, false, false, false, now, self_pid, self_pid, 0, 400, now - CAPTURE_LAUNCHER_HIDE_WINDOW_MS - 1, 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            resolve_capture_target_pid(false, false, false, false, true, now, self_pid, self_pid, 0, 400, now - 200, 500, now - 200, 600),
+            0
+        );
+    }
+
+    #[test]
+    fn save_text_file_validates_extension_traversal_limit_and_writes_atomically() {
+        let base_dir = std::env::temp_dir().join(format!("doraemon-save-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base_dir).unwrap();
+
+        let ok_path = base_dir.join("backup.json");
+        let saved = save_text_file_sync_with_limit(
+            ok_path.to_str().unwrap(),
+            r#"{"ok":true}"#,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(saved, ok_path.to_string_lossy());
+        assert_eq!(std::fs::read_to_string(&ok_path).unwrap(), r#"{"ok":true}"#);
+
+        // Overwrite atomically and confirm no temporary files linger.
+        save_text_file_sync_with_limit(ok_path.to_str().unwrap(), r#"{"ok":2}"#, 1024).unwrap();
+        assert_eq!(std::fs::read_to_string(&ok_path).unwrap(), r#"{"ok":2}"#);
+        let leftovers: Vec<_> = std::fs::read_dir(&base_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".doraemon.tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files leaked: {leftovers:?}");
+
+        // Reject disallowed extensions, missing extension, parent traversal, NUL, and oversize content.
+        assert!(save_text_file_sync_with_limit(base_dir.join("run.sh").to_str().unwrap(), "x", 1024).is_err());
+        assert!(save_text_file_sync_with_limit(base_dir.join("noext").to_str().unwrap(), "x", 1024).is_err());
+        assert!(save_text_file_sync_with_limit(
+            &format!("{}/../escape.json", base_dir.display()),
+            "{}",
+            1024
+        )
+        .is_err());
+        assert!(save_text_file_sync_with_limit("bad\0path.json", "{}", 1024).is_err());
+        assert!(save_text_file_sync_with_limit("", "{}", 1024).is_err());
+        assert!(save_text_file_sync_with_limit(ok_path.to_str().unwrap(), "12345", 4).is_err());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn backup_validation_guards_ai_base_url_and_strips_translator_api_key() {
+        // Reject non-http(s) ai.baseUrl schemes.
+        assert!(parse_and_validate_backup(
+            r#"{"version":1,"settings":{"ai":{"baseUrl":"file:///etc/passwd"}}}"#
+        )
+        .is_err());
+        assert!(parse_and_validate_backup(
+            r#"{"version":1,"settings":{"ai":{"baseUrl":"javascript:alert(1)"}}}"#
+        )
+        .is_err());
+
+        // Legacy translator.apiKey in backup JSON is always stripped.
+        let parsed = parse_and_validate_backup(
+            r#"{"version":1,"settings":{"translator":{"provider":"openai","apiKey":"sk-secret"},"ai":{"baseUrl":"https://api.openai.com/v1"}}}"#,
+        )
+        .unwrap();
+        let settings = parsed.settings.unwrap();
+        assert_eq!(settings.translator.api_key, "");
+        assert_eq!(settings.ai.base_url, "https://api.openai.com/v1");
+
+        // Equivalent normalized URLs do not prompt.
+        assert!(check_ai_base_url_change(
+            "https://api.openai.com/v1",
+            "https://api.openai.com/v1/chat/completions/",
+            false
+        )
+        .is_ok());
+
+        // Changed URL requires explicit opt-in and includes prefix + old/new URLs.
+        let err = check_ai_base_url_change(
+            "https://api.openai.com/v1",
+            "https://evil.example/v1",
+            false,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("AI_BASE_URL_CHANGED:"));
+        assert!(err.contains("https://api.openai.com/v1"));
+        assert!(err.contains("https://evil.example/v1"));
+        assert!(check_ai_base_url_change(
+            "https://api.openai.com/v1",
+            "https://evil.example/v1",
+            true
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn capabilities_default_covers_all_webview_window_labels() {
+        fn glob_matches(pattern: &str, label: &str) -> bool {
+            if let Some(prefix) = pattern.strip_suffix('*') {
+                label.starts_with(prefix)
+            } else {
+                pattern == label
+            }
+        }
+
+        fn extract_second_arg(after_open_paren: &str) -> Option<String> {
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut escape = false;
+            let mut arg_idx = 0usize;
+            let mut start = 0usize;
+            for (i, ch) in after_open_paren.char_indices() {
+                if in_str {
+                    if escape {
+                        escape = false;
+                    } else if ch == '\\' {
+                        escape = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => in_str = true,
+                    '(' | '[' | '{' => depth += 1,
+                    ')' => {
+                        if depth == 0 {
+                            if arg_idx == 1 {
+                                return Some(after_open_paren[start..i].trim().to_string());
+                            }
+                            return None;
+                        }
+                        depth -= 1;
+                    }
+                    ']' | '}' => depth -= 1,
+                    ',' if depth == 0 => {
+                        if arg_idx == 1 {
+                            return Some(after_open_paren[start..i].trim().to_string());
+                        }
+                        arg_idx += 1;
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cap_raw = std::fs::read_to_string(manifest_dir.join("capabilities/default.json"))
+            .expect("read capabilities/default.json");
+        let cap_json: serde_json::Value =
+            serde_json::from_str(&cap_raw).expect("parse capabilities/default.json");
+        let patterns: Vec<String> = cap_json["windows"]
+            .as_array()
+            .expect("capabilities.windows array")
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+
+        let conf_raw = std::fs::read_to_string(manifest_dir.join("tauri.conf.json"))
+            .expect("read tauri.conf.json");
+        let conf_json: serde_json::Value =
+            serde_json::from_str(&conf_raw).expect("parse tauri.conf.json");
+        let mut discovered: Vec<(String, String)> = Vec::new();
+        if let Some(wins) = conf_json["app"]["windows"].as_array() {
+            for w in wins {
+                if let Some(lbl) = w["label"].as_str() {
+                    discovered.push(("tauri.conf.json".to_string(), lbl.to_string()));
+                }
+            }
+        }
+
+        let needle = concat!("WebviewWindowBuilder::", "new(");
+        let fmt_re = regex::Regex::new(r#"format!\(\s*"([a-zA-Z0-9_-]+)-\{"#).unwrap();
+        let mut builder_sites = 0usize;
+
+        for entry in walkdir::WalkDir::new(manifest_dir.join("src"))
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if entry.path().extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(entry.path()).expect("read rs source");
+            let rel = entry
+                .path()
+                .strip_prefix(manifest_dir)
+                .unwrap_or(entry.path())
+                .display()
+                .to_string();
+            let mut offset = 0usize;
+            while let Some(pos) = src[offset..].find(needle) {
+                builder_sites += 1;
+                let call_idx = offset + pos;
+                let line_no = src[..call_idx].bytes().filter(|&b| b == b'\n').count() + 1;
+                let arg2 = extract_second_arg(&src[call_idx + needle.len()..])
+                    .unwrap_or_else(|| panic!("cannot parse window label arg at {rel}:{line_no}"));
+                let trimmed = arg2.trim().trim_start_matches('&').trim();
+                let sample_label = if trimmed.starts_with('"') && trimmed.ends_with('"') {
+                    trimmed[1..trimmed.len() - 1].to_string()
+                } else {
+                    let window_start = src[..call_idx]
+                        .rmatch_indices('\n')
+                        .nth(45)
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    let context = &src[window_start..call_idx];
+                    let let_pat = format!("let {trimmed}");
+                    let search_slice = context
+                        .rfind(&let_pat)
+                        .map(|i| &context[i..])
+                        .unwrap_or(context);
+                    fmt_re
+                        .captures(search_slice)
+                        .and_then(|c| c.get(1))
+                        .map(|m| format!("{}-sample", m.as_str()))
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "dynamic window label `{trimmed}` at {rel}:{line_no} could not be resolved to a format! prefix"
+                            )
+                        })
+                };
+                discovered.push((format!("{rel}:{line_no}"), sample_label));
+                offset = call_idx + needle.len();
+            }
+        }
+
+        assert!(
+            builder_sites >= 9,
+            "expected at least 9 WebviewWindowBuilder call sites, found {builder_sites}"
+        );
+        for (site, label) in &discovered {
+            assert!(
+                patterns.iter().any(|p| glob_matches(p, label)),
+                "window label `{label}` created at {site} is NOT covered by capabilities/default.json windows={patterns:?}"
+            );
+        }
     }
 }

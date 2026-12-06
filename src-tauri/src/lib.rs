@@ -4,6 +4,7 @@ pub mod models;
 pub mod shortcuts;
 pub mod sync;
 pub mod tray;
+pub mod vpn;
 
 use db::{AppState, Database};
 use tauri::{Manager, WindowEvent};
@@ -41,6 +42,7 @@ pub fn run() {
             commands::clipboard::spawn_clipboard_watcher(app.handle().clone());
             commands::ai::sync_selection_monitor(app.handle(), settings.ai.selection_enabled);
             commands::sync::init_sync_background(app.handle().clone());
+            commands::vpn::init_vpn_auto_connect(app.handle().clone());
 
             if settings.start_minimized || std::env::args().any(|a| a == "--minimized") {
                 if let Some(win) = app.get_webview_window("main") {
@@ -51,6 +53,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::Focused(true) = event {
+                if window.label() == "main" {
+                    let state = window.app_handle().state::<AppState>();
+                    state.vpn_runtime.flush_if_visible(window.app_handle(), &state.db);
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     let state = window.app_handle().state::<AppState>();
@@ -92,6 +100,7 @@ pub fn run() {
             commands::system::save_settings,
             commands::system::get_platform_info,
             commands::system::open_permission_settings,
+            commands::system::open_permissions_page,
             commands::system::apply_window_preset,
             commands::system::show_main_window,
             commands::system::toggle_palette_window,
@@ -118,6 +127,7 @@ pub fn run() {
             commands::system::close_window_by_label,
             commands::system::export_app_data,
             commands::system::import_app_data,
+            commands::system::save_text_file,
             // clipboard (#1)
             commands::clipboard::list_clipboard,
             commands::clipboard::toggle_clipboard_pin,
@@ -125,6 +135,7 @@ pub fn run() {
             commands::clipboard::delete_clipboard_item,
             commands::clipboard::clear_clipboard_history,
             commands::clipboard::copy_text_to_clipboard,
+            commands::clipboard::copy_sensitive_text,
             commands::clipboard::copy_image_base64_to_clipboard,
             commands::clipboard::copy_clipboard_item,
             commands::clipboard::paste_clipboard_item,
@@ -140,6 +151,9 @@ pub fn run() {
             commands::capture::get_pin_item,
             commands::capture::close_pin_window,
             commands::capture::set_pin_click_through,
+            commands::capture::create_screen_translate_window,
+            commands::capture::get_screen_translate_item,
+            commands::capture::close_screen_translate_window,
             commands::capture::list_color_history,
             commands::capture::add_color_history,
             commands::capture::delete_color_history,
@@ -173,6 +187,9 @@ pub fn run() {
             commands::daily::delete_sticky_note,
             commands::daily::open_sticky_note_window,
             commands::daily::translate_text,
+            commands::daily::get_translator_api_key_status,
+            commands::daily::save_translator_api_key,
+            commands::daily::delete_translator_api_key,
             commands::daily::list_translation_history,
             commands::daily::clear_translation_history,
             commands::daily::get_keep_awake_status,
@@ -215,6 +232,7 @@ pub fn run() {
             // AI selection analysis & OpenAI-compatible streaming
             commands::ai::get_ai_key_status,
             commands::ai::save_ai_api_key,
+            commands::ai::import_ai_key_from_translator,
             commands::ai::fetch_ai_models,
             commands::ai::test_ai_connection,
             commands::ai::start_ai_chat_stream,
@@ -227,6 +245,18 @@ pub fn run() {
             commands::ai::paste_ai_result,
             commands::ai::trigger_ai_selection_shortcut,
             commands::ai::open_ai_settings,
+            // local OpenVPN (#33)
+            commands::vpn::vpn_list,
+            commands::vpn::vpn_logs,
+            commands::vpn::vpn_logs_subscribe,
+            commands::vpn::vpn_logs_unsubscribe,
+            commands::vpn::vpn_save,
+            commands::vpn::vpn_set_auto_connect,
+            commands::vpn::vpn_edit,
+            commands::vpn::vpn_delete,
+            commands::vpn::vpn_action,
+            commands::vpn::vpn_diagnostics,
+            commands::vpn::vpn_helper,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Doraemon application")

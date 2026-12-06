@@ -8,3 +8,4 @@ pub mod ocr;
 pub mod snippets;
 pub mod sync;
 pub mod system;
+pub mod vpn;

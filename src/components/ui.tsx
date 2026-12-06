@@ -1,7 +1,8 @@
 import React, { useState } from "react";
-import { Check, Copy, Info, X } from "lucide-react";
+import { ArrowRight, Check, Copy, Info, ShieldAlert, X } from "lucide-react";
 import { copyText, isTauri } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
+import type { PermissionKind } from "@/types/tools";
 
 export function ToolShell({
   title,
@@ -9,23 +10,25 @@ export function ToolShell({
   actions,
   children,
   fullHeight = false,
+  flush = false,
 }: {
   title: string;
   description?: string;
   actions?: React.ReactNode;
   children: React.ReactNode;
   fullHeight?: boolean;
+  flush?: boolean;
 }) {
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-app)]">
       <div
         data-tauri-drag-region
-        className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--border-color)] bg-[var(--bg-header-glass)] px-6 py-3.5 backdrop-blur-md"
+        className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--border-color)] bg-[var(--bg-app)] px-6 py-3"
       >
         <div className="min-w-0 select-none" data-tauri-drag-region>
           <h1
             data-tauri-drag-region
-            className="truncate text-[17px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]"
+            className="truncate text-[16px] font-medium tracking-[-0.015em] text-[var(--text-primary)]"
           >
             {title}
           </h1>
@@ -42,9 +45,11 @@ export function ToolShell({
       </div>
       <div
         className={
-          fullHeight
-            ? "flex-1 overflow-hidden px-6 py-4"
-            : "flex-1 overflow-y-auto px-6 py-5"
+          flush
+            ? "flex-1 min-h-0 overflow-hidden"
+            : fullHeight
+              ? "flex-1 min-h-0 overflow-hidden px-6 py-4"
+              : "flex-1 min-h-0 overflow-y-auto px-6 py-5"
         }
       >
         {children}
@@ -66,12 +71,12 @@ export function SectionCard({
 }) {
   return (
     <div
-      className={`rounded-[14px] border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] ${className}`}
+      className={`cindy-settings-card rounded-xl border [box-shadow:var(--card-shadow)] ${className}`}
     >
       {(title || extra) && (
         <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
           {title && (
-            <h2 className="text-[13px] font-semibold tracking-[-0.012em] text-[var(--text-primary)]">
+            <h2 className="text-[13.5px] font-medium tracking-[-0.01em] text-[var(--text-primary)]">
               {title}
             </h2>
           )}
@@ -118,7 +123,7 @@ export function CopyButton({
       type="button"
       onClick={handleCopy}
       disabled={disabled || !text}
-      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] font-medium text-[var(--text-secondary)] shadow-[0_1px_1px_rgba(0,0,0,0.03)] transition hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-38 dark:bg-white/[0.06] dark:hover:bg-white/[0.1] ${pad} ${className}`}
+      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-color)] bg-black/[0.03] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--cindy-border-strong)] hover:bg-black/[0.06] hover:text-[var(--text-primary)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-38 dark:bg-white/[0.04] dark:hover:bg-white/[0.08] ${pad} ${className}`}
     >
       {copied ? (
         <Check className="h-3.5 w-3.5 text-emerald-500" />
@@ -142,11 +147,11 @@ export function Button({
 }) {
   const styles = {
     primary:
-      "bg-[var(--cta-bg)] text-[var(--cta-fg)] border-transparent hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)] [box-shadow:var(--cta-shadow)]",
+      "bg-[var(--cta-bg)] text-[var(--cta-fg)] border-transparent hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)]",
     secondary:
-      "bg-[var(--bg-surface)] text-[var(--text-primary)] border-[var(--border-color)] shadow-[0_1px_1.5px_rgba(0,0,0,0.03)] hover:border-[var(--cindy-border-strong)] hover:bg-[var(--bg-subtle)] dark:bg-white/[0.06] dark:hover:bg-white/[0.1]",
+      "bg-black/[0.03] text-[var(--text-primary)] border-[var(--border-color)] hover:border-[var(--cindy-border-strong)] hover:bg-black/[0.06] dark:bg-white/[0.04] dark:hover:bg-white/[0.08]",
     danger:
-      "bg-rose-500 text-white border-transparent shadow-[0_1px_2px_rgba(244,63,94,0.24)] hover:bg-rose-600 dark:bg-rose-500/90 dark:hover:bg-rose-500",
+      "bg-rose-500/10 text-rose-600 border-rose-500/25 hover:bg-rose-500/16 hover:border-rose-500/35 dark:bg-rose-500/12 dark:text-rose-300 dark:border-rose-500/30 dark:hover:bg-rose-500/20",
     ghost:
       "bg-transparent text-[var(--text-secondary)] border-transparent hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]",
   }[variant];
@@ -215,6 +220,112 @@ export function EmptyState({
   );
 }
 
+export function Toggle({
+  checked,
+  onChange,
+  label,
+  disabled = false,
+  size = "md",
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label?: string;
+  disabled?: boolean;
+  size?: "sm" | "md";
+}) {
+  const track = size === "sm" ? "h-[18px] w-[32px]" : "h-[22px] w-[38px]";
+  const thumb =
+    size === "sm"
+      ? checked
+        ? "h-3.5 w-3.5 translate-x-[15px]"
+        : "h-3.5 w-3.5 translate-x-[2px]"
+      : checked
+        ? "h-4 w-4 translate-x-[18px]"
+        : "h-4 w-4 translate-x-[2px]";
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      onClick={() => {
+        if (!disabled) onChange(!checked);
+      }}
+      className={`relative inline-flex shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${track} ${
+        checked ? "bg-[var(--accent)]" : "bg-black/15 dark:bg-white/18"
+      }`}
+    >
+      <span
+        className={`inline-block rounded-full bg-white shadow transition-transform ${thumb}`}
+      />
+    </button>
+  );
+}
+
+const PERMISSION_LABELS: Record<PermissionKind, string> = {
+  screen_recording: "屏幕录制",
+  accessibility: "辅助功能",
+  input_monitoring: "输入监控",
+  notifications: "系统通知",
+};
+
+export function PermissionNotice({
+  kind,
+  message,
+  when,
+  actionLabel = "前往权限设置",
+  className = "",
+}: {
+  kind: PermissionKind;
+  message?: string;
+  when?: boolean;
+  actionLabel?: string;
+  className?: string;
+}) {
+  const platformInfo = useAppStore((s) => s.platformInfo);
+  const openPermissions = useAppStore((s) => s.openPermissions);
+
+  let shouldShow = false;
+  if (typeof when === "boolean") {
+    shouldShow = when;
+  } else if (isTauri() && platformInfo?.os === "macos") {
+    const status =
+      kind === "screen_recording"
+        ? platformInfo.permissions.screenRecording
+        : kind === "accessibility"
+          ? platformInfo.permissions.accessibility
+          : kind === "input_monitoring"
+            ? platformInfo.permissions.inputMonitoring
+            : "unknown";
+    shouldShow = status === "denied";
+  }
+
+  if (!shouldShow) return null;
+
+  return (
+    <div
+      className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-[12px] text-amber-800 dark:text-amber-200 ${className}`}
+    >
+      <span className="flex min-w-0 items-center gap-2">
+        <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+        <span className="leading-snug">
+          {message ?? `未授予 macOS「${PERMISSION_LABELS[kind]}」权限，相关功能可能受限。`}
+        </span>
+      </span>
+      <Button
+        size="xs"
+        variant="secondary"
+        onClick={() => openPermissions(kind)}
+        className="shrink-0"
+      >
+        {actionLabel}
+        <ArrowRight className="h-3 w-3" />
+      </Button>
+    </div>
+  );
+}
+
 export function NativeOnlyNotice({ message }: { message?: string }) {
   if (isTauri()) return null;
   return (
@@ -237,14 +348,14 @@ export function ToastHost() {
       {toasts.map((t) => {
         const ring =
           t.tone === "error"
-            ? "border-rose-500/35 bg-[#2a181b]/95 text-rose-100"
+            ? "border-rose-300 bg-rose-50/95 text-rose-700 dark:border-rose-400/35 dark:bg-[#2a1519]/95 dark:text-rose-200"
             : t.tone === "success"
-              ? "border-emerald-500/30 bg-[#1f1f1f]/95 text-emerald-200"
-              : "border-white/12 bg-[#1f1f1f]/95 text-white/90";
+              ? "border-emerald-300 bg-emerald-50/95 text-emerald-800 dark:border-emerald-400/35 dark:bg-[#12261e]/95 dark:text-emerald-200"
+              : "border-black/10 bg-[#fdfdf8]/95 text-black/85 dark:border-white/15 dark:bg-[#1f1f1f]/95 dark:text-white/90";
         return (
           <div
             key={t.id}
-            className={`pointer-events-auto flex items-center gap-2 rounded-full border px-4 py-2 text-[12px] font-medium shadow-[0_10px_28px_rgba(0,0,0,0.28)] backdrop-blur-xl ${ring}`}
+            className={`pointer-events-auto flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-[12px] font-medium shadow-[0_8px_24px_-8px_rgba(0,0,0,0.18)] backdrop-blur-md dark:shadow-[0_10px_28px_rgba(0,0,0,0.45)] ${ring}`}
           >
             <span>{t.message}</span>
             <button

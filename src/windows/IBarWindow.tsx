@@ -62,7 +62,7 @@ export default function IBarWindow() {
   const [pinned, setPinned] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [progress, setProgress] = useState(1);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; needsAccessibility?: boolean } | null>(null);
 
   const lastSeqRef = useRef(0);
   const deadlineRef = useRef<number | null>(null);
@@ -96,11 +96,21 @@ export default function IBarWindow() {
     let unlisten: (() => void) | null = null;
 
     void (async () => {
-      const { listen } = await import("@tauri-apps/api/event");
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        if (disposed) return;
+        const stop = await listen<IBarWindowPayload>("doraemon://ibar-opened", (ev) => {
+          if (!disposed && ev.payload) applyPayload(ev.payload);
+        });
+        if (disposed) {
+          stop();
+          return;
+        }
+        unlisten = stop;
+      } catch (err) {
+        console.error("[ibar] failed to listen doraemon://ibar-opened:", err);
+      }
       if (disposed) return;
-      unlisten = await listen<IBarWindowPayload>("doraemon://ibar-opened", (ev) => {
-        if (!disposed && ev.payload) applyPayload(ev.payload);
-      });
       const initial = await api.getIbarState().catch(() => null);
       if (!disposed && initial) applyPayload(initial);
     })();
@@ -168,11 +178,11 @@ export default function IBarWindow() {
     try {
       const ok = await api.clickIbarItem(item.windowId, rightClick);
       if (!ok) {
-        setNotice("需「辅助功能」权限才能转发点击");
-        window.setTimeout(() => setNotice(null), 1800);
+        setNotice({ text: "需「辅助功能」权限才能转发点击", needsAccessibility: true });
+        window.setTimeout(() => setNotice(null), 3500);
       }
     } catch {
-      setNotice("触发失败，可点右侧展开顶栏直接点击");
+      setNotice({ text: "触发失败，可点右侧展开顶栏直接点击" });
       window.setTimeout(() => setNotice(null), 1800);
     }
   };
@@ -214,8 +224,17 @@ export default function IBarWindow() {
             }`}
           >
             {notice ? (
-              <span className="truncate px-1.5 text-[11px] font-medium text-amber-600 dark:text-amber-300">
-                {notice}
+              <span className="flex min-w-0 items-center gap-2 px-1.5 text-[11px] font-medium text-amber-600 dark:text-amber-300">
+                <span className="truncate">{notice.text}</span>
+                {notice.needsAccessibility && (
+                  <button
+                    type="button"
+                    onClick={() => void api.openPermissionsPage("accessibility").catch(() => {})}
+                    className="shrink-0 cursor-pointer underline hover:opacity-80"
+                  >
+                    去权限设置
+                  </button>
+                )}
               </span>
             ) : !data || data.items.length === 0 ? (
               <span

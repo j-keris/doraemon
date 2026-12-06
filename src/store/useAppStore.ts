@@ -4,6 +4,7 @@ import { api, isTauri } from "@/lib/tauri";
 import {
   DEFAULT_SETTINGS,
   type AppSettings,
+  type PermissionKind,
   type PlatformInfo,
   type ToolHandoff,
   type ToolId,
@@ -44,6 +45,7 @@ interface AppStore {
   ) => Promise<void>;
   sendHandoff: (payload: Omit<ToolHandoff, "timestamp">) => void;
   consumeHandoff: (target: ToolId) => ToolHandoff | null;
+  openPermissions: (kind?: PermissionKind) => void;
   triggerAction: (action: string) => void;
   consumeAction: (action: string) => boolean;
   toast: (message: string, tone?: ToastItem["tone"]) => void;
@@ -67,11 +69,36 @@ function normalizeSettings(parsed?: Partial<AppSettings> | null): AppSettings {
   };
 }
 
+function stripSensitiveSettings(settings: AppSettings): AppSettings {
+  if (!settings.translator.apiKey) return settings;
+  return {
+    ...settings,
+    translator: {
+      ...settings.translator,
+      apiKey: "",
+    },
+  };
+}
+
+function persistLocalSettings(settings: AppSettings): void {
+  try {
+    localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(stripSensitiveSettings(settings)));
+  } catch {
+    // ignore storage quota
+  }
+}
+
 function loadLocalSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(LOCAL_SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
-    return normalizeSettings(JSON.parse(raw) as Partial<AppSettings>);
+    const normalized = normalizeSettings(JSON.parse(raw) as Partial<AppSettings>);
+    if (normalized.translator.apiKey) {
+      const cleaned = stripSensitiveSettings(normalized);
+      persistLocalSettings(cleaned);
+      return cleaned;
+    }
+    return normalized;
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -105,9 +132,11 @@ export function applyThemeClass(theme: AppSettings["theme"]): "light" | "dark" {
   return effective;
 }
 
+const initialSettings = loadLocalSettings();
+
 export const useAppStore = create<AppStore>((set, get) => ({
   activeTool: "clipboard",
-  settings: DEFAULT_SETTINGS,
+  settings: initialSettings,
   platformInfo: null,
   paletteOpen: false,
   sidebarCollapsed: false,
@@ -116,7 +145,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   handoff: null,
   pendingAction: null,
   toasts: [],
-  resolvedTheme: "light",
+  resolvedTheme: applyThemeClass(initialSettings.theme),
 
   setActiveTool: (id) => set({ activeTool: id }),
   setPaletteOpen: (open) => set({ paletteOpen: open }),
@@ -135,14 +164,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   setShortcutWarnings: (warnings) => set({ shortcutWarnings: warnings }),
 
   syncSettingsFromEvent: (rawSettings) => {
-    const settings = normalizeSettings(rawSettings);
+    const settings = stripSensitiveSettings(normalizeSettings(rawSettings));
     const resolvedTheme = applyThemeClass(settings.theme);
     set({ settings, resolvedTheme });
-    try {
-      localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(settings));
-    } catch {
-      // ignore storage quota
-    }
+    persistLocalSettings(settings);
   },
 
   loadBootstrap: async (options) => {
@@ -153,7 +178,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
     let platformInfo: PlatformInfo | null = get().platformInfo;
     if (isTauri()) {
       try {
-        settings = normalizeSettings(await api.getSettings());
+        settings = stripSensitiveSettings(normalizeSettings(await api.getSettings()));
+        persistLocalSettings(settings);
       } catch (e) {
         console.warn("Failed to load settings from backend:", e);
       }
@@ -168,7 +194,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
       platformInfo = {
         os: navigator.platform.toLowerCase().includes("mac") ? "macos" : "web",
         arch: "browser",
-        permissions: { screenRecording: "not_required", accessibility: "not_required" },
+        permissions: {
+          screenRecording: "not_required",
+          accessibility: "not_required",
+          inputMonitoring: "not_required",
+        },
         hasFfmpeg: false,
         hasTesseract: false,
         hasSwift: false,
@@ -190,7 +220,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   updateSettings: async (partial) => {
-    const next: AppSettings = {
+    const next: AppSettings = stripSensitiveSettings({
       ...get().settings,
       ...partial,
       shortcuts: partial.shortcuts ?? get().settings.shortcuts,
@@ -201,21 +231,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
       sync: partial.sync
         ? { ...get().settings.sync, ...partial.sync }
         : get().settings.sync,
-    };
+    });
     const resolvedTheme = applyThemeClass(next.theme);
     set({ settings: next, resolvedTheme });
-    try {
-      localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(next));
-    } catch {
-      // ignore storage quota
-    }
+    persistLocalSettings(next);
     if (isTauri()) {
       try {
-        const saved = normalizeSettings(await api.saveSettings(next));
+        const saved = stripSensitiveSettings(normalizeSettings(await api.saveSettings(next)));
         // Guard against out-of-order/stale responses overwriting newer rapid toggles.
         if (get().settings === next) {
           const syncedTheme = applyThemeClass(saved.theme);
           set({ settings: saved, resolvedTheme: syncedTheme });
+          persistLocalSettings(saved);
         }
       } catch (e) {
         get().toast(`保存设置失败: ${String(e)}`, "error");
@@ -297,6 +324,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return cur;
     }
     return null;
+  },
+
+  openPermissions: (kind) => {
+    get().sendHandoff({
+      target: "settings",
+      text: kind ? `permissions:${kind}` : "permissions",
+    });
   },
 
   triggerAction: (action) => {

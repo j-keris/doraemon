@@ -500,7 +500,7 @@ export default function RegexTesterTool() {
         {/* Pattern input + flags */}
         <SectionCard>
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex min-w-[260px] flex-1 items-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 focus-within:border-[var(--accent)]">
+            <div className="flex min-w-[260px] flex-1 items-center rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3.5 py-2 focus-within:border-[var(--accent)]">
               <span className="select-none font-mono text-[14px] text-[var(--text-muted)]">/</span>
               <input
                 type="text"

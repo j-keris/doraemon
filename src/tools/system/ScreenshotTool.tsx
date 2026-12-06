@@ -13,7 +13,7 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { Button, NativeOnlyNotice, ToolShell } from "@/components/ui";
+import { Button, NativeOnlyNotice, PermissionNotice, ToolShell } from "@/components/ui";
 import { api, copyImageDataUrl, isTauri, pickSavePath } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import { AnnotationCanvas, type AnnotationCanvasHandle } from "@/tools/system/AnnotationCanvas";
@@ -362,6 +362,11 @@ export default function ScreenshotTool() {
         className="flex h-full min-h-0 flex-col"
       >
         <NativeOnlyNotice message="浏览器预览模式支持拖放/上传本地图片、⌘V 粘贴图片或加载示例画布进行完整 Canvas 标注与 PNG 导出。" />
+        <PermissionNotice
+          kind="screen_recording"
+          message="未授予 macOS「屏幕录制」权限，区域 / 窗口 / 全屏截图可能无法捕获屏幕画面。"
+          className="mb-3"
+        />
 
         {imageDataUrl ? (
           <AnnotationCanvas

@@ -1,11 +1,16 @@
-use crate::db::{AppState, KeepAwakeHandle};
+use crate::db::{
+    secret_delete_with_db, secret_get_with_db, secret_set_with_db, secret_storage_kind, AppState,
+    KeepAwakeHandle, KEYCHAIN_SERVICE,
+};
 use crate::models::{
     HostsPayload, HostsProfile, HostsProfileInput, KeepAwakeStatus, NetworkInfo,
     NetworkInterfaceInfo, PomodoroDayStat, PomodoroStats, PortInfo, StickyNote, StickyNoteInput,
-    TranslateRequest, TranslateResult, TranslationHistoryItem,
+    TranslateRequest, TranslateResult, TranslationHistoryItem, TranslatorApiKeyStatus,
 };
 use chrono::{Duration as ChronoDuration, Local, Utc};
 use rusqlite::{params, OptionalExtension};
+#[cfg(unix)]
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -396,6 +401,132 @@ pub(crate) fn resolve_deepl_endpoint(raw_url: &str, api_key: &str) -> String {
     }
 }
 
+const KEYED_TRANSLATOR_PROVIDERS: [&str; 4] = ["openai", "deepl", "libretranslate", "ollama"];
+
+fn normalize_keyed_translator_provider(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openai" => Ok("openai"),
+        "deepl" => Ok("deepl"),
+        "libretranslate" => Ok("libretranslate"),
+        "ollama" => Ok("ollama"),
+        "mymemory" | "" => Err("MyMemory 免费接口无需配置 API Key".into()),
+        other => Err(format!("不支持的翻译服务商: {other}")),
+    }
+}
+
+fn translator_api_key_slot(provider: &str) -> String {
+    format!("translator_api_key_{provider}")
+}
+
+fn mask_translator_api_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 10 {
+        return "••••".to_string();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}••••{tail}")
+}
+
+fn list_configured_translator_providers(state: &AppState) -> Vec<String> {
+    KEYED_TRANSLATOR_PROVIDERS
+        .iter()
+        .filter(|&&p| {
+            let slot = translator_api_key_slot(p);
+            secret_get_with_db(state, &slot, KEYCHAIN_SERVICE, &slot)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+        .map(|&p| p.to_string())
+        .collect()
+}
+
+fn build_translator_key_status(
+    state: &AppState,
+    provider: &str,
+    key: &str,
+    storage: Option<String>,
+) -> TranslatorApiKeyStatus {
+    let trimmed = key.trim();
+    TranslatorApiKeyStatus {
+        provider: provider.to_string(),
+        has_key: !trimmed.is_empty(),
+        masked: mask_translator_api_key(trimmed),
+        storage: storage.unwrap_or_else(|| secret_storage_kind().to_string()),
+        configured_providers: list_configured_translator_providers(state),
+    }
+}
+
+fn resolve_translator_api_key(
+    state: &AppState,
+    provider: &str,
+    override_key: Option<&str>,
+) -> String {
+    if let Some(raw) = override_key.map(str::trim).filter(|s| !s.is_empty()) {
+        return raw.to_string();
+    }
+    let Ok(norm) = normalize_keyed_translator_provider(provider) else {
+        return String::new();
+    };
+    let slot = translator_api_key_slot(norm);
+    secret_get_with_db(state, &slot, KEYCHAIN_SERVICE, &slot)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn get_translator_api_key_status(
+    provider: String,
+    state: State<'_, AppState>,
+) -> Result<TranslatorApiKeyStatus, String> {
+    let mut settings = state.db.load_settings();
+    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
+    let low = provider.trim().to_ascii_lowercase();
+    if low.is_empty() || low == "mymemory" {
+        return Ok(build_translator_key_status(&state, "mymemory", "", None));
+    }
+    let norm = normalize_keyed_translator_provider(&low)?;
+    let slot = translator_api_key_slot(norm);
+    let stored = secret_get_with_db(&state, &slot, KEYCHAIN_SERVICE, &slot).unwrap_or_default();
+    Ok(build_translator_key_status(&state, norm, &stored, None))
+}
+
+#[tauri::command]
+pub fn save_translator_api_key(
+    provider: String,
+    api_key: String,
+    state: State<'_, AppState>,
+) -> Result<TranslatorApiKeyStatus, String> {
+    let mut settings = state.db.load_settings();
+    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
+    let norm = normalize_keyed_translator_provider(&provider)?;
+    let slot = translator_api_key_slot(norm);
+    let trimmed = api_key.trim();
+    let storage = secret_set_with_db(&state, &slot, KEYCHAIN_SERVICE, &slot, trimmed)?;
+    Ok(build_translator_key_status(
+        &state,
+        norm,
+        trimmed,
+        Some(storage),
+    ))
+}
+
+#[tauri::command]
+pub fn delete_translator_api_key(
+    provider: String,
+    state: State<'_, AppState>,
+) -> Result<TranslatorApiKeyStatus, String> {
+    let mut settings = state.db.load_settings();
+    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
+    let norm = normalize_keyed_translator_provider(&provider)?;
+    let slot = translator_api_key_slot(norm);
+    secret_delete_with_db(&state, &slot, KEYCHAIN_SERVICE, &slot)?;
+    Ok(build_translator_key_status(&state, norm, "", None))
+}
+
 #[tauri::command]
 pub async fn translate_text(
     state: State<'_, AppState>,
@@ -414,9 +545,22 @@ pub async fn translate_text(
         req.source_lang.trim().to_string()
     };
 
-    let config = req
-        .config
-        .unwrap_or_else(|| state.db.load_settings().translator);
+    let mut stored_settings = state.db.load_settings();
+    crate::db::migrate_legacy_translator_api_key(&state.db, &mut stored_settings);
+
+    let (config, inline_key_owned) = match req.config {
+        Some(cfg) => {
+            let trimmed = cfg.api_key.trim().to_string();
+            let override_key = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+            (cfg, override_key)
+        }
+        None => (stored_settings.translator, None),
+    };
+    let inline_key = inline_key_owned.as_deref();
     let provider = config.provider.trim().to_ascii_lowercase();
 
     let client = reqwest::Client::builder()
@@ -467,13 +611,22 @@ pub async fn translate_text(
                 .to_string();
             (text, detected)
         }
-        "openai" => {
-            let api_url = resolve_openai_endpoint(&config.api_url);
+        "openai" | "ollama" => {
+            let raw_url = if provider == "ollama" && config.api_url.trim().is_empty() {
+                "http://127.0.0.1:11434/v1/chat/completions"
+            } else {
+                config.api_url.as_str()
+            };
+            let api_url = resolve_openai_endpoint(raw_url);
             if !is_http_url(&api_url) {
                 return Err("OpenAI 接口地址必须以 http:// 或 https:// 开头".into());
             }
             let model = if config.model.trim().is_empty() {
-                "gpt-4o-mini"
+                if provider == "ollama" {
+                    "qwen2.5:7b"
+                } else {
+                    "gpt-4o-mini"
+                }
             } else {
                 config.model.trim()
             };
@@ -499,9 +652,10 @@ pub async fn translate_text(
             );
             let payload = serde_json::Value::Object(body);
 
+            let effective_key = resolve_translator_api_key(&state, &provider, inline_key);
             let mut builder = client.post(&api_url).json(&payload);
-            if !config.api_key.trim().is_empty() {
-                builder = builder.bearer_auth(config.api_key.trim());
+            if !effective_key.is_empty() {
+                builder = builder.bearer_auth(&effective_key);
             }
             let resp = builder
                 .send()
@@ -527,10 +681,11 @@ pub async fn translate_text(
             (text, None)
         }
         "deepl" => {
-            if config.api_key.trim().is_empty() {
+            let effective_key = resolve_translator_api_key(&state, "deepl", inline_key);
+            if effective_key.is_empty() {
                 return Err("DeepL 翻译需要配置 API Key".into());
             }
-            let api_url = resolve_deepl_endpoint(&config.api_url, &config.api_key);
+            let api_url = resolve_deepl_endpoint(&config.api_url, &effective_key);
             if !is_http_url(&api_url) {
                 return Err("DeepL 接口地址必须以 http:// 或 https:// 开头".into());
             }
@@ -550,7 +705,7 @@ pub async fn translate_text(
                 .post(&api_url)
                 .header(
                     "Authorization",
-                    format!("DeepL-Auth-Key {}", config.api_key.trim()),
+                    format!("DeepL-Auth-Key {effective_key}"),
                 )
                 .json(&serde_json::Value::Object(body))
                 .send()
@@ -604,8 +759,9 @@ pub async fn translate_text(
             body.insert("source".into(), serde_json::json!(norm_libre(&source_lang)));
             body.insert("target".into(), serde_json::json!(norm_libre(&target_lang)));
             body.insert("format".into(), serde_json::json!("text"));
-            if !config.api_key.trim().is_empty() {
-                body.insert("api_key".into(), serde_json::json!(config.api_key.trim()));
+            let effective_key = resolve_translator_api_key(&state, "libretranslate", inline_key);
+            if !effective_key.is_empty() {
+                body.insert("api_key".into(), serde_json::json!(effective_key));
             }
             let resp = client
                 .post(api_url)
@@ -1487,14 +1643,197 @@ pub fn delete_hosts_profile(state: State<'_, AppState>, id: String) -> Result<()
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn applescript_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+fn ensure_private_hosts_temp_dir(uid: u32) -> Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let dir = std::env::temp_dir().join(format!("doraemon-hosts-{uid}"));
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("临时目录校验失败：检测到非目录或符号链接".into());
+            }
+            if meta.uid() != uid {
+                return Err("临时目录属主校验失败，已拒绝写入".into());
+            }
+            if meta.permissions().mode() & 0o077 != 0 {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("收紧临时目录权限失败: {e}"))?;
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(format!("创建私有临时目录失败: {err}")),
+            }
+            let meta = fs::symlink_metadata(&dir)
+                .map_err(|err| format!("校验私有临时目录失败: {err}"))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+                return Err("私有临时目录安全校验失败，已拒绝写入".into());
+            }
+            if meta.permissions().mode() & 0o077 != 0 {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                    .map_err(|err| format!("收紧临时目录权限失败: {err}"))?;
+            }
+        }
+        Err(e) => return Err(format!("访问临时目录失败: {e}")),
+    }
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn create_private_temp_hosts_file(dir: &Path, content: &[u8]) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let tmp_path = dir.join(format!("hosts-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .map_err(|e| format!("创建临时 Hosts 文件失败: {e}"))?;
+    if let Err(e) = file.write_all(content).and_then(|_| file.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入临时 Hosts 文件失败: {e}"));
+    }
+    Ok(tmp_path)
+}
+
+#[cfg(not(unix))]
+fn create_temp_hosts_file_windows(content: &[u8]) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+
+    let tmp_path =
+        std::env::temp_dir().join(format!("doraemon-hosts-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("创建临时 Hosts 文件失败: {e}"))?;
+    if let Err(e) = file.write_all(content).and_then(|_| file.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入临时 Hosts 文件失败: {e}"));
+    }
+    Ok(tmp_path)
+}
+
+/// Builds the elevated macOS `/bin/sh` script that rejects symlinks, verifies owner UID,
+/// stages into a root-only `0600` file under `/private/etc`, checks SHA-256 on the staged
+/// copy (closing the TOCTOU window), backs up `/etc/hosts`, and atomically swaps via `mv -f`.
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_hosts_elevated_shell(
+    hosts_path: &str,
+    backup_path: &str,
+    tmp_path: &str,
+    expected_uid: u32,
+    expected_sha256: &str,
+) -> String {
+    format!(
+        "set -e; \
+tmp={t}; hosts={h}; bak={b}; stage=\"\"; \
+cleanup() {{ if [ -n \"$stage\" ]; then /bin/rm -f -- \"$stage\"; fi; }}; trap cleanup EXIT; umask 077; \
+[ ! -L \"$tmp\" ] && [ -f \"$tmp\" ] || {{ echo 'temp hosts symlink/type check failed' >&2; exit 1; }}; \
+uid=\"$(/usr/bin/stat -f %u \"$tmp\")\"; \
+[ \"$uid\" = {u} ] || {{ echo 'temp hosts owner check failed' >&2; exit 1; }}; \
+stage=\"$(/usr/bin/mktemp /private/etc/.hosts.doraemon.tmp.XXXXXX)\"; \
+/bin/cp -- \"$tmp\" \"$stage\"; \
+actual=\"$(/usr/bin/shasum -a 256 \"$stage\" | /usr/bin/awk '{{print $1}}')\"; \
+[ \"$actual\" = {s} ] || {{ echo 'temp hosts sha256 check failed' >&2; exit 1; }}; \
+/bin/chmod 644 \"$stage\"; \
+/bin/cp -p -- \"$hosts\" \"$bak\"; \
+/bin/mv -f -- \"$stage\" \"$hosts\"; \
+trap - EXIT; \
+/usr/bin/dscacheutil -flushcache 2>/dev/null || true; \
+/usr/bin/killall -HUP mDNSResponder 2>/dev/null || true",
+        t = shell_single_quote(tmp_path),
+        h = shell_single_quote(hosts_path),
+        b = shell_single_quote(backup_path),
+        u = shell_single_quote(&expected_uid.to_string()),
+        s = shell_single_quote(expected_sha256),
+    )
+}
+
+/// Positional-argument `sh -c` script executed via `pkexec` on Linux:
+/// `$1` = hosts_path, `$2` = backup_path, `$3` = tmp_path, `$4` = expected_uid, `$5` = expected_sha256.
+#[cfg(any(target_os = "linux", test))]
+const LINUX_HOSTS_ELEVATED_SCRIPT: &str = "\
+set -e
+hosts=\"$1\"
+bak=\"$2\"
+tmp=\"$3\"
+expected_uid=\"$4\"
+expected_sha=\"$5\"
+stage=\"\"
+cleanup() { if [ -n \"$stage\" ]; then rm -f -- \"$stage\"; fi; }
+trap cleanup EXIT
+umask 077
+[ ! -L \"$tmp\" ] && [ -f \"$tmp\" ] || { echo 'temp hosts symlink/type check failed' >&2; exit 1; }
+uid=\"$(stat -c %u \"$tmp\")\"
+[ \"$uid\" = \"$expected_uid\" ] || { echo 'temp hosts owner check failed' >&2; exit 1; }
+stage=\"$(mktemp /etc/.hosts.doraemon.tmp.XXXXXX)\"
+cp -- \"$tmp\" \"$stage\"
+actual=\"$(sha256sum \"$stage\" | awk '{print $1}')\"
+[ \"$actual\" = \"$expected_sha\" ] || { echo 'temp hosts sha256 check failed' >&2; exit 1; }
+chmod 644 \"$stage\"
+cp -p -- \"$hosts\" \"$bak\"
+mv -f -- \"$stage\" \"$hosts\"
+trap - EXIT";
+
+#[cfg(unix)]
+fn try_direct_atomic_hosts_write(
+    hosts_path: &str,
+    backup_path: &str,
+    content: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let parent = Path::new(hosts_path)
+        .parent()
+        .unwrap_or_else(|| Path::new("/etc"));
+    let stage_path = parent.join(format!(".hosts.doraemon.tmp.{}", uuid::Uuid::new_v4()));
+    let mut stage = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&stage_path)?;
+
+    let res = (|| -> std::io::Result<()> {
+        stage.write_all(content)?;
+        stage.sync_all()?;
+        drop(stage);
+        let _ = fs::set_permissions(&stage_path, fs::Permissions::from_mode(0o644));
+        fs::copy(hosts_path, backup_path)?;
+        fs::rename(&stage_path, hosts_path)?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&stage_path);
+    }
+    res
 }
 
 #[tauri::command]
@@ -1517,10 +1856,18 @@ fn apply_system_hosts_blocking(content: &str) -> Result<String, String> {
     let hosts_path = hosts_path_owned.as_str();
     let ts = Local::now().format("%Y%m%d_%H%M%S_%3f");
     let backup_path = format!("{hosts_path}.doraemon.bak.{ts}");
-    let tmp_path =
-        std::env::temp_dir().join(format!("doraemon-hosts-{}.tmp", uuid::Uuid::new_v4()));
 
-    fs::write(&tmp_path, content.as_bytes()).map_err(|e| format!("写入临时 Hosts 文件失败: {e}"))?;
+    #[cfg(unix)]
+    let caller_uid = current_euid();
+    #[cfg(unix)]
+    let expected_sha256 = hex::encode(Sha256::digest(content.as_bytes()));
+    #[cfg(unix)]
+    let tmp_path = {
+        let private_dir = ensure_private_hosts_temp_dir(caller_uid)?;
+        create_private_temp_hosts_file(&private_dir, content.as_bytes())?
+    };
+    #[cfg(not(unix))]
+    let tmp_path = create_temp_hosts_file_windows(content.as_bytes())?;
 
     // Guarantee cleanup of the temporary file when exiting this command.
     struct Cleanup<'a>(&'a Path);
@@ -1531,14 +1878,16 @@ fn apply_system_hosts_blocking(content: &str) -> Result<String, String> {
     }
     let _cleanup = Cleanup(&tmp_path);
 
-    // Attempt direct backup + write first (succeeds if process already has write permission).
-    match fs::copy(hosts_path, &backup_path).and_then(|_| fs::copy(&tmp_path, hosts_path)) {
-        Ok(_) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(hosts_path, fs::Permissions::from_mode(0o644));
-            }
+    // Attempt direct backup + atomic write first (succeeds if process already has write permission).
+    #[cfg(unix)]
+    let direct_res = try_direct_atomic_hosts_write(hosts_path, &backup_path, content.as_bytes());
+    #[cfg(not(unix))]
+    let direct_res = fs::copy(hosts_path, &backup_path)
+        .and_then(|_| fs::copy(&tmp_path, hosts_path))
+        .map(|_| ());
+
+    match direct_res {
+        Ok(()) => {
             #[cfg(target_os = "macos")]
             {
                 let _ = Command::new("/usr/bin/dscacheutil")
@@ -1568,12 +1917,13 @@ fn apply_system_hosts_blocking(content: &str) -> Result<String, String> {
         let tmp_str = tmp_path
             .to_str()
             .ok_or_else(|| "临时文件路径包含无效 UTF-8".to_string())?;
-        // Only validated file paths are passed to the elevated shell script — never user content.
-        let shell_cmd = format!(
-            "/bin/cp -p {h} {b} && /bin/cp {t} {h} && /bin/chmod 644 {h} && {{ /usr/bin/dscacheutil -flushcache 2>/dev/null; /usr/bin/killall -HUP mDNSResponder 2>/dev/null; true; }}",
-            h = shell_single_quote(hosts_path),
-            b = shell_single_quote(&backup_path),
-            t = shell_single_quote(tmp_str),
+        // Only validated file paths, UID and SHA-256 are passed — never user content.
+        let shell_cmd = build_macos_hosts_elevated_shell(
+            hosts_path,
+            &backup_path,
+            tmp_str,
+            caller_uid,
+            &expected_sha256,
         );
         let script = format!(
             "do shell script \"{}\" with administrator privileges",
@@ -1598,15 +1948,18 @@ fn apply_system_hosts_blocking(content: &str) -> Result<String, String> {
         let tmp_str = tmp_path
             .to_str()
             .ok_or_else(|| "临时文件路径包含无效 UTF-8".to_string())?;
+        let uid_str = caller_uid.to_string();
         let output = Command::new("pkexec")
             .args([
                 "sh",
                 "-c",
-                "cp -p \"$1\" \"$2\" && cp \"$3\" \"$1\" && chmod 644 \"$1\"",
+                LINUX_HOSTS_ELEVATED_SCRIPT,
                 "--",
                 hosts_path,
                 &backup_path,
                 tmp_str,
+                &uid_str,
+                &expected_sha256,
             ])
             .output()
             .map_err(|_| {
@@ -2034,5 +2387,86 @@ utun0: flags=8051<UP,POINTOPOINT,RUNNING> mtu 1380
         assert!(!openai_model_supports_temperature("O3"));
         assert!(!openai_model_supports_temperature("o4-mini"));
         assert!(!openai_model_supports_temperature("GPT-5-mini"));
+    }
+
+    #[test]
+    fn test_translator_provider_allowlist_and_mask() {
+        assert_eq!(normalize_keyed_translator_provider("OpenAI").unwrap(), "openai");
+        assert_eq!(normalize_keyed_translator_provider(" deepl ").unwrap(), "deepl");
+        assert_eq!(
+            normalize_keyed_translator_provider("libretranslate").unwrap(),
+            "libretranslate"
+        );
+        assert_eq!(normalize_keyed_translator_provider("ollama").unwrap(), "ollama");
+        assert!(normalize_keyed_translator_provider("mymemory").is_err());
+        assert!(normalize_keyed_translator_provider("").is_err());
+        assert!(normalize_keyed_translator_provider("../evil").is_err());
+
+        assert_eq!(translator_api_key_slot("openai"), "translator_api_key_openai");
+        assert_eq!(mask_translator_api_key(""), "");
+        assert_eq!(mask_translator_api_key("short"), "••••");
+        assert_eq!(mask_translator_api_key("1234567890"), "••••");
+        assert_eq!(mask_translator_api_key("sk-proj-abcdef1234"), "sk-p••••1234");
+    }
+
+    #[test]
+    fn test_elevated_hosts_scripts_enforce_security_checks_and_quoting() {
+        let sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let weird_tmp = "/tmp/doraemon's \"dir\" \\$(id)/hosts.tmp";
+        let mac = build_macos_hosts_elevated_shell(
+            "/etc/hosts",
+            "/etc/hosts.doraemon.bak.20260101_000000_000",
+            weird_tmp,
+            501,
+            sha,
+        );
+        assert!(mac.contains("[ ! -L \"$tmp\" ] && [ -f \"$tmp\" ]"));
+        assert!(mac.contains("/usr/bin/stat -f %u \"$tmp\""));
+        assert!(mac.contains("'501'"));
+        assert!(mac.contains("stage=\"$(/usr/bin/mktemp /private/etc/.hosts.doraemon.tmp.XXXXXX)\""));
+        assert!(mac.contains("/bin/cp -- \"$tmp\" \"$stage\""));
+        assert!(mac.contains("/usr/bin/shasum -a 256 \"$stage\""));
+        assert!(mac.contains(&format!("'{sha}'")));
+        assert!(mac.contains("trap cleanup EXIT"));
+        assert!(mac.contains("umask 077"));
+        assert!(mac.contains("/bin/chmod 644 \"$stage\""));
+        assert!(mac.contains("/bin/cp -p -- \"$hosts\" \"$bak\""));
+        assert!(mac.contains("/bin/mv -f -- \"$stage\" \"$hosts\""));
+        assert!(mac.contains("'/tmp/doraemon'\\''s \"dir\" \\$(id)/hosts.tmp'"));
+
+        let escaped = applescript_escape(&mac);
+        assert!(!escaped.contains(" \"dir\" "));
+        assert!(escaped.contains("\\\"dir\\\""));
+        assert!(escaped.contains("\\\\$(id)"));
+
+        // Linux script checks
+        assert!(LINUX_HOSTS_ELEVATED_SCRIPT.contains("[ ! -L \"$tmp\" ] && [ -f \"$tmp\" ]"));
+        assert!(LINUX_HOSTS_ELEVATED_SCRIPT.contains("stat -c %u \"$tmp\""));
+        assert!(LINUX_HOSTS_ELEVATED_SCRIPT.contains("stage=\"$(mktemp /etc/.hosts.doraemon.tmp.XXXXXX)\""));
+        assert!(LINUX_HOSTS_ELEVATED_SCRIPT.contains("cp -- \"$tmp\" \"$stage\""));
+        assert!(LINUX_HOSTS_ELEVATED_SCRIPT.contains("sha256sum \"$stage\""));
+        assert!(LINUX_HOSTS_ELEVATED_SCRIPT.contains("trap cleanup EXIT"));
+        assert!(LINUX_HOSTS_ELEVATED_SCRIPT.contains("umask 077"));
+        assert!(LINUX_HOSTS_ELEVATED_SCRIPT.contains("chmod 644 \"$stage\""));
+        assert!(LINUX_HOSTS_ELEVATED_SCRIPT.contains("cp -p -- \"$hosts\" \"$bak\""));
+        assert!(LINUX_HOSTS_ELEVATED_SCRIPT.contains("mv -f -- \"$stage\" \"$hosts\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_private_hosts_temp_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let uid = current_euid();
+        let dir = ensure_private_hosts_temp_dir(uid).expect("create private temp dir");
+        let dir_mode = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        let file = create_private_temp_hosts_file(&dir, b"127.0.0.1 localhost\n")
+            .expect("create private temp file");
+        let file_mode = fs::symlink_metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "127.0.0.1 localhost\n");
+        let _ = fs::remove_file(&file);
     }
 }

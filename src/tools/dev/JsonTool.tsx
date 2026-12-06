@@ -58,17 +58,42 @@ function TreeNode({
   value,
   path,
   depth,
+  ancestors,
   onSelectPath,
 }: {
   label?: string;
   value: unknown;
   path: string;
   depth: number;
+  ancestors: Set<object>;
   onSelectPath: (p: string) => void;
 }) {
   const [expanded, setExpanded] = useState(depth < 2);
   const isArr = Array.isArray(value);
   const isObj = typeof value === "object" && value !== null && !isArr;
+
+  if ((isArr || isObj) && ancestors.has(value as object)) {
+    return (
+      <div
+        className="group flex items-center gap-1.5 rounded px-1.5 py-0.5 font-mono text-[12px] hover:bg-[var(--bg-subtle)]"
+        style={{ paddingLeft: `${depth * 14 + 18}px` }}
+      >
+        {label !== undefined && (
+          <button
+            type="button"
+            onClick={() => onSelectPath(path)}
+            title={`填入路径 ${path}`}
+            className="shrink-0 text-purple-600 hover:underline dark:text-purple-400"
+          >
+            {label}:
+          </button>
+        )}
+        <Badge tone="amber" className="font-mono text-[10.5px]">
+          [Circular]
+        </Badge>
+      </div>
+    );
+  }
 
   if (!isArr && !isObj) {
     let valClass = "text-[var(--text-primary)]";
@@ -115,6 +140,11 @@ function TreeNode({
       });
 
   const summary = isArr ? `Array(${entries.length})` : `Object{${entries.length}}`;
+  let nextAncestors: Set<object> | null = null;
+  if (expanded && entries.length > 0) {
+    nextAncestors = new Set(ancestors);
+    nextAncestors.add(value as object);
+  }
 
   return (
     <div>
@@ -160,6 +190,7 @@ function TreeNode({
                 value={v}
                 path={childPath}
                 depth={depth + 1}
+                ancestors={nextAncestors!}
                 onSelectPath={onSelectPath}
               />
             ))
@@ -237,7 +268,9 @@ export default function JsonTool() {
     return parsed.value;
   }, [parsed, pathResult, jsonPath]);
 
-  const output = useMemo<{ text: string; error?: string }>(() => {
+  const rootAncestors = useMemo(() => new Set<object>(), []);
+
+  const output = useMemo<{ text: string; error?: string; warning?: string }>(() => {
     if (!parsed.ok) return { text: "" };
     if (jsonPath.trim() && pathResult) {
       if (!pathResult.ok) return { text: "", error: pathResult.error };
@@ -245,7 +278,15 @@ export default function JsonTool() {
     }
 
     if (outputMode === "tree") {
-      return { text: JSON.stringify(activeValue, null, getIndent(indent)) ?? "" };
+      try {
+        return { text: JSON.stringify(activeValue, null, getIndent(indent)) ?? "" };
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        return {
+          text: "",
+          warning: `检测到循环引用或无法序列化为 JSON 的节点，已标记为 [Circular]（暂不支持复制 JSON）: ${msg}`,
+        };
+      }
     }
     if (outputMode === "json") {
       try {
@@ -292,25 +333,52 @@ export default function JsonTool() {
 
   const handleFormatInput = () => {
     if (!parsed.ok) return;
-    setMinified(false);
-    setInputFormat("json");
-    setInput(JSON.stringify(parsed.value, null, getIndent(indent)));
+    try {
+      const formatted = JSON.stringify(parsed.value, null, getIndent(indent));
+      if (formatted === undefined) {
+        toast("格式化失败：当前内容无法序列化为 JSON", "error");
+        return;
+      }
+      setMinified(false);
+      setInputFormat("json");
+      setInput(formatted);
+    } catch (e) {
+      toast(`格式化失败：${e instanceof Error ? e.message : String(e)}`, "error");
+    }
   };
 
   const handleMinifyInput = () => {
     if (!parsed.ok) return;
-    setMinified(true);
-    setInputFormat("json");
-    setInput(JSON.stringify(parsed.value));
+    try {
+      const compact = JSON.stringify(parsed.value);
+      if (compact === undefined) {
+        toast("压缩失败：当前内容无法序列化为 JSON", "error");
+        return;
+      }
+      setMinified(true);
+      setInputFormat("json");
+      setInput(compact);
+    } catch (e) {
+      toast(`压缩失败：${e instanceof Error ? e.message : String(e)}`, "error");
+    }
   };
 
   const handleSortKeys = () => {
     if (!parsed.ok) return;
-    const sorted = sortJsonKeysDeep(parsed.value);
-    setInputFormat("json");
-    setMinified(false);
-    setInput(JSON.stringify(sorted, null, getIndent(indent)));
-    toast("已按字母序递归排序所有键", "success");
+    try {
+      const sorted = sortJsonKeysDeep(parsed.value);
+      const formatted = JSON.stringify(sorted, null, getIndent(indent));
+      if (formatted === undefined) {
+        toast("键排序失败：当前内容无法序列化为 JSON", "error");
+        return;
+      }
+      setInputFormat("json");
+      setMinified(false);
+      setInput(formatted);
+      toast("已按字母序递归排序所有键", "success");
+    } catch (e) {
+      toast(`键排序失败：${e instanceof Error ? e.message : String(e)}`, "error");
+    }
   };
 
   const handleSwap = () => {
@@ -383,7 +451,7 @@ export default function JsonTool() {
     >
       <div className="flex h-full flex-col gap-3 overflow-hidden">
         {/* JSONPath bar + validation status */}
-        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2 focus-within:border-[var(--accent)]">
           <div className="flex min-w-[240px] flex-1 items-center gap-2">
             <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
             <input
@@ -535,6 +603,11 @@ export default function JsonTool() {
               </div>
             ) : outputMode === "tree" && parsed.ok ? (
               <div className="min-h-0 flex-1 overflow-auto p-3">
+                {output.warning && (
+                  <div className="mb-2.5 rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-[11.5px] text-amber-700 dark:text-amber-300">
+                    {output.warning}
+                  </div>
+                )}
                 <p className="mb-2 text-[11px] text-[var(--text-muted)]">
                   提示：点击任意键名可自动填入上方 JSONPath 查询栏
                 </p>
@@ -542,6 +615,7 @@ export default function JsonTool() {
                   value={activeValue}
                   path="$"
                   depth={0}
+                  ancestors={rootAncestors}
                   onSelectPath={(p) => setJsonPath(p)}
                 />
               </div>

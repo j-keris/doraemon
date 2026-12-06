@@ -1,4 +1,4 @@
-use crate::models::{AppSettings, CaptureSnapshot, PinItem, RenamePair};
+use crate::models::{AppSettings, CaptureSnapshot, PinItem, RenamePair, ScreenTranslateItem};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -233,6 +233,17 @@ impl Database {
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_sync_logs_folder_time ON sync_logs(folder_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS vpn_profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                routes_json TEXT NOT NULL DEFAULT '[]',
+                auto_reconnect INTEGER NOT NULL DEFAULT 1,
+                auto_connect INTEGER NOT NULL DEFAULT 1,
+                warnings_json TEXT NOT NULL DEFAULT '[]',
+                encrypted_bundle TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             ",
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
@@ -481,18 +492,20 @@ impl Drop for RecorderHandle {
 pub struct AppState {
     pub db: Arc<Database>,
     pub pins: Mutex<HashMap<String, PinItem>>,
+    pub screen_translations: Mutex<HashMap<String, ScreenTranslateItem>>,
     pub last_capture: Mutex<Option<CaptureSnapshot>>,
     pub capture_snapshots: Mutex<HashMap<String, CaptureSnapshot>>,
     pub last_clipboard_hash: Mutex<String>,
     pub clipboard_capture_suppressed: AtomicBool,
     pub clipboard_suppressed_change_count: AtomicIsize,
     pub clipboard_app_icons: Mutex<HashMap<String, Option<String>>>,
-    pub ai_streams: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    pub ai_streams: Mutex<HashMap<String, Arc<tokio::sync::watch::Sender<bool>>>>,
     pub last_rename_undo: Mutex<Vec<RenamePair>>,
     pub keep_awake: Mutex<KeepAwakeHandle>,
     pub recorder: Mutex<RecorderHandle>,
     pub tray_status: Mutex<crate::tray::TrayStatusState>,
     pub sync_runtime: Arc<crate::sync::SyncRuntime>,
+    pub vpn_runtime: Arc<crate::vpn::VpnRuntime>,
 }
 
 impl AppState {
@@ -500,6 +513,7 @@ impl AppState {
         Self {
             db: Arc::new(db),
             pins: Mutex::new(HashMap::new()),
+            screen_translations: Mutex::new(HashMap::new()),
             last_capture: Mutex::new(None),
             capture_snapshots: Mutex::new(HashMap::new()),
             last_clipboard_hash: Mutex::new(String::new()),
@@ -512,6 +526,7 @@ impl AppState {
             recorder: Mutex::new(RecorderHandle::default()),
             tray_status: Mutex::new(crate::tray::TrayStatusState::default()),
             sync_runtime: Arc::new(crate::sync::SyncRuntime::new()),
+            vpn_runtime: Arc::new(crate::vpn::VpnRuntime::new()),
         }
     }
 
@@ -519,6 +534,7 @@ impl AppState {
         crate::commands::ai::stop_selection_monitor();
         crate::commands::ai::cancel_all_streams_in_map(&self.ai_streams);
         self.sync_runtime.shutdown();
+        self.vpn_runtime.shutdown();
         if let Ok(mut ka) = self.keep_awake.lock() {
             if let Some(mut c) = ka.child.take() {
                 let _ = c.kill();
@@ -549,10 +565,377 @@ impl AppState {
     }
 }
 
-pub fn command_exists(bin: &str) -> bool {
+pub const KEYCHAIN_SERVICE: &str = "com.doraemon.toolbox";
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn doraemon_sel_free_str(ptr: *mut std::ffi::c_char);
+    fn doraemon_keychain_set(
+        service: *const std::ffi::c_char,
+        account: *const std::ffi::c_char,
+        secret: *const std::ffi::c_char,
+    ) -> bool;
+    fn doraemon_keychain_get(
+        service: *const std::ffi::c_char,
+        account: *const std::ffi::c_char,
+    ) -> *mut std::ffi::c_char;
+    fn doraemon_keychain_delete(
+        service: *const std::ffi::c_char,
+        account: *const std::ffi::c_char,
+    ) -> bool;
+}
+
+pub fn secret_storage_kind() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "keychain"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "local"
+    }
+}
+
+pub fn keychain_get(service: &str, account: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let svc = std::ffi::CString::new(service).ok()?;
+        let acct = std::ffi::CString::new(account).ok()?;
+        unsafe {
+            let ptr = doraemon_keychain_get(svc.as_ptr(), acct.as_ptr());
+            if ptr.is_null() {
+                return None;
+            }
+            let s = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            doraemon_sel_free_str(ptr);
+            Some(s)
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (service, account);
+        None
+    }
+}
+
+pub fn keychain_set(service: &str, account: &str, secret: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(svc) = std::ffi::CString::new(service) else {
+            return false;
+        };
+        let Ok(acct) = std::ffi::CString::new(account) else {
+            return false;
+        };
+        let Ok(sec) = std::ffi::CString::new(secret) else {
+            return false;
+        };
+        unsafe { doraemon_keychain_set(svc.as_ptr(), acct.as_ptr(), sec.as_ptr()) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (service, account, secret);
+        false
+    }
+}
+
+pub fn keychain_delete(service: &str, account: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(svc) = std::ffi::CString::new(service) else {
+            return false;
+        };
+        let Ok(acct) = std::ffi::CString::new(account) else {
+            return false;
+        };
+        unsafe { doraemon_keychain_delete(svc.as_ptr(), acct.as_ptr()) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (service, account);
+        false
+    }
+}
+
+fn db_secret_read_row(db: &Database, db_key: &str) -> Option<String> {
+    let conn = db.conn.lock().ok()?;
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![db_key],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+}
+
+fn db_secret_delete_row(db: &Database, db_key: &str) -> Result<(), String> {
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM settings WHERE key = ?1", params![db_key])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn db_secret_get(db: &Database, db_key: &str, service: &str, account: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(val) = keychain_get(service, account)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val);
+        }
+        // If a database migrated from Windows/Linux contains a leftover local secret row, read & promote it.
+        if let Some(legacy) = db_secret_read_row(db, db_key) {
+            if keychain_set(service, account, &legacy) {
+                let _ = db_secret_delete_row(db, db_key);
+            }
+            return Some(legacy);
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // shortcut: non-macOS builds store API secrets in isolated SQLite `settings` rows excluded from `app_settings` JSON and backup exports; upgrade to `keyring` crate when adding OS vault encryption on Windows/Linux.
+        let _ = (service, account);
+        db_secret_read_row(db, db_key)
+    }
+}
+
+fn db_secret_set(
+    db: &Database,
+    db_key: &str,
+    service: &str,
+    account: &str,
+    secret: &str,
+) -> Result<String, String> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        db_secret_delete(db, db_key, service, account)?;
+        return Ok(secret_storage_kind().to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("API Key 包含无效空字符".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !keychain_set(service, account, trimmed) {
+            return Err("写入 macOS 钥匙串失败，请检查系统钥匙串访问权限".to_string());
+        }
+        let _ = db_secret_delete_row(db, db_key);
+        Ok(secret_storage_kind().to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // shortcut: non-macOS builds persist secrets in isolated SQLite `settings` rows rather than an OS keyring.
+        let _ = (service, account);
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            params![db_key, trimmed],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(secret_storage_kind().to_string())
+    }
+}
+
+fn db_secret_delete(
+    db: &Database,
+    db_key: &str,
+    service: &str,
+    account: &str,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if !keychain_delete(service, account) {
+            return Err("从 macOS 钥匙串删除密钥失败，请检查系统钥匙串访问权限".to_string());
+        }
+        let _ = db_secret_delete_row(db, db_key);
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (service, account);
+        db_secret_delete_row(db, db_key)
+    }
+}
+
+pub fn secret_get_with_db(
+    state: &AppState,
+    db_key: &str,
+    service: &str,
+    account: &str,
+) -> Option<String> {
+    db_secret_get(&state.db, db_key, service, account)
+}
+
+pub fn secret_set_with_db(
+    state: &AppState,
+    db_key: &str,
+    service: &str,
+    account: &str,
+    secret: &str,
+) -> Result<String, String> {
+    db_secret_set(&state.db, db_key, service, account, secret)
+}
+
+pub fn secret_delete_with_db(
+    state: &AppState,
+    db_key: &str,
+    service: &str,
+    account: &str,
+) -> Result<(), String> {
+    db_secret_delete(&state.db, db_key, service, account)
+}
+
+fn normalize_legacy_translator_provider(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openai" => Some("openai"),
+        "deepl" => Some("deepl"),
+        "libretranslate" => Some("libretranslate"),
+        "ollama" => Some("ollama"),
+        _ => None,
+    }
+}
+
+/// Migrates any legacy plaintext `translator.api_key` stored inside `app_settings`
+/// into the active provider's isolated secret slot (`translator_api_key_<provider>`),
+/// clears `settings.translator.api_key` in memory, and writes back the scrubbed JSON.
+pub fn migrate_legacy_translator_api_key(db: &Database, settings: &mut AppSettings) {
+    let raw = settings.translator.api_key.trim().to_string();
+    settings.translator.api_key.clear();
+    if raw.is_empty() {
+        return;
+    }
+    let should_persist_clear =
+        if let Some(provider) = normalize_legacy_translator_provider(&settings.translator.provider)
+        {
+            let slot = format!("translator_api_key_{provider}");
+            db_secret_get(db, &slot, KEYCHAIN_SERVICE, &slot)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+                || db_secret_set(db, &slot, KEYCHAIN_SERVICE, &slot, &raw).is_ok()
+        } else {
+            // Providers without key support (e.g. mymemory): never cross-route legacy keys.
+            true
+        };
+    if should_persist_clear {
+        let _ = db.save_settings(settings);
+    }
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn probe_executable_in_dir(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if is_executable_file(&direct) {
+        return Some(direct);
+    }
     #[cfg(target_os = "windows")]
-    let probe = hidden_command("where").arg(bin).output();
-    #[cfg(not(target_os = "windows"))]
-    let probe = std::process::Command::new("which").arg(bin).output();
-    probe.map(|o| o.status.success()).unwrap_or(false)
+    {
+        if std::path::Path::new(name).extension().is_none() {
+            let pathext =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string());
+            for ext in pathext.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                let with_ext = if ext.starts_with('.') {
+                    dir.join(format!("{name}{ext}"))
+                } else {
+                    dir.join(format!("{name}.{ext}"))
+                };
+                if is_executable_file(&with_ext) {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_command_path(bin: &str) -> Option<PathBuf> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = std::path::Path::new(trimmed);
+    if candidate.is_absolute()
+        || trimmed.contains(std::path::MAIN_SEPARATOR)
+        || (cfg!(target_os = "windows") && trimmed.contains('/'))
+    {
+        if is_executable_file(candidate) {
+            return Some(candidate.to_path_buf());
+        }
+        #[cfg(target_os = "windows")]
+        if let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name()) {
+            if let Some(name_str) = name.to_str() {
+                return probe_executable_in_dir(parent, name_str);
+            }
+        }
+        return None;
+    }
+
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            if let Some(found) = probe_executable_in_dir(&dir, trimmed) {
+                return Some(found);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for dir in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/opt/local/bin",
+            "/usr/bin",
+            "/bin",
+        ] {
+            if let Some(found) = probe_executable_in_dir(std::path::Path::new(dir), trimmed) {
+                return Some(found);
+            }
+        }
+    }
+
+    None
+}
+
+pub fn command_exists(bin: &str) -> bool {
+    resolve_command_path(bin).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_command_path_handles_empty_missing_and_absolute() {
+        assert!(resolve_command_path("").is_none());
+        assert!(resolve_command_path("   ").is_none());
+        assert!(resolve_command_path("doraemon_nonexistent_binary_xyz_999").is_none());
+        assert!(!command_exists("doraemon_nonexistent_binary_xyz_999"));
+        #[cfg(unix)]
+        {
+            assert_eq!(resolve_command_path("/bin/sh"), Some(PathBuf::from("/bin/sh")));
+            assert!(command_exists("sh"));
+        }
+    }
 }

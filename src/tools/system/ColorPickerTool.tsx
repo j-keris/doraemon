@@ -13,6 +13,7 @@ import {
   Button,
   CopyButton,
   EmptyState,
+  PermissionNotice,
   SectionCard,
   ToolShell,
 } from "@/components/ui";
@@ -473,7 +474,12 @@ export default function ColorPickerTool() {
         </>
       }
     >
-      <div className="mx-auto grid max-w-6xl grid-cols-1 gap-4 lg:grid-cols-12">
+      <div className="mx-auto max-w-6xl space-y-4">
+        <PermissionNotice
+          kind="screen_recording"
+          message="未授予 macOS「屏幕录制」权限，全屏放大镜吸管可能无法读取其他应用像素。"
+        />
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         {/* Left: Selected color readout + formats */}
         <div className="space-y-4 lg:col-span-5">
           <SectionCard
@@ -673,6 +679,7 @@ export default function ColorPickerTool() {
               在画布上移动鼠标即可使用 11×11 像素放大镜定位，单击即复制 HEX 并存入历史色板。
             </p>
           </SectionCard>
+        </div>
         </div>
       </div>
     </ToolShell>

@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capability for Doraemon main and floating windows",
-  "windows": ["main", "menubar", "palette", "clipboard", "capture", "capture-*", "pin-*", "note-*"],
+  "windows": ["main", "menubar", "ibar", "palette", "clipboard", "ai-popup", "capture", "capture-*", "pin-*", "translate-*", "note-*"],
   "permissions": [
     "core:default",
     "core:window:allow-hide",

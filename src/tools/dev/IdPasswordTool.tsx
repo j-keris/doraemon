@@ -1,5 +1,5 @@
-import React, { useCallback, useMemo, useState } from "react";
-import { RefreshCw, ShieldCheck } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check, Copy, RefreshCw, ShieldCheck } from "lucide-react";
 import { Badge, Button, CopyButton, SectionCard, ToolShell } from "@/components/ui";
 import {
   DEFAULT_NANOID_ALPHABET,
@@ -13,7 +13,7 @@ import {
   generateUuidV7,
   getPasswordPool,
 } from "@/lib/devUtils";
-import { copyText } from "@/lib/tauri";
+import { copySensitiveText, copyText, isTauri } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 
 type MainTab = "id" | "password";
@@ -32,11 +32,69 @@ function strengthMeta(bits: number): { label: string; color: string; pct: number
   if (bits < 40) return { label: "极弱", color: "bg-rose-500", pct: Math.max(8, pct), tone: "red" };
   if (bits < 60) return { label: "较弱", color: "bg-amber-500", pct, tone: "amber" };
   if (bits < 80) return { label: "一般", color: "bg-yellow-500", pct, tone: "amber" };
-  if (bits < 110) return { label: "强", color: "bg-blue-500", pct, tone: "blue" };
+  if (bits < 110) return { label: "强", color: "bg-[var(--accent)]", pct, tone: "blue" };
   return { label: "极强", color: "bg-emerald-500", pct: 100, tone: "green" };
 }
 
+function SensitiveCopyButton({
+  text,
+  label = "复制",
+  copiedLabel = "已复制",
+  disabled = false,
+}: {
+  text: string;
+  label?: string;
+  copiedLabel?: string;
+  disabled?: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  const toast = useAppStore((s) => s.toast);
+  const native = isTauri();
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const handleCopy = async () => {
+    if (!text || disabled) return;
+    try {
+      const concealed = await copySensitiveText(text);
+      setCopied(true);
+      if (native) {
+        toast(
+          concealed ? "已安全复制（不写入剪贴板历史）" : "已复制",
+          concealed ? "success" : "info",
+        );
+      }
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1400);
+    } catch (e) {
+      toast(`复制失败: ${String(e)}`, "error");
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={() => void handleCopy()}
+      disabled={disabled || !text}
+      className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-color)] bg-black/[0.03] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--cindy-border-strong)] hover:bg-black/[0.06] hover:text-[var(--text-primary)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-38 dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
+    >
+      {copied ? (
+        <Check className="h-3.5 w-3.5 text-emerald-500" />
+      ) : (
+        <Copy className="h-3.5 w-3.5 opacity-80" />
+      )}
+      <span>{copied ? copiedLabel : label}</span>
+    </button>
+  );
+}
+
 export default function IdPasswordTool() {
+  const native = isTauri();
   const toast = useAppStore((s) => s.toast);
   const [tab, setTab] = useState<MainTab>("id");
 
@@ -71,6 +129,25 @@ export default function IdPasswordTool() {
       }
     },
     [toast],
+  );
+
+  const handleInterceptSecretCopy = useCallback(
+    (e: React.ClipboardEvent<HTMLElement>, fallbackText: string) => {
+      if (!native) return;
+      e.preventDefault();
+      const selected = window.getSelection()?.toString() ?? "";
+      const payload = selected || fallbackText;
+      if (!payload) return;
+      void copySensitiveText(payload)
+        .then((concealed: boolean) =>
+          toast(
+            concealed ? "已安全复制（不写入剪贴板历史）" : "已复制",
+            concealed ? "success" : "info",
+          ),
+        )
+        .catch((err: unknown) => toast(`复制失败: ${String(err)}`, "error"));
+    },
+    [native, toast],
   );
 
   const generatedIds = useMemo<{ items: string[]; error?: string }>(() => {
@@ -215,7 +292,7 @@ export default function IdPasswordTool() {
                       onClick={() => setIdKind(kind)}
                       className={`rounded-lg border px-3 py-2 text-left transition ${
                         idKind === kind
-                          ? "border-[var(--accent)] bg-blue-500/8 text-[var(--text-primary)]"
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]"
                           : "border-[var(--border-color)] bg-[var(--bg-subtle)]/50 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
                       }`}
                     >
@@ -575,10 +652,9 @@ export default function IdPasswordTool() {
                   <RefreshCw className="h-3.5 w-3.5" />
                   刷新
                 </Button>
-                <CopyButton
+                <SensitiveCopyButton
                   text={activePasswordList.join("\n")}
                   label="复制全部"
-                  size="xs"
                   disabled={activePasswordList.length === 0}
                 />
               </>
@@ -593,10 +669,13 @@ export default function IdPasswordTool() {
                     key={`${idx}-${pwd}`}
                     className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/70 px-3.5 py-2.5"
                   >
-                    <code className="min-w-0 flex-1 break-all font-mono text-[13.5px] tracking-wide text-[var(--text-primary)]">
+                    <code
+                      onCopy={(e) => handleInterceptSecretCopy(e, pwd)}
+                      className="min-w-0 flex-1 break-all font-mono text-[13.5px] tracking-wide text-[var(--text-primary)]"
+                    >
                       {pwd}
                     </code>
-                    <CopyButton text={pwd} size="xs" />
+                    <SensitiveCopyButton text={pwd} />
                   </div>
                 ))}
               </div>
