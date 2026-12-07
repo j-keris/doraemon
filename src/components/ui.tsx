@@ -655,7 +655,7 @@ export function SideDrawer({
   headerExtra,
   footer,
   width = "md",
-  backdrop = "dim",
+  backdrop = "none",
   closeOnBackdrop = true,
   children,
 }: {
@@ -699,7 +699,7 @@ export function SideDrawer({
 
   return createPortal(
     <div
-      className={`fixed inset-0 z-40 flex justify-end p-2.5 ${
+      className={`fixed inset-0 z-40 flex justify-end overflow-hidden p-2.5 ${
         isNonBlocking ? "pointer-events-none" : ""
       }`}
     >
