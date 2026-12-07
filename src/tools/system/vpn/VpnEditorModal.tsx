@@ -130,7 +130,7 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
 
         {/* Body */}
         <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
-          <div className="flex flex-1 flex-col gap-3.5 overflow-y-auto px-5 py-4">
+          <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto px-5 py-4">
             {/* Local Secret Storage Notice */}
             <AlertBanner tone="info" title="本机安全加密">
               账号与凭据通过本机 AES-256-GCM 独立密钥文件（0600 权限）加密存储，且不会包含在明文数据备份中；编辑操作仅修改本地应用副本。

@@ -11,7 +11,6 @@ import {
   Trash2,
   Unlink2,
   XCircle,
-  Zap,
 } from "lucide-react";
 import { Badge, Button, Toggle } from "@/components/ui";
 import { VPN_DETAIL_NAMES, VPN_PHASE_NAMES, VPN_STATUS_NAMES } from "@/lib/vpnUtils";
@@ -153,13 +152,6 @@ export const VpnCard = React.memo(function VpnCard({
                 {active ? `连接 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : "未在线"}
               </span>
             </span>
-
-            {p.autoReconnect && (
-              <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)]">
-                <Zap className="h-3 w-3 text-[var(--text-muted)]" />
-                <span>自动重连</span>
-              </span>
-            )}
 
             {p.phase && (
               <span

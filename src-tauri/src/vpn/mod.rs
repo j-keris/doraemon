@@ -763,7 +763,7 @@ impl VpnRuntime {
             };
             let bin_info = binary_info(candidates).await?;
             let route_table = run_cmd_stdout("/usr/sbin/netstat", &["-rn", "-f", "inet"]).await?;
-            self.assert_routes_against(db, id, &prepared.routes, &route_table)?;
+            self.assert_routes_against(db, id, &prepared.routes, true, &route_table)?;
 
             {
                 let mut map = self.sessions.lock().map_err(|e| e.to_string())?;
@@ -850,6 +850,7 @@ impl VpnRuntime {
             let mgmt_user = bundle.username.clone();
             let mgmt_pass = bundle.password.clone();
             let mgmt_auto_reconnect = profile_rec.auto_reconnect;
+            let mgmt_push_filter = prepared.push_filter.clone();
             let mut mgmt_kill_rx = kill_rx.clone();
 
             tauri::async_runtime::spawn(async move {
@@ -943,7 +944,7 @@ impl VpnRuntime {
                             let now_ms = chrono::Utc::now().timestamp_millis();
                             let push_err = profile::validate_push_reply(line).err();
                             let received_routes = if push_err.is_none() {
-                                profile::pushed_routes(line)
+                                profile::pushed_routes_filtered(line, &mgmt_push_filter)
                             } else {
                                 Vec::new()
                             };
@@ -1025,6 +1026,7 @@ impl VpnRuntime {
                                     &mgmt_db,
                                     &mgmt_id,
                                     &received_routes,
+                                    false,
                                     &table,
                                 ) {
                                     conflict_msg = Some(err);
@@ -1563,10 +1565,11 @@ impl VpnRuntime {
         db: &Database,
         id: &str,
         selected: &[String],
+        selected_is_static: bool,
         table: &str,
     ) -> Result<(), String> {
         let records = load_profiles(db).unwrap_or_default();
-        let active_peer_routes: Vec<(String, Vec<String>)> = self
+        let active_peers: Vec<(String, Vec<String>, Vec<String>)> = self
             .sessions
             .lock()
             .map(|map| {
@@ -1578,14 +1581,16 @@ impl VpnRuntime {
                         if !s.active {
                             return None;
                         }
-                        let mut combined = s.config_routes.clone();
-                        combined.extend(s.discovered_routes.clone());
-                        Some((p.name.clone(), combined))
+                        Some((
+                            p.name.clone(),
+                            s.config_routes.clone(),
+                            s.discovered_routes.clone(),
+                        ))
                     })
                     .collect()
             })
             .unwrap_or_default();
-        assert_routes(selected, &active_peer_routes, table)
+        assert_routes_with_policy(selected, selected_is_static, &active_peers, table)
     }
 }
 
@@ -1800,9 +1805,38 @@ pub fn format_sanitized_log_line(raw_line: &str) -> Option<String> {
     Some(format!("{ts} {truncated}"))
 }
 
+fn is_strict_subset(narrow: &profile::CidrRange, wide: &profile::CidrRange) -> bool {
+    narrow.start >= wide.start
+        && narrow.end <= wide.end
+        && (narrow.start != wide.start || narrow.end != wide.end)
+}
+
+// Allow longest-prefix-match coexistence only when the strictly narrower route is explicitly static.
+fn is_allowed_lpm_override(
+    a: &profile::CidrRange,
+    a_static: bool,
+    b: &profile::CidrRange,
+    b_static: bool,
+) -> bool {
+    (a_static && is_strict_subset(a, b)) || (b_static && is_strict_subset(b, a))
+}
+
 pub fn assert_routes(
     selected: &[String],
     active_peer_routes: &[(String, Vec<String>)],
+    netstat_table: &str,
+) -> Result<(), String> {
+    let peers: Vec<(String, Vec<String>, Vec<String>)> = active_peer_routes
+        .iter()
+        .map(|(name, routes)| (name.clone(), Vec::new(), routes.clone()))
+        .collect();
+    assert_routes_with_policy(selected, false, &peers, netstat_table)
+}
+
+fn assert_routes_with_policy(
+    selected: &[String],
+    selected_is_static: bool,
+    active_peers: &[(String, Vec<String>, Vec<String>)],
     netstat_table: &str,
 ) -> Result<(), String> {
     if selected.is_empty() {
@@ -1813,11 +1847,26 @@ pub fn assert_routes(
         .map(|s| Ok((s, cidr(s)?)))
         .collect::<Result<_, String>>()?;
 
-    for (peer_name, peer_routes) in active_peer_routes {
-        for (a_str, a_range) in &selected_ranges {
-            for b_str in peer_routes {
-                if let Ok(b_range) = cidr(b_str) {
-                    if overlaps(a_range, &b_range) {
+    let mut peer_static_ranges: Vec<profile::CidrRange> = Vec::new();
+    for (peer_name, peer_static, peer_pushed) in active_peers {
+        for (b_str, b_is_static) in peer_static
+            .iter()
+            .map(|r| (r, true))
+            .chain(peer_pushed.iter().map(|r| (r, false)))
+        {
+            if let Ok(b_range) = cidr(b_str) {
+                if b_is_static {
+                    peer_static_ranges.push(b_range.clone());
+                }
+                for (a_str, a_range) in &selected_ranges {
+                    if overlaps(a_range, &b_range)
+                        && !is_allowed_lpm_override(
+                            a_range,
+                            selected_is_static,
+                            &b_range,
+                            b_is_static,
+                        )
+                    {
                         return Err(format!("网段冲突：{a_str} 与 {peer_name} 的 {b_str}"));
                     }
                 }
@@ -1853,8 +1902,18 @@ pub fn assert_routes(
         let Ok(existing) = cidr(&expanded) else {
             continue;
         };
+        let existing_is_peer_static = peer_static_ranges
+            .iter()
+            .any(|p| p.start == existing.start && p.end == existing.end);
         for (_, r_range) in &selected_ranges {
-            if overlaps(r_range, &existing) {
+            if overlaps(r_range, &existing)
+                && !is_allowed_lpm_override(
+                    r_range,
+                    selected_is_static,
+                    &existing,
+                    existing_is_peer_static,
+                )
+            {
                 return Err(format!(
                     "与系统路由 {destination} 冲突，请先检查网络诊断"
                 ));
@@ -2248,6 +2307,114 @@ mod tests {
         let netstat = "Routing tables\ndefault 192.168.0.1 UGScg en0\n192.168.0/24 link#6 UCS en0\n127.0.0.1 127.0.0.1 UH lo0\n";
         assert!(assert_routes(&["192.168.0.0/24".to_string()], &[], netstat).is_err());
         assert!(assert_routes(&["192.168.3.0/24".to_string()], &[], netstat).is_ok());
+    }
+
+    #[test]
+    fn pushed_routes_respects_route_nopull_and_pull_filter_order() {
+        let push_log = ">LOG:1,I,PUSH: Received control message: 'PUSH_REPLY,route 10.20.0.0 255.255.0.0,route 192.168.3.0 255.255.255.0'";
+
+        let nopull = prepare_profile(&make_bundle(
+            "route-nopull\nroute 192.168.3.6 255.255.255.255",
+            vec![],
+        ))
+        .unwrap();
+        assert_eq!(nopull.routes, vec!["192.168.3.6/32"]);
+        assert!(profile::pushed_routes_filtered(push_log, &nopull.push_filter).is_empty());
+
+        // Exact full-segment match at end of single-quoted PUSH_REPLY keeps other pushed routes.
+        let ignore_subnet = prepare_profile(&make_bundle(
+            "pull-filter ignore \"route 192.168.3.0 255.255.255.0\"\nroute 192.168.3.6 255.255.255.255",
+            vec![],
+        ))
+        .unwrap();
+        assert_eq!(
+            profile::pushed_routes_filtered(push_log, &ignore_subnet.push_filter),
+            vec!["10.20.0.0/16"]
+        );
+
+        // First matching pull-filter wins: accept before broader ignore preserves the route.
+        let accept_then_ignore = prepare_profile(&make_bundle(
+            "pull-filter accept \"route 10.20.0.0\"\npull-filter ignore \"route \"",
+            vec![],
+        ))
+        .unwrap();
+        assert_eq!(
+            profile::pushed_routes_filtered(push_log, &accept_then_ignore.push_filter),
+            vec!["10.20.0.0/16"]
+        );
+    }
+
+    #[test]
+    fn assert_routes_allows_explicit_static_lpm_override_in_both_orders() {
+        // Order 1: Git VPN pushes 192.168.3.0/24 first, then Deploy VPN adds static 192.168.3.6/32.
+        let git_peer = vec![(
+            "GitVPN".to_string(),
+            vec![],
+            vec!["192.168.3.0/24".to_string()],
+        )];
+        let netstat_with_git = "Routing tables\n192.168.3/24 10.8.0.1 UGSc utun4\n";
+        assert!(assert_routes_with_policy(
+            &["192.168.3.6/32".to_string()],
+            true,
+            &git_peer,
+            netstat_with_git,
+        )
+        .is_ok());
+
+        // Order 2: Deploy VPN adds static 192.168.3.6/32 first, then Git VPN pushes 192.168.3.0/24.
+        let deploy_peer = vec![(
+            "DeployVPN".to_string(),
+            vec!["192.168.3.6/32".to_string()],
+            vec![],
+        )];
+        let netstat_with_deploy = "Routing tables\n192.168.3.6 10.9.0.1 UGHS utun5\n";
+        assert!(assert_routes_with_policy(
+            &["192.168.3.0/24".to_string()],
+            false,
+            &deploy_peer,
+            netstat_with_deploy,
+        )
+        .is_ok());
+
+        // Exact duplicates remain rejected even when static.
+        assert!(assert_routes_with_policy(
+            &["192.168.3.6/32".to_string()],
+            true,
+            &deploy_peer,
+            netstat_with_deploy,
+        )
+        .is_err());
+        assert!(assert_routes_with_policy(
+            &["192.168.3.0/24".to_string()],
+            true,
+            &[],
+            netstat_with_git,
+        )
+        .is_err());
+
+        // Server-pushed narrower route inside peer static/pushed subnet remains rejected.
+        let static_wide_peer = vec![(
+            "WideVPN".to_string(),
+            vec!["192.168.3.0/24".to_string()],
+            vec![],
+        )];
+        assert!(assert_routes_with_policy(
+            &["192.168.3.6/32".to_string()],
+            false,
+            &static_wide_peer,
+            "",
+        )
+        .is_err());
+
+        // Non-peer system host route (e.g. local LAN gateway) is still rejected by broader route.
+        let netstat_lan_host = "Routing tables\n192.168.3.1 aa:bb:cc:dd:ee:ff UHLWIir en0\n";
+        assert!(assert_routes_with_policy(
+            &["192.168.3.0/24".to_string()],
+            false,
+            &[],
+            netstat_lan_host,
+        )
+        .is_err());
     }
 
     #[test]

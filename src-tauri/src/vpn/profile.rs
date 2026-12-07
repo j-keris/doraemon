@@ -46,11 +46,39 @@ pub struct CidrRange {
     pub value: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullFilterAction {
+    Accept,
+    Ignore,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PushRouteFilter {
+    pub route_nopull: bool,
+    pub filters: Vec<(PullFilterAction, String)>,
+}
+
+impl PushRouteFilter {
+    pub fn ignores_route(&self, raw_segment: &str) -> bool {
+        if self.route_nopull {
+            return true;
+        }
+        // OpenVPN evaluates pull-filter rules in order; first prefix match wins.
+        for (action, prefix) in &self.filters {
+            if !prefix.is_empty() && raw_segment.starts_with(prefix.as_str()) {
+                return matches!(action, PullFilterAction::Ignore);
+            }
+        }
+        false
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PreparedProfile {
     pub config: String,
     pub routes: Vec<String>,
     pub warnings: Vec<String>,
+    pub push_filter: PushRouteFilter,
 }
 
 #[derive(Debug, Clone)]
@@ -458,6 +486,7 @@ pub fn prepare_profile(bundle: &VpnBundle) -> Result<PreparedProfile, String> {
     let mut output: Vec<String> = Vec::new();
     let mut static_routes: Vec<String> = Vec::new();
     let mut seen_routes: HashSet<String> = HashSet::new();
+    let mut push_filter = PushRouteFilter::default();
     let mut in_block = false;
 
     for line in normalized.config.trim().split('\n') {
@@ -490,6 +519,18 @@ pub fn prepare_profile(bundle: &VpnBundle) -> Result<PreparedProfile, String> {
             validate_ipv4_ifconfig_args(eff_args)?;
         } else if eff_opt == "ifconfig-ipv6" {
             validate_ipv6_ifconfig_args(eff_args)?;
+        } else if eff_opt == "route-nopull" {
+            push_filter.route_nopull = true;
+        } else if eff_opt == "pull-filter" && eff_args.len() == 2 {
+            match eff_args[0].as_str() {
+                "accept" => push_filter
+                    .filters
+                    .push((PullFilterAction::Accept, eff_args[1].clone())),
+                "ignore" | "reject" => push_filter
+                    .filters
+                    .push((PullFilterAction::Ignore, eff_args[1].clone())),
+                _ => {}
+            }
         }
         if option == "auth-user-pass" {
             output.push("auth-user-pass".to_string());
@@ -537,6 +578,7 @@ pub fn prepare_profile(bundle: &VpnBundle) -> Result<PreparedProfile, String> {
         config: format!("{}\n", final_lines.join("\n")),
         routes: static_routes,
         warnings: Vec::new(),
+        push_filter,
     })
 }
 
@@ -607,14 +649,34 @@ pub fn consume_line(state: &mut TunnelMetricsState, line: &str, now_ms: i64) {
     }
 }
 
+fn extract_push_reply_tail(line: &str) -> Option<&str> {
+    let idx = line.find("PUSH_REPLY,")?;
+    let raw_tail = &line[idx + "PUSH_REPLY,".len()..];
+    let tail = if idx > 0 && line.as_bytes()[idx - 1] == b'\'' {
+        raw_tail.rsplit_once('\'').map(|(s, _)| s).unwrap_or(raw_tail)
+    } else {
+        raw_tail.trim_end_matches('\'')
+    };
+    Some(tail)
+}
+
 pub fn pushed_routes(line: &str) -> Vec<String> {
-    let Some(idx) = line.find("PUSH_REPLY,") else {
+    pushed_routes_filtered(line, &PushRouteFilter::default())
+}
+
+pub fn pushed_routes_filtered(line: &str, filter: &PushRouteFilter) -> Vec<String> {
+    if filter.route_nopull {
+        return Vec::new();
+    }
+    let Some(tail) = extract_push_reply_tail(line) else {
         return Vec::new();
     };
-    let tail = &line[idx + "PUSH_REPLY,".len()..];
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     for segment in tail.split(',') {
+        if filter.ignores_route(segment) {
+            continue;
+        }
         let Some(after_route) = segment.strip_prefix("route ") else {
             continue;
         };
@@ -668,14 +730,8 @@ fn ignored_by_safeguard_pull_filter(raw_segment: &str) -> bool {
 /// plus RFC1918 IPv4, IPv6 ULA routes, and IPv6 ULA/link-local `ifconfig-ipv6`;
 /// rejects evasion variants, split public routes, malformed entries, and Tailscale (`100.64.0.0/10`).
 pub fn validate_push_reply(line: &str) -> Result<(), String> {
-    let Some(idx) = line.find("PUSH_REPLY,") else {
+    let Some(tail) = extract_push_reply_tail(line) else {
         return Ok(());
-    };
-    let raw_tail = &line[idx + "PUSH_REPLY,".len()..];
-    let tail = if idx > 0 && line.as_bytes()[idx - 1] == b'\'' {
-        raw_tail.rsplit_once('\'').map(|(s, _)| s).unwrap_or(raw_tail)
-    } else {
-        raw_tail.trim_end_matches('\'')
     };
     for segment in tail.split(',') {
         if ignored_by_safeguard_pull_filter(segment) {
