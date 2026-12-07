@@ -45,3 +45,10 @@ notify = "8"
 walkdir = "2"
 globset = "0.4"
 unicode-normalization = "0.1"
+
+[profile.dev]
+# Trim DWARF symbols to keep target/debug small while preserving panic file:line backtraces.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

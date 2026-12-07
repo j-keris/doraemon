@@ -673,6 +673,35 @@ export function SideDrawer({
 }) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const [mounted, setMounted] = useState(open);
+  const [visible, setVisible] = useState(false);
+
+  useLayoutEffect(() => {
+    if (open && !mounted) setMounted(true);
+  }, [open, mounted]);
+
+  useEffect(() => {
+    if (open) {
+      if (!mounted) return;
+      // Wait two frames so WebKit commits the off-screen layer before transitioning.
+      let raf2 = 0;
+      const raf1 = window.requestAnimationFrame(() => {
+        raf2 = window.requestAnimationFrame(() => setVisible(true));
+      });
+      return () => {
+        window.cancelAnimationFrame(raf1);
+        if (raf2) window.cancelAnimationFrame(raf2);
+      };
+    }
+    if (!mounted) return;
+    setVisible(false);
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      setMounted(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setMounted(false), 380);
+    return () => window.clearTimeout(timer);
+  }, [open, mounted]);
 
   useEffect(() => {
     if (!open) return;
@@ -686,7 +715,7 @@ export function SideDrawer({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open]);
 
-  if (!open || typeof document === "undefined") return null;
+  if (!mounted || typeof document === "undefined") return null;
 
   const widthClass = {
     sm: "max-w-[380px]",
@@ -699,14 +728,17 @@ export function SideDrawer({
 
   return createPortal(
     <div
-      className={`fixed inset-0 z-40 flex justify-end overflow-hidden p-2.5 ${
-        isNonBlocking ? "pointer-events-none" : ""
-      }`}
+      aria-hidden={!open || undefined}
+      className={`fixed inset-0 flex justify-end overflow-hidden p-2.5 ${
+        open ? "z-[41]" : "z-40"
+      } ${isNonBlocking || !open ? "pointer-events-none" : ""}`}
     >
       {!isNonBlocking && (
         <div
           aria-hidden="true"
-          className="overlay-fade-animate fixed inset-0 bg-black/28 backdrop-blur-[4px] dark:bg-black/56"
+          className={`fixed inset-0 bg-black/28 backdrop-blur-[4px] transition-opacity duration-300 ease-out dark:bg-black/56 ${
+            visible ? "opacity-100" : "pointer-events-none opacity-0"
+          }`}
           onMouseDown={() => {
             if (closeOnBackdrop) onClose();
           }}
@@ -716,7 +748,15 @@ export function SideDrawer({
         role="dialog"
         aria-modal={!isNonBlocking}
         aria-label={title}
-        className={`drawer-slide-right-animate pointer-events-auto relative flex h-full w-full flex-col overflow-hidden rounded-[20px] border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--panel-shadow)] ${widthClass}`}
+        data-open={visible ? "true" : "false"}
+        onTransitionEnd={(e) => {
+          if (!open && e.target === e.currentTarget && e.propertyName === "transform") {
+            setMounted(false);
+          }
+        }}
+        className={`drawer-slide-right relative flex h-full w-full flex-col overflow-hidden rounded-[20px] border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--panel-shadow)] ${
+          open ? "pointer-events-auto" : "pointer-events-none"
+        } ${widthClass}`}
       >
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-3.5">
           <div className="flex min-w-0 items-center gap-2.5">
