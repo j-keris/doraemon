@@ -43,7 +43,7 @@ function makeSampleCanvasDataUrl(): string {
   ctx.shadowBlur = 24;
   ctx.fillRect(100, 72, 760, 396);
   ctx.shadowBlur = 0;
-  ctx.fillStyle = "#0071e3";
+  ctx.fillStyle = "#2563eb";
   ctx.fillRect(100, 72, 760, 54);
   ctx.fillStyle = "#ffffff";
   ctx.font = "600 20px -apple-system, sans-serif";
@@ -359,19 +359,24 @@ export default function ScreenshotTool() {
           setDragOver(false);
           void handleFiles(e.dataTransfer.files);
         }}
-        className="flex h-full min-h-0 flex-col"
+        className="flex h-full min-h-0 flex-col gap-3"
       >
-        <NativeOnlyNotice message="浏览器预览模式支持拖放/上传本地图片、⌘V 粘贴图片或加载示例画布进行完整 Canvas 标注与 PNG 导出。" />
+        {!isTauri() && (
+          <div className="shrink-0 [&>div]:mb-0">
+            <NativeOnlyNotice message="浏览器预览模式支持拖放/上传本地图片、⌘V 粘贴图片或加载示例画布进行完整 Canvas 标注与 PNG 导出。" />
+          </div>
+        )}
         <PermissionNotice
           kind="screen_recording"
           message="未授予 macOS「屏幕录制」权限，区域 / 窗口 / 全屏截图可能无法捕获屏幕画面。"
-          className="mb-3"
+          className="shrink-0"
         />
 
         {imageDataUrl ? (
           <AnnotationCanvas
             ref={canvasHandleRef}
             imageDataUrl={imageDataUrl}
+            className="min-h-0 flex-1"
             onImageCropped={(next) => {
               setImageDataUrl(next);
               toast("裁剪已应用", "success");
@@ -401,8 +406,9 @@ export default function ScreenshotTool() {
                 <button
                   type="button"
                   title="清空画布"
+                  aria-label="清空画布"
                   onClick={() => setImageDataUrl(null)}
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-rose-500"
+                  className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-rose-500/10 hover:text-rose-500"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
@@ -411,36 +417,44 @@ export default function ScreenshotTool() {
           />
         ) : (
           <div
-            className={`flex min-h-0 flex-1 flex-col items-center justify-center rounded-2xl border-2 border-dashed p-8 text-center transition-colors ${
+            className={`flex min-h-0 flex-1 flex-col items-center justify-center rounded-xl border border-dashed p-8 text-center transition-colors ${
               dragOver
-                ? "border-[var(--accent)] bg-[var(--accent)]/6"
-                : "border-[var(--border-color)] bg-[var(--bg-surface)]/60"
+                ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                : "border-[var(--border-color)] bg-[var(--bg-surface)]/70"
             }`}
           >
-            <div className="mb-4 inline-flex h-14 w-14 items-center justify-center rounded-2xl border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--accent)]">
-              <Scissors className="h-7 w-7" />
+            <div className="mb-4 inline-flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--accent)]">
+              <Scissors className="h-6 w-6" />
             </div>
-            <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
+            <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">
               开始截图或拖入图片标注
             </h2>
-            <p className="mt-1.5 max-w-md text-[12.5px] text-[var(--text-muted)]">
-              支持拖放 PNG/JPG/WebP 图片、按 <kbd className="rounded border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px]">⌘V</kbd> 直接粘贴剪贴板图片，或调用原生截屏。
+            <p className="mt-1.5 max-w-md text-[12.5px] leading-relaxed text-[var(--text-muted)]">
+              支持拖放 PNG/JPG/WebP 图片、按{" "}
+              <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px]">
+                ⌘V
+              </kbd>{" "}
+              直接粘贴剪贴板图片，或调用原生截屏。
             </p>
             <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-              <Button variant="primary" onClick={() => void handleOpenOverlay()}>
+              <Button size="sm" variant="primary" onClick={() => void handleOpenOverlay()}>
                 <Scissors className="h-3.5 w-3.5" />
                 {isTauri() ? "全屏遮罩选区" : "加载示例画布"}
               </Button>
-              <Button variant="secondary" onClick={() => fileInputRef.current?.click()}>
+              <Button size="sm" variant="secondary" onClick={() => fileInputRef.current?.click()}>
                 <ImagePlus className="h-3.5 w-3.5" />
                 选择本地图片
               </Button>
-              <Button variant="secondary" onClick={() => void handlePasteFromClipboard()}>
+              <Button size="sm" variant="secondary" onClick={() => void handlePasteFromClipboard()}>
                 <ClipboardPaste className="h-3.5 w-3.5" />
                 粘贴剪贴板图片
               </Button>
               {isTauri() && (
-                <Button variant="ghost" onClick={() => setImageDataUrl(makeSampleCanvasDataUrl())}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setImageDataUrl(makeSampleCanvasDataUrl())}
+                >
                   <Sparkles className="h-3.5 w-3.5" />
                   示例画布
                 </Button>

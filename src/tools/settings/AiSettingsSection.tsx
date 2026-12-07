@@ -1,53 +1,34 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  AppWindow,
   ArrowRight,
-  CheckCircle2,
+  Check,
   Eye,
   EyeOff,
   KeyRound,
   Loader2,
   Plus,
   RefreshCw,
-  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
   X,
 } from "lucide-react";
-import { Badge, Button, SectionCard } from "@/components/ui";
+import {
+  AlertBanner,
+  Badge,
+  Button,
+  SearchInput,
+  SectionCard,
+  SegmentedControl,
+  SideDrawer,
+  Toggle,
+} from "@/components/ui";
 import { AI_ENDPOINT_PRESETS, isLocalEndpointUrl } from "@/lib/aiPresets";
+import { formatShortcutDisplay } from "@/lib/shortcut";
 import { api, isTauri } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
-import type { AiKeyStatus, AiTestResult } from "@/types/tools";
-
-function AiToggle({
-  checked,
-  onChange,
-  label,
-}: {
-  checked: boolean;
-  onChange: (next: boolean) => void;
-  label: string;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-[22px] w-[38px] shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors ${
-        checked ? "bg-[var(--accent)]" : "bg-black/15 dark:bg-white/18"
-      }`}
-    >
-      <span
-        className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform ${
-          checked ? "translate-x-[18px]" : "translate-x-[2px]"
-        }`}
-      />
-    </button>
-  );
-}
+import type { AiKeyStatus, AiTestResult, SelectableAppInfo } from "@/types/tools";
 
 export function AiSettingsSection({
   isMac,
@@ -79,7 +60,12 @@ export function AiSettingsSection({
   const [modelList, setModelList] = useState<string[]>([]);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<AiTestResult | null>(null);
-  const [ignoredInput, setIgnoredInput] = useState("");
+  const [appInput, setAppInput] = useState("");
+  const [appPickerOpen, setAppPickerOpen] = useState(false);
+  const [appPickerQuery, setAppPickerQuery] = useState("");
+  const [loadingApps, setLoadingApps] = useState(false);
+  const [installedApps, setInstalledApps] = useState<SelectableAppInfo[]>([]);
+  const [appIcons, setAppIcons] = useState<Record<string, string>>({});
 
   useEffect(() => {
     setBaseUrl(ai.baseUrl);
@@ -107,14 +93,48 @@ export function AiSettingsSection({
   const saveEndpointConfig = async (nextUrl = baseUrl, nextModel = model) => {
     const cleanUrl = nextUrl.trim() || "https://api.openai.com/v1";
     const cleanModel = nextModel.trim() || "gpt-4o-mini";
-    await updateSettings({
+    const pendingKey = apiKeyDraft.trim();
+    let effectiveHasKey = keyStatus.hasKey;
+
+    if (native && pendingKey) {
+      setSavingKey(true);
+      try {
+        const st = await api.saveAiApiKey(pendingKey);
+        setKeyStatus(st);
+        setApiKeyDraft("");
+        setShowKey(false);
+        effectiveHasKey = st.hasKey;
+      } catch (err) {
+        toast(`保存 API Key 失败: ${String(err)}`, "error");
+        return;
+      } finally {
+        setSavingKey(false);
+      }
+    }
+
+    const autoBindTranslator =
+      settings.translator.provider === "mymemory" &&
+      (effectiveHasKey || isLocalEndpointUrl(cleanUrl));
+    const ok = await updateSettings({
       ai: {
         ...ai,
         baseUrl: cleanUrl,
         model: cleanModel,
       },
+      ...(autoBindTranslator
+        ? { translator: { ...settings.translator, provider: "ai", apiKey: "" } }
+        : {}),
     });
-    toast("已保存 AI 接口配置", "success");
+    if (ok) {
+      toast(
+        autoBindTranslator
+          ? "已保存 AI 配置，快捷翻译已自动切换为全局 AI"
+          : pendingKey
+            ? "已保存 AI 接口、模型与密钥配置"
+            : "已保存 AI 接口配置",
+        "success",
+      );
+    }
   };
 
   const handleSaveApiKey = async () => {
@@ -133,10 +153,27 @@ export function AiSettingsSection({
       setKeyStatus(st);
       setApiKeyDraft("");
       setShowKey(false);
+      // Persist any edited Base URL / Model at the same time and auto-link default MyMemory translator.
+      const cleanUrl = baseUrl.trim() || "https://api.openai.com/v1";
+      const cleanModel = model.trim() || "gpt-4o-mini";
+      const needEndpointSave = cleanUrl !== ai.baseUrl || cleanModel !== ai.model;
+      const autoBindTranslator = settings.translator.provider === "mymemory";
+      if (needEndpointSave || autoBindTranslator) {
+        await updateSettings({
+          ...(needEndpointSave ? { ai: { ...ai, baseUrl: cleanUrl, model: cleanModel } } : {}),
+          ...(autoBindTranslator
+            ? { translator: { ...settings.translator, provider: "ai", apiKey: "" } }
+            : {}),
+        });
+      }
       toast(
-        st.storage === "keychain"
-          ? "API Key 已加密存入 macOS 钥匙串"
-          : "API Key 已保存到本地独立配置",
+        autoBindTranslator
+          ? st.storage === "keychain"
+            ? "API Key 已加密存入钥匙串，快捷翻译已自动启用全局 AI"
+            : "API Key 已保存，快捷翻译已自动启用全局 AI"
+          : st.storage === "keychain"
+            ? "API Key 已加密存入 macOS 钥匙串"
+            : "API Key 已保存到本地独立配置",
         "success",
       );
     } catch (err) {
@@ -163,19 +200,25 @@ export function AiSettingsSection({
 
   const handleImportFromTranslator = async () => {
     const tr = settings.translator;
-    const importedUrl = (tr.apiUrl || "https://api.openai.com/v1")
-      .trim()
-      .replace(/\/chat\/completions\/?$/i, "");
-    const importedModel = tr.model?.trim() || "gpt-4o-mini";
+    const isOpenAiLike = tr.provider === "openai" || tr.provider === "ollama";
+    const importedUrl = isOpenAiLike
+      ? (tr.apiUrl || "https://api.openai.com/v1")
+          .trim()
+          .replace(/\/chat\/completions\/?$/i, "")
+      : ai.baseUrl || "https://api.openai.com/v1";
+    const importedModel = isOpenAiLike
+      ? tr.model?.trim() || "gpt-4o-mini"
+      : ai.model || "gpt-4o-mini";
     setBaseUrl(importedUrl);
     setModel(importedModel);
-    await updateSettings({
+    const ok = await updateSettings({
       ai: {
         ...ai,
         baseUrl: importedUrl,
         model: importedModel,
       },
     });
+    if (!ok) return;
     if (native && hasTranslatorOpenAiKey) {
       try {
         const st = await api.importAiKeyFromTranslator();
@@ -256,47 +299,140 @@ export function AiSettingsSection({
     }
   };
 
-  const handleAddIgnoredApp = async () => {
-    const clean = ignoredInput.trim();
-    if (!clean) return;
-    if (ai.selectionIgnoredApps.some((a) => a.toLowerCase() === clean.toLowerCase())) {
-      setIgnoredInput("");
-      return;
+  const selectionAppMode: "blacklist" | "whitelist" =
+    ai.selectionAppMode === "whitelist" ? "whitelist" : "blacklist";
+  const activeAppList =
+    selectionAppMode === "whitelist"
+      ? ai.selectionAllowedApps ?? []
+      : ai.selectionIgnoredApps ?? [];
+
+  const updateActiveAppList = useCallback(
+    async (nextList: string[]) => {
+      await updateSettings({
+        ai:
+          selectionAppMode === "whitelist"
+            ? { ...ai, selectionAllowedApps: nextList }
+            : { ...ai, selectionIgnoredApps: nextList },
+      });
+    },
+    [ai, selectionAppMode, updateSettings],
+  );
+
+  const loadSelectableApps = useCallback(async () => {
+    if (!native) return;
+    setLoadingApps(true);
+    try {
+      const apps = await api.listSelectableApps();
+      setInstalledApps(apps);
+      if (isMac) {
+        const bundleIds = Array.from(
+          new Set(apps.map((a) => a.bundleId).filter((b) => b.length > 0)),
+        ).slice(0, 256);
+        for (let i = 0; i < bundleIds.length; i += 64) {
+          const chunk = bundleIds.slice(i, i + 64);
+          const icons = await api.getClipboardAppIcons(chunk).catch(() => ({}));
+          if (icons && typeof icons === "object") {
+            setAppIcons((prev) => ({ ...prev, ...icons }));
+          }
+        }
+      }
+    } catch (err) {
+      toast(`读取本机应用列表失败: ${String(err)}`, "error");
+    } finally {
+      setLoadingApps(false);
     }
-    await updateSettings({
-      ai: {
-        ...ai,
-        selectionIgnoredApps: [...ai.selectionIgnoredApps, clean],
-      },
-    });
-    setIgnoredInput("");
+  }, [isMac, native, toast]);
+
+  useEffect(() => {
+    if (appPickerOpen && native && installedApps.length === 0 && !loadingApps) {
+      void loadSelectableApps();
+    }
+  }, [appPickerOpen, installedApps.length, loadSelectableApps, loadingApps, native]);
+
+  const appByEntryKey = useMemo(() => {
+    const map = new Map<string, SelectableAppInfo>();
+    for (const item of installedApps) {
+      if (item.bundleId) map.set(item.bundleId.toLowerCase(), item);
+      if (item.name) map.set(item.name.toLowerCase(), item);
+    }
+    return map;
+  }, [installedApps]);
+
+  const isAppSelected = useCallback(
+    (app: SelectableAppInfo) => {
+      const nameLow = app.name.trim().toLowerCase();
+      const bundleLow = app.bundleId.trim().toLowerCase();
+      return activeAppList.some((entry) => {
+        const t = entry.trim().toLowerCase();
+        return (bundleLow && t === bundleLow) || (nameLow && t === nameLow);
+      });
+    },
+    [activeAppList],
+  );
+
+  const handleToggleSelectableApp = async (app: SelectableAppInfo) => {
+    const nameLow = app.name.trim().toLowerCase();
+    const bundleLow = app.bundleId.trim().toLowerCase();
+    const exists = isAppSelected(app);
+    if (exists) {
+      const next = activeAppList.filter((entry) => {
+        const t = entry.trim().toLowerCase();
+        return !(
+          (bundleLow && t === bundleLow) ||
+          (nameLow && t === nameLow)
+        );
+      });
+      await updateActiveAppList(next);
+    } else {
+      const value = app.bundleId.trim() || app.name.trim();
+      if (!value) return;
+      await updateActiveAppList([...activeAppList, value]);
+    }
   };
 
-  const handleRemoveIgnoredApp = async (target: string) => {
-    await updateSettings({
-      ai: {
-        ...ai,
-        selectionIgnoredApps: ai.selectionIgnoredApps.filter((a) => a !== target),
-      },
-    });
+  const handleAddCustomApp = async () => {
+    const clean = appInput.trim();
+    if (!clean) return;
+    if (activeAppList.some((a) => a.toLowerCase() === clean.toLowerCase())) {
+      setAppInput("");
+      return;
+    }
+    await updateActiveAppList([...activeAppList, clean]);
+    setAppInput("");
   };
+
+  const handleRemoveAppEntry = async (target: string) => {
+    await updateActiveAppList(activeAppList.filter((a) => a !== target));
+  };
+
+  const filteredSelectableApps = useMemo(() => {
+    const q = appPickerQuery.trim().toLowerCase();
+    if (!q) return installedApps;
+    return installedApps.filter(
+      (a) =>
+        a.name.toLowerCase().includes(q) || a.bundleId.toLowerCase().includes(q),
+    );
+  }, [appPickerQuery, installedApps]);
 
   const endpointDirty = baseUrl.trim() !== ai.baseUrl || model.trim() !== ai.model;
   const hasTranslatorOpenAi = native
     ? hasTranslatorOpenAiKey
     : Boolean(settings.translator.apiKey?.trim());
   const isLocal = isLocalEndpointUrl(baseUrl);
-  const shortcutText = settings.shortcuts.ai_analyze || "CmdOrCtrl+Shift+E";
+  const shortcutText = formatShortcutDisplay(
+    settings.shortcuts.ai_analyze || "CmdOrCtrl+Shift+E",
+    isMac,
+  );
 
   return (
     <div className="space-y-4">
       <SectionCard
-        title="OpenAI 兼容接口（极简配置）"
+        title="全局 AI 接口配置（OpenAI 兼容）"
         extra={
           <div className="flex items-center gap-1.5">
             {hasTranslatorOpenAi && (
               <Button size="xs" variant="ghost" onClick={() => void handleImportFromTranslator()}>
-                从翻译设置导入
+                从独立翻译导入
               </Button>
             )}
             <Button
@@ -316,6 +452,11 @@ export function AiSettingsSection({
         }
       >
         <div className="space-y-4">
+          <p className="text-[12px] leading-relaxed text-[var(--text-muted)]">
+            此处配置为全局 AI 模型，统一供 <strong className="text-[var(--text-primary)]">AI 划词分析</strong>、
+            <strong className="text-[var(--text-primary)]">浏览器扩展网页翻译</strong> 与{" "}
+            <strong className="text-[var(--text-primary)]">快捷翻译（全局 AI 模式）</strong> 共用，无需重复配置。
+          </p>
           {/* Quick endpoint presets */}
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="mr-1 text-[11.5px] text-[var(--text-muted)]">快捷预设:</span>
@@ -334,10 +475,10 @@ export function AiSettingsSection({
                     setModelList([]);
                     setTestResult(null);
                   }}
-                  className={`cursor-pointer rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                  className={`inline-flex h-7 cursor-pointer items-center rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors ${
                     active
-                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                      : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--cindy-border-strong)] hover:text-[var(--text-primary)]"
+                      ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                      : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   }`}
                 >
                   {preset.label}
@@ -348,7 +489,7 @@ export function AiSettingsSection({
 
           {/* Base URL */}
           <div className="space-y-1.5">
-            <label className="block text-[12px] font-medium text-[var(--text-primary)]">
+            <label className="block text-[12.5px] font-medium text-[var(--text-primary)]">
               Base URL
             </label>
             <input
@@ -356,19 +497,29 @@ export function AiSettingsSection({
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
               placeholder="https://api.openai.com/v1"
-              className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[12px] text-[var(--text-primary)]"
+              className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
             />
-            <p className="text-[11px] text-[var(--text-muted)]">
-              支持填写 <code className="font-mono">.../v1</code> 或完整{" "}
-              <code className="font-mono">.../v1/chat/completions</code>，后端会自动规范化；本机{" "}
-              <code className="font-mono">127.0.0.1 / localhost</code>（如 Ollama 或本地代理）允许留空 API Key。
+            <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+              支持填写{" "}
+              <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                .../v1
+              </code>{" "}
+              或完整{" "}
+              <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                .../v1/chat/completions
+              </code>
+              ，后端会自动规范化；本机{" "}
+              <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                127.0.0.1 / localhost
+              </code>
+              （如 Ollama 或本地代理）允许留空 API Key。
             </p>
           </div>
 
           {/* Model */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <label className="text-[12px] font-medium text-[var(--text-primary)]">
+              <label className="text-[12.5px] font-medium text-[var(--text-primary)]">
                 模型名称 (Model)
               </label>
               <Button
@@ -391,7 +542,7 @@ export function AiSettingsSection({
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
                 placeholder="gpt-4o-mini"
-                className="min-w-[200px] flex-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[12px] text-[var(--text-primary)]"
+                className="h-8 min-w-[200px] flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
               />
               {modelList.length > 0 && (
                 <select
@@ -399,7 +550,7 @@ export function AiSettingsSection({
                   onChange={(e) => {
                     if (e.target.value) setModel(e.target.value);
                   }}
-                  className="max-w-[240px] rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-[12px] text-[var(--text-primary)]"
+                  className="h-8 max-w-[240px] rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 font-mono text-[12px] text-[var(--text-primary)]"
                 >
                   <option value="">选择已拉取模型 ({modelList.length})</option>
                   {modelList.map((id) => (
@@ -410,6 +561,7 @@ export function AiSettingsSection({
                 </select>
               )}
               <Button
+                size="sm"
                 variant={endpointDirty ? "primary" : "secondary"}
                 onClick={() => void saveEndpointConfig()}
               >
@@ -419,11 +571,13 @@ export function AiSettingsSection({
           </div>
 
           {/* API Key stored independently in Keychain */}
-          <div className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--cindy-surface-hover-soft)] p-3.5">
+          <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <KeyRound className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                <span className="text-[12px] font-medium text-[var(--text-primary)]">API Key</span>
+                <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                  API Key
+                </span>
                 {keyStatus.hasKey ? (
                   <Badge tone="green" className="gap-1">
                     <ShieldCheck className="h-3 w-3" />
@@ -440,7 +594,7 @@ export function AiSettingsSection({
               </Badge>
             </div>
 
-            <div className="mt-2 flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <div className="relative min-w-[220px] flex-1">
                 <input
                   type={showKey ? "text" : "password"}
@@ -449,18 +603,19 @@ export function AiSettingsSection({
                   placeholder={keyStatus.hasKey ? "输入新密钥以覆盖现有 Key…" : "sk-..."}
                   autoComplete="off"
                   spellCheck={false}
-                  className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2 pr-9 font-mono text-[12px] text-[var(--text-primary)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 pr-9 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                 />
                 <button
                   type="button"
                   onClick={() => setShowKey((v) => !v)}
                   aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
-                  className="absolute top-1/2 right-2.5 -translate-y-1/2 cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  className="absolute top-1/2 right-1.5 inline-flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                 </button>
               </div>
               <Button
+                size="sm"
                 variant="primary"
                 disabled={savingKey || !apiKeyDraft.trim()}
                 onClick={() => void handleSaveApiKey()}
@@ -469,6 +624,7 @@ export function AiSettingsSection({
               </Button>
               {keyStatus.hasKey && (
                 <Button
+                  size="sm"
                   variant="ghost"
                   disabled={savingKey}
                   onClick={() => void handleClearApiKey()}
@@ -478,25 +634,14 @@ export function AiSettingsSection({
                 </Button>
               )}
             </div>
-            <p className="text-[11px] text-[var(--text-muted)]">
+            <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
               API Key 与常规配置完全隔离，不会写入明文设置 JSON，也不会随「数据与备份」导出。
             </p>
           </div>
 
           {/* Connection test feedback */}
           {testResult && (
-            <div
-              className={`flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[12px] ${
-                testResult.ok
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                  : "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
-              }`}
-            >
-              {testResult.ok ? (
-                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-              ) : (
-                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-              )}
+            <AlertBanner tone={testResult.ok ? "success" : "error"}>
               <div className="min-w-0 break-all">
                 {testResult.ok ? (
                   <span>
@@ -507,7 +652,7 @@ export function AiSettingsSection({
                   <span>{testResult.error || "连接失败"}</span>
                 )}
               </div>
-            </div>
+            </AlertBanner>
           )}
         </div>
       </SectionCard>
@@ -527,130 +672,323 @@ export function AiSettingsSection({
       >
         <div className="space-y-4">
           {isMac && accessibilityStatus === "denied" && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-[12px] text-amber-800 dark:text-amber-300">
-              <span className="flex items-center gap-2">
-                <ShieldAlert className="h-4 w-4 shrink-0" />
-                macOS 全局划词取词与自动粘贴需要「辅助功能」权限
-              </span>
-              <Button size="xs" variant="secondary" onClick={onOpenAccessibility}>
-                前往权限设置
-                <ArrowRight className="h-3 w-3" />
-              </Button>
-            </div>
+            <AlertBanner
+              tone="warning"
+              action={
+                <Button size="xs" variant="secondary" onClick={onOpenAccessibility}>
+                  前往权限设置
+                  <ArrowRight className="h-3 w-3" />
+                </Button>
+              }
+            >
+              macOS 全局划词取词与自动粘贴需要「辅助功能」权限
+            </AlertBanner>
           )}
 
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                鼠标划词松手自动弹出迷你浮条
+          <div className="divide-y divide-[var(--border-subtle)]">
+            <div className="flex items-center justify-between gap-4 py-3.5 first:pt-0 last:pb-0">
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                  鼠标划词松手自动弹出迷你浮条
+                </div>
+                <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                  在其他应用中拖选文本或双击/三击选词后，在光标上方弹出不抢焦点的快捷浮条；点击空白/滚动/打字自动收起。全局快捷键当前为{" "}
+                  <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                    {shortcutText}
+                  </kbd>
+                  （可在「全局快捷键」标签修改）。
+                </div>
               </div>
-              <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                在其他应用中拖选文本或双击/三击选词后，在光标上方弹出不抢焦点的快捷浮条；点击空白/滚动/打字自动收起。全局快捷键当前为{" "}
-                <code className="font-mono text-[var(--text-secondary)]">{shortcutText}</code>（可在「全局快捷键」标签修改）。
-              </div>
-            </div>
-            <AiToggle
-              label="鼠标划词自动弹出迷你浮条"
-              checked={ai.selectionEnabled}
-              onChange={(checked) =>
-                void updateSettings({ ai: { ...ai, selectionEnabled: checked } })
-              }
-            />
-          </div>
-
-          <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] pt-3.5">
-            <div>
-              <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                AX 不可用时启用静默 ⌘C 取词回退
-              </div>
-              <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                兼容 Chrome / VS Code / Electron 等未暴露 Accessibility 选中文本的应用；自动快照并还原原剪贴板，且不会污染剪贴板历史，自动跳过密码框与窗口拖拽。
-              </div>
-            </div>
-            <AiToggle
-              label="启用静默 Cmd+C 取词回退"
-              checked={ai.selectionUseCmdCFallback}
-              onChange={(checked) =>
-                void updateSettings({ ai: { ...ai, selectionUseCmdCFallback: checked } })
-              }
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-[var(--border-subtle)] pt-3.5">
-            <div>
-              <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                自动弹出最小字符数
-              </div>
-              <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                选中文本去除首尾空白后少于该字数时，不自动弹出迷你浮条（快捷键唤起不受限制）。
-              </div>
-            </div>
-            <input
-              type="number"
-              min={1}
-              max={50}
-              value={ai.selectionMinChars}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (Number.isFinite(v)) {
-                  void updateSettings({
-                    ai: {
-                      ...ai,
-                      selectionMinChars: Math.max(1, Math.min(50, Math.round(v))),
-                    },
-                  });
+              <Toggle
+                label="鼠标划词自动弹出迷你浮条"
+                checked={ai.selectionEnabled}
+                onChange={(checked) =>
+                  void updateSettings({ ai: { ...ai, selectionEnabled: checked } })
                 }
-              }}
-              className="w-20 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 text-center font-mono text-[12px] text-[var(--text-primary)]"
-            />
-          </div>
+              />
+            </div>
 
-          {/* Ignored apps */}
-          <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3.5">
-            <div>
-              <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                忽略应用（不自动弹出浮条）
+            <div className="flex items-center justify-between gap-4 py-3.5 first:pt-0 last:pb-0">
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                  AX 不可用时启用静默 ⌘C 取词回退
+                </div>
+                <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                  兼容 Chrome / VS Code / Electron 等未暴露 Accessibility 选中文本的应用；自动快照并还原原剪贴板，且不会污染剪贴板历史，自动跳过密码框与窗口拖拽。
+                </div>
               </div>
-              <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                默认屏蔽常见密码管理器；也可按需加入 Figma、Photoshop、游戏等频繁拖拽画布的应用名或 Bundle ID。
+              <Toggle
+                label="启用静默 Cmd+C 取词回退"
+                checked={ai.selectionUseCmdCFallback}
+                onChange={(checked) =>
+                  void updateSettings({ ai: { ...ai, selectionUseCmdCFallback: checked } })
+                }
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-4 py-3.5 first:pt-0 last:pb-0">
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                  自动弹出最小字符数
+                </div>
+                <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                  选中文本去除首尾空白后少于该字数时，不自动弹出迷你浮条（快捷键唤起不受限制）。
+                </div>
               </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {ai.selectionIgnoredApps.map((appName) => (
-                <span
-                  key={appName}
-                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)]"
-                >
-                  <span>{appName}</span>
-                  <button
-                    type="button"
-                    aria-label={`移除 ${appName}`}
-                    onClick={() => void handleRemoveIgnoredApp(appName)}
-                    className="cursor-pointer opacity-60 hover:opacity-100"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </span>
-              ))}
-            </div>
-            <div className="flex items-center gap-2">
               <input
-                type="text"
-                value={ignoredInput}
-                onChange={(e) => setIgnoredInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void handleAddIgnoredApp();
+                type="number"
+                min={1}
+                max={50}
+                value={ai.selectionMinChars}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v)) {
+                    void updateSettings({
+                      ai: {
+                        ...ai,
+                        selectionMinChars: Math.max(1, Math.min(50, Math.round(v))),
+                      },
+                    });
                   }
                 }}
-                placeholder="输入应用名或 Bundle ID，如 Figma"
-                className="max-w-xs flex-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[12px] text-[var(--text-primary)]"
+                className="h-8 w-20 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 text-center font-mono text-[12px] text-[var(--text-primary)] tabular-nums"
               />
-              <Button size="sm" variant="secondary" onClick={() => void handleAddIgnoredApp()}>
-                <Plus className="h-3.5 w-3.5" />
-                添加
-              </Button>
+            </div>
+
+            {/* Selection App Scope Rules (Blacklist / Whitelist + Native App Picker) */}
+            <div className="space-y-3 py-3.5 first:pt-0 last:pb-0">
+              <div className="flex flex-wrap items-start justify-between gap-2.5">
+                <div className="min-w-0">
+                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                    划词生效应用规则
+                  </div>
+                  <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                    可切换「全部生效并排除指定应用（黑名单）」或「仅在指定应用生效（白名单）」，支持直接勾选本机运行中/已安装应用。
+                  </div>
+                </div>
+                <SegmentedControl
+                  size="sm"
+                  ariaLabel="划词生效应用规则"
+                  value={selectionAppMode}
+                  onChange={(mode) =>
+                    void updateSettings({
+                      ai: { ...ai, selectionAppMode: mode },
+                    })
+                  }
+                  options={[
+                    { value: "blacklist", label: "排除指定应用" },
+                    { value: "whitelist", label: "仅指定应用生效" },
+                  ]}
+                />
+              </div>
+
+              {selectionAppMode === "whitelist" && activeAppList.length === 0 && (
+                <AlertBanner tone="warning">
+                  当前白名单为空，鼠标划词不会在任何应用中自动弹出浮条；请从下方选择或手动添加需要启用的应用。
+                </AlertBanner>
+              )}
+
+              <div className="space-y-1.5">
+                <div className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                  {selectionAppMode === "whitelist"
+                    ? `已启用划词的应用 (${activeAppList.length})`
+                    : `已忽略的应用（不自动弹出，${activeAppList.length}）`}
+                </div>
+                {activeAppList.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-[var(--border-color)] bg-[var(--bg-subtle)]/50 px-3 py-2.5 text-[11.5px] text-[var(--text-muted)]">
+                    {selectionAppMode === "whitelist"
+                      ? "尚未添加生效应用"
+                      : "当前未忽略任何应用"}
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {activeAppList.map((entry) => {
+                      const matched = appByEntryKey.get(entry.toLowerCase());
+                      const iconSrc = matched?.bundleId
+                        ? appIcons[matched.bundleId]
+                        : appIcons[entry];
+                      const label = matched?.name || entry;
+                      const showSub = matched?.bundleId && matched.name !== entry;
+                      return (
+                        <span
+                          key={entry}
+                          title={matched?.bundleId ? `${matched.name} (${matched.bundleId})` : entry}
+                          className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 text-[11.5px] text-[var(--text-secondary)]"
+                        >
+                          {iconSrc ? (
+                            <img src={iconSrc} alt="" className="h-3.5 w-3.5 shrink-0 rounded-sm" />
+                          ) : (
+                            <AppWindow className="h-3 w-3 shrink-0 opacity-60" />
+                          )}
+                          <span className="max-w-[160px] truncate text-[var(--text-primary)]">
+                            {label}
+                          </span>
+                          {showSub && (
+                            <span className="max-w-[120px] truncate font-mono text-[10px] opacity-60">
+                              {matched.bundleId}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            aria-label={`移除 ${label}`}
+                            onClick={() => void handleRemoveAppEntry(entry)}
+                            className="inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded-[5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {native && isMac && (
+                  <Button
+                    size="sm"
+                    variant={appPickerOpen ? "primary" : "secondary"}
+                    onClick={() => setAppPickerOpen((v) => !v)}
+                  >
+                    <AppWindow className="h-3.5 w-3.5" />
+                    从本机应用选择
+                  </Button>
+                )}
+                <input
+                  type="text"
+                  value={appInput}
+                  onChange={(e) => setAppInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleAddCustomApp();
+                    }
+                  }}
+                  placeholder={
+                    selectionAppMode === "whitelist"
+                      ? "手动输入应用名或 Bundle ID，如 Chrome、Safari"
+                      : "手动输入应用名或 Bundle ID，如 Figma"
+                  }
+                  className="h-8 min-w-[200px] max-w-sm flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                />
+                <Button size="sm" variant="secondary" onClick={() => void handleAddCustomApp()}>
+                  <Plus className="h-3.5 w-3.5" />
+                  添加
+                </Button>
+              </div>
+
+              <SideDrawer
+                open={appPickerOpen && native && isMac}
+                onClose={() => setAppPickerOpen(false)}
+                title="从本机应用选择"
+                description={
+                  selectionAppMode === "whitelist"
+                    ? "勾选允许触发 AI 划词浮窗的 macOS 应用"
+                    : "勾选忽略 AI 划词浮窗的 macOS 应用"
+                }
+                icon={<AppWindow className="h-4 w-4" />}
+                width="md"
+                headerExtra={
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={loadingApps}
+                    onClick={() => void loadSelectableApps()}
+                  >
+                    {loadingApps ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3 w-3" />
+                    )}
+                    刷新
+                  </Button>
+                }
+                footer={
+                  <Button size="sm" variant="primary" onClick={() => setAppPickerOpen(false)}>
+                    完成
+                  </Button>
+                }
+              >
+                <div className="space-y-3">
+                  <SearchInput
+                    value={appPickerQuery}
+                    onChange={setAppPickerQuery}
+                    placeholder="搜索本机已安装或运行中的应用…"
+                    ariaLabel="搜索本机已安装或运行中的应用"
+                  />
+
+                  {loadingApps && installedApps.length === 0 ? (
+                    <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-[var(--text-muted)]">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      正在读取本机应用列表…
+                    </div>
+                  ) : filteredSelectableApps.length === 0 ? (
+                    <div className="py-10 text-center text-[12px] text-[var(--text-muted)]">
+                      未找到匹配的应用
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {filteredSelectableApps.map((app) => {
+                        const selected = isAppSelected(app);
+                        const iconSrc = app.bundleId ? appIcons[app.bundleId] : undefined;
+                        return (
+                          <button
+                            key={`${app.bundleId || app.name}`}
+                            type="button"
+                            onClick={() => void handleToggleSelectableApp(app)}
+                            className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition-colors ${
+                              selected
+                                ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+                                : "border-[var(--border-color)] bg-[var(--bg-subtle)]/50 hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                            }`}
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              {iconSrc ? (
+                                <img
+                                  src={iconSrc}
+                                  alt=""
+                                  className="h-6 w-6 shrink-0 rounded-md"
+                                />
+                              ) : (
+                                <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]">
+                                  <AppWindow className="h-3.5 w-3.5" />
+                                </div>
+                              )}
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                                    {app.name}
+                                  </span>
+                                  {app.running && (
+                                    <span
+                                      title="当前运行中"
+                                      className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
+                                    />
+                                  )}
+                                </div>
+                                {app.bundleId && (
+                                  <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                                    {app.bundleId}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            <span
+                              className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border transition-colors ${
+                                selected
+                                  ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                                  : "border-[var(--border-color)] bg-[var(--bg-surface)]"
+                              }`}
+                            >
+                              {selected && <Check className="h-3 w-3" />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </SideDrawer>
             </div>
           </div>
         </div>

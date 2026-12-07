@@ -9,7 +9,7 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { Badge, Button, CopyButton, SectionCard, ToolShell } from "@/components/ui";
+import { Badge, Button, CopyButton, EmptyState, SideDrawer, ToolShell } from "@/components/ui";
 import { evaluateExpression, formatCalcNumber, type CalcResult } from "@/lib/calculator";
 import { copyText } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
@@ -129,6 +129,21 @@ const KEYPAD_ROWS: { label: string; insert: string; tone?: "fn" | "op" | "eq" }[
     { label: "to", insert: " to ", tone: "fn" },
     { label: "=", insert: "__EVAL__", tone: "eq" },
   ],
+];
+
+const QUICK_INSERTS: { label: string; insert: string }[] = [
+  { label: "sqrt()", insert: "sqrt(" },
+  { label: "round()", insert: "round(" },
+  { label: "sin()", insert: "sin(" },
+  { label: "cos()", insert: "cos(" },
+  { label: "ln()", insert: "ln(" },
+  { label: "log()", insert: "log(" },
+  { label: "avg()", insert: "avg(" },
+  { label: "sum()", insert: "sum(" },
+  { label: "km→mi", insert: " km to mi" },
+  { label: "gb→mb", insert: " gb to mb" },
+  { label: "c→f", insert: " c to f" },
+  { label: "0x", insert: "0x" },
 ];
 
 function loadScratchpad(): string {
@@ -359,12 +374,17 @@ export default function CalculatorTool() {
     <ToolShell
       title="表达式计算器"
       description="安全递归下降引擎（零 eval），支持多行便签计算、变量赋值、科学函数、进制字面量与单位换算"
+      fullHeight
       actions={
         <>
           <Button
             size="sm"
             variant={keypadOpen ? "primary" : "secondary"}
-            onClick={() => setKeypadOpen((v) => !v)}
+            onClick={() => {
+              const next = !keypadOpen;
+              setKeypadOpen(next);
+              if (next) setHistoryOpen(false);
+            }}
           >
             <Keyboard className="h-3.5 w-3.5" />
             科学键盘
@@ -372,7 +392,11 @@ export default function CalculatorTool() {
           <Button
             size="sm"
             variant={historyOpen ? "primary" : "secondary"}
-            onClick={() => setHistoryOpen((v) => !v)}
+            onClick={() => {
+              const next = !historyOpen;
+              setHistoryOpen(next);
+              if (next) setKeypadOpen(false);
+            }}
           >
             <History className="h-3.5 w-3.5" />
             历史 ({history.length})
@@ -380,91 +404,96 @@ export default function CalculatorTool() {
         </>
       }
     >
-      <div className="mx-auto flex max-w-5xl flex-col gap-4">
-        {/* Single Quick-Input Bar */}
-        <div className="flex flex-col gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-3 sm:flex-row sm:items-center">
-          <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            <CalcIcon className="h-4 w-4 shrink-0 text-[var(--accent)]" />
-            <input
-              ref={quickInputRef}
-              type="text"
-              value={quickExpr}
-              onFocus={() => setFocusTarget("quick")}
-              onChange={(e) => setQuickExpr(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  commitQuickToHistory();
-                }
-              }}
-              placeholder="快速计算：如 2^10、200 * 15%、sin(rad(30))、0xff、100 km to mi（按回车复制并入历史）"
-              className="min-w-0 flex-1 bg-transparent font-mono text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
-            />
+      <div className="flex h-full min-h-0 flex-col gap-3.5">
+        {/* Top Compact Zone: Quick-Input Bar + Radix Preview Strip */}
+        <div className="flex shrink-0 flex-col gap-2.5">
+          {/* Single Quick-Input Bar */}
+          <div className="flex flex-col gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-3 [box-shadow:var(--card-shadow)] transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)] sm:flex-row sm:items-center">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+                <CalcIcon className="h-4 w-4" />
+              </div>
+              <input
+                ref={quickInputRef}
+                type="text"
+                value={quickExpr}
+                onFocus={() => setFocusTarget("quick")}
+                onChange={(e) => setQuickExpr(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitQuickToHistory();
+                  }
+                }}
+                placeholder="快速计算：如 2^10、200 * 15%、sin(rad(30))、0xff、100 km to mi（按回车复制并入历史）"
+                className="min-w-0 flex-1 bg-transparent font-mono text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+              />
+            </div>
+
+            <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border-subtle)] pt-2 sm:border-t-0 sm:pt-0">
+              {quickResult ? (
+                quickResult.ok ? (
+                  <button
+                    type="button"
+                    onClick={() => commitQuickToHistory()}
+                    title="点击复制结果并保存到历史"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1 font-mono text-[14px] font-semibold text-[var(--accent-text)] transition hover:bg-[var(--accent)]/18"
+                  >
+                    <span>
+                      = {quickResult.formatted}
+                      {quickResult.unit ? ` ${quickResult.unit}` : ""}
+                    </span>
+                    {copiedKey === "quick" && <Check className="h-3.5 w-3.5 text-emerald-500" />}
+                  </button>
+                ) : (
+                  <span className="max-w-[220px] truncate text-[11.5px] text-rose-500">
+                    {quickResult.error}
+                  </span>
+                )
+              ) : (
+                <span className="text-[11px] text-[var(--text-muted)]">可引用下方变量</span>
+              )}
+              {quickExpr && (
+                <Button size="xs" variant="ghost" onClick={() => setQuickExpr("")} title="清空">
+                  <Eraser className="h-3.5 w-3.5" />
+                </Button>
+              )}
+            </div>
           </div>
 
-          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border-color)] pt-2 sm:border-t-0 sm:pt-0">
-            {quickResult ? (
-              quickResult.ok ? (
+          {/* Binary / Hex / Octal Representation Strip for Safe Integers */}
+          {activeNumericResult && isSafeInt && (
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3.5 py-2 text-[11.5px]">
+              <span className="font-medium text-[var(--text-muted)]">整数进制预览:</span>
+              {[
+                { label: "DEC", val: String(activeNumericResult.value) },
+                { label: "HEX", val: formatSignedRadix(activeNumericResult.value, 16, "0x") },
+                { label: "OCT", val: formatSignedRadix(activeNumericResult.value, 8, "0o") },
+                { label: "BIN", val: formatSignedRadix(activeNumericResult.value, 2, "0b") },
+              ].map((item) => (
                 <button
+                  key={item.label}
                   type="button"
-                  onClick={() => commitQuickToHistory()}
-                  title="点击复制结果并保存到历史"
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)]/10 px-3 py-1 font-mono text-[14px] font-semibold text-[var(--accent)] transition hover:bg-[var(--accent)]/20"
+                  onClick={() => void handleCopyValue(item.val.replaceAll("_", ""), item.label)}
+                  title={`点击复制 ${item.label}`}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
                 >
-                  <span>
-                    = {quickResult.formatted}
-                    {quickResult.unit ? ` ${quickResult.unit}` : ""}
+                  <span className="text-[10px] font-semibold text-[var(--text-muted)]">
+                    {item.label}
                   </span>
-                  {copiedKey === "quick" && <Check className="h-3.5 w-3.5 text-emerald-500" />}
+                  <span>{item.val}</span>
+                  {copiedKey === item.label && <Check className="h-3 w-3 text-emerald-500" />}
                 </button>
-              ) : (
-                <span className="max-w-[220px] truncate text-[11.5px] text-rose-500">
-                  {quickResult.error}
-                </span>
-              )
-            ) : (
-              <span className="text-[11px] text-[var(--text-muted)]">可引用下方变量</span>
-            )}
-            {quickExpr && (
-              <Button size="xs" variant="ghost" onClick={() => setQuickExpr("")} title="清空">
-                <Eraser className="h-3.5 w-3.5" />
-              </Button>
-            )}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
 
-        {/* Binary / Hex / Octal Representation Strip for Safe Integers */}
-        {activeNumericResult && isSafeInt && (
-          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/50 px-3.5 py-2 text-[11.5px]">
-            <span className="font-medium text-[var(--text-muted)]">整数进制预览:</span>
-            {[
-              { label: "DEC", val: String(activeNumericResult.value) },
-              { label: "HEX", val: formatSignedRadix(activeNumericResult.value, 16, "0x") },
-              { label: "OCT", val: formatSignedRadix(activeNumericResult.value, 8, "0o") },
-              { label: "BIN", val: formatSignedRadix(activeNumericResult.value, 2, "0b") },
-            ].map((item) => (
-              <button
-                key={item.label}
-                type="button"
-                onClick={() => void handleCopyValue(item.val.replaceAll("_", ""), item.label)}
-                title={`点击复制 ${item.label}`}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11.5px] text-[var(--text-primary)] transition hover:border-[var(--accent)]"
-              >
-                <span className="text-[10px] font-semibold text-[var(--text-muted)]">
-                  {item.label}
-                </span>
-                <span>{item.val}</span>
-                {copiedKey === item.label && <Check className="h-3 w-3 text-emerald-500" />}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {/* Scratchpad Mode (Soulver / Numi style) */}
-        <div className="overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-color)] px-4 py-2.5">
+        {/* Bottom Full-Height Scratchpad Card */}
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-4 py-2.5">
             <div className="flex items-center gap-2">
-              <span className="text-[13px] font-medium text-[var(--text-primary)]">
+              <span className="text-[13px] font-semibold text-[var(--text-primary)]">
                 Scratchpad 计算便签
               </span>
               <Badge tone="neutral">点击右侧结果可复制</Badge>
@@ -476,7 +505,7 @@ export default function CalculatorTool() {
                   key={tpl.label}
                   type="button"
                   onClick={() => setScratchpad(tpl.content)}
-                  className="rounded-md border border-[var(--border-color)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                  className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   {tpl.label}
                 </button>
@@ -492,7 +521,7 @@ export default function CalculatorTool() {
             </div>
           </div>
 
-          <div className="grid h-[340px] grid-cols-[1fr_210px] divide-x divide-[var(--border-color)] sm:grid-cols-[1fr_250px]">
+          <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_210px] divide-x divide-[var(--border-subtle)] sm:grid-cols-[minmax(0,1fr)_260px]">
             <textarea
               ref={padRef}
               value={scratchpad}
@@ -502,11 +531,11 @@ export default function CalculatorTool() {
               wrap="off"
               spellCheck={false}
               placeholder={"# 每行输入一条表达式\nprice = 199\nprice * 3 * 0.85"}
-              className="h-full w-full resize-none overflow-auto bg-transparent px-4 py-3 font-mono text-[13.5px] leading-8 text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+              className="h-full min-h-0 w-full resize-none overflow-auto bg-transparent px-4 py-3 font-mono text-[13.5px] leading-8 text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
             <div
               ref={resultsScrollRef}
-              className="h-full overflow-hidden bg-[var(--bg-subtle)]/40 px-3 py-3 font-mono text-[13px] leading-8"
+              className="h-full min-h-0 overflow-hidden bg-[var(--bg-subtle)] px-3 py-3 font-mono text-[13px] leading-8"
             >
               {scratchpadEval.rows.map((row, idx) => {
                 if (row.kind === "blank" || row.kind === "comment") {
@@ -531,7 +560,7 @@ export default function CalculatorTool() {
                             ? `变量 ${row.result.assignedVar} = ${display}（点击复制）`
                             : `点击复制 ${display}`
                         }
-                        className="inline-flex max-w-full items-center gap-1 truncate rounded px-1.5 py-0.5 text-right font-semibold text-emerald-600 transition hover:bg-emerald-500/12 dark:text-emerald-400"
+                        className="inline-flex max-w-full cursor-pointer items-center gap-1 truncate rounded-md px-1.5 py-0.5 text-right font-semibold text-emerald-600 transition hover:bg-emerald-500/12 dark:text-emerald-400"
                       >
                         {row.result.assignedVar && (
                           <span className="text-[10.5px] font-normal text-[var(--text-muted)]">
@@ -557,8 +586,23 @@ export default function CalculatorTool() {
             </div>
           </div>
 
+          {/* Quick Functions & Unit Conversion Strip */}
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2">
+            <span className="mr-0.5 text-[11px] font-medium text-[var(--text-muted)]">常用速插:</span>
+            {QUICK_INSERTS.map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                onClick={() => insertToken(item.insert)}
+                className="h-6 cursor-pointer rounded-md border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 font-mono text-[11px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.97]"
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
           {/* Bottom Summary Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-color)] bg-[var(--bg-subtle)]/30 px-4 py-2 text-[11.5px]">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-4 py-2 text-[11.5px]">
             <div className="flex flex-wrap items-center gap-1.5 text-[var(--text-muted)]">
               <span>已定义变量:</span>
               {varEntries.length === 0 ? (
@@ -569,7 +613,7 @@ export default function CalculatorTool() {
                     key={name}
                     type="button"
                     onClick={() => insertToken(name)}
-                    className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] ring-1 ring-[var(--border-color)] hover:text-[var(--accent)]"
+                    className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
                   >
                     {name}={formatCalcNumber(val)}
                   </button>
@@ -594,97 +638,108 @@ export default function CalculatorTool() {
           </div>
         </div>
 
-        {/* Scientific Keypad Drawer */}
-        {keypadOpen && (
-          <SectionCard
-            title={`科学键盘（当前输入到：${focusTarget === "quick" ? "顶部快速栏" : "Scratchpad 便签"}）`}
-            extra={
-              <Button size="xs" variant="secondary" onClick={handleBackspace}>
-                <Delete className="h-3.5 w-3.5" />
-                退格
-              </Button>
-            }
-          >
-            <div className="grid gap-1.5">
-              {KEYPAD_ROWS.map((row, rIdx) => (
-                <div key={rIdx} className="grid grid-cols-6 gap-1.5">
-                  {row.map((key) => {
-                    const toneStyle =
-                      key.tone === "eq"
-                        ? "bg-[var(--accent)] text-white border-transparent hover:bg-[var(--accent-hover)]"
-                        : key.tone === "op"
-                          ? "bg-[var(--accent)]/10 text-[var(--accent)] border-[var(--accent)]/20 hover:bg-[var(--accent)]/20"
-                          : key.tone === "fn"
-                            ? "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-color)] hover:text-[var(--text-primary)]"
-                            : "bg-[var(--bg-surface)] text-[var(--text-primary)] border-[var(--border-color)] hover:bg-[var(--bg-subtle)]";
-                    return (
-                      <button
-                        key={key.label}
-                        type="button"
-                        onClick={() => insertToken(key.insert)}
-                        className={`rounded-lg border py-2 font-mono text-[12.5px] font-medium transition ${toneStyle}`}
-                      >
-                        {key.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              ))}
-            </div>
-          </SectionCard>
-        )}
-
-        {/* History Drawer */}
-        {historyOpen && (
-          <SectionCard
-            title={`计算历史 (${history.length})`}
-            extra={
-              history.length > 0 && (
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  onClick={() => setHistory([])}
-                  className="text-rose-500 hover:bg-rose-500/10"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  清空
-                </Button>
-              )
-            }
-          >
-            {history.length === 0 ? (
-              <p className="py-5 text-center text-[12px] text-[var(--text-muted)]">
-                在顶部快速输入栏按回车即可记录计算历史
-              </p>
-            ) : (
-              <div className="max-h-56 space-y-1.5 overflow-y-auto">
-                {history.map((item) => {
-                  const fullVal = item.unit ? `${item.formatted} ${item.unit}` : item.formatted;
+        {/* Scientific Keypad Side Drawer (non-blocking so you can switch focus live) */}
+        <SideDrawer
+          open={keypadOpen}
+          onClose={() => setKeypadOpen(false)}
+          title="科学键盘"
+          description={`当前输入到：${focusTarget === "quick" ? "顶部快速栏" : "Scratchpad 便签"}`}
+          icon={<Keyboard className="h-4 w-4" />}
+          width="sm"
+          backdrop="none"
+          headerExtra={
+            <Button size="xs" variant="secondary" onClick={handleBackspace}>
+              <Delete className="h-3.5 w-3.5" />
+              退格
+            </Button>
+          }
+        >
+          <div className="grid gap-1.5">
+            {KEYPAD_ROWS.map((row, rIdx) => (
+              <div key={rIdx} className="grid grid-cols-6 gap-1.5">
+                {row.map((key) => {
+                  const toneStyle =
+                    key.tone === "eq"
+                      ? "bg-[var(--cta-bg)] text-[var(--cta-fg)] border-transparent [box-shadow:var(--cta-shadow)] hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)]"
+                      : key.tone === "op"
+                        ? "bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-border)] hover:bg-[var(--accent)]/18"
+                        : key.tone === "fn"
+                          ? "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-color)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          : "bg-[var(--bg-surface)] text-[var(--text-primary)] border-[var(--border-color)] [box-shadow:var(--btn-secondary-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]";
                   return (
-                    <div
-                      key={item.id}
-                      onClick={() => {
-                        setQuickExpr(item.expr);
-                        setFocusTarget("quick");
-                      }}
-                      className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]/40 px-3 py-2 font-mono text-[12px] transition hover:border-[var(--accent)]/50 hover:bg-[var(--bg-subtle)]"
+                    <button
+                      key={key.label}
+                      type="button"
+                      onClick={() => insertToken(key.insert)}
+                      className={`cursor-pointer rounded-lg border py-2 font-mono text-[12px] font-medium transition active:scale-[0.97] ${toneStyle}`}
                     >
-                      <span className="truncate text-[var(--text-secondary)]">{item.expr}</span>
-                      <div className="flex shrink-0 items-center gap-2">
-                        <span className="font-semibold text-[var(--text-primary)] tabular-nums">
-                          = {fullVal}
-                        </span>
-                        <span onClick={(e) => e.stopPropagation()}>
-                          <CopyButton text={fullVal} size="xs" />
-                        </span>
-                      </div>
-                    </div>
+                      {key.label}
+                    </button>
                   );
                 })}
               </div>
-            )}
-          </SectionCard>
-        )}
+            ))}
+          </div>
+        </SideDrawer>
+
+        {/* History Side Drawer */}
+        <SideDrawer
+          open={historyOpen}
+          onClose={() => setHistoryOpen(false)}
+          title={`计算历史 (${history.length})`}
+          description="点击任意表达式回填到顶部快速输入栏"
+          icon={<History className="h-4 w-4" />}
+          width="md"
+          headerExtra={
+            history.length > 0 ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => setHistory([])}
+                className="text-rose-500 hover:bg-rose-500/10 hover:text-rose-600"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                清空
+              </Button>
+            ) : undefined
+          }
+        >
+          {history.length === 0 ? (
+            <EmptyState
+              compact
+              icon={<History className="h-5 w-5" />}
+              title="暂无计算历史"
+              description="在顶部快速输入栏按回车即可记录计算历史"
+            />
+          ) : (
+            <div className="space-y-1.5">
+              {history.map((item) => {
+                const fullVal = item.unit ? `${item.formatted} ${item.unit}` : item.formatted;
+                return (
+                  <div
+                    key={item.id}
+                    onClick={() => {
+                      setQuickExpr(item.expr);
+                      setFocusTarget("quick");
+                      setHistoryOpen(false);
+                    }}
+                    className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[12px] transition hover:border-[var(--accent-border)] hover:bg-[var(--bg-surface)]"
+                  >
+                    <span className="truncate text-[var(--text-secondary)]">{item.expr}</span>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="font-semibold text-[var(--text-primary)] tabular-nums">
+                        = {fullVal}
+                      </span>
+                      <span onClick={(e) => e.stopPropagation()}>
+                        <CopyButton text={fullVal} size="xs" />
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </SideDrawer>
       </div>
     </ToolShell>
   );

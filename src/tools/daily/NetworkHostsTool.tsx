@@ -10,18 +10,20 @@ import {
   Radio,
   RefreshCw,
   Save,
-  Search,
   ShieldAlert,
   Trash2,
-  X,
 } from "lucide-react";
 import {
   Badge,
   Button,
   CopyButton,
   EmptyState,
+  Modal,
   NativeOnlyNotice,
+  SearchInput,
   SectionCard,
+  SegmentedControl,
+  Toggle,
   ToolShell,
 } from "@/components/ui";
 import { api, isTauri } from "@/lib/tauri";
@@ -342,39 +344,34 @@ export default function NetworkHostsTool() {
     <ToolShell
       title="网络与 Hosts 管理"
       description="本机监听端口排查与进程终止、多方案 Hosts 切换、网卡 IP 与 DNS 查看"
+      fullHeight
       actions={
-        <div className="flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
-          {(
-            [
-              ["ports", "端口占用", Radio],
-              ["hosts", "Hosts 管理", FileCode2],
-              ["network", "本机网络", Network],
-            ] as const
-          ).map(([id, label, Icon]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setTab(id)}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[12px] font-medium transition ${
-                tab === id
-                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              {label}
-            </button>
-          ))}
-        </div>
+        <SegmentedControl
+          ariaLabel="网络与 Hosts 功能切换"
+          size="sm"
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: "ports", label: "端口占用", icon: <Radio className="h-3.5 w-3.5" /> },
+            { value: "hosts", label: "Hosts 管理", icon: <FileCode2 className="h-3.5 w-3.5" /> },
+            { value: "network", label: "本机网络", icon: <Network className="h-3.5 w-3.5" /> },
+          ]}
+        />
       }
     >
-      <div className="mx-auto flex max-w-6xl flex-col gap-4">
-        <NativeOnlyNotice message="当前运行在浏览器预览模式，端口扫描、进程终止、系统 /etc/hosts 读写与网卡检测需通过 pnpm tauri dev 在桌面端使用。" />
+      <div className="flex h-full min-h-0 flex-col gap-3.5">
+        {!isTauri() && (
+          <div className="shrink-0 [&>div]:mb-0">
+            <NativeOnlyNotice message="当前运行在浏览器预览模式，端口扫描、进程终止、系统 /etc/hosts 读写与网卡检测需通过 pnpm tauri dev 在桌面端使用。" />
+          </div>
+        )}
 
         {/* TAB 1: Ports */}
         {tab === "ports" && (
           <SectionCard
             title={`监听端口 (${filteredPorts.length}/${ports.length})`}
+            className="flex min-h-0 flex-1 flex-col"
+            bodyClassName="flex min-h-0 flex-1 flex-col gap-3"
             extra={
               <Button
                 size="xs"
@@ -387,48 +384,43 @@ export default function NetworkHostsTool() {
               </Button>
             }
           >
-            <div className="mb-3 flex items-center gap-2">
-              <div className="relative flex-1 max-w-sm">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-                <input
-                  type="text"
-                  value={portQuery}
-                  onChange={(e) => setPortQuery(e.target.value)}
-                  placeholder="过滤端口、进程名、PID、地址或用户..."
-                  className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] py-1.5 pr-8 pl-8 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-                />
-                {portQuery && (
-                  <button
-                    type="button"
-                    onClick={() => setPortQuery("")}
-                    className="absolute top-1/2 right-2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
-              <div className="hidden items-center gap-1 sm:flex">
-                {["3000", "5173", "8080", "1420", "node"].map((quick) => (
-                  <button
-                    key={quick}
-                    type="button"
-                    onClick={() => setPortQuery(quick)}
-                    className="rounded-md border border-[var(--border-color)] px-2 py-1 font-mono text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
-                  >
-                    {quick}
-                  </button>
-                ))}
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <SearchInput
+                value={portQuery}
+                onChange={setPortQuery}
+                placeholder="过滤端口、进程名、PID、地址或用户…"
+                className="max-w-sm flex-1"
+              />
+              <div className="hidden items-center gap-1.5 sm:flex">
+                {["3000", "5173", "8080", "1420", "node"].map((quick) => {
+                  const active = portQuery.trim().toLowerCase() === quick;
+                  return (
+                    <button
+                      key={quick}
+                      type="button"
+                      onClick={() => setPortQuery(active ? "" : quick)}
+                      className={`h-7 cursor-pointer rounded-lg border px-2.5 font-mono text-[11px] font-medium transition ${
+                        active
+                          ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                          : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {quick}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
             {portsLoading && ports.length === 0 ? (
-              <div className="flex items-center justify-center gap-2 py-12 text-[12.5px] text-[var(--text-muted)]">
+              <div className="flex flex-1 items-center justify-center gap-2 text-[12.5px] text-[var(--text-muted)]">
                 <Loader2 className="h-4 w-4 animate-spin" />
                 正在扫描本机监听端口...
               </div>
             ) : filteredPorts.length === 0 ? (
               <EmptyState
-                icon={<Radio className="h-8 w-8" />}
+                className="flex-1"
+                icon={<Radio className="h-6 w-6" />}
                 title={isTauri() ? "没有匹配的监听端口" : "桌面端可查看实时监听端口"}
                 description={
                   isTauri()
@@ -437,46 +429,46 @@ export default function NetworkHostsTool() {
                 }
               />
             ) : (
-              <div className="overflow-x-auto rounded-lg border border-[var(--border-color)]">
+              <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
                 <table className="w-full border-collapse text-left text-[12px]">
-                  <thead className="bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-muted)]">
+                  <thead className="sticky top-0 z-10 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[11px] font-semibold text-[var(--text-muted)]">
                     <tr>
-                      <th className="px-3 py-2">协议</th>
-                      <th className="px-3 py-2">端口</th>
-                      <th className="px-3 py-2">监听地址</th>
-                      <th className="px-3 py-2">PID</th>
-                      <th className="px-3 py-2">进程名</th>
-                      <th className="px-3 py-2">用户</th>
-                      <th className="px-3 py-2 text-right">操作</th>
+                      <th className="px-3.5 py-2.5">协议</th>
+                      <th className="px-3.5 py-2.5">端口</th>
+                      <th className="px-3.5 py-2.5">监听地址</th>
+                      <th className="px-3.5 py-2.5">PID</th>
+                      <th className="px-3.5 py-2.5">进程名</th>
+                      <th className="px-3.5 py-2.5">用户</th>
+                      <th className="px-3.5 py-2.5 text-right">操作</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[var(--border-color)]">
+                  <tbody className="divide-y divide-[var(--border-subtle)]">
                     {filteredPorts.map((item, idx) => (
                       <tr
                         key={`${item.protocol}-${item.address}-${item.port}-${item.pid}-${idx}`}
-                        className="hover:bg-[var(--bg-subtle)]/50"
+                        className="transition-colors hover:bg-[var(--bg-hover-soft)]"
                       >
-                        <td className="px-3 py-2">
+                        <td className="px-3.5 py-2">
                           <Badge tone={item.protocol.toUpperCase().includes("TCP") ? "blue" : "amber"}>
                             {item.protocol.toUpperCase()}
                           </Badge>
                         </td>
-                        <td className="px-3 py-2 font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                        <td className="px-3.5 py-2 font-mono font-semibold text-[var(--text-primary)] tabular-nums">
                           {item.port}
                         </td>
-                        <td className="px-3 py-2 font-mono text-[var(--text-secondary)]">
+                        <td className="px-3.5 py-2 font-mono text-[var(--text-secondary)]">
                           {item.address}
                         </td>
-                        <td className="px-3 py-2 font-mono text-[var(--text-secondary)] tabular-nums">
+                        <td className="px-3.5 py-2 font-mono text-[var(--text-secondary)] tabular-nums">
                           {item.pid}
                         </td>
-                        <td className="px-3 py-2 font-medium text-[var(--text-primary)]">
+                        <td className="px-3.5 py-2 font-medium text-[var(--text-primary)]">
                           {item.processName || "-"}
                         </td>
-                        <td className="px-3 py-2 text-[var(--text-muted)]">
+                        <td className="px-3.5 py-2 text-[var(--text-muted)]">
                           {item.user || "-"}
                         </td>
-                        <td className="px-3 py-2 text-right">
+                        <td className="px-3.5 py-2 text-right">
                           <Button
                             size="xs"
                             variant="ghost"
@@ -485,7 +477,7 @@ export default function NetworkHostsTool() {
                               setKillTarget(item);
                               setKillForce(false);
                             }}
-                            className="text-rose-500 hover:bg-rose-500/10 hover:text-rose-600"
+                            className="text-rose-600 hover:bg-rose-500/10 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300"
                           >
                             终止进程
                           </Button>
@@ -501,10 +493,12 @@ export default function NetworkHostsTool() {
 
         {/* TAB 2: Hosts Manager */}
         {tab === "hosts" && (
-          <div className="grid gap-4 lg:grid-cols-[270px_1fr]">
+          <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto md:grid-cols-[260px_minmax(0,1fr)] md:overflow-hidden">
             {/* Left: Profiles list */}
             <SectionCard
               title="Hosts 方案"
+              className="flex h-full min-h-0 flex-col"
+              bodyClassName="flex min-h-0 flex-1 flex-col"
               extra={
                 <Button size="xs" variant="primary" onClick={() => void handleCreateProfile()}>
                   <Plus className="h-3.5 w-3.5" />
@@ -512,7 +506,7 @@ export default function NetworkHostsTool() {
                 </Button>
               }
             >
-              <div className="space-y-2">
+              <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-0.5">
                 {hostsLoading && profiles.length === 0 ? (
                   <p className="py-8 text-center text-[12px] text-[var(--text-muted)]">
                     加载方案中...
@@ -528,10 +522,10 @@ export default function NetworkHostsTool() {
                       <div
                         key={p.id}
                         onClick={() => selectProfile(p)}
-                        className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 py-2.5 transition ${
+                        className={`flex cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2.5 transition ${
                           active
-                            ? "border-[var(--accent)] bg-[var(--accent)]/8"
-                            : "border-[var(--border-color)] hover:bg-[var(--bg-subtle)]"
+                            ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+                            : "border-[var(--border-color)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
                         }`}
                       >
                         <div className="min-w-0 flex-1">
@@ -542,32 +536,21 @@ export default function NetworkHostsTool() {
                             {p.enabled ? "已启用（将合并）" : "未启用"}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={p.enabled}
-                          title={p.enabled ? "停用方案" : "启用方案"}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleToggleProfileEnabled(p);
-                          }}
-                          className={`relative h-5 w-9 shrink-0 rounded-full transition ${
-                            p.enabled ? "bg-emerald-500" : "bg-[var(--border-color)]"
-                          }`}
-                        >
-                          <span
-                            className={`absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${
-                              p.enabled ? "translate-x-4" : ""
-                            }`}
+                        <span onClick={(e) => e.stopPropagation()}>
+                          <Toggle
+                            size="sm"
+                            checked={p.enabled}
+                            label={p.enabled ? `停用方案 ${p.name}` : `启用方案 ${p.name}`}
+                            onChange={() => void handleToggleProfileEnabled(p)}
                           />
-                        </button>
+                        </span>
                       </div>
                     );
                   })
                 )}
               </div>
 
-              <div className="mt-4 space-y-2 border-t border-[var(--border-color)] pt-3">
+              <div className="mt-3 shrink-0 space-y-2 border-t border-[var(--border-subtle)] pt-3">
                 <div className="truncate font-mono text-[11px] text-[var(--text-muted)]">
                   系统文件：{hostsPath}
                 </div>
@@ -597,30 +580,19 @@ export default function NetworkHostsTool() {
             </SectionCard>
 
             {/* Right: Editor / System / Merged Preview */}
-            <div className="flex min-h-[460px] flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-color)] px-4 py-2.5">
-                <div className="flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
-                  {(
-                    [
-                      ["profile", "编辑方案"],
-                      ["system", `系统 ${hostsPath.split(/[/\\]/).pop() || "hosts"}`],
-                      ["merged", "合并预览"],
-                    ] as const
-                  ).map(([v, label]) => (
-                    <button
-                      key={v}
-                      type="button"
-                      onClick={() => setHostsView(v)}
-                      className={`rounded-md px-2.5 py-1 text-[11.5px] font-medium transition ${
-                        hostsView === v
-                          ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
+            <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-4 py-2.5">
+                <SegmentedControl
+                  ariaLabel="Hosts 视图切换"
+                  size="xs"
+                  value={hostsView}
+                  onChange={setHostsView}
+                  options={[
+                    { value: "profile", label: "编辑方案" },
+                    { value: "system", label: `系统 ${hostsPath.split(/[/\\]/).pop() || "hosts"}` },
+                    { value: "merged", label: "合并预览" },
+                  ]}
+                />
 
                 {hostsView === "profile" && selectedProfileId && (
                   <div className="flex items-center gap-1.5">
@@ -650,7 +622,7 @@ export default function NetworkHostsTool() {
                         size="xs"
                         variant="ghost"
                         onClick={() => setConfirmDeleteProfileId(selectedProfileId)}
-                        className="text-rose-500 hover:bg-rose-500/10"
+                        className="text-rose-500 hover:bg-rose-500/10 hover:text-rose-600"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
@@ -683,14 +655,14 @@ export default function NetworkHostsTool() {
 
               {hostsView === "profile" ? (
                 selectedProfileId ? (
-                  <div className="flex flex-1 flex-col">
-                    <div className="flex items-center gap-3 border-b border-[var(--border-color)]/70 px-4 py-2">
-                      <span className="text-[11.5px] text-[var(--text-muted)]">方案名称</span>
+                  <div className="flex min-h-0 flex-1 flex-col">
+                    <div className="flex shrink-0 items-center gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5">
+                      <span className="text-[11.5px] font-medium text-[var(--text-muted)]">方案名称</span>
                       <input
                         type="text"
                         value={profileNameDraft}
                         onChange={(e) => setProfileNameDraft(e.target.value)}
-                        className="flex-1 rounded-md border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[12.5px] font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                        className="h-8 flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 text-[12.5px] font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:bg-[var(--bg-surface)] focus:shadow-[0_0_0_3px_var(--accent-soft)] focus:outline-none"
                       />
                     </div>
                     <textarea
@@ -698,17 +670,17 @@ export default function NetworkHostsTool() {
                       onChange={(e) => setProfileContentDraft(e.target.value)}
                       spellCheck={false}
                       placeholder={"# 示例\n127.0.0.1 api.dev.local\n192.168.1.50 staging.local"}
-                      className="flex-1 resize-none bg-transparent p-4 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] focus:outline-none"
+                      className="min-h-0 flex-1 resize-none overflow-auto bg-transparent p-4 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] focus:outline-none"
                     />
                   </div>
                 ) : (
                   <div className="flex flex-1 items-center justify-center p-8">
                     <EmptyState
-                      icon={<FileCode2 className="h-8 w-8" />}
+                      icon={<FileCode2 className="h-6 w-6" />}
                       title="请选择或新建一套 Hosts 方案"
                       description="可同时启用多套方案，应用时会自动保留系统原始 Hosts 并以标记区块合并。"
                       action={
-                        <Button variant="primary" onClick={() => void handleCreateProfile()}>
+                        <Button size="sm" variant="primary" onClick={() => void handleCreateProfile()}>
                           <Plus className="h-3.5 w-3.5" />
                           新建方案
                         </Button>
@@ -723,12 +695,12 @@ export default function NetworkHostsTool() {
                   onChange={(e) => setSystemHosts(e.target.value)}
                   spellCheck={false}
                   placeholder="当前系统 /etc/hosts 内容将显示在此..."
-                  className={`flex-1 resize-none bg-transparent p-4 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] focus:outline-none ${
+                  className={`min-h-0 flex-1 resize-none overflow-auto bg-transparent p-4 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] focus:outline-none ${
                     systemEditable ? "" : "opacity-85"
                   }`}
                 />
               ) : (
-                <pre className="flex-1 overflow-auto bg-[var(--bg-subtle)]/35 p-4 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] select-text">
+                <pre className="min-h-0 flex-1 overflow-auto bg-[var(--bg-subtle)] p-4 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] select-text">
                   {mergedHosts}
                 </pre>
               )}
@@ -738,10 +710,12 @@ export default function NetworkHostsTool() {
 
         {/* TAB 3: Local Network */}
         {tab === "network" && (
-          <div className="space-y-4">
-            <div className="grid gap-4 md:grid-cols-2">
+          <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto md:grid-cols-2 md:overflow-hidden">
+            {/* Left: Hostname + Public IP + DNS */}
+            <div className="flex h-full min-h-0 flex-col gap-4">
               <SectionCard
                 title="主机名"
+                className="shrink-0"
                 extra={
                   <div className="flex items-center gap-1.5">
                     {netInfo?.hostname && <CopyButton text={netInfo.hostname} size="xs" />}
@@ -764,6 +738,7 @@ export default function NetworkHostsTool() {
 
               <SectionCard
                 title="公网 IP（按需查询）"
+                className="shrink-0"
                 extra={
                   <div className="flex items-center gap-1.5">
                     {netInfo?.publicIp && <CopyButton text={netInfo.publicIp} size="xs" />}
@@ -790,19 +765,50 @@ export default function NetworkHostsTool() {
                   默认不发起外部网络请求，仅在点击“查询公网 IP”后按需获取。
                 </p>
               </SectionCard>
+
+              <SectionCard
+                title={`DNS 服务器 (${netInfo?.dnsServers.length ?? 0})`}
+                className="flex min-h-0 flex-1 flex-col"
+                bodyClassName="min-h-0 flex-1 overflow-y-auto"
+              >
+                {!netInfo || netInfo.dnsServers.length === 0 ? (
+                  <div className="flex h-full items-center justify-center py-4 text-[12px] text-[var(--text-muted)]">
+                    未检测到 DNS 服务器
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {netInfo.dnsServers.map((dns) => (
+                      <div
+                        key={dns}
+                        className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5"
+                      >
+                        <span className="font-mono text-[12.5px] text-[var(--text-primary)]">
+                          {dns}
+                        </span>
+                        <CopyButton text={dns} size="xs" />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </SectionCard>
             </div>
 
-            <SectionCard title={`网卡接口 (${netInfo?.interfaces.length ?? 0})`}>
+            {/* Right: Network Interfaces */}
+            <SectionCard
+              title={`网卡接口 (${netInfo?.interfaces.length ?? 0})`}
+              className="flex h-full min-h-0 flex-col"
+              bodyClassName="min-h-0 flex-1 overflow-y-auto"
+            >
               {!netInfo || netInfo.interfaces.length === 0 ? (
-                <p className="py-6 text-center text-[12px] text-[var(--text-muted)]">
+                <div className="flex h-full items-center justify-center py-6 text-[12px] text-[var(--text-muted)]">
                   {netLoading ? "正在读取网卡列表..." : "暂无网卡信息"}
-                </p>
+                </div>
               ) : (
-                <div className="grid gap-3 md:grid-cols-2">
+                <div className="space-y-3">
                   {netInfo.interfaces.map((iface) => (
                     <div
                       key={iface.name}
-                      className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/40 p-3.5"
+                      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5"
                     >
                       <div className="mb-2 flex items-center justify-between">
                         <span className="font-mono text-[13px] font-semibold text-[var(--text-primary)]">
@@ -816,7 +822,7 @@ export default function NetworkHostsTool() {
                         {iface.ipv4.map((ip) => (
                           <div
                             key={ip}
-                            className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5"
+                            className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
                           >
                             <div className="flex min-w-0 items-center gap-2">
                               <Badge tone="blue">IPv4</Badge>
@@ -830,7 +836,7 @@ export default function NetworkHostsTool() {
                         {iface.ipv6.map((ip) => (
                           <div
                             key={ip}
-                            className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)] px-2.5 py-1.5"
+                            className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
                           >
                             <div className="flex min-w-0 items-center gap-2">
                               <Badge tone="neutral">IPv6</Badge>
@@ -847,53 +853,60 @@ export default function NetworkHostsTool() {
                 </div>
               )}
             </SectionCard>
-
-            <SectionCard title={`DNS 服务器 (${netInfo?.dnsServers.length ?? 0})`}>
-              {!netInfo || netInfo.dnsServers.length === 0 ? (
-                <p className="py-4 text-center text-[12px] text-[var(--text-muted)]">
-                  未检测到 DNS 服务器
-                </p>
-              ) : (
-                <div className="flex flex-wrap gap-2">
-                  {netInfo.dnsServers.map((dns) => (
-                    <div
-                      key={dns}
-                      className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]/60 px-3 py-1.5"
-                    >
-                      <span className="font-mono text-[12.5px] text-[var(--text-primary)]">
-                        {dns}
-                      </span>
-                      <CopyButton text={dns} size="xs" />
-                    </div>
-                  ))}
-                </div>
-              )}
-            </SectionCard>
           </div>
         )}
       </div>
 
       {/* Kill Process Confirm Modal */}
-      {killTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-5 shadow-xl">
-            <div className="flex items-start gap-3">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-500/15 text-rose-500">
-                <AlertTriangle className="h-5 w-5" />
-              </div>
-              <div>
-                <h3 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-                  确认终止进程？
-                </h3>
-                <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">
-                  即将向 <span className="font-semibold">{killTarget.processName || "未知进程"}</span>{" "}
-                  (PID <code className="font-mono">{killTarget.pid}</code>，监听端口{" "}
-                  <code className="font-mono">{killTarget.port}</code>) 发送终止信号。
-                </p>
-              </div>
-            </div>
+      <Modal
+        open={Boolean(killTarget)}
+        onClose={() => {
+          if (!killing) setKillTarget(null);
+        }}
+        closeOnBackdrop={!killing}
+        maxWidth="sm"
+        title="确认终止进程？"
+        icon={<AlertTriangle className="h-4 w-4 text-rose-500" />}
+        footer={
+          <>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={killing}
+              onClick={() => setKillTarget(null)}
+            >
+              取消
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              disabled={killing}
+              onClick={() => void handleConfirmKill()}
+            >
+              {killing ? "正在终止..." : killForce ? "强制终止" : "确认终止"}
+            </Button>
+          </>
+        }
+      >
+        {killTarget && (
+          <div className="space-y-4">
+            <p className="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+              即将向{" "}
+              <span className="font-semibold text-[var(--text-primary)]">
+                {killTarget.processName || "未知进程"}
+              </span>{" "}
+              (PID{" "}
+              <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[11.5px] text-[var(--text-primary)]">
+                {killTarget.pid}
+              </code>
+              ，监听端口{" "}
+              <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[11.5px] text-[var(--text-primary)]">
+                {killTarget.port}
+              </code>
+              ) 发送终止信号。
+            </p>
 
-            <label className="mt-4 flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/60 px-3 py-2.5 text-[12px] text-[var(--text-primary)]">
+            <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2.5 text-[12px] text-[var(--text-primary)]">
               <input
                 type="checkbox"
                 checked={killForce}
@@ -901,69 +914,58 @@ export default function NetworkHostsTool() {
                 className="accent-rose-600"
               />
               <span>
-                强制终止 (<code className="font-mono">SIGKILL / -9</code>，无响应时勾选)
+                强制终止 (
+                <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[11px]">
+                  SIGKILL / -9
+                </code>
+                ，无响应时勾选)
               </span>
             </label>
-
-            <div className="mt-4 flex justify-end gap-2">
-              <Button
-                variant="secondary"
-                disabled={killing}
-                onClick={() => setKillTarget(null)}
-              >
-                取消
-              </Button>
-              <Button
-                variant="danger"
-                disabled={killing}
-                onClick={() => void handleConfirmKill()}
-              >
-                {killing ? "正在终止..." : killForce ? "强制终止" : "确认终止"}
-              </Button>
-            </div>
           </div>
-        </div>
-      )}
+        )}
+      </Modal>
 
       {/* Apply System Hosts Confirm Modal */}
-      {confirmApplyOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-5 shadow-xl">
-            <div className="flex items-start gap-3">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-500">
-                <ShieldAlert className="h-5 w-5" />
-              </div>
-              <div>
-                <h3 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-                  应用到系统 Hosts？
-                </h3>
-                <p className="mt-1 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-                  将写入 <code className="font-mono">{hostsPath}</code>（包含{" "}
-                  {effectiveProfiles.filter((p) => p.enabled).length} 套已启用方案）。
-                  写入前会<strong>自动备份</strong>原系统 Hosts，并在 macOS 上弹出系统管理员密码授权窗口。
-                </p>
-              </div>
-            </div>
-
-            <div className="mt-5 flex justify-end gap-2">
-              <Button
-                variant="secondary"
-                disabled={applyingHosts}
-                onClick={() => setConfirmApplyOpen(false)}
-              >
-                取消
-              </Button>
-              <Button
-                variant="primary"
-                disabled={applyingHosts}
-                onClick={() => void handleApplyHosts()}
-              >
-                {applyingHosts ? "正在写入..." : "确认备份并应用"}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      <Modal
+        open={confirmApplyOpen}
+        onClose={() => {
+          if (!applyingHosts) setConfirmApplyOpen(false);
+        }}
+        closeOnBackdrop={!applyingHosts}
+        maxWidth="sm"
+        title="应用到系统 Hosts？"
+        icon={<ShieldAlert className="h-4 w-4 text-amber-500" />}
+        footer={
+          <>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={applyingHosts}
+              onClick={() => setConfirmApplyOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={applyingHosts}
+              onClick={() => void handleApplyHosts()}
+            >
+              {applyingHosts ? "正在写入..." : "确认备份并应用"}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+          将写入{" "}
+          <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[11.5px] text-[var(--text-primary)]">
+            {hostsPath}
+          </code>
+          （包含 {effectiveProfiles.filter((p) => p.enabled).length} 套已启用方案）。写入前会
+          <strong className="text-[var(--text-primary)]">自动备份</strong>原系统 Hosts，并在 macOS
+          上弹出系统管理员密码授权窗口。
+        </p>
+      </Modal>
     </ToolShell>
   );
 }

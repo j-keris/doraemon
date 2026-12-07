@@ -28,11 +28,13 @@ pub struct MenubarConfig {
     pub left_click_action: String, // "popover" | "menu" | "main"
     pub hide_dock_icon: bool,
     pub show_dock_when_main_open: bool,
-    pub title_mode: String,        // "compact" | "icon_only"
+    pub title_mode: String,        // "compact" (single status icon) | "icon_only" (fixed default icon)
     pub title_show_pomodoro: bool,
+    pub title_show_pomodoro_text: bool,
     pub title_show_keep_awake: bool,
     pub title_show_sync: bool,
     pub title_show_recorder: bool,
+    pub status_show_multi_dot: bool,
     pub hidden_bar_enabled: bool,
     pub hidden_bar_collapsed: bool,
     pub hidden_bar_mode: String,            // "subbar" | "inline"
@@ -54,9 +56,11 @@ impl Default for MenubarConfig {
             show_dock_when_main_open: true,
             title_mode: "compact".to_string(),
             title_show_pomodoro: true,
+            title_show_pomodoro_text: false,
             title_show_keep_awake: true,
             title_show_sync: true,
             title_show_recorder: true,
+            status_show_multi_dot: true,
             hidden_bar_enabled: false,
             hidden_bar_collapsed: false,
             hidden_bar_mode: "subbar".to_string(),
@@ -144,7 +148,7 @@ impl Default for SyncGlobalConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TranslatorConfig {
-    pub provider: String, // "mymemory" | "openai" | "deepl" | "libretranslate"
+    pub provider: String, // "ai" | "mymemory" | "openai" | "ollama" | "deepl" | "libretranslate"
     pub api_url: String,
     #[serde(default)]
     pub api_key: String,
@@ -180,7 +184,9 @@ pub struct AiConfig {
     pub selection_enabled: bool,
     pub selection_use_cmd_c_fallback: bool,
     pub selection_min_chars: u32,
+    pub selection_app_mode: String, // "blacklist" | "whitelist"
     pub selection_ignored_apps: Vec<String>,
+    pub selection_allowed_apps: Vec<String>,
 }
 
 impl Default for AiConfig {
@@ -191,6 +197,7 @@ impl Default for AiConfig {
             selection_enabled: true,
             selection_use_cmd_c_fallback: true,
             selection_min_chars: 2,
+            selection_app_mode: "blacklist".to_string(),
             selection_ignored_apps: vec![
                 "1Password".to_string(),
                 "Bitwarden".to_string(),
@@ -198,8 +205,17 @@ impl Default for AiConfig {
                 "Keychain Access".to_string(),
                 "Passwords".to_string(),
             ],
+            selection_allowed_apps: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectableAppInfo {
+    pub name: String,
+    pub bundle_id: String,
+    pub running: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,19 +442,6 @@ pub struct PinItem {
     pub width: u32,
     pub height: u32,
     pub click_through: bool,
-    pub created_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScreenTranslateItem {
-    pub id: String,
-    pub window_label: String,
-    pub data_url: String,
-    pub width: f64,
-    pub height: f64,
-    pub x: f64,
-    pub y: f64,
     pub created_at: i64,
 }
 

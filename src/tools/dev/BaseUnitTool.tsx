@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { Badge, Button, CopyButton, SectionCard, ToolShell } from "@/components/ui";
+import { Badge, Button, CopyButton, SectionCard, SegmentedControl, ToolShell } from "@/components/ui";
 import { convertRadixBigInt, groupRadixString } from "@/lib/devUtils";
 
 type ConverterTab = "radix" | "storage" | "css";
@@ -155,101 +155,80 @@ export default function BaseUnitTool() {
     <ToolShell
       title="进制 / 单位换算"
       description="任意精度 BigInt 进制转换（2–36）、存储单位 SI/IEC 对照与 CSS 单位实时换算"
+      fullHeight
     >
-      <div className="mb-4 inline-flex flex-wrap gap-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-1">
-        {(
-          [
-            ["radix", "进制转换 (BigInt)"],
-            ["storage", "存储单位 (SI / IEC)"],
-            ["css", "CSS 单位 (px / rem / vw)"],
-          ] as const
-        ).map(([t, label]) => (
-          <button
-            key={t}
-            type="button"
-            onClick={() => setTab(t)}
-            className={`rounded-lg px-4 py-1.5 text-[12.5px] font-medium transition ${
-              tab === t
-                ? "bg-[var(--accent)] text-white shadow-xs"
-                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
+      <div className="grid h-full min-h-0 grid-cols-1 gap-4 md:grid-cols-[340px_minmax(0,1fr)]">
+        {/* Left: Mode switch + input controls & presets */}
+        <div className="flex h-full min-h-0 flex-col gap-3">
+          <div className="shrink-0">
+            <SegmentedControl<ConverterTab>
+              size="sm"
+              fullWidth
+              value={tab}
+              onChange={setTab}
+              ariaLabel="换算类型"
+              options={[
+                { value: "radix", label: "进制转换" },
+                { value: "storage", label: "存储单位" },
+                { value: "css", label: "CSS 单位" },
+              ]}
+            />
+          </div>
 
-      {/* Tab 1: BigInt Radix Converter */}
-      {tab === "radix" && (
-        <div className="space-y-4">
-          <SectionCard
-            title="输入数值（支持负数、下划线/空格分隔及 0x / 0b / 0o 前缀）"
-            extra={
-              radixBaseResult.ok && (
-                <Badge tone="blue">
-                  {widthBadgeText(radixBaseResult.bitLength, radixBaseResult.negative)}
-                </Badge>
-              )
-            }
-          >
-            <div className="flex flex-wrap gap-2.5">
-              <select
-                value={fromBase}
-                onChange={(e) => setFromBase(Number(e.target.value))}
-                className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 text-[12.5px] font-medium text-[var(--text-primary)] outline-none"
-              >
-                <option value={2}>2 进制 (BIN)</option>
-                <option value={8}>8 进制 (OCT)</option>
-                <option value={10}>10 进制 (DEC)</option>
-                <option value={16}>16 进制 (HEX)</option>
-                <option value={32}>32 进制</option>
-                <option value={36}>36 进制</option>
-                {Array.from({ length: 35 }, (_, i) => i + 2)
-                  .filter((b) => ![2, 8, 10, 16, 32, 36].includes(b))
-                  .map((b) => (
-                    <option key={b} value={b}>
-                      {b} 进制
-                    </option>
-                  ))}
-              </select>
-              <input
-                type="text"
-                value={radixInput}
-                onChange={(e) => setRadixInput(e.target.value)}
-                spellCheck={false}
-                placeholder="输入任意长度整数..."
-                className="min-w-[240px] flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3.5 py-2 font-mono text-[14px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-              />
-            </div>
-
-            {!radixBaseResult.ok && (
-              <p className="mt-2 text-[12px] text-rose-500">{radixBaseResult.error}</p>
-            )}
-
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-[var(--text-muted)]">示例:</span>
-                {[
-                  { label: "0xDEADBEEF", base: 16, val: "0xDEADBEEF" },
-                  { label: "0o755", base: 8, val: "0o755" },
-                  { label: "u64 max", base: 10, val: "18446744073709551615" },
-                  { label: "u128 max", base: 16, val: "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" },
-                  { label: "-255", base: 10, val: "-255" },
-                ].map((ex) => (
-                  <button
-                    key={ex.label}
-                    type="button"
-                    onClick={() => {
-                      setFromBase(ex.base);
-                      setRadixInput(ex.val);
-                    }}
-                    className="rounded-md border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] hover:border-[var(--accent)]"
+          {tab === "radix" && (
+            <SectionCard
+              title="输入数值"
+              description="支持负数、分隔符及 0x / 0b / 0o 前缀"
+              className="flex min-h-0 flex-1 flex-col"
+              bodyClassName="min-h-0 flex-1 space-y-4 overflow-y-auto"
+              extra={
+                radixBaseResult.ok && (
+                  <Badge tone="blue">
+                    {widthBadgeText(radixBaseResult.bitLength, radixBaseResult.negative)}
+                  </Badge>
+                )
+              }
+            >
+              <div className="space-y-2.5">
+                <div>
+                  <label className="mb-1 block text-[11px] text-[var(--text-muted)]">输入进制</label>
+                  <select
+                    value={fromBase}
+                    onChange={(e) => setFromBase(Number(e.target.value))}
+                    className="h-9 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-3 pr-8 text-[12.5px] font-medium text-[var(--text-primary)] outline-none focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                   >
-                    {ex.label}
-                  </button>
-                ))}
+                    <option value={2}>2 进制 (BIN)</option>
+                    <option value={8}>8 进制 (OCT)</option>
+                    <option value={10}>10 进制 (DEC)</option>
+                    <option value={16}>16 进制 (HEX)</option>
+                    <option value={32}>32 进制</option>
+                    <option value={36}>36 进制</option>
+                    {Array.from({ length: 35 }, (_, i) => i + 2)
+                      .filter((b) => ![2, 8, 10, 16, 32, 36].includes(b))
+                      .map((b) => (
+                        <option key={b} value={b}>
+                          {b} 进制
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-[var(--text-muted)]">数值</label>
+                  <input
+                    type="text"
+                    value={radixInput}
+                    onChange={(e) => setRadixInput(e.target.value)}
+                    spellCheck={false}
+                    placeholder="输入任意长度整数..."
+                    className="h-9 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 font-mono text-[14px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
+                  />
+                </div>
+                {!radixBaseResult.ok && (
+                  <p className="text-[12px] text-rose-500">{radixBaseResult.error}</p>
+                )}
               </div>
-              <div className="flex items-center gap-3 text-[12px] text-[var(--text-secondary)]">
+
+              <div className="flex items-center gap-4 border-t border-[var(--border-subtle)] pt-3 text-[12px] text-[var(--text-secondary)]">
                 <label className="inline-flex cursor-pointer items-center gap-1.5">
                   <input
                     type="checkbox"
@@ -267,131 +246,268 @@ export default function BaseUnitTool() {
                   字母大写
                 </label>
               </div>
-            </div>
-          </SectionCard>
 
-          {radixRows && (
-            <div className="space-y-2.5">
-              {[
-                { base: 2, label: "二进制 (BIN)", data: radixRows.bin, prefix: "0b" },
-                { base: 8, label: "八进制 (OCT)", data: radixRows.oct, prefix: "0o" },
-                { base: 10, label: "十进制 (DEC)", data: radixRows.dec, prefix: "" },
-                { base: 16, label: "十六进制 (HEX)", data: radixRows.hex, prefix: "0x" },
-              ].map((row) => (
-                <div
-                  key={row.base}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-4 py-3"
-                >
+              <div className="border-t border-[var(--border-subtle)] pt-3">
+                <p className="mb-1.5 text-[11px] font-medium text-[var(--text-muted)]">常用示例</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { label: "0xDEADBEEF", base: 16, val: "0xDEADBEEF" },
+                    { label: "0o755", base: 8, val: "0o755" },
+                    { label: "u64 max", base: 10, val: "18446744073709551615" },
+                    { label: "u128 max", base: 16, val: "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" },
+                    { label: "-255", base: 10, val: "-255" },
+                  ].map((ex) => (
+                    <button
+                      key={ex.label}
+                      type="button"
+                      onClick={() => {
+                        setFromBase(ex.base);
+                        setRadixInput(ex.val);
+                      }}
+                      className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                    >
+                      {ex.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </SectionCard>
+          )}
+
+          {tab === "storage" && (
+            <SectionCard
+              title="输入存储容量"
+              description="同步换算 SI 十进制与 IEC 二进制标准"
+              className="flex min-h-0 flex-1 flex-col"
+              bodyClassName="min-h-0 flex-1 space-y-4 overflow-y-auto"
+            >
+              <div className="space-y-2.5">
+                <div>
+                  <label className="mb-1 block text-[11px] text-[var(--text-muted)]">容量数值</label>
+                  <input
+                    type="number"
+                    value={storageVal}
+                    onChange={(e) => setStorageVal(e.target.value)}
+                    className="h-9 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3.5 font-mono text-[15px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-[var(--text-muted)]">源单位</label>
+                  <select
+                    value={storageUnit}
+                    onChange={(e) => setStorageUnit(e.target.value)}
+                    className="h-9 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-3 pr-8 font-mono text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
+                  >
+                    {ALL_STORAGE_UNITS.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="border-t border-[var(--border-subtle)] pt-3">
+                <p className="mb-1.5 text-[11px] font-medium text-[var(--text-muted)]">快速预设</p>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {[
+                    ["1", "GB"],
+                    ["1", "GiB"],
+                    ["512", "MB"],
+                    ["1024", "KiB"],
+                  ].map(([v, u]) => (
+                    <Button
+                      key={`${v}${u}`}
+                      size="xs"
+                      onClick={() => {
+                        setStorageVal(v);
+                        setStorageUnit(u);
+                      }}
+                    >
+                      {v} {u}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            </SectionCard>
+          )}
+
+          {tab === "css" && (
+            <SectionCard
+              title="基准参数与速查"
+              className="flex min-h-0 flex-1 flex-col"
+              bodyClassName="min-h-0 flex-1 space-y-4 overflow-y-auto"
+            >
+              <div className="grid grid-cols-2 gap-2.5">
+                {[
+                  { label: "根字号 html (px)", val: rootFontSize, set: setRootFontSize },
+                  { label: "父字号 em (px)", val: parentFontSize, set: setParentFontSize },
+                  { label: "视口宽 vw (px)", val: viewportW, set: setViewportW },
+                  { label: "视口高 vh (px)", val: viewportH, set: setViewportH },
+                ].map((cfg) => (
+                  <div key={cfg.label}>
+                    <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
+                      {cfg.label}
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={cfg.val}
+                      onChange={(e) => cfg.set(Math.max(1, Number(e.target.value) || 1))}
+                      className="h-9 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
+                    />
+                  </div>
+                ))}
+              </div>
+
+              <div className="border-t border-[var(--border-subtle)] pt-3">
+                <p className="mb-1.5 text-[11px] font-medium text-[var(--text-muted)]">视口预设</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { label: "iPhone 390×844", w: 390, h: 844 },
+                    { label: "iPad 768×1024", w: 768, h: 1024 },
+                    { label: "Mac 1440×900", w: 1440, h: 900 },
+                    { label: "FHD 1920×1080", w: 1920, h: 1080 },
+                  ].map((vp) => (
+                    <button
+                      key={vp.label}
+                      type="button"
+                      onClick={() => {
+                        setViewportW(vp.w);
+                        setViewportH(vp.h);
+                      }}
+                      className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                    >
+                      {vp.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="border-t border-[var(--border-subtle)] pt-3">
+                <p className="mb-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                  常用 px ↔ rem（基于 {rootFontSize}px）
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {[4, 8, 10, 12, 13, 14, 15, 16, 18, 20, 24, 28, 32, 36, 40, 48, 64].map((px) => {
+                    const rem = formatNumberClean(px / (rootFontSize || 16));
+                    return (
+                      <button
+                        key={px}
+                        type="button"
+                        onClick={() => {
+                          setCssUnit("px");
+                          setCssValue(String(px));
+                        }}
+                        className="cursor-pointer rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-1 font-mono text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                      >
+                        <span className="font-semibold text-[var(--text-primary)]">{px}px</span>
+                        <span className="mx-0.5 text-[var(--text-muted)]">=</span>
+                        <span>{rem}rem</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </SectionCard>
+          )}
+        </div>
+
+        {/* Right: Full-height real-time conversion results */}
+        {tab === "radix" && (
+          <SectionCard
+            title="各进制转换结果"
+            className="flex h-full min-h-0 flex-col"
+            bodyClassName="min-h-0 flex-1 overflow-y-auto"
+          >
+            {radixRows ? (
+              <div className="space-y-2.5">
+                {[
+                  { base: 2, label: "二进制 (BIN)", data: radixRows.bin, prefix: "0b" },
+                  { base: 8, label: "八进制 (OCT)", data: radixRows.oct, prefix: "0o" },
+                  { base: 10, label: "十进制 (DEC)", data: radixRows.dec, prefix: "" },
+                  { base: 16, label: "十六进制 (HEX)", data: radixRows.hex, prefix: "0x" },
+                ].map((row) => (
+                  <div
+                    key={row.base}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-2.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="mb-0.5 flex items-center gap-2">
+                        <span className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                          {row.label}
+                        </span>
+                        <span className="text-[10.5px] text-[var(--text-muted)]">
+                          {row.data.raw.replace("-", "").length} 位
+                        </span>
+                      </div>
+                      <p className="break-all font-mono text-[14.5px] font-medium text-[var(--text-primary)]">
+                        {row.data.display}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {row.prefix && (
+                        <CopyButton
+                          text={row.data.prefixed ?? row.data.raw}
+                          label={`带 ${row.prefix}`}
+                          size="xs"
+                        />
+                      )}
+                      <CopyButton text={row.data.raw} size="xs" />
+                    </div>
+                  </div>
+                ))}
+
+                {/* Custom base row */}
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-2.5">
                   <div className="min-w-0 flex-1">
                     <div className="mb-1 flex items-center gap-2">
                       <span className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
-                        {row.label}
+                        自定义目标进制 (2–36)
                       </span>
-                      <span className="text-[10.5px] text-[var(--text-muted)]">
-                        {row.data.raw.replace("-", "").length} 位
-                      </span>
+                      <input
+                        type="number"
+                        min={2}
+                        max={36}
+                        value={customToBase}
+                        onChange={(e) =>
+                          setCustomToBase(Math.max(2, Math.min(36, Number(e.target.value) || 2)))
+                        }
+                        className="h-7 w-16 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 text-center font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                      />
                     </div>
                     <p className="break-all font-mono text-[14.5px] font-medium text-[var(--text-primary)]">
-                      {row.data.display}
+                      {radixRows.custom.display}
                     </p>
                   </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {row.prefix && (
-                      <CopyButton text={row.data.prefixed ?? row.data.raw} label={`带 ${row.prefix}`} size="xs" />
-                    )}
-                    <CopyButton text={row.data.raw} size="xs" />
-                  </div>
+                  <CopyButton text={radixRows.custom.raw} size="xs" />
                 </div>
-              ))}
-
-              {/* Custom base card */}
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-4 py-3">
-                <div className="min-w-0 flex-1">
-                  <div className="mb-1.5 flex items-center gap-2">
-                    <span className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
-                      自定义目标进制 (2–36)
-                    </span>
-                    <input
-                      type="number"
-                      min={2}
-                      max={36}
-                      value={customToBase}
-                      onChange={(e) =>
-                        setCustomToBase(Math.max(2, Math.min(36, Number(e.target.value) || 2)))
-                      }
-                      className="w-16 rounded-md border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 text-center font-mono text-[12px]"
-                    />
-                  </div>
-                  <p className="break-all font-mono text-[14.5px] font-medium text-[var(--text-primary)]">
-                    {radixRows.custom.display}
-                  </p>
-                </div>
-                <CopyButton text={radixRows.custom.raw} size="xs" />
               </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Tab 2: Storage Units (SI vs IEC side-by-side) */}
-      {tab === "storage" && (
-        <div className="space-y-4">
-          <SectionCard title="输入存储容量">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <input
-                type="number"
-                value={storageVal}
-                onChange={(e) => setStorageVal(e.target.value)}
-                className="min-w-[200px] flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3.5 py-2 font-mono text-[15px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-              />
-              <select
-                value={storageUnit}
-                onChange={(e) => setStorageUnit(e.target.value)}
-                className="self-stretch rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[13px] text-[var(--text-primary)] outline-none"
-              >
-                {ALL_STORAGE_UNITS.map((u) => (
-                  <option key={u.id} value={u.id}>
-                    {u.label}
-                  </option>
-                ))}
-              </select>
-              <div className="flex gap-1">
-                {[
-                  ["1", "GB"],
-                  ["1", "GiB"],
-                  ["512", "MB"],
-                  ["1024", "KiB"],
-                ].map(([v, u]) => (
-                  <Button
-                    key={`${v}${u}`}
-                    size="xs"
-                    variant="ghost"
-                    onClick={() => {
-                      setStorageVal(v);
-                      setStorageUnit(u);
-                    }}
-                  >
-                    {v} {u}
-                  </Button>
-                ))}
-              </div>
-            </div>
+            ) : (
+              <p className="text-[12px] text-[var(--text-muted)]">请在左侧输入合法的整数值以查看转换结果。</p>
+            )}
           </SectionCard>
+        )}
 
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        {tab === "storage" && (
+          <div className="grid h-full min-h-0 grid-cols-1 gap-3.5 overflow-y-auto xl:grid-cols-2 xl:overflow-hidden">
             <SectionCard
               title="SI 十进制标准（1 KB = 1,000 B）"
-              extra={<Badge tone="blue">硬盘 / macOS Finder / 网络</Badge>}
+              className="flex min-h-0 flex-col xl:h-full"
+              bodyClassName="min-h-0 flex-1 overflow-y-auto"
+              extra={<Badge tone="blue">硬盘 / Finder / 网络</Badge>}
             >
-              <div className="divide-y divide-[var(--border-color)]">
+              <div className="space-y-1.5">
                 {SI_UNITS.map((u) => {
                   const val = totalBytes !== null ? formatNumberClean(totalBytes / u.bytes) : "—";
                   const active = storageUnit === u.id;
                   return (
                     <div
                       key={u.id}
-                      className={`flex items-center justify-between gap-2 px-2 py-2 ${
-                        active ? "rounded-lg bg-[var(--accent-soft)]" : ""
+                      className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 ${
+                        active
+                          ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
                       }`}
                     >
                       <span className="text-[12px] font-medium text-[var(--text-secondary)]">
@@ -411,17 +527,21 @@ export default function BaseUnitTool() {
 
             <SectionCard
               title="IEC 二进制标准（1 KiB = 1,024 B）"
-              extra={<Badge tone="green">内存 / Linux / Windows</Badge>}
+              className="flex min-h-0 flex-col xl:h-full"
+              bodyClassName="min-h-0 flex-1 overflow-y-auto"
+              extra={<Badge tone="green">内存 / Linux / Win</Badge>}
             >
-              <div className="divide-y divide-[var(--border-color)]">
+              <div className="space-y-1.5">
                 {IEC_UNITS.map((u) => {
                   const val = totalBytes !== null ? formatNumberClean(totalBytes / u.bytes) : "—";
                   const active = storageUnit === u.id;
                   return (
                     <div
                       key={u.id}
-                      className={`flex items-center justify-between gap-2 px-2 py-2 ${
-                        active ? "rounded-lg bg-emerald-500/8" : ""
+                      className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 ${
+                        active
+                          ? "border-emerald-500/30 bg-emerald-500/10"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
                       }`}
                     >
                       <span className="text-[12px] font-medium text-[var(--text-secondary)]">
@@ -439,62 +559,15 @@ export default function BaseUnitTool() {
               </div>
             </SectionCard>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Tab 3: CSS Units */}
-      {tab === "css" && (
-        <div className="space-y-4">
+        {tab === "css" && (
           <SectionCard
-            title="基准参数配置"
-            extra={
-              <div className="flex flex-wrap gap-1">
-                {[
-                  { label: "iPhone 390×844", w: 390, h: 844 },
-                  { label: "iPad 768×1024", w: 768, h: 1024 },
-                  { label: "Mac 1440×900", w: 1440, h: 900 },
-                  { label: "FHD 1920×1080", w: 1920, h: 1080 },
-                ].map((vp) => (
-                  <button
-                    key={vp.label}
-                    type="button"
-                    onClick={() => {
-                      setViewportW(vp.w);
-                      setViewportH(vp.h);
-                    }}
-                    className="rounded border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:border-[var(--accent)]"
-                  >
-                    {vp.label}
-                  </button>
-                ))}
-              </div>
-            }
+            title="双向实时换算（在任意卡片中直接输入）"
+            className="flex h-full min-h-0 flex-col"
+            bodyClassName="min-h-0 flex-1 overflow-y-auto"
           >
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              {[
-                { label: "根字号 html (px)", val: rootFontSize, set: setRootFontSize },
-                { label: "父字号 em (px)", val: parentFontSize, set: setParentFontSize },
-                { label: "视口宽度 vw (px)", val: viewportW, set: setViewportW },
-                { label: "视口高度 vh (px)", val: viewportH, set: setViewportH },
-              ].map((cfg) => (
-                <div key={cfg.label}>
-                  <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
-                    {cfg.label}
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={cfg.val}
-                    onChange={(e) => cfg.set(Math.max(1, Number(e.target.value) || 1))}
-                    className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-                  />
-                </div>
-              ))}
-            </div>
-          </SectionCard>
-
-          <SectionCard title="双向实时换算（在任意卡片中直接输入）">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
               {(
                 [
                   ["px", "像素 (px)", "CSS 绝对参考像素"],
@@ -513,11 +586,11 @@ export default function BaseUnitTool() {
                     key={u}
                     className={`rounded-xl border p-3 transition ${
                       isSource
-                        ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-                        : "border-[var(--border-color)] bg-[var(--bg-subtle)]/60"
+                        ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
                     }`}
                   >
-                    <div className="mb-1.5 flex items-center justify-between">
+                    <div className="mb-2 flex items-center justify-between">
                       <div>
                         <p className="text-[12px] font-semibold text-[var(--text-primary)]">
                           {title}
@@ -540,38 +613,15 @@ export default function BaseUnitTool() {
                         setCssUnit(u);
                         setCssValue(e.target.value);
                       }}
-                      className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-[14px] tabular-nums text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                      className="h-9 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 font-mono text-[14px] tabular-nums text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                     />
                   </div>
                 );
               })}
             </div>
           </SectionCard>
-
-          <SectionCard title={`常用 px ↔ rem 速查表（基于 ${rootFontSize}px）`}>
-            <div className="flex flex-wrap gap-1.5">
-              {[4, 8, 10, 12, 13, 14, 15, 16, 18, 20, 24, 28, 32, 36, 40, 48, 64].map((px) => {
-                const rem = formatNumberClean(px / (rootFontSize || 16));
-                return (
-                  <button
-                    key={px}
-                    type="button"
-                    onClick={() => {
-                      setCssUnit("px");
-                      setCssValue(String(px));
-                    }}
-                    className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
-                  >
-                    <span className="font-semibold text-[var(--text-primary)]">{px}px</span>
-                    <span className="mx-1 text-[var(--text-muted)]">=</span>
-                    <span>{rem}rem</span>
-                  </button>
-                );
-              })}
-            </div>
-          </SectionCard>
-        </div>
-      )}
+        )}
+      </div>
     </ToolShell>
   );
 }

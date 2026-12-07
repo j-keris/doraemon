@@ -14,9 +14,9 @@ import {
 import {
   Badge,
   Button,
-  EmptyState,
   NativeOnlyNotice,
   SectionCard,
+  SegmentedControl,
   ToolShell,
   formatBytes,
 } from "@/components/ui";
@@ -399,9 +399,11 @@ export default function ImageConverterTool() {
     <ToolShell
       title="图片压缩 / 转换"
       description="PNG / JPG / WebP / BMP / GIF 批量格式互转、压缩与尺寸缩放"
+      fullHeight
       actions={
         <>
           <Button
+            size="sm"
             variant="secondary"
             onClick={() => (native ? void handlePickNativeImages() : fileInputRef.current?.click())}
           >
@@ -409,64 +411,74 @@ export default function ImageConverterTool() {
             添加图片
           </Button>
           {inputCount > 0 && (
-            <Button variant="ghost" onClick={handleClear} disabled={running}>
+            <Button size="sm" variant="ghost" onClick={handleClear} disabled={running}>
               <Trash2 className="h-3.5 w-3.5" />
               清空
             </Button>
           )}
-          <Button variant="primary" onClick={() => void handleConvert()} disabled={inputCount === 0 || running}>
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={() => void handleConvert()}
+            disabled={inputCount === 0 || running}
+          >
             {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
             {running ? "转换中..." : `开始转换 (${inputCount})`}
           </Button>
         </>
       }
     >
-      <NativeOnlyNotice message="浏览器预览模式支持通过 HTML5 Canvas 离线压缩与转换 PNG / JPEG / WebP；BMP / GIF 及直接写入本地目录请在桌面端使用。" />
+      <div className="flex h-full min-h-0 flex-col">
+        <NativeOnlyNotice message="浏览器预览模式支持通过 HTML5 Canvas 离线压缩与转换 PNG / JPEG / WebP；BMP / GIF 及直接写入本地目录请在桌面端使用。" />
 
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="image/*"
-        multiple
-        className="hidden"
-        onChange={(e) => {
-          if (e.target.files?.length) addBrowserFiles(e.target.files);
-          e.target.value = "";
-        }}
-      />
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files?.length) addBrowserFiles(e.target.files);
+            e.target.value = "";
+          }}
+        />
 
-      <div className="grid gap-4 lg:grid-cols-[340px_minmax(0,1fr)]">
-        {/* Left: Conversion Settings */}
-        <SectionCard title="转换参数" className="h-fit">
-          <div className="space-y-4">
-            {/* Format */}
-            <div>
-              <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
-                目标格式
-              </label>
-              <div className="grid grid-cols-5 gap-1.5">
-                {FORMATS.map((item) => {
-                  const disabled = !native && !item.browserSupported;
-                  const active = format === item.value;
-                  return (
-                    <button
-                      key={item.value}
-                      type="button"
-                      disabled={disabled}
-                      onClick={() => setFormat(item.value)}
-                      title={disabled ? "浏览器模式暂不支持，请在桌面端使用" : item.label}
-                      className={`rounded-lg border px-1.5 py-1.5 text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                        active
-                          ? "border-[var(--accent)] bg-[var(--accent)] text-white"
-                          : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-primary)] hover:border-[var(--accent)]/50"
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  );
-                })}
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto md:grid-cols-[310px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:overflow-hidden">
+          {/* Left: Conversion Settings */}
+          <SectionCard
+            title="转换参数"
+            className="flex h-full min-h-0 flex-col"
+            bodyClassName="flex-1 min-h-0 overflow-y-auto"
+          >
+            <div className="space-y-4">
+              {/* Format */}
+              <div>
+                <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
+                  目标格式
+                </label>
+                <div className="grid grid-cols-5 gap-1">
+                  {FORMATS.map((item) => {
+                    const disabled = !native && !item.browserSupported;
+                    const active = format === item.value;
+                    return (
+                      <button
+                        key={item.value}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => setFormat(item.value)}
+                        title={disabled ? "浏览器模式暂不支持，请在桌面端使用" : item.label}
+                        className={`h-8 cursor-pointer rounded-lg border px-1 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                          active
+                            ? "border-transparent bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)]"
+                            : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
 
             {/* Quality */}
             <div>
@@ -497,31 +509,21 @@ export default function ImageConverterTool() {
               <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
                 尺寸缩放
               </label>
-              <div className="grid grid-cols-3 gap-1.5">
-                {(
-                  [
-                    ["original", "保持原尺寸"],
-                    ["dimensions", "指定宽高"],
-                    ["percent", "按比例"],
-                  ] as const
-                ).map(([mode, label]) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    onClick={() => setResizeMode(mode)}
-                    className={`rounded-lg border px-2 py-1.5 text-[12px] font-medium transition ${
-                      resizeMode === mode
-                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                        : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl<ResizeMode>
+                ariaLabel="尺寸缩放模式"
+                size="xs"
+                fullWidth
+                value={resizeMode}
+                onChange={setResizeMode}
+                options={[
+                  { value: "original", label: "保持原尺寸" },
+                  { value: "dimensions", label: "指定宽高" },
+                  { value: "percent", label: "按比例" },
+                ]}
+              />
 
               {resizeMode === "dimensions" && (
-                <div className="mt-2.5 space-y-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-2.5">
+                <div className="mt-2.5 space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
                   <div className="grid grid-cols-2 gap-2">
                     <div>
                       <span className="mb-1 block text-[11px] text-[var(--text-muted)]">宽度 (px)</span>
@@ -531,7 +533,7 @@ export default function ImageConverterTool() {
                         placeholder="自动"
                         value={resizeWidth}
                         onChange={(e) => setResizeWidth(e.target.value)}
-                        className="w-full rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] outline-none focus:border-[var(--accent)]"
+                        className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)]"
                       />
                     </div>
                     <div>
@@ -542,7 +544,7 @@ export default function ImageConverterTool() {
                         placeholder="自动"
                         value={resizeHeight}
                         onChange={(e) => setResizeHeight(e.target.value)}
-                        className="w-full rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] outline-none focus:border-[var(--accent)]"
+                        className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)]"
                       />
                     </div>
                   </div>
@@ -559,7 +561,7 @@ export default function ImageConverterTool() {
               )}
 
               {resizeMode === "percent" && (
-                <div className="mt-2.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-2.5">
+                <div className="mt-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
                   <div className="mb-1 flex items-center justify-between text-[12px]">
                     <span className="text-[var(--text-secondary)]">缩放比例</span>
                     <span className="font-mono text-[var(--text-primary)]">{scalePercent}%</span>
@@ -573,13 +575,17 @@ export default function ImageConverterTool() {
                     onChange={(e) => setScalePercent(Number(e.target.value))}
                     className="w-full accent-[var(--accent)]"
                   />
-                  <div className="mt-1.5 flex gap-1.5">
+                  <div className="mt-2 flex flex-wrap gap-1.5">
                     {[25, 50, 75, 100, 150].map((p) => (
                       <button
                         key={p}
                         type="button"
                         onClick={() => setScalePercent(p)}
-                        className="rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        className={`cursor-pointer rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium transition-colors ${
+                          scalePercent === p
+                            ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                            : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                        }`}
                       >
                         {p}%
                       </button>
@@ -599,7 +605,7 @@ export default function ImageConverterTool() {
                 placeholder="例如 _min 或 @0.5x"
                 value={suffix}
                 onChange={(e) => setSuffix(e.target.value)}
-                className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[12px] outline-none focus:border-[var(--accent)]"
+                className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
               />
             </div>
 
@@ -615,7 +621,7 @@ export default function ImageConverterTool() {
                     value={outputDir}
                     onChange={(e) => setOutputDir(e.target.value)}
                     placeholder="选择输出文件夹..."
-                    className="min-w-0 flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-[var(--accent)]"
+                    className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                   />
                   <Button variant="secondary" size="sm" onClick={() => void handlePickOutputDir()}>
                     <FolderOpen className="h-3.5 w-3.5" />
@@ -628,9 +634,15 @@ export default function ImageConverterTool() {
         </SectionCard>
 
         {/* Right: Queue & Results */}
-        <div className="flex min-w-0 flex-col gap-4">
+        <div className="flex h-full min-h-0 flex-col gap-4">
           <SectionCard
             title={`待处理图片 (${inputCount})`}
+            className={
+              (native ? nativeResults.length > 0 : browserResults.length > 0)
+                ? "flex max-h-[44%] min-h-0 shrink-0 flex-col"
+                : "flex min-h-0 flex-1 flex-col"
+            }
+            bodyClassName="flex flex-1 min-h-0 flex-col"
             extra={
               inputCount > 0 ? (
                 <Button
@@ -658,28 +670,41 @@ export default function ImageConverterTool() {
                   setDragOver(false);
                   if (e.dataTransfer.files?.length) addBrowserFiles(e.dataTransfer.files);
                 }}
-                className={`rounded-xl transition ${dragOver ? "ring-2 ring-[var(--accent)]" : ""}`}
+                className={`flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed px-6 py-10 text-center transition-colors ${
+                  dragOver
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                    : "border-[var(--border-strong)] bg-[var(--bg-surface)] hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]/50"
+                }`}
               >
-                <EmptyState
-                  icon={<ImageDown className="h-10 w-10" />}
-                  title="尚未添加图片"
-                  description={
-                    native
-                      ? "支持 PNG、JPG、WebP、BMP、GIF 批量导入与并发转换"
-                      : "拖拽图片到此处，或点击下方按钮选择本地图片（完全在浏览器本地处理）"
-                  }
-                  action={
-                    <Button
-                      variant="primary"
-                      onClick={() =>
-                        native ? void handlePickNativeImages() : fileInputRef.current?.click()
-                      }
-                    >
-                      <ImagePlus className="h-4 w-4" />
-                      选择图片
-                    </Button>
-                  }
-                />
+                <div
+                  className={`mb-3 flex h-10 w-10 items-center justify-center rounded-xl border transition-colors ${
+                    dragOver
+                      ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)]"
+                  }`}
+                >
+                  <ImageDown className="h-5 w-5" />
+                </div>
+                <p className="m-0 text-[13.5px] font-semibold text-[var(--text-primary)]">
+                  尚未添加图片
+                </p>
+                <p className="mt-1.5 max-w-md text-[12px] leading-relaxed text-[var(--text-muted)]">
+                  {native
+                    ? "支持 PNG、JPG、WebP、BMP、GIF 批量导入与并发转换"
+                    : "拖拽图片到此处，或点击下方按钮选择本地图片（完全在浏览器本地处理）"}
+                </p>
+                <div className="mt-4">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={() =>
+                      native ? void handlePickNativeImages() : fileInputRef.current?.click()
+                    }
+                  >
+                    <ImagePlus className="h-3.5 w-3.5" />
+                    选择图片
+                  </Button>
+                </div>
               </div>
             ) : (
               <div
@@ -695,73 +720,83 @@ export default function ImageConverterTool() {
                   setDragOver(false);
                   if (e.dataTransfer.files?.length) addBrowserFiles(e.dataTransfer.files);
                 }}
-                className={`max-h-56 divide-y divide-[var(--border-color)] overflow-y-auto rounded-lg border border-[var(--border-color)] ${
-                  dragOver ? "ring-2 ring-[var(--accent)]" : ""
+                className={`flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border bg-[var(--bg-surface)] transition-colors ${
+                  dragOver
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)]/30"
+                    : "border-[var(--border-color)]"
                 }`}
               >
-                {native
-                  ? nativePaths.map((p) => (
-                      <div
-                        key={p}
-                        className="flex items-center justify-between gap-3 px-3 py-2 text-[12px] hover:bg-[var(--bg-subtle)]"
-                      >
-                        <div className="flex min-w-0 items-center gap-2.5">
-                          <img
-                            src={convertFileSrc(p)}
-                            alt={basename(p)}
-                            className="bg-checkerboard h-8 w-8 shrink-0 rounded border border-[var(--border-color)] object-cover"
-                            onError={(e) => {
-                              e.currentTarget.style.display = "none";
+                <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/80 px-3 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                  <span>图片队列</span>
+                  <span>操作</span>
+                </div>
+                <div className="min-h-0 flex-1 divide-y divide-[var(--border-subtle)] overflow-y-auto">
+                  {native
+                    ? nativePaths.map((p) => (
+                        <div
+                          key={p}
+                          className="flex items-center justify-between gap-3 px-3 py-2 text-[12px] transition-colors hover:bg-[var(--bg-hover-soft)]"
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <img
+                              src={convertFileSrc(p)}
+                              alt={basename(p)}
+                              className="bg-checkerboard h-8 w-8 shrink-0 rounded-lg border border-[var(--border-color)] object-cover"
+                              onError={(e) => {
+                                e.currentTarget.style.display = "none";
+                              }}
+                            />
+                            <div className="min-w-0">
+                              <p className="truncate font-medium text-[var(--text-primary)]">{basename(p)}</p>
+                              <p className="truncate font-mono text-[11px] text-[var(--text-muted)]">{p}</p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setNativePaths((prev) => prev.filter((item) => item !== p))}
+                            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-500"
+                            title="移除"
+                            aria-label="移除图片"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))
+                    : browserFiles.map((item) => (
+                        <div
+                          key={item.id}
+                          className="flex items-center justify-between gap-3 px-3 py-2 text-[12px] transition-colors hover:bg-[var(--bg-hover-soft)]"
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <img
+                              src={item.previewUrl}
+                              alt={item.file.name}
+                              className="bg-checkerboard h-8 w-8 shrink-0 rounded-lg border border-[var(--border-color)] object-cover"
+                            />
+                            <div className="min-w-0">
+                              <p className="truncate font-medium text-[var(--text-primary)]">
+                                {item.file.name}
+                              </p>
+                              <p className="text-[11px] text-[var(--text-muted)]">
+                                {formatBytes(item.file.size)} · {item.file.type || "image"}
+                              </p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              URL.revokeObjectURL(item.previewUrl);
+                              setBrowserFiles((prev) => prev.filter((f) => f.id !== item.id));
                             }}
-                          />
-                          <div className="min-w-0">
-                            <p className="truncate font-medium text-[var(--text-primary)]">{basename(p)}</p>
-                            <p className="truncate font-mono text-[11px] text-[var(--text-muted)]">{p}</p>
-                          </div>
+                            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-500"
+                            title="移除"
+                            aria-label="移除图片"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => setNativePaths((prev) => prev.filter((item) => item !== p))}
-                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-rose-500"
-                          title="移除"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    ))
-                  : browserFiles.map((item) => (
-                      <div
-                        key={item.id}
-                        className="flex items-center justify-between gap-3 px-3 py-2 text-[12px] hover:bg-[var(--bg-subtle)]"
-                      >
-                        <div className="flex min-w-0 items-center gap-2.5">
-                          <img
-                            src={item.previewUrl}
-                            alt={item.file.name}
-                            className="bg-checkerboard h-8 w-8 shrink-0 rounded border border-[var(--border-color)] object-cover"
-                          />
-                          <div className="min-w-0">
-                            <p className="truncate font-medium text-[var(--text-primary)]">
-                              {item.file.name}
-                            </p>
-                            <p className="text-[11px] text-[var(--text-muted)]">
-                              {formatBytes(item.file.size)} · {item.file.type || "image"}
-                            </p>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            URL.revokeObjectURL(item.previewUrl);
-                            setBrowserFiles((prev) => prev.filter((f) => f.id !== item.id));
-                          }}
-                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-rose-500"
-                          title="移除"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    ))}
+                      ))}
+                </div>
               </div>
             )}
           </SectionCard>
@@ -770,6 +805,8 @@ export default function ImageConverterTool() {
           {(native ? nativeResults.length > 0 : browserResults.length > 0) && (
             <SectionCard
               title="转换结果"
+              className="flex min-h-0 flex-1 flex-col"
+              bodyClassName="flex flex-1 min-h-0 flex-col"
               extra={
                 <div className="flex items-center gap-2">
                   {summary.count > 0 && (
@@ -803,22 +840,25 @@ export default function ImageConverterTool() {
                 </div>
               }
             >
-              <div className="overflow-x-auto">
+              <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
                 <table className="w-full text-left text-[12px]">
-                  <thead>
-                    <tr className="border-b border-[var(--border-color)] text-[11px] text-[var(--text-muted)]">
-                      <th className="pb-2 pr-3 font-medium">文件</th>
-                      <th className="pb-2 pr-3 font-medium">尺寸</th>
-                      <th className="pb-2 pr-3 font-medium">大小变化</th>
-                      <th className="pb-2 pr-3 font-medium">压缩率</th>
-                      <th className="pb-2 text-right font-medium">操作</th>
+                  <thead className="sticky top-0 z-10 border-b border-[var(--border-color)] bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-muted)]">
+                    <tr>
+                      <th className="px-3 py-2 font-medium">文件</th>
+                      <th className="px-3 py-2 font-medium">尺寸</th>
+                      <th className="px-3 py-2 font-medium">大小变化</th>
+                      <th className="px-3 py-2 font-medium">压缩率</th>
+                      <th className="px-3 py-2 text-right font-medium">操作</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[var(--border-color)]">
+                  <tbody className="divide-y divide-[var(--border-subtle)]">
                     {native
                       ? nativeResults.map((r) => (
-                          <tr key={`${r.inputPath}-${r.outputPath}`}>
-                            <td className="max-w-[220px] py-2.5 pr-3">
+                          <tr
+                            key={`${r.inputPath}-${r.outputPath}`}
+                            className="transition-colors hover:bg-[var(--bg-hover-soft)]"
+                          >
+                            <td className="max-w-[220px] px-3 py-2.5">
                               <p className="truncate font-medium text-[var(--text-primary)]">
                                 {basename(r.error ? r.inputPath : r.outputPath)}
                               </p>
@@ -832,22 +872,22 @@ export default function ImageConverterTool() {
                                 </p>
                               )}
                             </td>
-                            <td className="whitespace-nowrap py-2.5 pr-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                            <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
                               {r.error ? "—" : `${r.width} × ${r.height}`}
                             </td>
-                            <td className="whitespace-nowrap py-2.5 pr-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                            <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
                               {r.error
                                 ? formatBytes(r.originalBytes)
                                 : `${formatBytes(r.originalBytes)} → ${formatBytes(r.outputBytes)}`}
                             </td>
-                            <td className="whitespace-nowrap py-2.5 pr-3">
+                            <td className="whitespace-nowrap px-3 py-2.5">
                               {r.error ? (
                                 <Badge tone="red">失败</Badge>
                               ) : (
                                 compressionBadge(r.originalBytes, r.outputBytes)
                               )}
                             </td>
-                            <td className="whitespace-nowrap py-2.5 text-right">
+                            <td className="whitespace-nowrap px-3 py-2.5 text-right">
                               {!r.error && (
                                 <Button
                                   size="xs"
@@ -866,8 +906,8 @@ export default function ImageConverterTool() {
                           </tr>
                         ))
                       : browserResults.map((r) => (
-                          <tr key={r.id}>
-                            <td className="max-w-[220px] py-2.5 pr-3">
+                          <tr key={r.id} className="transition-colors hover:bg-[var(--bg-hover-soft)]">
+                            <td className="max-w-[220px] px-3 py-2.5">
                               <p className="truncate font-medium text-[var(--text-primary)]">
                                 {r.error ? r.inputName : r.outputName}
                               </p>
@@ -881,27 +921,27 @@ export default function ImageConverterTool() {
                                 </p>
                               )}
                             </td>
-                            <td className="whitespace-nowrap py-2.5 pr-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                            <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
                               {r.error ? "—" : `${r.width} × ${r.height}`}
                             </td>
-                            <td className="whitespace-nowrap py-2.5 pr-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                            <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
                               {r.error
                                 ? formatBytes(r.originalBytes)
                                 : `${formatBytes(r.originalBytes)} → ${formatBytes(r.outputBytes)}`}
                             </td>
-                            <td className="whitespace-nowrap py-2.5 pr-3">
+                            <td className="whitespace-nowrap px-3 py-2.5">
                               {r.error ? (
                                 <Badge tone="red">失败</Badge>
                               ) : (
                                 compressionBadge(r.originalBytes, r.outputBytes)
                               )}
                             </td>
-                            <td className="whitespace-nowrap py-2.5 text-right">
+                            <td className="whitespace-nowrap px-3 py-2.5 text-right">
                               {r.downloadUrl && (
                                 <a
                                   href={r.downloadUrl}
                                   download={r.outputName}
-                                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-color)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] [box-shadow:var(--btn-secondary-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] hover:text-[var(--text-primary)]"
                                 >
                                   <Download className="h-3 w-3" />
                                   下载
@@ -916,6 +956,7 @@ export default function ImageConverterTool() {
             </SectionCard>
           )}
         </div>
+      </div>
       </div>
     </ToolShell>
   );

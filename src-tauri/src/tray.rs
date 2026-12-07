@@ -605,6 +605,35 @@ pub fn toggle_hidden_bar(app: &AppHandle) -> Result<bool, String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayVisualState {
+    Idle,
+    Recording,
+    SyncError,
+    SyncConflict,
+    Pomodoro,
+    Syncing,
+    KeepAwake,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTrayVisual {
+    pub state: TrayVisualState,
+    pub active_count: usize,
+    pub multi_dot: bool,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedTrayVisual {
+    state: TrayVisualState,
+    is_template: bool,
+    multi_dot: bool,
+    title: Option<String>,
+}
+
+static LAST_TRAY_VISUAL: OnceLock<Mutex<Option<AppliedTrayVisual>>> = OnceLock::new();
+
 #[derive(Debug, Clone, Default)]
 pub struct TrayStatusState {
     pub pomodoro: Option<String>,
@@ -614,36 +643,66 @@ pub struct TrayStatusState {
     pub sync_detail: Option<String>,
 }
 
-/// Pure coordinator combining active status signals into a concise menu bar title.
-pub fn format_tray_title(state: &TrayStatusState, cfg: &MenubarConfig) -> Option<String> {
+/// Resolve all active status signals into a single highest-priority tray icon.
+/// Priority: Recording > SyncError > SyncConflict > Pomodoro > Syncing > KeepAwake > Idle.
+pub fn resolve_tray_visual(state: &TrayStatusState, cfg: &MenubarConfig) -> ResolvedTrayVisual {
     if cfg.title_mode == "icon_only" {
-        return None;
+        return ResolvedTrayVisual {
+            state: TrayVisualState::Idle,
+            active_count: 0,
+            multi_dot: false,
+            title: None,
+        };
     }
-    let mut parts: Vec<&str> = Vec::with_capacity(4);
+
+    let pomodoro_text = state
+        .pomodoro
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut active: Vec<TrayVisualState> = Vec::with_capacity(6);
     if state.recording && cfg.title_show_recorder {
-        parts.push("REC");
+        active.push(TrayVisualState::Recording);
     }
-    if cfg.title_show_pomodoro {
-        if let Some(p) = state.pomodoro.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            parts.push(p);
-        }
+    if cfg.title_show_sync && state.sync_badge == "error" {
+        active.push(TrayVisualState::SyncError);
     }
-    if cfg.title_show_sync {
-        match state.sync_badge.as_str() {
-            "syncing" => parts.push("↻"),
-            "conflict" => parts.push("!"),
-            "error" => parts.push("⚠"),
-            _ => {}
-        }
+    if cfg.title_show_sync && state.sync_badge == "conflict" {
+        active.push(TrayVisualState::SyncConflict);
+    }
+    if cfg.title_show_pomodoro && pomodoro_text.is_some() {
+        active.push(TrayVisualState::Pomodoro);
+    }
+    if cfg.title_show_sync && state.sync_badge == "syncing" {
+        active.push(TrayVisualState::Syncing);
     }
     if state.keep_awake && cfg.title_show_keep_awake {
-        parts.push("☕");
+        active.push(TrayVisualState::KeepAwake);
     }
-    if parts.is_empty() {
-        None
+
+    let winner = active.first().copied().unwrap_or(TrayVisualState::Idle);
+    let active_count = active.len();
+    let multi_dot = cfg.status_show_multi_dot && active_count >= 2;
+    let title = if winner == TrayVisualState::Pomodoro && cfg.title_show_pomodoro_text {
+        pomodoro_text
     } else {
-        Some(parts.join(" "))
+        None
+    };
+
+    ResolvedTrayVisual {
+        state: winner,
+        active_count,
+        multi_dot,
+        title,
     }
+}
+
+/// Pure coordinator returning optional compact text alongside the single tray icon.
+/// Only emits Pomodoro digits when Pomodoro is the winning state and the user enabled digits.
+pub fn format_tray_title(state: &TrayStatusState, cfg: &MenubarConfig) -> Option<String> {
+    resolve_tray_visual(state, cfg).title
 }
 
 pub fn format_tray_tooltip(state: &TrayStatusState) -> String {
@@ -709,7 +768,107 @@ pub fn compute_menubar_popover_position(
     (x.round(), y.round())
 }
 
-fn load_tray_image(icon_style: &str) -> Result<(Image<'static>, bool), String> {
+fn tray_icon_bytes(state: TrayVisualState, use_template: bool) -> &'static [u8] {
+    match (state, use_template) {
+        (TrayVisualState::Idle, true) => include_bytes!("../icons/tray-template.png"),
+        (TrayVisualState::Idle, false) => include_bytes!("../icons/tray.png"),
+        (TrayVisualState::Recording, true) => {
+            include_bytes!("../icons/tray-states/recording-template.png")
+        }
+        (TrayVisualState::Recording, false) => {
+            include_bytes!("../icons/tray-states/recording-color.png")
+        }
+        (TrayVisualState::SyncError, true) => {
+            include_bytes!("../icons/tray-states/sync-error-template.png")
+        }
+        (TrayVisualState::SyncError, false) => {
+            include_bytes!("../icons/tray-states/sync-error-color.png")
+        }
+        (TrayVisualState::SyncConflict, true) => {
+            include_bytes!("../icons/tray-states/sync-conflict-template.png")
+        }
+        (TrayVisualState::SyncConflict, false) => {
+            include_bytes!("../icons/tray-states/sync-conflict-color.png")
+        }
+        (TrayVisualState::Pomodoro, true) => {
+            include_bytes!("../icons/tray-states/pomodoro-template.png")
+        }
+        (TrayVisualState::Pomodoro, false) => {
+            include_bytes!("../icons/tray-states/pomodoro-color.png")
+        }
+        (TrayVisualState::Syncing, true) => {
+            include_bytes!("../icons/tray-states/syncing-template.png")
+        }
+        (TrayVisualState::Syncing, false) => {
+            include_bytes!("../icons/tray-states/syncing-color.png")
+        }
+        (TrayVisualState::KeepAwake, true) => {
+            include_bytes!("../icons/tray-states/keep-awake-template.png")
+        }
+        (TrayVisualState::KeepAwake, false) => {
+            include_bytes!("../icons/tray-states/keep-awake-color.png")
+        }
+    }
+}
+
+/// Overlay a crisp static uniform-color micro-dot at the bottom-right corner when 2+ states run.
+fn overlay_multi_state_dot(bytes: &[u8], use_template: bool) -> Result<Image<'static>, String> {
+    let mut rgba = image::load_from_memory(bytes)
+        .map_err(|e| format!("Failed to decode tray icon: {e}"))?
+        .to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let (cx, cy, halo_r, dot_r) = if use_template {
+        (37.0_f32, 36.2_f32, 5.2_f32, 3.1_f32)
+    } else {
+        (32.5_f32, 32.5_f32, 4.7_f32, 2.9_f32)
+    };
+
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > halo_r + 1.0 {
+                continue;
+            }
+            let px = rgba.get_pixel_mut(x, y);
+            let halo_cov = (halo_r + 0.5 - dist).clamp(0.0, 1.0);
+            let dot_cov = (dot_r + 0.5 - dist).clamp(0.0, 1.0);
+
+            if use_template {
+                // Knock out underlying pixels in the halo ring, then draw uniform monochrome dot.
+                let knocked_alpha = (px[3] as f32 * (1.0 - halo_cov)).round();
+                let final_alpha = knocked_alpha.max(dot_cov * 255.0).clamp(0.0, 255.0) as u8;
+                *px = image::Rgba([0, 0, 0, final_alpha]);
+            } else {
+                // Blend uniform Doraemon cobalt halo + crisp white dot inside the blue squircle.
+                let blend = |dst: u8, src: u8, t: f32| -> u8 {
+                    (dst as f32 * (1.0 - t) + src as f32 * t).round().clamp(0.0, 255.0) as u8
+                };
+                if halo_cov > 0.0 {
+                    px[0] = blend(px[0], 0x1C, halo_cov);
+                    px[1] = blend(px[1], 0x4D, halo_cov);
+                    px[2] = blend(px[2], 0xB1, halo_cov);
+                    px[3] = px[3].max((halo_cov * 255.0).round() as u8);
+                }
+                if dot_cov > 0.0 {
+                    px[0] = blend(px[0], 0xFF, dot_cov);
+                    px[1] = blend(px[1], 0xFF, dot_cov);
+                    px[2] = blend(px[2], 0xFF, dot_cov);
+                    px[3] = px[3].max((dot_cov * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
+    Ok(Image::new_owned(rgba.into_raw(), w, h))
+}
+
+fn load_tray_image(
+    state: TrayVisualState,
+    icon_style: &str,
+    multi_dot: bool,
+) -> Result<(Image<'static>, bool), String> {
     #[cfg(target_os = "macos")]
     let use_template = icon_style != "color";
     #[cfg(not(target_os = "macos"))]
@@ -718,12 +877,12 @@ fn load_tray_image(icon_style: &str) -> Result<(Image<'static>, bool), String> {
         false
     };
 
-    let bytes: &[u8] = if use_template {
-        include_bytes!("../icons/tray-template.png")
+    let bytes = tray_icon_bytes(state, use_template);
+    let img = if multi_dot && state != TrayVisualState::Idle {
+        overlay_multi_state_dot(bytes, use_template)?
     } else {
-        include_bytes!("../icons/tray.png")
+        Image::from_bytes(bytes).map_err(|e| format!("Failed to load tray icon: {e}"))?
     };
-    let img = Image::from_bytes(bytes).map_err(|e| format!("Failed to load tray icon: {e}"))?;
     Ok((img, use_template))
 }
 
@@ -774,9 +933,6 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let ocr = MenuItem::with_id(app, "ocr", "截图 OCR 识别", true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let screen_translate =
-        MenuItem::with_id(app, "screen_translate", "整页截屏翻译", true, None::<&str>)
-            .map_err(|e| e.to_string())?;
     let pin = MenuItem::with_id(app, "pin", "贴图当前剪贴板图片", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let sep3 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
@@ -808,7 +964,6 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
             &screenshot,
             &color,
             &ocr,
-            &screen_translate,
             &pin,
             &sep3,
             &note,
@@ -820,11 +975,19 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    let (icon, is_template) = load_tray_image(&cfg.icon_style)?;
+    let initial_snapshot = app
+        .state::<AppState>()
+        .tray_status
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let initial_visual = resolve_tray_visual(&initial_snapshot, cfg);
+    let (icon, is_template) =
+        load_tray_image(initial_visual.state, &cfg.icon_style, initial_visual.multi_dot)?;
     let show_menu_on_left = cfg.left_click_action == "menu";
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip("Doraemon 工具箱")
+        .tooltip(format_tray_tooltip(&initial_snapshot))
         .menu(&menu)
         .show_menu_on_left_click(show_menu_on_left);
 
@@ -926,9 +1089,6 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
                     let _ = app.emit("doraemon://navigate", "ocr");
                     let _ = app.emit("doraemon://trigger-action", "ocr");
                 }
-                "screen_translate" => {
-                    let _ = app.emit("doraemon://trigger-action", "screen-translate");
-                }
                 "pin" => {
                     let _ = app.emit("doraemon://trigger-action", "pin-clipboard");
                     let _ =
@@ -1006,6 +1166,18 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
         .build(app)
         .map_err(|e| e.to_string())?;
 
+    if let Ok(mut guard) = LAST_TRAY_VISUAL.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some(AppliedTrayVisual {
+            state: initial_visual.state,
+            is_template,
+            multi_dot: initial_visual.multi_dot,
+            title: initial_visual.title.clone(),
+        });
+    }
+    #[cfg(target_os = "macos")]
+    if cfg.enabled {
+        let _ = tray.set_title(initial_visual.title.as_deref());
+    }
     let _ = tray.set_visible(cfg.enabled);
     #[cfg(target_os = "macos")]
     hidden_bar::init(app, cfg);
@@ -1019,23 +1191,11 @@ pub fn apply_menubar_config(app: &AppHandle, cfg: &MenubarConfig) {
             #[cfg(target_os = "macos")]
             let _ = tray.set_title(None::<&str>);
             let _ = tray.set_visible(false);
+            if let Ok(mut guard) = LAST_TRAY_VISUAL.get_or_init(|| Mutex::new(None)).lock() {
+                *guard = None;
+            }
         } else {
             let _ = tray.set_show_menu_on_left_click(cfg.left_click_action == "menu");
-            if let Ok((img, is_template)) = load_tray_image(&cfg.icon_style) {
-                #[cfg(target_os = "macos")]
-                {
-                    if is_template {
-                        let _ = tray.set_icon_templated(Some(img));
-                    } else {
-                        let _ = tray.set_icon(Some(img));
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let _ = is_template;
-                    let _ = tray.set_icon(Some(img));
-                }
-            }
             let _ = tray.set_visible(true);
         }
     }
@@ -1044,7 +1204,7 @@ pub fn apply_menubar_config(app: &AppHandle, cfg: &MenubarConfig) {
             let _ = win.hide();
         }
     } else {
-        refresh_tray_title_with_cfg(app, cfg);
+        refresh_tray_title_with_cfg_inner(app, cfg, true);
     }
     if !cfg.hidden_bar_enabled || cfg.hidden_bar_mode == "inline" {
         hide_ibar_window_internal(app);
@@ -1080,10 +1240,10 @@ pub fn sync_macos_activation_policy(app: &AppHandle, cfg: &MenubarConfig) {
 
 pub fn refresh_tray_title(app: &AppHandle) {
     let cfg = app.state::<AppState>().db.load_settings().menubar;
-    refresh_tray_title_with_cfg(app, &cfg);
+    refresh_tray_title_with_cfg_inner(app, &cfg, false);
 }
 
-fn refresh_tray_title_with_cfg(app: &AppHandle, cfg: &MenubarConfig) {
+fn refresh_tray_title_with_cfg_inner(app: &AppHandle, cfg: &MenubarConfig, force_icon: bool) {
     if !cfg.enabled {
         return;
     }
@@ -1093,16 +1253,71 @@ fn refresh_tray_title_with_cfg(app: &AppHandle, cfg: &MenubarConfig) {
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
-    let title = format_tray_title(&snapshot, cfg);
+    let visual = resolve_tray_visual(&snapshot, cfg);
     let tooltip = format_tray_tooltip(&snapshot);
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+
+    #[cfg(target_os = "macos")]
+    let target_is_template = cfg.icon_style != "color";
+    #[cfg(not(target_os = "macos"))]
+    let target_is_template = false;
+
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+
+    let (need_icon, need_title) = {
+        let guard = LAST_TRAY_VISUAL
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok();
+        match guard.as_deref().and_then(|o| o.as_ref()) {
+            Some(prev) => (
+                force_icon
+                    || prev.state != visual.state
+                    || prev.is_template != target_is_template
+                    || prev.multi_dot != visual.multi_dot,
+                force_icon || prev.title != visual.title,
+            ),
+            None => (true, true),
+        }
+    };
+
+    if need_icon {
+        if let Ok((img, is_template)) =
+            load_tray_image(visual.state, &cfg.icon_style, visual.multi_dot)
+        {
+            #[cfg(target_os = "macos")]
+            {
+                if is_template {
+                    let _ = tray.set_icon_templated(Some(img));
+                } else {
+                    let _ = tray.set_icon(Some(img));
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = is_template;
+                let _ = tray.set_icon(Some(img));
+            }
+        }
+    }
+
+    if need_title {
         #[cfg(target_os = "macos")]
         {
-            let _ = tray.set_title(title.as_deref());
+            let _ = tray.set_title(visual.title.as_deref());
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = title;
-        let _ = tray.set_tooltip(Some(&tooltip));
+    }
+
+    let _ = tray.set_tooltip(Some(&tooltip));
+
+    if let Ok(mut guard) = LAST_TRAY_VISUAL.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some(AppliedTrayVisual {
+            state: visual.state,
+            is_template: target_is_template,
+            multi_dot: visual.multi_dot,
+            title: visual.title,
+        });
     }
 }
 
@@ -1156,37 +1371,115 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_tray_title_respects_priority_and_toggles() {
+    fn resolve_tray_visual_picks_single_highest_priority_icon() {
         let cfg = MenubarConfig::default();
-        let state = TrayStatusState {
+        let all_active = TrayStatusState {
             pomodoro: Some("24:10".to_string()),
             keep_awake: true,
             recording: true,
             sync_badge: "syncing".to_string(),
             sync_detail: None,
         };
-        assert_eq!(
-            format_tray_title(&state, &cfg).as_deref(),
-            Some("REC 24:10 ↻ ☕")
-        );
+        let resolved = resolve_tray_visual(&all_active, &cfg);
+        assert_eq!(resolved.state, TrayVisualState::Recording);
+        assert_eq!(resolved.active_count, 4);
+        assert!(resolved.multi_dot);
+        // Never appends multi-token text like "REC 24:10 ↻ ☕".
+        assert_eq!(resolved.title, None);
 
+        // Fixed default icon mode ignores all statuses.
         let mut icon_only = cfg.clone();
         icon_only.title_mode = "icon_only".to_string();
-        assert_eq!(format_tray_title(&state, &icon_only), None);
+        let fixed = resolve_tray_visual(&all_active, &icon_only);
+        assert_eq!(fixed.state, TrayVisualState::Idle);
+        assert!(!fixed.multi_dot);
+        assert_eq!(fixed.title, None);
 
+        // Idle returns default icon with no title or dot.
         let idle = TrayStatusState {
             sync_badge: "idle".to_string(),
             ..Default::default()
         };
-        assert_eq!(format_tray_title(&idle, &cfg), None);
+        let idle_vis = resolve_tray_visual(&idle, &cfg);
+        assert_eq!(idle_vis.state, TrayVisualState::Idle);
+        assert!(!idle_vis.multi_dot);
+        assert_eq!(idle_vis.title, None);
 
-        let mut no_awake = cfg;
-        no_awake.title_show_keep_awake = false;
-        no_awake.title_show_recorder = false;
+        // Priority ladder: SyncError > SyncConflict > Pomodoro > Syncing > KeepAwake.
+        let sync_err = TrayStatusState {
+            pomodoro: Some("24:10".to_string()),
+            sync_badge: "error".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_tray_visual(&sync_err, &cfg).state, TrayVisualState::SyncError);
+
+        let sync_conflict = TrayStatusState {
+            pomodoro: Some("24:10".to_string()),
+            sync_badge: "conflict".to_string(),
+            ..Default::default()
+        };
         assert_eq!(
-            format_tray_title(&state, &no_awake).as_deref(),
-            Some("24:10 ↻")
+            resolve_tray_visual(&sync_conflict, &cfg).state,
+            TrayVisualState::SyncConflict
         );
+
+        let pomo_and_syncing = TrayStatusState {
+            pomodoro: Some("24:10".to_string()),
+            sync_badge: "syncing".to_string(),
+            ..Default::default()
+        };
+        let pomo_vis = resolve_tray_visual(&pomo_and_syncing, &cfg);
+        assert_eq!(pomo_vis.state, TrayVisualState::Pomodoro);
+        assert_eq!(pomo_vis.title, None);
+
+        // Optional Pomodoro countdown digits only show when Pomodoro is the winning state.
+        let mut with_pomo_digits = cfg.clone();
+        with_pomo_digits.title_show_pomodoro_text = true;
+        assert_eq!(
+            resolve_tray_visual(&pomo_and_syncing, &with_pomo_digits).title.as_deref(),
+            Some("24:10")
+        );
+        assert_eq!(
+            resolve_tray_visual(&all_active, &with_pomo_digits).title,
+            None
+        );
+
+        // Disabling multi_dot suppresses the corner indicator.
+        let mut no_dot = cfg.clone();
+        no_dot.status_show_multi_dot = false;
+        assert!(!resolve_tray_visual(&all_active, &no_dot).multi_dot);
+
+        // Single KeepAwake state switches to KeepAwake without multi_dot.
+        let awake_only = TrayStatusState {
+            keep_awake: true,
+            ..Default::default()
+        };
+        let awake_vis = resolve_tray_visual(&awake_only, &cfg);
+        assert_eq!(awake_vis.state, TrayVisualState::KeepAwake);
+        assert!(!awake_vis.multi_dot);
+        assert_eq!(awake_vis.title, None);
+    }
+
+    #[test]
+    fn all_static_tray_state_icons_load_cleanly() {
+        let states = [
+            TrayVisualState::Idle,
+            TrayVisualState::Recording,
+            TrayVisualState::SyncError,
+            TrayVisualState::SyncConflict,
+            TrayVisualState::Pomodoro,
+            TrayVisualState::Syncing,
+            TrayVisualState::KeepAwake,
+        ];
+        for st in states {
+            for style in ["template", "color"] {
+                for multi_dot in [false, true] {
+                    let (img, _) = load_tray_image(st, style, multi_dot)
+                        .expect("tray state icon should decode cleanly");
+                    assert_eq!((img.width(), img.height()), (44, 44));
+                }
+            }
+        }
     }
 
     #[test]

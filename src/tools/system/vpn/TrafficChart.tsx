@@ -69,6 +69,9 @@ export const TrafficChart = React.memo(function TrafficChart({
     y: height - paddingBottom,
   };
 
+  const uploadColor = isDark ? "#3b82f6" : "#2563eb";
+  const gridStroke = isDark ? "rgba(255, 255, 255, 0.09)" : "rgba(15, 23, 42, 0.08)";
+
   return (
     <div className="relative w-full overflow-hidden select-none">
       <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 px-0.5 font-mono text-[11px]">
@@ -77,14 +80,14 @@ export const TrafficChart = React.memo(function TrafficChart({
             <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
             <span>下载: {formatTransferRate(download)}/s</span>
           </span>
-          <span className="flex items-center gap-1.5 text-[#417CDD] dark:text-[#6B9EF0]">
-            <span className="h-1.5 w-1.5 rounded-full bg-[#417CDD]" />
+          <span className="flex items-center gap-1.5 text-[var(--accent-text)]">
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
             <span>上传: {formatTransferRate(upload)}/s</span>
           </span>
         </div>
       </div>
 
-      <div className="relative w-full rounded-xl border border-black/[0.06] bg-black/[0.025] p-1.5 transition-colors dark:border-white/[0.06] dark:bg-white/[0.03]">
+      <div className="relative w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-1.5 transition-colors">
         <svg
           role="img"
           aria-label="最近 120 秒上传和下载速度曲线"
@@ -94,12 +97,12 @@ export const TrafficChart = React.memo(function TrafficChart({
         >
           <defs>
             <linearGradient id={downloadGradId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#10b981" stopOpacity={isDark ? 0.32 : 0.22} />
+              <stop offset="0%" stopColor="#10b981" stopOpacity={isDark ? 0.3 : 0.2} />
               <stop offset="85%" stopColor="#10b981" stopOpacity={0} />
             </linearGradient>
             <linearGradient id={uploadGradId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#417CDD" stopOpacity={isDark ? 0.3 : 0.2} />
-              <stop offset="85%" stopColor="#417CDD" stopOpacity={0} />
+              <stop offset="0%" stopColor={uploadColor} stopOpacity={isDark ? 0.28 : 0.18} />
+              <stop offset="85%" stopColor={uploadColor} stopOpacity={0} />
             </linearGradient>
           </defs>
 
@@ -112,7 +115,7 @@ export const TrafficChart = React.memo(function TrafficChart({
                 x2={width}
                 y1={y}
                 y2={y}
-                stroke={isDark ? "rgba(255, 255, 255, 0.12)" : "rgba(0, 0, 0, 0.10)"}
+                stroke={gridStroke}
                 strokeDasharray="3 3"
                 strokeWidth="0.8"
               />
@@ -133,14 +136,14 @@ export const TrafficChart = React.memo(function TrafficChart({
           <path
             d={uploadLine}
             fill="none"
-            stroke="#417CDD"
+            stroke={uploadColor}
             strokeWidth="1.8"
             strokeLinecap="round"
             strokeLinejoin="round"
           />
 
           <circle cx={lastDownload.x} cy={lastDownload.y} r="3" fill="#10b981" />
-          <circle cx={lastUpload.x} cy={lastUpload.y} r="3" fill="#417CDD" />
+          <circle cx={lastUpload.x} cy={lastUpload.y} r="3" fill={uploadColor} />
         </svg>
       </div>
     </div>

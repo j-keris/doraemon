@@ -1,4 +1,4 @@
-use crate::models::{AppSettings, CaptureSnapshot, PinItem, RenamePair, ScreenTranslateItem};
+use crate::models::{AppSettings, CaptureSnapshot, PinItem, RenamePair};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -267,6 +267,16 @@ impl Database {
                 encrypted_bundle TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS translation_cache (
+                cache_key TEXT PRIMARY KEY,
+                target_lang TEXT NOT NULL,
+                model_key TEXT NOT NULL,
+                source_text TEXT NOT NULL,
+                translated_text TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_translation_cache_updated ON translation_cache(updated_at DESC);
             ",
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
@@ -450,6 +460,168 @@ impl Database {
         }
     }
 
+    pub fn get_or_create_translate_bridge_token(&self) -> Result<String, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        if let Ok(existing) = conn.query_row(
+            "SELECT value FROM settings WHERE key = 'translate_bridge_token'",
+            [],
+            |row| row.get::<_, String>(0),
+        ) {
+            let trimmed = existing.trim();
+            if trimmed.len() >= 32 {
+                return Ok(trimmed.to_string());
+            }
+        }
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut bytes = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| "生成本地桥接密钥失败".to_string())?;
+        let token = hex::encode(bytes);
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('translate_bridge_token', ?1)",
+            params![token],
+        )
+        .map_err(|e| format!("保存本地桥接密钥失败: {e}"))?;
+        Ok(token)
+    }
+
+    pub fn get_translate_extension_dir(&self) -> Option<String> {
+        let conn = self.conn.lock().ok()?;
+        let val: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'translate_extension_dir'",
+                [],
+                |row| row.get(0),
+            )
+            .ok()?;
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    pub fn set_translate_extension_dir(&self, dir: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('translate_extension_dir', ?1)",
+            params![dir.trim()],
+        )
+        .map_err(|e| format!("保存扩展导出目录失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn translation_cache_key(target_lang: &str, model_key: &str, source_text: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(target_lang.trim().as_bytes());
+        hasher.update([0u8]);
+        hasher.update(model_key.trim().as_bytes());
+        hasher.update([0u8]);
+        hasher.update(source_text.trim().as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    pub fn lookup_translation_cache(
+        &self,
+        target_lang: &str,
+        model_key: &str,
+        sources: &[String],
+    ) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        if sources.is_empty() {
+            return out;
+        }
+        let Ok(conn) = self.conn.lock() else {
+            return out;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT translated_text FROM translation_cache WHERE cache_key = ?1",
+        ) else {
+            return out;
+        };
+        for raw in sources {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || out.contains_key(trimmed) {
+                continue;
+            }
+            let key = Self::translation_cache_key(target_lang, model_key, trimmed);
+            if let Ok(translated) = stmt.query_row(params![key], |r| r.get::<_, String>(0)) {
+                if !translated.trim().is_empty() {
+                    out.insert(trimmed.to_string(), translated);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn upsert_translation_cache(
+        &self,
+        target_lang: &str,
+        model_key: &str,
+        entries: &[(String, String)],
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO translation_cache (cache_key, target_lang, model_key, source_text, translated_text, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(cache_key) DO UPDATE SET
+                       translated_text = excluded.translated_text,
+                       updated_at = excluded.updated_at",
+                )
+                .map_err(|e| e.to_string())?;
+            for (src, dst) in entries {
+                let s = src.trim();
+                let t = dst.trim();
+                if s.is_empty() || t.is_empty() || s.len() > 8000 || t.len() > 16000 {
+                    continue;
+                }
+                let key = Self::translation_cache_key(target_lang, model_key, s);
+                stmt.execute(params![key, target_lang, model_key, s, t, now])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        // Keep cache bounded at 10,000 most-recent segments.
+        let _ = tx.execute(
+            "DELETE FROM translation_cache WHERE cache_key IN (
+                SELECT cache_key FROM translation_cache ORDER BY updated_at DESC LIMIT -1 OFFSET 10000
+            )",
+            [],
+        );
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn count_translation_cache(&self) -> u64 {
+        self.conn
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.query_row("SELECT COUNT(*) FROM translation_cache", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .ok()
+            })
+            .unwrap_or(0)
+            .max(0) as u64
+    }
+
+    pub fn clear_translation_cache(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM translation_cache", [])
+            .map_err(|e| format!("清空翻译缓存失败: {e}"))?;
+        Ok(())
+    }
+
     pub fn load_settings(&self) -> AppSettings {
         if let Ok(cache) = self.settings_cache.read() {
             if let Some(cached) = cache.as_ref() {
@@ -608,7 +780,6 @@ impl Drop for RecorderHandle {
 pub struct AppState {
     pub db: Arc<Database>,
     pub pins: Mutex<HashMap<String, PinItem>>,
-    pub screen_translations: Mutex<HashMap<String, ScreenTranslateItem>>,
     pub last_capture: Mutex<Option<CaptureSnapshot>>,
     pub capture_snapshots: Mutex<HashMap<String, CaptureSnapshot>>,
     pub last_clipboard_hash: Mutex<String>,
@@ -622,6 +793,7 @@ pub struct AppState {
     pub tray_status: Mutex<crate::tray::TrayStatusState>,
     pub sync_runtime: Arc<crate::sync::SyncRuntime>,
     pub vpn_runtime: Arc<crate::vpn::VpnRuntime>,
+    pub translate_bridge: Arc<crate::translate_bridge::TranslateBridgeRuntime>,
 }
 
 impl AppState {
@@ -629,7 +801,6 @@ impl AppState {
         Self {
             db: Arc::new(db),
             pins: Mutex::new(HashMap::new()),
-            screen_translations: Mutex::new(HashMap::new()),
             last_capture: Mutex::new(None),
             capture_snapshots: Mutex::new(HashMap::new()),
             last_clipboard_hash: Mutex::new(String::new()),
@@ -643,12 +814,14 @@ impl AppState {
             tray_status: Mutex::new(crate::tray::TrayStatusState::default()),
             sync_runtime: Arc::new(crate::sync::SyncRuntime::new()),
             vpn_runtime: Arc::new(crate::vpn::VpnRuntime::new()),
+            translate_bridge: Arc::new(crate::translate_bridge::TranslateBridgeRuntime::new()),
         }
     }
 
     pub fn shutdown(&self) {
         crate::commands::ai::stop_selection_monitor();
         crate::commands::ai::cancel_all_streams_in_map(&self.ai_streams);
+        self.translate_bridge.shutdown();
         self.sync_runtime.shutdown();
         self.vpn_runtime.shutdown();
         if let Ok(mut ka) = self.keep_awake.lock() {

@@ -21,6 +21,8 @@ import {
   EmptyState,
   NativeOnlyNotice,
   SectionCard,
+  SegmentedControl,
+  Toggle,
   ToolShell,
 } from "@/components/ui";
 import {
@@ -423,15 +425,16 @@ export default function BatchRenameTool() {
     <ToolShell
       title="批量文件重命名"
       description="前后缀、序号、正则替换与大小写规则，实时预览、冲突检测与一键撤销"
+      fullHeight
       actions={
         <>
           {canUndo && native && (
-            <Button variant="secondary" onClick={() => void handleUndo()} disabled={running}>
+            <Button size="sm" variant="secondary" onClick={() => void handleUndo()} disabled={running}>
               <Undo2 className="h-3.5 w-3.5" />
               撤销上次批量重命名
             </Button>
           )}
-          <Button variant="primary" onClick={() => void handleExecute()} disabled={!canExecute}>
+          <Button size="sm" variant="primary" onClick={() => void handleExecute()} disabled={!canExecute}>
             {running ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
@@ -442,24 +445,26 @@ export default function BatchRenameTool() {
         </>
       }
     >
-      <NativeOnlyNotice message="浏览器预览模式支持加载示例文件并实时测试所有重命名与冲突检测规则；实际磁盘重命名与撤销需在桌面端使用。" />
+      <div className="flex h-full min-h-0 flex-col">
+        <NativeOnlyNotice message="浏览器预览模式支持加载示例文件并实时测试所有重命名与冲突检测规则；实际磁盘重命名与撤销需在桌面端使用。" />
 
-      <div className="grid gap-4 lg:grid-cols-[350px_minmax(0,1fr)]">
-        {/* Left: Rule Builder */}
-        <SectionCard
-          title="重命名规则"
-          extra={
-            <Button
-              size="xs"
-              variant="ghost"
-              onClick={() => setRule({ ...DEFAULT_RENAME_RULE })}
-            >
-              <RotateCcw className="h-3 w-3" />
-              重置
-            </Button>
-          }
-          className="h-fit"
-        >
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto md:grid-cols-[320px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:overflow-hidden">
+          {/* Left: Rule Builder */}
+          <SectionCard
+            title="重命名规则"
+            extra={
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => setRule({ ...DEFAULT_RENAME_RULE })}
+              >
+                <RotateCcw className="h-3 w-3" />
+                重置
+              </Button>
+            }
+            className="flex h-full min-h-0 flex-col"
+            bodyClassName="flex-1 min-h-0 overflow-y-auto"
+          >
           <div className="space-y-4">
             {/* Prefix / Suffix */}
             <div className="grid grid-cols-2 gap-2">
@@ -472,7 +477,7 @@ export default function BatchRenameTool() {
                   value={rule.prefix}
                   onChange={(e) => updateRule("prefix", e.target.value)}
                   placeholder="例如 2026_"
-                  className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[12px] outline-none focus:border-[var(--accent)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                 />
               </div>
               <div>
@@ -484,13 +489,13 @@ export default function BatchRenameTool() {
                   value={rule.suffix}
                   onChange={(e) => updateRule("suffix", e.target.value)}
                   placeholder="例如 _final"
-                  className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[12px] outline-none focus:border-[var(--accent)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                 />
               </div>
             </div>
 
             {/* Find / Replace */}
-            <div className="space-y-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3">
+            <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
               <span className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
                 查找与替换（仅作用于文件名主体）
               </span>
@@ -499,7 +504,7 @@ export default function BatchRenameTool() {
                 value={rule.find}
                 onChange={(e) => updateRule("find", e.target.value)}
                 placeholder={rule.useRegex ? "正则表达式，如 ^IMG_(\\d+)_(.+)$" : "查找文本..."}
-                className={`w-full rounded-md border bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] outline-none ${
+                className={`h-8 w-full rounded-lg border bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors ${
                   preview.regexError
                     ? "border-rose-500 focus:border-rose-500"
                     : "border-[var(--border-color)] focus:border-[var(--accent)]"
@@ -510,7 +515,7 @@ export default function BatchRenameTool() {
                 value={rule.replace}
                 onChange={(e) => updateRule("replace", e.target.value)}
                 placeholder={rule.useRegex ? "替换为（支持 $1, $2 捕获组）" : "替换为..."}
-                className="w-full rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] outline-none focus:border-[var(--accent)]"
+                className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)]"
               />
               <div className="flex flex-wrap gap-x-3 gap-y-1.5 pt-0.5 text-[11.5px] text-[var(--text-secondary)]">
                 <label className="flex cursor-pointer items-center gap-1.5">
@@ -550,79 +555,69 @@ export default function BatchRenameTool() {
             </div>
 
             {/* Sequential numbering */}
-            <div className="space-y-2.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3">
-              <label className="flex cursor-pointer items-center justify-between text-[12px] font-medium text-[var(--text-primary)]">
+            <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
+              <div className="flex items-center justify-between text-[12px] font-medium text-[var(--text-primary)]">
                 <span>自动序号编号</span>
-                <input
-                  type="checkbox"
+                <Toggle
+                  size="sm"
+                  label="自动序号编号"
                   checked={rule.seqEnabled}
-                  onChange={(e) => updateRule("seqEnabled", e.target.checked)}
-                  className="rounded accent-[var(--accent)]"
+                  onChange={(v) => updateRule("seqEnabled", v)}
                 />
-              </label>
+              </div>
 
               {rule.seqEnabled && (
                 <div className="space-y-2.5 pt-1">
-                  <div className="grid grid-cols-3 gap-1">
-                    {(
-                      [
-                        ["prefix", "作为前缀"],
-                        ["suffix", "作为后缀"],
-                        ["replace", "替换主体"],
-                      ] as [SeqMode, string][]
-                    ).map(([mode, label]) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        onClick={() => updateRule("seqMode", mode)}
-                        className={`rounded-md border px-1.5 py-1 text-[11px] font-medium transition ${
-                          rule.seqMode === mode
-                            ? "border-[var(--accent)] bg-[var(--accent)] text-white"
-                            : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
+                  <SegmentedControl<SeqMode>
+                    ariaLabel="序号位置"
+                    size="xs"
+                    fullWidth
+                    value={rule.seqMode}
+                    onChange={(mode) => updateRule("seqMode", mode)}
+                    options={[
+                      { value: "prefix", label: "作为前缀" },
+                      { value: "suffix", label: "作为后缀" },
+                      { value: "replace", label: "替换主体" },
+                    ]}
+                  />
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <span className="mb-0.5 block text-[10.5px] text-[var(--text-muted)]">起始值</span>
+                      <span className="mb-1 block text-[10.5px] text-[var(--text-muted)]">起始值</span>
                       <input
                         type="number"
                         value={rule.seqStart}
                         onChange={(e) => updateRule("seqStart", Number(e.target.value))}
-                        className="w-full rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[12px] outline-none focus:border-[var(--accent)]"
+                        className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)]"
                       />
                     </div>
                     <div>
-                      <span className="mb-0.5 block text-[10.5px] text-[var(--text-muted)]">步长</span>
+                      <span className="mb-1 block text-[10.5px] text-[var(--text-muted)]">步长</span>
                       <input
                         type="number"
                         value={rule.seqStep}
                         onChange={(e) => updateRule("seqStep", Number(e.target.value))}
-                        className="w-full rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[12px] outline-none focus:border-[var(--accent)]"
+                        className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)]"
                       />
                     </div>
                     <div>
-                      <span className="mb-0.5 block text-[10.5px] text-[var(--text-muted)]">补零位数</span>
+                      <span className="mb-1 block text-[10.5px] text-[var(--text-muted)]">补零位数</span>
                       <input
                         type="number"
                         min={0}
                         max={12}
                         value={rule.seqPad}
                         onChange={(e) => updateRule("seqPad", Number(e.target.value))}
-                        className="w-full rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[12px] outline-none focus:border-[var(--accent)]"
+                        className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)]"
                       />
                     </div>
                     <div>
-                      <span className="mb-0.5 block text-[10.5px] text-[var(--text-muted)]">分隔符</span>
+                      <span className="mb-1 block text-[10.5px] text-[var(--text-muted)]">分隔符</span>
                       <input
                         type="text"
                         value={rule.seqSeparator}
                         disabled={rule.seqMode === "replace"}
                         onChange={(e) => updateRule("seqSeparator", e.target.value)}
-                        className="w-full rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[12px] outline-none focus:border-[var(--accent)] disabled:opacity-40"
+                        className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] disabled:opacity-40"
                       />
                     </div>
                   </div>
@@ -639,7 +634,7 @@ export default function BatchRenameTool() {
                 <select
                   value={rule.caseMode}
                   onChange={(e) => updateRule("caseMode", e.target.value as CaseMode)}
-                  className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[12px] outline-none focus:border-[var(--accent)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-2.5 pr-7 text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                 >
                   {CASE_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>
@@ -657,7 +652,7 @@ export default function BatchRenameTool() {
                   value={rule.extOverride}
                   onChange={(e) => updateRule("extOverride", e.target.value)}
                   placeholder="留空则保持"
-                  className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[12px] outline-none focus:border-[var(--accent)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                 />
               </div>
             </div>
@@ -667,6 +662,8 @@ export default function BatchRenameTool() {
         {/* Right: File Import & Real-Time Diff Table */}
         <SectionCard
           title="实时预览对照"
+          className="flex h-full min-h-0 flex-col"
+          bodyClassName="flex flex-1 min-h-0 flex-col"
           extra={
             <div className="flex flex-wrap items-center gap-1.5">
               {native && (
@@ -727,7 +724,7 @@ export default function BatchRenameTool() {
           }
         >
           {/* Stats & Filter bar */}
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 text-[12px]">
+          <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3 py-2 text-[12px]">
             <div className="flex flex-wrap items-center gap-2">
               <Badge tone="neutral">共 {preview.totalCount} 个</Badge>
               <Badge tone={preview.changedCount > 0 ? "blue" : "neutral"}>
@@ -742,33 +739,23 @@ export default function BatchRenameTool() {
                 </Badge>
               )}
             </div>
-            <div className="inline-flex rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] p-0.5 text-[11px]">
-              {(
-                [
-                  ["all", "全部"],
-                  ["changed", "仅变更"],
-                  ["issues", "仅异常"],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setFilter(key)}
-                  className={`rounded px-2 py-0.5 font-medium transition ${
-                    filter === key
-                      ? "bg-[var(--bg-subtle)] text-[var(--text-primary)]"
-                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            <SegmentedControl<RowFilter>
+              ariaLabel="预览筛选"
+              size="xs"
+              value={filter}
+              onChange={setFilter}
+              options={[
+                { value: "all", label: "全部" },
+                { value: "changed", label: "仅变更" },
+                { value: "issues", label: "仅异常", warn: hasIssues },
+              ]}
+            />
           </div>
 
           {entries.length === 0 ? (
             <EmptyState
-              icon={<FolderPen className="h-10 w-10" />}
+              className="flex-1"
+              icon={<FolderPen className="h-5 w-5" />}
               title="还没有待重命名的文件"
               description={
                 native
@@ -778,55 +765,60 @@ export default function BatchRenameTool() {
               action={
                 <div className="flex items-center gap-2">
                   {native && (
-                    <Button variant="primary" onClick={() => void handleAddFolder()}>
-                      <FolderOpen className="h-4 w-4" />
+                    <Button size="sm" variant="primary" onClick={() => void handleAddFolder()}>
+                      <FolderOpen className="h-3.5 w-3.5" />
                       添加文件夹
                     </Button>
                   )}
                   <Button
+                    size="sm"
                     variant={native ? "secondary" : "primary"}
                     onClick={handleLoadSamples}
                   >
-                    <Sparkles className="h-4 w-4" />
+                    <Sparkles className="h-3.5 w-3.5" />
                     加载示例文件
                   </Button>
                 </div>
               }
             />
           ) : visibleRows.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-[var(--border-color)] py-10 text-center text-[12.5px] text-[var(--text-muted)]">
-              当前筛选条件下没有匹配项
-            </div>
+            <EmptyState
+              compact
+              className="flex-1"
+              icon={<FolderPen className="h-5 w-5" />}
+              title="当前筛选条件下没有匹配项"
+              description="尝试切换上方筛选条件或调整左侧重命名规则"
+            />
           ) : (
-            <div className="max-h-[540px] overflow-auto rounded-lg border border-[var(--border-color)]">
+            <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
               <table className="w-full text-left text-[12px]">
-                <thead className="sticky top-0 z-10 border-b border-[var(--border-color)] bg-[var(--bg-subtle)] text-[11px] text-[var(--text-muted)]">
+                <thead className="sticky top-0 z-10 border-b border-[var(--border-color)] bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-muted)]">
                   <tr>
-                    <th className="w-10 px-2.5 py-2 font-medium">#</th>
-                    <th className="px-2.5 py-2 font-medium">原文件名</th>
+                    <th className="w-10 px-3 py-2 font-medium">#</th>
+                    <th className="px-3 py-2 font-medium">原文件名</th>
                     <th className="w-6 py-2" />
-                    <th className="px-2.5 py-2 font-medium">新文件名</th>
-                    <th className="w-9 px-2 py-2" />
+                    <th className="px-3 py-2 font-medium">新文件名</th>
+                    <th className="w-10 px-2 py-2" />
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[var(--border-color)]">
+                <tbody className="divide-y divide-[var(--border-subtle)]">
                   {visibleRows.map((row, idx) => {
                     const isBad = row.conflict || Boolean(row.error);
                     return (
                       <tr
                         key={row.entry.path}
-                        className={
+                        className={`transition-colors ${
                           isBad
-                            ? "bg-rose-500/8"
+                            ? "bg-rose-500/8 hover:bg-rose-500/12"
                             : row.changed
-                              ? "bg-[var(--accent-soft)]/50"
-                              : "hover:bg-[var(--bg-subtle)]/60"
-                        }
+                              ? "bg-[var(--accent-soft)]/45 hover:bg-[var(--accent-soft)]/65"
+                              : "hover:bg-[var(--bg-hover-soft)]"
+                        }`}
                       >
-                        <td className="px-2.5 py-2 font-mono text-[11px] text-[var(--text-muted)]">
+                        <td className="px-3 py-2.5 font-mono text-[11px] text-[var(--text-muted)]">
                           {idx + 1}
                         </td>
-                        <td className="max-w-[240px] px-2.5 py-2">
+                        <td className="max-w-[240px] px-3 py-2.5">
                           <p className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
                             {row.entry.name}
                           </p>
@@ -836,10 +828,10 @@ export default function BatchRenameTool() {
                             </p>
                           )}
                         </td>
-                        <td className="py-2 text-center text-[var(--text-muted)]">
+                        <td className="py-2.5 text-center text-[var(--text-muted)]">
                           <ArrowRight className="inline h-3.5 w-3.5 opacity-60" />
                         </td>
-                        <td className="max-w-[260px] px-2.5 py-2">
+                        <td className="max-w-[260px] px-3 py-2.5">
                           <p
                             className={`truncate font-mono text-[11.5px] ${
                               isBad
@@ -859,14 +851,15 @@ export default function BatchRenameTool() {
                             </p>
                           )}
                         </td>
-                        <td className="px-2 py-2 text-right">
+                        <td className="px-2 py-2.5 text-right">
                           <button
                             type="button"
                             title="移除"
+                            aria-label="移除文件"
                             onClick={() =>
                               setEntries((prev) => prev.filter((e) => e.path !== row.entry.path))
                             }
-                            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-rose-500"
+                            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-500"
                           >
                             <X className="h-3.5 w-3.5" />
                           </button>
@@ -879,6 +872,7 @@ export default function BatchRenameTool() {
             </div>
           )}
         </SectionCard>
+      </div>
       </div>
     </ToolShell>
   );

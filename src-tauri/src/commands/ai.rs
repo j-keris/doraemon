@@ -1,6 +1,7 @@
 use crate::db::AppState;
 use crate::models::{
-    AiChatMessage, AiKeyStatus, AiPopupOpenedPayload, AiStreamEvent, AiTestResult,
+    AiChatMessage, AiConfig, AiKeyStatus, AiPopupOpenedPayload, AiStreamEvent, AiTestResult,
+    SelectableAppInfo,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -42,6 +43,7 @@ static SUPPRESS_BLUR_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
 extern "C" {
     fn doraemon_sel_free_str(ptr: *mut std::ffi::c_char);
     fn doraemon_sel_app_info_json(pid: i32) -> *mut std::ffi::c_char;
+    fn doraemon_sel_list_apps_json() -> *mut std::ffi::c_char;
     fn doraemon_sel_order_front_inactive(ns_win_ptr: *mut std::ffi::c_void);
     fn doraemon_sel_inspect_ax_json(pid: i32) -> *mut std::ffi::c_char;
     fn doraemon_sel_capture_cmd_c(
@@ -133,7 +135,7 @@ pub fn mask_api_key(key: &str) -> String {
     format!("{head}••••••••{tail}")
 }
 
-fn read_stored_api_key(state: &AppState) -> String {
+pub(crate) fn read_stored_api_key(state: &AppState) -> String {
     crate::db::secret_get_with_db(
         state,
         AI_KEY_ACCOUNT,
@@ -309,12 +311,42 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("Doraemon/0.1")
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
 }
 
-fn extract_api_error_message(status: reqwest::StatusCode, body: &str) -> String {
+pub(crate) fn resolve_ai_runtime_config(state: &AppState) -> Result<(String, String, String), String> {
+    let settings = state.db.load_settings();
+    let base = normalize_openai_base_url(&settings.ai.base_url)?;
+    let model = settings.ai.model.trim().to_string();
+    if model.is_empty() {
+        return Err("请先在「偏好设置 → AI 模型」中填写模型名称".to_string());
+    }
+    let api_key = resolve_effective_api_key(state, &base, None, None)?;
+    Ok((base, model, api_key))
+}
+
+pub(crate) fn frontmost_app_bundle_id() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let raw = unsafe { take_c_string(doraemon_sel_app_info_json(0)) }?;
+        let parsed: Value = serde_json::from_str(&raw).ok()?;
+        let bid = parsed
+            .get("bundleId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some(bid.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+pub(crate) fn extract_api_error_message(status: reqwest::StatusCode, body: &str) -> String {
     if let Ok(json) = serde_json::from_str::<Value>(body) {
         if let Some(msg) = json
             .pointer("/error/message")
@@ -695,6 +727,7 @@ pub async fn start_ai_chat_stream(
 
         let client = match reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("Doraemon/0.1")
             .build()
         {
@@ -1311,6 +1344,40 @@ pub fn trigger_ai_selection_shortcut(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn list_selectable_apps() -> Result<Vec<SelectableAppInfo>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        tokio::task::spawn_blocking(|| {
+            let raw = unsafe { take_c_string(doraemon_sel_list_apps_json()) }.unwrap_or_default();
+            if raw.trim().is_empty() {
+                return Ok(Vec::new());
+            }
+            serde_json::from_str::<Vec<SelectableAppInfo>>(&raw)
+                .map_err(|e| format!("解析本机应用列表失败: {e}"))
+        })
+        .await
+        .map_err(|e| format!("读取本机应用列表任务异常: {e}"))?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // shortcut: non-macOS app enumeration deferred; manual app name / executable input remains available
+        Ok(Vec::new())
+    }
+}
+
+pub(crate) fn should_trigger_selection_for_app(
+    app_name: &str,
+    bundle_id: &str,
+    ai: &AiConfig,
+) -> bool {
+    if ai.selection_app_mode.eq_ignore_ascii_case("whitelist") {
+        crate::commands::clipboard::is_ignored_app(app_name, bundle_id, &ai.selection_allowed_apps)
+    } else {
+        !crate::commands::clipboard::is_ignored_app(app_name, bundle_id, &ai.selection_ignored_apps)
+    }
+}
+
+#[tauri::command]
 pub fn open_ai_settings(app: AppHandle) -> Result<(), String> {
     hide_ai_popup_internal(&app, false);
     crate::commands::system::show_main_window_internal(&app, Some("settings".to_string()))?;
@@ -1495,9 +1562,9 @@ extern "C" fn on_native_mouse_selection(x: f64, y: f64, pid: i32, click_count: i
             }
         }
 
-        // Do not send synthetic Cmd+C into underlying apps while capture/translate overlays are active.
+        // Do not send synthetic Cmd+C into underlying apps while capture overlays are active.
         if app.webview_windows().iter().any(|(label, win)| {
-            (label == "capture" || label.starts_with("capture-") || label.starts_with("translate-"))
+            (label == "capture" || label.starts_with("capture-"))
                 && win.is_visible().unwrap_or(false)
         }) {
             return;
@@ -1509,12 +1576,12 @@ extern "C" fn on_native_mouse_selection(x: f64, y: f64, pid: i32, click_count: i
             return;
         }
 
+        let front = query_app_meta(0);
+        if front.pid > 0 && pid > 0 && front.pid != pid {
+            return;
+        }
         let meta = query_app_meta(pid);
-        if crate::commands::clipboard::is_ignored_app(
-            &meta.name,
-            &meta.bundle_id,
-            &settings.ai.selection_ignored_apps,
-        ) {
+        if !should_trigger_selection_for_app(&meta.name, &meta.bundle_id, &settings.ai) {
             return;
         }
 
@@ -1759,6 +1826,27 @@ mod tests {
             "https://api.openai.com/v1",
             "https://api.openai.com:8443/v1"
         ));
+    }
+
+    #[test]
+    fn selection_app_filter_supports_blacklist_and_whitelist_modes() {
+        let mut cfg = AiConfig {
+            selection_app_mode: "blacklist".to_string(),
+            selection_ignored_apps: vec!["1Password".to_string(), "com.figma.Desktop".to_string()],
+            ..AiConfig::default()
+        };
+        assert!(!should_trigger_selection_for_app("1Password", "com.1password.1password", &cfg));
+        assert!(!should_trigger_selection_for_app("Figma", "com.figma.Desktop", &cfg));
+        assert!(should_trigger_selection_for_app("Google Chrome", "com.google.Chrome", &cfg));
+
+        cfg.selection_app_mode = "whitelist".to_string();
+        cfg.selection_allowed_apps = vec![];
+        assert!(!should_trigger_selection_for_app("Google Chrome", "com.google.Chrome", &cfg));
+
+        cfg.selection_allowed_apps = vec!["com.google.Chrome".to_string(), "Safari".to_string()];
+        assert!(should_trigger_selection_for_app("Google Chrome", "com.google.Chrome", &cfg));
+        assert!(should_trigger_selection_for_app("Safari", "com.apple.Safari", &cfg));
+        assert!(!should_trigger_selection_for_app("iTerm2", "com.googlecode.iterm2", &cfg));
     }
 
     #[test]

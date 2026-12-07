@@ -1,15 +1,20 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertCircle,
-  AlertTriangle,
   CloudUpload,
-  Info,
   RefreshCw,
   Search,
   ShieldCheck,
-  X,
 } from "lucide-react";
-import { Button, NativeOnlyNotice } from "@/components/ui";
+import {
+  AlertBanner,
+  Badge,
+  Button,
+  EmptyState,
+  NativeOnlyNotice,
+  SearchInput,
+  SegmentedControl,
+  ToolShell,
+} from "@/components/ui";
 import { api, isTauri } from "@/lib/tauri";
 import {
   MAX_VPN_FILE_BYTES,
@@ -256,8 +261,13 @@ export default function VpnTool() {
     (p: VpnConnection, enabled: boolean) => {
       void run(async () => {
         await api.vpnSetAutoConnect(p.id, enabled);
+        const autoConnectEnabledGlobally = useAppStore.getState().settings.autoConnectVpn;
         toast(
-          enabled ? `已开启「${p.name}」跟随自启` : `已将「${p.name}」设为不跟随自启`,
+          enabled
+            ? autoConnectEnabledGlobally
+              ? `已开启「${p.name}」开机自启`
+              : `已开启「${p.name}」开机自启（需在设置中开启「自动连接 VPN」后生效）`
+            : `已关闭「${p.name}」开机自启`,
           "success",
         );
       });
@@ -382,46 +392,37 @@ export default function VpnTool() {
   const activeLogVpn = useMemo(() => items.find((p) => p.id === logId), [items, logId]);
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-app)]">
-      {/* Header Bar */}
-      <div
-        data-tauri-drag-region
-        className="flex shrink-0 flex-wrap items-center justify-between gap-4 border-b border-[var(--border-color)] bg-[var(--bg-app)] px-6 py-3"
-      >
-        <div className="min-w-0 select-none" data-tauri-drag-region>
-          <div className="flex items-center gap-2.5" data-tauri-drag-region>
-            <h1
-              data-tauri-drag-region
-              className="m-0 truncate text-[16px] font-medium tracking-[-0.015em] text-[var(--text-primary)]"
-            >
-              VPN 网络
-            </h1>
+    <ToolShell
+      title="VPN 网络"
+      description="独立隧道 · 内网分流 · Management Interface 实时流量"
+      fullHeight
+      badge={
+        connectedCount > 0 || (helper?.installed && !helper.outdated) ? (
+          <div className="flex items-center gap-1.5">
             {connectedCount > 0 && (
-              <span className="cindy-status-neutral inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium">
-                <span className="cindy-dot-neutral h-1.5 w-1.5 rounded-full" />
+              <Badge tone="green" className="gap-1.5">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                 <span>{connectedCount} 隧道活跃</span>
-              </span>
+              </Badge>
             )}
-          </div>
-          <div className="mt-0.5 truncate text-[12px] text-[var(--text-muted)]" data-tauri-drag-region>
-            独立隧道 · 内网分流 · Management Interface 实时流量
             {helper?.installed && !helper.outdated && (
-              <>
-                {" · VPN 服务已安装 "}
+              <Badge tone="neutral" className="gap-1.5">
+                <span>VPN 服务已安装</span>
                 <button
                   type="button"
                   disabled={busy}
                   onClick={() => void helperAction("uninstall")}
-                  className="cursor-pointer text-[#417CDD] underline-offset-2 hover:underline disabled:cursor-not-allowed disabled:opacity-45"
+                  className="cursor-pointer text-[var(--accent-text)] underline-offset-2 hover:underline disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   卸载
                 </button>
-              </>
+              </Badge>
             )}
           </div>
-        </div>
-
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        ) : undefined
+      }
+      actions={
+        <>
           <Button
             size="sm"
             variant="secondary"
@@ -447,176 +448,125 @@ export default function VpnTool() {
             <CloudUpload className="h-3.5 w-3.5" />
             <span>导入 VPN</span>
           </Button>
-        </div>
-      </div>
+        </>
+      }
+    >
+      <div className="flex h-full min-h-0 flex-col gap-3.5 select-text">
+        {!native && (
+          <div className="shrink-0 [&>div]:mb-0">
+            <NativeOnlyNotice message="本机 VPN 隧道依赖 macOS OpenVPN 与特权守护服务，请在桌面端使用。" />
+          </div>
+        )}
 
-      {/* Main Content */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 select-text">
-        <div className="mx-auto flex w-full max-w-[1540px] flex-col gap-4">
-          <NativeOnlyNotice message="本机 VPN 隧道依赖 macOS OpenVPN 与特权守护服务，请在桌面端使用。" />
+        {native && !isMac && (
+          <AlertBanner tone="warning" className="shrink-0">
+            当前本机 OpenVPN 连接与免密守护服务仅支持 macOS；你仍可导入并管理加密配置。
+          </AlertBanner>
+        )}
 
-          {native && !isMac && (
-            <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-[12px] text-amber-800 dark:text-amber-200">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-              <span>当前本机 OpenVPN 连接与免密守护服务仅支持 macOS；你仍可导入并管理加密配置。</span>
-            </div>
-          )}
-
-          {/* Privileged helper install / upgrade banner */}
-          {native && isMac && helper && (!helper.installed || helper.outdated) && (
-            <div
-              className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 ${
-                helper.outdated
-                  ? "border-amber-500/28 bg-amber-500/10 text-amber-900 dark:text-amber-100"
-                  : "border-[#417CDD]/22 bg-[#417CDD]/8 text-[var(--text-primary)] dark:border-[#417CDD]/30 dark:bg-[#417CDD]/12"
-              }`}
-            >
-              <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                {helper.outdated ? (
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                ) : (
-                  <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#417CDD]" />
-                )}
-                <div className="min-w-0">
-                  <div className="text-[13px] font-medium">
-                    {helper.outdated ? "VPN 服务版本已过期" : "每次连接都需要输入管理员密码？"}
-                  </div>
-                  <div className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                    {helper.outdated
-                      ? "重新安装以更新 VPN 服务（需输入一次管理员密码，会先断开全部 VPN）。"
-                      : "安装 VPN 服务后只需授权一次，之后连接、重连都不再弹出密码框。服务以 root 运行，仅接受当前用户的连接，并会校验每份配置。"}
-                  </div>
-                </div>
-              </div>
+        {/* Privileged helper install / upgrade banner */}
+        {native && isMac && helper && (!helper.installed || helper.outdated) && (
+          <AlertBanner
+            tone={helper.outdated ? "warning" : "info"}
+            className="shrink-0"
+            title={helper.outdated ? "VPN 服务版本已过期" : "每次连接都需要输入管理员密码？"}
+            action={
               <Button
                 size="xs"
                 variant="primary"
                 disabled={busy}
                 onClick={() => void helperAction("install")}
-                className="h-[30px] shrink-0 px-3.5 text-[12px]"
               >
                 {helper.outdated ? "重新安装" : "安装 VPN 服务"}
               </Button>
-            </div>
-          )}
+            }
+          >
+            {helper.outdated
+              ? "重新安装以更新 VPN 服务（需输入一次管理员密码，会先断开全部 VPN）。"
+              : "安装 VPN 服务后只需授权一次，之后连接、重连都不再弹出密码框。服务以 root 运行，仅接受当前用户的连接，并会校验每份配置。"}
+          </AlertBanner>
+        )}
 
-          {/* Global Error Banner (hidden while editor modal shows inline error) */}
-          {error && !editor && (
-            <div className="flex items-start justify-between gap-3 rounded-xl border border-rose-500/25 bg-rose-500/8 px-4 py-3 text-[12.5px] text-rose-700 dark:bg-rose-500/12 dark:text-rose-300">
-              <div className="flex min-w-0 items-start gap-2">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span className="break-all whitespace-pre-wrap">{error}</span>
-              </div>
-              <button
-                type="button"
-                aria-label="关闭错误提示"
-                onClick={() => setError("")}
-                className="shrink-0 cursor-pointer opacity-60 transition hover:opacity-100"
+        {/* Global Error Banner (hidden while editor modal shows inline error) */}
+        {error && !editor && (
+          <AlertBanner tone="error" className="shrink-0" onDismiss={() => setError("")}>
+            <span className="break-all whitespace-pre-wrap">{error}</span>
+          </AlertBanner>
+        )}
+
+        {/* Toolbar: Search and Filter */}
+        {items.length > 0 && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
+            <SegmentedControl<StatusFilter>
+              size="sm"
+              ariaLabel="按连接状态筛选 VPN"
+              value={statusFilter}
+              onChange={setStatusFilter}
+              options={[
+                { value: "all", label: `全部 (${items.length})` },
+                { value: "active", label: `已连接 (${connectedCount})` },
+                { value: "inactive", label: `未在线 (${items.length - connectedCount})` },
+              ]}
+            />
+
+            <div className="flex items-center gap-2">
+              <SearchInput
+                value={searchKeyword}
+                onChange={setSearchKeyword}
+                placeholder="过滤 VPN 名称或分流路由..."
+                size="sm"
+                className="w-[240px]"
+              />
+              <Button
+                size="sm"
+                variant="secondary"
+                title="刷新 VPN 状态"
+                aria-label="刷新 VPN 状态"
+                disabled={!native}
+                onClick={() => void refresh()}
+                className="w-8 px-0"
               >
-                <X className="h-4 w-4" />
-              </button>
+                <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
+              </Button>
             </div>
-          )}
+          </div>
+        )}
 
-          {/* Toolbar: Search and Filter */}
-          {items.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
-              <div className="flex items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-black/[0.03] p-1 text-[12px] font-medium dark:bg-white/[0.03]">
-                {(
-                  [
-                    { key: "all", label: `全部 (${items.length})` },
-                    { key: "active", label: `已连接 (${connectedCount})` },
-                    { key: "inactive", label: `未在线 (${items.length - connectedCount})` },
-                  ] as const
-                ).map(({ key, label }) => {
-                  const active = statusFilter === key;
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => setStatusFilter(key)}
-                      className={`cursor-pointer rounded-full px-3.5 py-1 text-[12px] font-medium transition-colors ${
-                        active
-                          ? "bg-[#FDFDF8] text-black/88 shadow-2xs dark:bg-white/[0.12] dark:text-white/95 dark:shadow-none"
-                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="flex items-center gap-2">
-                <div className="relative">
-                  <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-                  <input
-                    type="text"
-                    value={searchKeyword}
-                    onChange={(e) => setSearchKeyword(e.target.value)}
-                    placeholder="过滤 VPN 名称或分流路由..."
-                    className="h-8 w-[240px] border border-[var(--border-color)] bg-black/[0.03] pr-7 pl-8 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] dark:bg-white/[0.04]"
-                  />
-                  {searchKeyword && (
-                    <button
-                      type="button"
-                      aria-label="清空过滤词"
-                      onClick={() => setSearchKeyword("")}
-                      className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  title="刷新 VPN 状态"
-                  aria-label="刷新 VPN 状态"
-                  disabled={!native}
-                  onClick={() => void refresh()}
-                  className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-[var(--border-color)] bg-black/[0.03] text-[var(--text-secondary)] transition hover:border-[var(--cindy-border-strong)] hover:bg-black/[0.06] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40 dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
-                </button>
-              </div>
-            </div>
-          )}
-
+        {/* Scrollable Full-Height Content Area */}
+        <div className="min-h-0 flex-1 overflow-y-auto">
           {/* Empty State */}
           {!items.length && (
-            <div className="cindy-settings-card my-4 flex flex-col items-center justify-center rounded-2xl border p-12 text-center">
-              <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-full border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] text-[var(--text-secondary)]">
-                <ShieldCheck className="h-5 w-5" />
-              </div>
-              <h3 className="m-0 mb-1.5 text-[15px] font-medium text-[var(--text-primary)]">
-                暂无已配置的 VPN 隧道
-              </h3>
-              <p className="mb-5 max-w-[440px] text-[12px] leading-relaxed text-[var(--text-muted)]">
-                导入完整 .ovpn，支持同时选择引用的 PEM 证书文件。配置文件及访问凭据将通过本机 AES-256-GCM 独立密钥文件安全加密保存。
-              </p>
-              <Button
-                size="md"
-                variant="primary"
-                disabled={!native || busy}
-                onClick={() => void run(() => openEditor())}
-              >
-                <CloudUpload className="h-4 w-4" />
-                <span>立即导入 VPN 配置</span>
-              </Button>
+            <div className="flex h-full min-h-[260px] flex-col">
+              <EmptyState
+                icon={<ShieldCheck className="h-5 w-5" />}
+                title="暂无已配置的 VPN 隧道"
+                description="导入完整 .ovpn，支持同时选择引用的 PEM 证书文件。配置文件及访问凭据将通过本机 AES-256-GCM 独立密钥文件安全加密保存。"
+                className="flex-1 justify-center"
+                action={
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={!native || busy}
+                    onClick={() => void run(() => openEditor())}
+                  >
+                    <CloudUpload className="h-3.5 w-3.5" />
+                    <span>立即导入 VPN 配置</span>
+                  </Button>
+                }
+              />
             </div>
           )}
 
           {/* VPN Cards Grid */}
           {filteredItems.length > 0 && (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 pb-1 md:grid-cols-2">
               {filteredItems.map((p) => (
                 <VpnCard
                   key={p.id}
                   connection={p}
                   busy={busy}
                   isDark={isDark}
-                  showAutoConnectToggle={globalAutoConnect}
+                  globalAutoConnect={globalAutoConnect}
                   onToggle={handleToggleCard}
                   onReconnect={handleReconnectCard}
                   onShowLogs={handleShowLogs}
@@ -630,9 +580,14 @@ export default function VpnTool() {
 
           {/* Filtered empty */}
           {items.length > 0 && filteredItems.length === 0 && (
-            <div className="flex flex-col items-center justify-center py-12 text-center text-[var(--text-muted)]">
-              <Search className="mb-2 h-7 w-7 opacity-45" />
-              <p className="m-0 text-[13px]">未找到符合当前筛选条件的 VPN 连接</p>
+            <div className="flex h-full min-h-[220px] flex-col">
+              <EmptyState
+                compact
+                icon={<Search className="h-5 w-5" />}
+                title="未找到符合当前筛选条件的 VPN 连接"
+                description="尝试调整筛选条件或清空搜索关键字"
+                className="flex-1 justify-center"
+              />
             </div>
           )}
         </div>
@@ -662,6 +617,6 @@ export default function VpnTool() {
           <VpnLogsModal vpn={activeLogVpn} open={Boolean(logId)} onClose={handleCloseLogs} />
         </Suspense>
       )}
-    </div>
+    </ToolShell>
   );
 }

@@ -7,7 +7,6 @@ import {
   Coffee,
   Command,
   FolderSync,
-  Languages,
   Pause,
   Pin,
   Pipette,
@@ -46,17 +45,17 @@ function syncBadgeMeta(ov: SyncOverviewStatus): {
   tone: "neutral" | "blue" | "green" | "amber" | "red";
 } {
   if (!ov.enabled) {
-    return { label: "同步未开启", dot: "bg-zinc-400", tone: "neutral" };
+    return { label: "同步未开启", dot: "bg-slate-400 dark:bg-slate-500", tone: "neutral" };
   }
   switch (ov.badge) {
     case "syncing":
-      return { label: "同步中", dot: "bg-[#417CDD] animate-pulse", tone: "blue" };
+      return { label: "同步中", dot: "bg-[var(--accent)] animate-pulse", tone: "blue" };
     case "conflict":
       return { label: `${ov.conflictCount} 冲突`, dot: "bg-amber-500", tone: "amber" };
     case "error":
       return { label: `${ov.errorCount} 异常`, dot: "bg-rose-500", tone: "red" };
     case "offline":
-      return { label: "Tailscale 离线", dot: "bg-zinc-400", tone: "neutral" };
+      return { label: "Tailscale 离线", dot: "bg-slate-400 dark:bg-slate-500", tone: "neutral" };
     default:
       if (ov.folderCount === 0) {
         return { label: "待添加目录", dot: "bg-emerald-500/70", tone: "neutral" };
@@ -170,15 +169,11 @@ export default function MenubarWindow() {
     await api.showMainWindow(toolId ?? null).catch(() => {});
   };
 
-  const triggerCapture = async (mode: "screenshot" | "color" | "ocr" | "translate") => {
+  const triggerCapture = async (mode: "screenshot" | "color" | "ocr") => {
     if (!isTauri()) return;
     // Let open_capture_window hide the popover after suppressing main-window focus promotion on macOS.
     try {
-      if (mode === "translate") {
-        await api.quickScreenTranslate();
-      } else {
-        await api.openCaptureWindow(mode);
-      }
+      await api.openCaptureWindow(mode);
     } catch (e) {
       toast(`启动失败: ${String(e)}`, "error");
     }
@@ -312,15 +307,6 @@ export default function MenubarWindow() {
       onClick: () => void triggerCapture("ocr"),
     },
     {
-      id: "translate",
-      label: "整页翻译",
-      icon: Languages,
-      active: false,
-      accent: false,
-      title: `选窗 / 框选 / 全屏 AI 原位翻译 (${settings.shortcuts.screen_translate || "⌘⌥T"})`,
-      onClick: () => void triggerCapture("translate"),
-    },
-    {
       id: "color",
       label: "取色",
       icon: Pipette,
@@ -391,15 +377,15 @@ export default function MenubarWindow() {
 
   return (
     <div className="flex h-screen w-screen flex-col p-1.5 select-none">
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[20px] border border-[var(--border-color)] bg-[var(--bg-glass)] text-[var(--text-primary)] shadow-[0_24px_60px_-15px_rgba(0,0,0,0.24),0_6px_20px_rgba(0,0,0,0.08)] backdrop-blur-[32px] backdrop-saturate-[160%] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_24px_60px_-15px_rgba(0,0,0,0.65),0_6px_20px_rgba(0,0,0,0.40)]">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-glass)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-[32px] backdrop-saturate-[160%]">
         {/* Header */}
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 px-3.5 py-2.5">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-header-glass)] px-3.5 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
             <span className="text-[13px] font-semibold tracking-[-0.015em]">Doraemon</span>
             <button
               type="button"
               onClick={() => setTab("sync")}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-chip)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               title="查看 Tailscale 文件同步状态"
             >
               <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${badge.dot}`} />
@@ -412,7 +398,7 @@ export default function MenubarWindow() {
               onClick={() => void openMainTool("settings")}
               title="偏好设置"
               aria-label="偏好设置"
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
+              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <Settings className="h-3.5 w-3.5" />
             </button>
@@ -420,7 +406,7 @@ export default function MenubarWindow() {
               type="button"
               onClick={() => void openMainTool()}
               title="打开主窗口"
-              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] px-2.5 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--cindy-surface-selected)]"
+              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-2.5 text-[11px] font-medium text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)]"
             >
               <span>主窗</span>
               <ArrowUpRight className="h-3 w-3 opacity-70" />
@@ -428,9 +414,13 @@ export default function MenubarWindow() {
           </div>
         </div>
 
-        {/* Cindy Pill Segmented Tabs (2 tabs — clipboard history moved exclusively to Cmd+Shift+V popup) */}
+        {/* Segmented Tabs (2 tabs — clipboard history moved exclusively to Cmd+Shift+V popup) */}
         <div className="shrink-0 px-3 pt-2.5 pb-1.5">
-          <div className="grid grid-cols-2 gap-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-0.5 dark:bg-white/[0.05]">
+          <div
+            role="tablist"
+            aria-label="菜单栏视图切换"
+            className="grid grid-cols-2 gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-[3px]"
+          >
             {(
               [
                 { id: "overview", label: "快捷控制" },
@@ -444,11 +434,13 @@ export default function MenubarWindow() {
               <button
                 key={item.id}
                 type="button"
+                role="tab"
+                aria-selected={tab === item.id}
                 onClick={() => setTab(item.id)}
-                className={`cursor-pointer rounded-full py-1 text-[11.5px] font-medium transition-all ${
+                className={`cursor-pointer rounded-[6px] py-1 text-[11.5px] font-medium transition-[background-color,color,box-shadow] duration-150 ${
                   tab === item.id
-                    ? "bg-[var(--nav-active-bg)] text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] [box-shadow:var(--seg-shadow)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 }`}
               >
                 {item.label}
@@ -470,7 +462,7 @@ export default function MenubarWindow() {
                   <button
                     type="button"
                     onClick={() => void handleStopRecording()}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-rose-600 px-2.5 py-0.5 text-[10.5px] font-medium text-white hover:bg-rose-700"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[10.5px] font-medium text-white transition hover:bg-rose-700"
                   >
                     <Square className="h-2.5 w-2.5 fill-current" />
                     停止
@@ -488,10 +480,10 @@ export default function MenubarWindow() {
                       type="button"
                       title={act.title}
                       onClick={act.onClick}
-                      className={`flex cursor-pointer flex-col items-center justify-center gap-1 rounded-xl border py-2.5 text-[11px] font-medium transition ${
+                      className={`flex cursor-pointer flex-col items-center justify-center gap-1 rounded-xl border py-2.5 text-[11px] font-medium transition-[background-color,border-color,color,box-shadow,transform] duration-150 active:scale-[0.98] ${
                         act.active
-                          ? "border-amber-500/45 bg-amber-500/14 text-amber-700 dark:text-amber-300"
-                          : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-selected)]/60 hover:text-[var(--text-primary)]"
+                          ? "border-amber-500/40 bg-amber-500/12 text-amber-700 dark:border-amber-400/35 dark:bg-amber-500/16 dark:text-amber-300"
+                          : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] [box-shadow:var(--card-shadow)] hover:border-[var(--accent-border)] hover:bg-[var(--bg-selected)]/65 hover:text-[var(--text-primary)]"
                       }`}
                     >
                       <Icon
@@ -516,7 +508,7 @@ export default function MenubarWindow() {
                       },
                     })
                   }
-                  className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-2 text-left transition hover:border-[var(--cindy-border-strong)]"
+                  className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-2 text-left [box-shadow:var(--card-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)]"
                   title="切换鼠标划词自动弹出迷你浮条"
                 >
                   <span className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
@@ -526,10 +518,10 @@ export default function MenubarWindow() {
                     className={`inline-flex h-[18px] w-[30px] shrink-0 items-center rounded-full p-0.5 transition-colors ${
                       settings.ai.selectionEnabled
                         ? "justify-end bg-[var(--accent)]"
-                        : "justify-start bg-black/15 dark:bg-white/18"
+                        : "justify-start bg-slate-900/15 dark:bg-white/18"
                     }`}
                   >
-                    <span className="h-3.5 w-3.5 rounded-full bg-white shadow-xs" />
+                    <span className="h-3.5 w-3.5 rounded-full bg-white shadow-[0_1px_2px_rgba(0,0,0,0.22)]" />
                   </span>
                 </button>
 
@@ -537,7 +529,7 @@ export default function MenubarWindow() {
                   <button
                     type="button"
                     onClick={() => void handleToggleHiddenBar()}
-                    className="flex cursor-pointer items-center justify-between gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-2 text-left transition hover:border-[var(--cindy-border-strong)]"
+                    className="flex cursor-pointer items-center justify-between gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-2 text-left [box-shadow:var(--card-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)]"
                     title="展开 / 收起菜单栏隐藏图标 (iBar)"
                   >
                     <span className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
@@ -547,7 +539,7 @@ export default function MenubarWindow() {
                       className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${
                         settings.menubar.hiddenBarEnabled
                           ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                          : "bg-[var(--cindy-surface-chip)] text-[var(--text-muted)]"
+                          : "bg-[var(--bg-chip)] text-[var(--text-muted)]"
                       }`}
                     >
                       {hiddenBarTag}
@@ -560,7 +552,7 @@ export default function MenubarWindow() {
               <button
                 type="button"
                 onClick={() => void openMainTool("pomodoro")}
-                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2 text-left transition hover:border-[var(--cindy-border-strong)]"
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2 text-left [box-shadow:var(--card-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)]"
               >
                 <div className="flex items-center gap-2 text-[12px]">
                   <Timer
@@ -578,7 +570,7 @@ export default function MenubarWindow() {
               </button>
 
               {/* Compact Tailscale File Sync Card */}
-              <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2.5">
+              <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2.5 [box-shadow:var(--card-shadow)]">
                 <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
@@ -608,7 +600,7 @@ export default function MenubarWindow() {
                       type="button"
                       disabled={syncingAll || syncOv.activeSyncCount > 0}
                       onClick={() => void handleSyncAll()}
-                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--cindy-surface-selected)] disabled:opacity-50"
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] disabled:opacity-50"
                     >
                       <RefreshCw
                         className={`h-3 w-3 ${
@@ -621,7 +613,7 @@ export default function MenubarWindow() {
                     <button
                       type="button"
                       onClick={() => void openMainTool("file-sync")}
-                      className="inline-flex shrink-0 cursor-pointer items-center rounded-full border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--cindy-surface-selected)]"
+                      className="inline-flex shrink-0 cursor-pointer items-center rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)]"
                     >
                       配置
                     </button>
@@ -645,7 +637,7 @@ export default function MenubarWindow() {
                             </span>
                             <span className="shrink-0 font-mono tabular-nums">{pct}%</span>
                           </div>
-                          <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+                          <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-[var(--bg-chip)]">
                             <div
                               className="h-full rounded-full bg-[var(--accent)] transition-all"
                               style={{ width: `${pct}%` }}
@@ -661,7 +653,7 @@ export default function MenubarWindow() {
                   <button
                     type="button"
                     onClick={() => void openMainTool("file-sync")}
-                    className="mt-2 flex w-full cursor-pointer items-center justify-between rounded-lg bg-amber-500/12 px-2.5 py-1.5 text-[11px] font-medium text-amber-800 hover:bg-amber-500/18 dark:text-amber-200"
+                    className="mt-2 flex w-full cursor-pointer items-center justify-between rounded-lg bg-amber-500/12 px-2.5 py-1.5 text-[11px] font-medium text-amber-800 transition hover:bg-amber-500/18 dark:text-amber-200"
                   >
                     <span className="flex items-center gap-1.5">
                       <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
@@ -676,7 +668,7 @@ export default function MenubarWindow() {
 
           {tab === "sync" && (
             <div className="space-y-2 pt-1">
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2">
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2 [box-shadow:var(--card-shadow)]">
                 <div className="min-w-0 text-[11.5px]">
                   <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
                     {syncOv.tailscaleRunning ? (
@@ -697,7 +689,7 @@ export default function MenubarWindow() {
                   type="button"
                   disabled={!syncOv.enabled || folders.length === 0 || syncingAll}
                   onClick={() => void handleSyncAll()}
-                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full bg-[var(--cta-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--cta-fg)] transition hover:bg-[var(--cta-bg-hover)] disabled:opacity-40"
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-[var(--cta-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] transition hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)] disabled:opacity-40"
                 >
                   <RefreshCw className={`h-3 w-3 ${syncingAll ? "animate-spin" : ""}`} />
                   全部同步
@@ -713,7 +705,7 @@ export default function MenubarWindow() {
                   <button
                     type="button"
                     onClick={() => void openMainTool("file-sync")}
-                    className="mt-2.5 cursor-pointer rounded-full bg-[var(--cta-bg)] px-3.5 py-1.5 text-[11.5px] font-medium text-[var(--cta-fg)] hover:bg-[var(--cta-bg-hover)]"
+                    className="mt-2.5 cursor-pointer rounded-lg bg-[var(--cta-bg)] px-3.5 py-1.5 text-[11.5px] font-medium text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] transition hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)]"
                   >
                     前往配置 Tailscale 同步
                   </button>
@@ -749,7 +741,7 @@ export default function MenubarWindow() {
                     return (
                       <div
                         key={f.id}
-                        className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2"
+                        className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2 [box-shadow:var(--card-shadow)]"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="min-w-0">
@@ -771,7 +763,7 @@ export default function MenubarWindow() {
                               type="button"
                               onClick={() => void handleTogglePause(f)}
                               title={f.paused ? "恢复同步" : "暂停同步"}
-                              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-[var(--border-color)] text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover)]"
+                              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                             >
                               {f.paused ? (
                                 <Play className="h-3 w-3" />
@@ -784,7 +776,7 @@ export default function MenubarWindow() {
                               disabled={busy || f.paused}
                               onClick={() => void handleSyncOne(f.id)}
                               title="立即同步"
-                              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-[var(--border-color)] text-[var(--text-primary)] hover:bg-[var(--cindy-surface-hover)] disabled:opacity-40"
+                              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
                             >
                               <RefreshCw className={`h-3 w-3 ${busy ? "animate-spin" : ""}`} />
                             </button>
@@ -801,7 +793,7 @@ export default function MenubarWindow() {
                   <button
                     type="button"
                     onClick={() => void openMainTool("file-sync")}
-                    className="w-full cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
+                    className="w-full cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] hover:text-[var(--text-primary)]"
                   >
                     管理目录 / 冲突 / 回收站 →
                   </button>

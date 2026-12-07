@@ -428,18 +428,25 @@ export default function ColorPickerTool() {
 
   const formats = useMemo(() => {
     const { r, g, b } = hexToRgb(selectedHex);
+    const hex = normalizeHex(selectedHex);
     return [
-      { label: "HEX", value: normalizeHex(selectedHex) },
+      { label: "HEX", value: hex },
       { label: "RGB", value: `rgb(${r}, ${g}, ${b})` },
       { label: "HSL", value: rgbToHsl(r, g, b) },
       { label: "OKLCH", value: rgbToOklch(r, g, b) },
+      { label: "CSS", value: `--color: ${hex};` },
+      {
+        label: "Swift",
+        value: `Color(red: ${(r / 255).toFixed(3)}, green: ${(g / 255).toFixed(3)}, blue: ${(b / 255).toFixed(3)})`,
+      },
     ];
   }, [selectedHex]);
 
   return (
     <ToolShell
       title="屏幕取色器"
-      description="像素级放大镜吸管取色，一键复制 HEX / RGB / HSL / OKLCH 并保存历史色板"
+      description="像素级放大镜吸管取色，一键复制 HEX / RGB / HSL / OKLCH / CSS / Swift 并保存历史色板"
+      fullHeight
       actions={
         <>
           <Button variant="primary" size="sm" onClick={() => void handleLaunchScreenPicker()}>
@@ -474,16 +481,18 @@ export default function ColorPickerTool() {
         </>
       }
     >
-      <div className="mx-auto max-w-6xl space-y-4">
+      <div className="flex h-full min-h-0 flex-col gap-3">
         <PermissionNotice
           kind="screen_recording"
           message="未授予 macOS「屏幕录制」权限，全屏放大镜吸管可能无法读取其他应用像素。"
+          className="shrink-0"
         />
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* Left: Selected color readout + formats */}
-        <div className="space-y-4 lg:col-span-5">
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-[340px_minmax(0,1fr)]">
+          {/* Left: Full-height scrollable selected color readout + formats */}
           <SectionCard
             title="当前选中颜色"
+            className="flex h-full min-h-0 flex-col"
+            bodyClassName="flex-1 min-h-0 overflow-y-auto"
             extra={
               <Button
                 size="xs"
@@ -498,7 +507,7 @@ export default function ColorPickerTool() {
             <div className="mb-4 flex items-center gap-3.5">
               <label
                 title="点击微调颜色"
-                className="relative h-16 w-16 shrink-0 cursor-pointer overflow-hidden rounded-2xl border border-black/15 shadow-sm dark:border-white/20"
+                className="relative h-16 w-16 shrink-0 cursor-pointer overflow-hidden rounded-xl border border-[var(--border-color)] shadow-xs"
                 style={{ backgroundColor: selectedHex }}
               >
                 <input
@@ -513,8 +522,8 @@ export default function ColorPickerTool() {
                 <div className="font-mono text-[22px] font-bold tracking-tight text-[var(--text-primary)] tabular-nums">
                   {normalizeHex(selectedHex)}
                 </div>
-                <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                  点击左侧色块可微调，或在右侧图片上移动点击像素取色
+                <p className="mt-0.5 text-[11.5px] leading-snug text-[var(--text-muted)]">
+                  点击色块微调，或在右侧图片上移动单击像素取色
                 </p>
               </div>
             </div>
@@ -523,13 +532,16 @@ export default function ColorPickerTool() {
               {formats.map((fmt) => (
                 <div
                   key={fmt.label}
-                  className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/55 px-3 py-2"
+                  className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2"
                 >
-                  <div className="min-w-0 flex-1">
-                    <span className="mr-2 inline-block w-12 font-mono text-[10.5px] font-semibold text-[var(--text-muted)]">
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <span className="w-11 shrink-0 font-mono text-[10.5px] font-semibold text-[var(--text-muted)]">
                       {fmt.label}
                     </span>
-                    <code className="font-mono text-[12px] text-[var(--text-primary)] select-all tabular-nums">
+                    <code
+                      title={fmt.value}
+                      className="truncate font-mono text-[11.5px] text-[var(--text-primary)] select-all tabular-nums"
+                    >
                       {fmt.value}
                     </code>
                   </div>
@@ -539,147 +551,156 @@ export default function ColorPickerTool() {
             </div>
           </SectionCard>
 
-          <SectionCard
-            title={`历史色板 (${history.length})`}
-            extra={
-              history.length > 0 && (
-                <Button size="xs" variant="ghost" onClick={() => void handleClearHistory()}>
-                  <Trash2 className="h-3 w-3" />
-                  清空
-                </Button>
-              )
-            }
-          >
-            {history.length === 0 ? (
-              <EmptyState title="暂无取色历史" description="点击取色后会自动保存在这里" />
-            ) : (
-              <div className="grid grid-cols-4 gap-2 sm:grid-cols-5">
-                {history.map((item) => {
-                  const active = item.hex.toUpperCase() === normalizeHex(selectedHex);
-                  return (
-                    <div key={item.id} className="group relative">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedHex(normalizeHex(item.hex));
-                          void copyText(normalizeHex(item.hex));
-                          toast(`已复制 ${normalizeHex(item.hex)}`, "success");
-                        }}
-                        title={`${item.hex} · 点击复制`}
-                        className={`flex w-full flex-col items-center gap-1 rounded-xl border p-1.5 transition ${
-                          active
-                            ? "border-[var(--accent)] bg-[var(--accent)]/8"
-                            : "border-[var(--border-color)] bg-[var(--bg-subtle)]/30 hover:bg-[var(--bg-subtle)]"
-                        }`}
-                      >
-                        <span
-                          className="h-8 w-full rounded-lg border border-black/10 dark:border-white/15"
-                          style={{ backgroundColor: item.hex }}
-                        />
-                        <span className="font-mono text-[9.5px] text-[var(--text-secondary)] tabular-nums">
-                          {item.hex.toUpperCase()}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteHistory(item.id)}
-                        aria-label="删除颜色"
-                        className="absolute -top-1 -right-1 hidden h-4 w-4 items-center justify-center rounded-full bg-zinc-900 text-white shadow group-hover:inline-flex"
-                      >
-                        <X className="h-2.5 w-2.5" />
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </SectionCard>
-        </div>
-
-        {/* Right: Interactive Image Magnifier Loupe Canvas */}
-        <div className="lg:col-span-7">
-          <SectionCard
-            title="图片放大镜取色画布"
-            extra={
-              <div className="flex items-center gap-1.5">
-                <Badge tone="neutral">支持拖放 / ⌘V 粘贴图片</Badge>
-                {isTauri() && (
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    onClick={() =>
-                      void api
-                        .captureScreen("fullscreen")
-                        .then((snap) => {
-                          if (snap?.dataUrl) setImageUrl(snap.dataUrl);
-                        })
-                        .catch((e) => toast(`截屏失败: ${String(e)}`, "error"))
-                    }
-                  >
-                    截取当前屏幕
+          {/* Right: History swatch strip + full-height Image Magnifier Loupe Canvas */}
+          <div className="flex h-full min-h-0 flex-col gap-3.5">
+            <SectionCard
+              title={`历史色板 (${history.length})`}
+              className="shrink-0"
+              bodyClassName="max-h-[138px] overflow-y-auto p-3"
+              noPadding
+              extra={
+                history.length > 0 && (
+                  <Button size="xs" variant="ghost" onClick={() => void handleClearHistory()}>
+                    <Trash2 className="h-3 w-3" />
+                    清空
                   </Button>
-                )}
-              </div>
-            }
-          >
-            <div
-              ref={stageRef}
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={(e) => {
-                e.preventDefault();
-                const file = e.dataTransfer.files?.[0];
-                if (file && file.type.startsWith("image/")) {
-                  void fileToDataUrl(file).then(setImageUrl);
-                }
-              }}
-              className="bg-checkerboard relative flex min-h-[380px] items-center justify-center overflow-hidden rounded-xl border border-[var(--border-color)] p-3"
+                )
+              }
             >
-              <div className="relative inline-block max-w-full">
-                <canvas
-                  ref={imgCanvasRef}
-                  onMouseMove={handleCanvasMove}
-                  onMouseLeave={() => setHoverInfo(null)}
-                  onClick={() => {
-                    if (hoverInfo) void recordColor(hoverInfo.hex, true);
-                  }}
-                  className="block max-h-[480px] max-w-full cursor-crosshair rounded-lg shadow-sm"
+              {history.length === 0 ? (
+                <EmptyState
+                  compact
+                  title="暂无取色历史"
+                  description="点击取色后会自动保存在这里"
+                  className="py-4"
                 />
-                {hoverInfo && (
-                  <div
-                    style={{
-                      left:
-                        hoverInfo.x + LOUPE_SIZE + 32 > hoverInfo.boxW
-                          ? Math.max(4, hoverInfo.x - LOUPE_SIZE - 26)
-                          : hoverInfo.x + 18,
-                      top:
-                        hoverInfo.y + LOUPE_SIZE + 56 > hoverInfo.boxH
-                          ? Math.max(4, hoverInfo.y - LOUPE_SIZE - 52)
-                          : hoverInfo.y + 18,
+              ) : (
+                <div className="grid grid-cols-5 gap-2 sm:grid-cols-6 xl:grid-cols-8">
+                  {history.map((item) => {
+                    const active = item.hex.toUpperCase() === normalizeHex(selectedHex);
+                    return (
+                      <div key={item.id} className="group relative">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedHex(normalizeHex(item.hex));
+                            void copyText(normalizeHex(item.hex));
+                            toast(`已复制 ${normalizeHex(item.hex)}`, "success");
+                          }}
+                          title={`${item.hex} · 点击复制`}
+                          className={`flex w-full cursor-pointer flex-col items-center gap-1 rounded-lg border p-1 transition-colors ${
+                            active
+                              ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+                              : "border-[var(--border-color)] bg-[var(--bg-subtle)]/55 hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]"
+                          }`}
+                        >
+                          <span
+                            className="h-6 w-full rounded-[5px] border border-[var(--border-color)]"
+                            style={{ backgroundColor: item.hex }}
+                          />
+                          <span className="font-mono text-[9.5px] text-[var(--text-secondary)] tabular-nums">
+                            {item.hex.toUpperCase()}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteHistory(item.id)}
+                          aria-label="删除颜色"
+                          className="absolute -top-1 -right-1 hidden h-4 w-4 cursor-pointer items-center justify-center rounded-[5px] bg-[var(--text-primary)] text-[var(--bg-surface)] shadow group-hover:inline-flex"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </SectionCard>
+
+            <SectionCard
+              title="图片放大镜取色画布"
+              className="flex min-h-0 flex-1 flex-col"
+              bodyClassName="flex min-h-0 flex-1 flex-col gap-2"
+              extra={
+                <div className="flex items-center gap-1.5">
+                  <Badge tone="neutral">拖放 / ⌘V 粘贴图片</Badge>
+                  {isTauri() && (
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={() =>
+                        void api
+                          .captureScreen("fullscreen")
+                          .then((snap) => {
+                            if (snap?.dataUrl) setImageUrl(snap.dataUrl);
+                          })
+                          .catch((e) => toast(`截屏失败: ${String(e)}`, "error"))
+                      }
+                    >
+                      截取当前屏幕
+                    </Button>
+                  )}
+                </div>
+              }
+            >
+              <div
+                ref={stageRef}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const file = e.dataTransfer.files?.[0];
+                  if (file && file.type.startsWith("image/")) {
+                    void fileToDataUrl(file).then(setImageUrl);
+                  }
+                }}
+                className="bg-checkerboard relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-xl border border-[var(--border-color)] p-3"
+              >
+                <div className="relative inline-flex max-h-full max-w-full min-h-0 items-center justify-center">
+                  <canvas
+                    ref={imgCanvasRef}
+                    onMouseMove={handleCanvasMove}
+                    onMouseLeave={() => setHoverInfo(null)}
+                    onClick={() => {
+                      if (hoverInfo) void recordColor(hoverInfo.hex, true);
                     }}
-                    className="pointer-events-none absolute z-20 flex flex-col items-center rounded-xl border border-white/20 bg-zinc-950/92 p-1.5 shadow-2xl"
-                  >
-                    <canvas
-                      ref={loupeCanvasRef}
-                      width={LOUPE_SIZE}
-                      height={LOUPE_SIZE}
-                      className="block rounded-md"
-                    />
-                    <div className="mt-1.5 flex items-center gap-1.5 font-mono text-[11px] font-semibold text-white tabular-nums">
-                      <span
-                        className="h-3 w-3 rounded-xs border border-white/30"
-                        style={{ backgroundColor: hoverInfo.hex }}
+                    className="block max-h-full max-w-full cursor-crosshair rounded-lg shadow-sm"
+                  />
+                  {hoverInfo && (
+                    <div
+                      style={{
+                        left:
+                          hoverInfo.x + LOUPE_SIZE + 32 > hoverInfo.boxW
+                            ? Math.max(4, hoverInfo.x - LOUPE_SIZE - 26)
+                            : hoverInfo.x + 18,
+                        top:
+                          hoverInfo.y + LOUPE_SIZE + 56 > hoverInfo.boxH
+                            ? Math.max(4, hoverInfo.y - LOUPE_SIZE - 52)
+                            : hoverInfo.y + 18,
+                      }}
+                      className="pointer-events-none absolute z-20 flex flex-col items-center rounded-xl border border-white/15 bg-[#12141a]/95 p-1.5 shadow-2xl"
+                    >
+                      <canvas
+                        ref={loupeCanvasRef}
+                        width={LOUPE_SIZE}
+                        height={LOUPE_SIZE}
+                        className="block rounded-md"
                       />
-                      <span>{hoverInfo.hex}</span>
+                      <div className="mt-1.5 flex items-center gap-1.5 font-mono text-[11px] font-semibold text-white tabular-nums">
+                        <span
+                          className="h-3 w-3 rounded-[4px] border border-white/30"
+                          style={{ backgroundColor: hoverInfo.hex }}
+                        />
+                        <span>{hoverInfo.hex}</span>
+                      </div>
                     </div>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
-            </div>
-            <p className="mt-2.5 text-[11.5px] text-[var(--text-muted)]">
-              在画布上移动鼠标即可使用 11×11 像素放大镜定位，单击即复制 HEX 并存入历史色板。
-            </p>
-          </SectionCard>
-        </div>
+              <p className="m-0 shrink-0 text-[11.5px] text-[var(--text-muted)]">
+                在画布上移动鼠标即可使用 11×11 像素放大镜定位，单击即复制 HEX 并存入历史色板。
+              </p>
+            </SectionCard>
+          </div>
         </div>
       </div>
     </ToolShell>

@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Code2, Copy, RefreshCw, Search, X } from "lucide-react";
-import { Button } from "@/components/ui";
+import { Check, Code2, Copy, RefreshCw, X } from "lucide-react";
+import { Badge, Button, SearchInput, SegmentedControl } from "@/components/ui";
 import { api, copyText, isTauri } from "@/lib/tauri";
 import { MAX_VPN_LOG_LINES } from "@/lib/vpnUtils";
 import { useAppStore } from "@/store/useAppStore";
@@ -216,31 +216,11 @@ export const VpnLogsModal = memo(function VpnLogsModal({
 
   if (!open) return null;
 
-  const levelOptions: Array<{ key: LogLevelFilter; label: string; activeClass: string }> = [
-    {
-      key: "all",
-      label: "全部",
-      activeClass:
-        "bg-[#FDFDF8] text-black/88 font-medium shadow-2xs dark:bg-white/[0.12] dark:text-white/95 dark:shadow-none",
-    },
-    {
-      key: "route",
-      label: "路由",
-      activeClass:
-        "bg-[#417CDD]/12 text-[#417CDD] font-medium dark:bg-[#417CDD]/20 dark:text-[#7AABF7]",
-    },
-    {
-      key: "warn",
-      label: "警告",
-      activeClass:
-        "bg-amber-500/14 text-amber-700 font-medium dark:bg-amber-500/18 dark:text-amber-300",
-    },
-    {
-      key: "error",
-      label: "错误",
-      activeClass:
-        "bg-rose-500/14 text-rose-600 font-medium dark:bg-rose-500/18 dark:text-rose-300",
-    },
+  const levelOptions: Array<{ value: LogLevelFilter; label: string }> = [
+    { value: "all", label: "全部" },
+    { value: "route", label: "路由" },
+    { value: "warn", label: "警告" },
+    { value: "error", label: "错误" },
   ];
 
   return (
@@ -248,32 +228,32 @@ export const VpnLogsModal = memo(function VpnLogsModal({
       role="dialog"
       aria-modal="true"
       aria-label={`隧道日志 · ${vpn?.name || "VPN"}`}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[3px] dark:bg-black/60"
+      className="overlay-fade-animate fixed inset-0 z-50 flex items-center justify-center bg-slate-950/38 p-4 backdrop-blur-[4px] dark:bg-black/62"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div className="quick-runner-animate flex max-h-[88vh] w-full max-w-[940px] flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--panel-shadow)]">
         {/* Header */}
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-4 select-none">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-3.5 select-none">
           <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] text-[var(--text-secondary)]">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--accent)]">
               <Code2 className="h-4 w-4" />
             </div>
             <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <h2 className="m-0 truncate text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+              <h2 className="m-0 truncate text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
                 隧道日志 · {vpn?.name || "VPN"}
               </h2>
-              <span className="cindy-status-neutral rounded-full border px-2 py-0.5 font-mono text-[11px]">
+              <Badge tone="neutral" className="font-mono tabular-nums">
                 最近 {logs.length} 条记录
-              </span>
+              </Badge>
             </div>
           </div>
           <button
             type="button"
             aria-label="关闭日志弹窗"
             onClick={onClose}
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
+            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
           </button>
@@ -283,48 +263,22 @@ export const VpnLogsModal = memo(function VpnLogsModal({
         <div className="flex min-h-0 flex-1 flex-col gap-3 p-5">
           {/* Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="relative min-w-[220px] flex-1">
-              <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-              <input
-                type="text"
-                value={filter}
-                onChange={(e) => setFilter(e.target.value)}
-                placeholder="搜索日志关键字（如 route、ip、peer、error）..."
-                className="h-8 w-full border border-[var(--border-color)] bg-[var(--bg-subtle)] pr-7 pl-8 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-              />
-              {filter && (
-                <button
-                  type="button"
-                  aria-label="清空搜索"
-                  onClick={() => setFilter("")}
-                  className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
+            <SearchInput
+              value={filter}
+              onChange={setFilter}
+              placeholder="搜索日志关键字（如 route、ip、peer、error）..."
+              size="sm"
+              className="min-w-[220px] flex-1"
+            />
 
             <div className="flex flex-wrap items-center gap-2">
-              <div className="flex items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-black/[0.04] p-0.5 text-[11px] dark:bg-white/[0.04]">
-                {levelOptions.map((opt) => {
-                  const active = levelFilter === opt.key;
-                  return (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => setLevelFilter(opt.key)}
-                      className={`cursor-pointer rounded-full px-2.5 py-0.5 transition-colors ${
-                        active
-                          ? opt.activeClass
-                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
+              <SegmentedControl<LogLevelFilter>
+                size="xs"
+                ariaLabel="按日志级别筛选"
+                value={levelFilter}
+                onChange={setLevelFilter}
+                options={levelOptions}
+              />
 
               {vpnId && (
                 <Button
@@ -359,17 +313,19 @@ export const VpnLogsModal = memo(function VpnLogsModal({
           <div
             ref={logContainerRef}
             onScroll={handleLogScroll}
-            className="h-[460px] overflow-auto rounded-xl border border-[var(--border-color)] bg-[#FAFAF5] p-3.5 font-mono text-[12px] leading-[1.65] text-black/82 select-text dark:bg-[#141414] dark:text-white/78"
+            className="h-[460px] overflow-auto rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3.5 font-mono text-[12px] leading-[1.65] text-[var(--text-primary)] select-text"
           >
             {filteredLogs.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center text-[var(--text-muted)]">
-                <Code2 className="mb-2 h-8 w-8 opacity-40" />
-                <span>{logs.length === 0 ? "尚无日志输出" : "未匹配到包含搜索词的日志"}</span>
+                <Code2 className="mb-2 h-7 w-7 opacity-45" />
+                <span className="text-[12.5px]">
+                  {logs.length === 0 ? "尚无日志输出" : "未匹配到包含搜索词的日志"}
+                </span>
               </div>
             ) : (
               filteredLogs.map((line, index) => {
                 const lower = line.toLowerCase();
-                let lineStyle = "text-black/80 dark:text-white/78";
+                let lineStyle = "text-[var(--text-primary)]";
                 if (lower.includes("err") || lower.includes("fatal") || lower.includes("fail")) {
                   lineStyle = "text-rose-600 dark:text-rose-400 font-medium";
                 } else if (lower.includes("warn")) {
@@ -377,16 +333,16 @@ export const VpnLogsModal = memo(function VpnLogsModal({
                 } else if (lower.includes("connected") || lower.includes("success")) {
                   lineStyle = "text-emerald-600 dark:text-emerald-400 font-medium";
                 } else if (lower.includes("route") || lower.includes("push_reply")) {
-                  lineStyle = "text-[#417CDD] dark:text-[#6B9EF0]";
+                  lineStyle = "text-[var(--accent-text)]";
                 } else if (lower.includes("auth") || lower.includes("peer")) {
                   lineStyle = "text-violet-700 dark:text-violet-300";
                 }
                 return (
                   <div
                     key={`${index}-${line.slice(0, 24)}`}
-                    className="flex items-start gap-3 rounded px-1 hover:bg-black/[0.035] dark:hover:bg-white/[0.04]"
+                    className="flex items-start gap-3 rounded-md px-1.5 hover:bg-[var(--bg-hover)]"
                   >
-                    <span className="w-8 shrink-0 text-right text-[11px] text-black/35 tabular-nums select-none dark:text-white/30">
+                    <span className="w-8 shrink-0 text-right text-[11px] text-[var(--text-muted)] tabular-nums select-none">
                       {index + 1}
                     </span>
                     <span className={`break-all ${lineStyle}`}>{line}</span>

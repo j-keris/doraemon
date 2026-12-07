@@ -40,6 +40,7 @@ regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1", features = ["time", "sync", "process", "rt-multi-thread", "net", "fs", "io-util"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+futures-core = "0.3"
 notify = "8"
 walkdir = "2"
 globset = "0.4"

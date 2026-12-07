@@ -1,16 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  AlertCircle,
   CloudUpload,
   Eye,
   EyeOff,
   FileText,
   Lock,
-  ShieldCheck,
   User,
   X,
 } from "lucide-react";
-import { Button } from "@/components/ui";
+import { AlertBanner, Button } from "@/components/ui";
 import type { VpnFile, VpnInput } from "@/types/tools";
 
 interface VpnEditorModalProps {
@@ -95,7 +93,7 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
       role="dialog"
       aria-modal="true"
       aria-label={isEditing ? "编辑 VPN 配置副本" : "导入 VPN 配置文件"}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[3px] dark:bg-black/60"
+      className="overlay-fade-animate fixed inset-0 z-50 flex items-center justify-center bg-slate-950/38 p-4 backdrop-blur-[4px] dark:bg-black/62"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !busy) onClose();
       }}
@@ -105,13 +103,13 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
     >
       <div className="quick-runner-animate flex max-h-[88vh] w-full max-w-[740px] flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--panel-shadow)]">
         {/* Header */}
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-4">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-3.5">
           <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] text-[var(--text-secondary)]">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--accent)]">
               {isEditing ? <FileText className="h-4 w-4" /> : <CloudUpload className="h-4 w-4" />}
             </div>
             <div className="min-w-0">
-              <h2 className="m-0 truncate text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+              <h2 className="m-0 truncate text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
                 {isEditing ? "编辑 VPN 配置副本" : "导入 VPN 配置文件"}
               </h2>
               <p className="mt-0.5 truncate text-[12px] text-[var(--text-muted)]">
@@ -124,7 +122,7 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
             aria-label="关闭弹窗"
             disabled={busy}
             onClick={onClose}
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
           >
             <X className="h-4 w-4" />
           </button>
@@ -134,19 +132,14 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
         <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
           <div className="flex flex-1 flex-col gap-3.5 overflow-y-auto px-5 py-4">
             {/* Local Secret Storage Notice */}
-            <div className="flex items-start gap-2.5 rounded-xl border border-[#417CDD]/22 bg-[#417CDD]/8 p-3 text-[12px] leading-relaxed text-[var(--text-secondary)] dark:border-[#417CDD]/28 dark:bg-[#417CDD]/12">
-              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#417CDD]" />
-              <div>
-                <span className="font-semibold text-[var(--text-primary)]">本机安全加密：</span>
-                账号与凭据通过本机 AES-256-GCM 独立密钥文件（0600 权限）加密存储，且不会包含在明文数据备份中；编辑操作仅修改本地应用副本。
-              </div>
-            </div>
+            <AlertBanner tone="info" title="本机安全加密">
+              账号与凭据通过本机 AES-256-GCM 独立密钥文件（0600 权限）加密存储，且不会包含在明文数据备份中；编辑操作仅修改本地应用副本。
+            </AlertBanner>
 
             {error && (
-              <div className="flex items-start gap-2 rounded-xl border border-rose-500/25 bg-rose-500/8 px-3 py-2 text-[12px] text-rose-700 dark:bg-rose-500/12 dark:text-rose-300">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <AlertBanner tone="error">
                 <span className="break-all whitespace-pre-wrap">{error}</span>
-              </div>
+              </AlertBanner>
             )}
 
             {/* Name */}
@@ -163,7 +156,7 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
                   setEditor((prev) => (prev ? { ...prev, name: e.target.value } : prev))
                 }
                 placeholder="例如：开发环境 VPN · 联调内网"
-                className="h-10 w-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-4 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                className="h-9 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
               />
             </label>
 
@@ -185,13 +178,13 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-4 py-6 text-center transition ${
+                className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-4 py-6 text-center transition-colors ${
                   dragging
-                    ? "border-[#417CDD] bg-[#417CDD]/8"
-                    : "border-black/[0.14] bg-[var(--bg-subtle)] hover:border-[#417CDD]/60 dark:border-white/[0.14]"
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                    : "border-[var(--border-strong)] bg-[var(--bg-subtle)] hover:border-[var(--accent)]"
                 }`}
               >
-                <CloudUpload className="mb-2 h-8 w-8 text-[#417CDD]" />
+                <CloudUpload className="mb-2 h-7 w-7 text-[var(--accent)]" />
                 <span className="text-[13px] font-medium text-[var(--text-primary)]">
                   点击或将 .ovpn 与证书文件拖拽到此处
                 </span>
@@ -201,7 +194,7 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
               </button>
             </div>
 
-            {/* Imported files pills */}
+            {/* Imported files chips */}
             {files.length > 0 && (
               <div className="flex flex-col gap-1.5">
                 <div className="flex items-center justify-between text-[12px] text-[var(--text-muted)]">
@@ -214,9 +207,9 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
                     return (
                       <span
                         key={f.name}
-                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] ${
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] ${
                           isOvpn
-                            ? "border-[#417CDD]/30 bg-[#417CDD]/10 text-[#2b59a8] dark:text-[#7ca8f0]"
+                            ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                             : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
                         }`}
                       >
@@ -227,7 +220,7 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
                           type="button"
                           aria-label={`移除 ${f.name}`}
                           onClick={() => setFiles((prev) => prev.filter((v) => v.name !== f.name))}
-                          className="ml-0.5 cursor-pointer rounded-full p-0.5 opacity-60 transition hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10"
+                          className="ml-0.5 inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded-[5px] opacity-65 transition hover:bg-[var(--bg-hover)] hover:opacity-100"
                         >
                           <X className="h-3 w-3" />
                         </button>
@@ -245,7 +238,7 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
                   VPN 用户名
                 </span>
                 <div className="relative flex items-center">
-                  <User className="pointer-events-none absolute left-3.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <User className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[var(--text-muted)]" />
                   <input
                     type="text"
                     autoComplete="off"
@@ -254,7 +247,7 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
                       setEditor((prev) => (prev ? { ...prev, username: e.target.value } : prev))
                     }
                     placeholder="可选，若配置文件免密可留空"
-                    className="h-9 w-full border border-[var(--border-color)] bg-[var(--bg-subtle)] pr-3.5 pl-9 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                    className="h-9 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] pr-3 pl-9 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                   />
                 </div>
               </label>
@@ -264,7 +257,7 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
                   {isEditing ? "密码（留空保持不变）" : "密码"}
                 </span>
                 <div className="relative flex items-center">
-                  <Lock className="pointer-events-none absolute left-3.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <Lock className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[var(--text-muted)]" />
                   <input
                     type={showPassword ? "text" : "password"}
                     autoComplete="new-password"
@@ -273,13 +266,13 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
                       setEditor((prev) => (prev ? { ...prev, password: e.target.value } : prev))
                     }
                     placeholder="可选密码"
-                    className="h-9 w-full border border-[var(--border-color)] bg-[var(--bg-subtle)] pr-9 pl-9 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                    className="h-9 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] pr-9 pl-9 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                   />
                   <button
                     type="button"
                     aria-label={showPassword ? "隐藏密码" : "显示密码"}
                     onClick={() => setShowPassword((v) => !v)}
-                    className="absolute right-2.5 flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+                    className="absolute right-2 flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
                     {showPassword ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
                   </button>
@@ -288,7 +281,7 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
             </div>
 
             {/* Auto connect & Auto reconnect */}
-            <div className="overflow-hidden rounded-xl border border-[var(--border-color)] bg-black/[0.02] dark:bg-white/[0.025]">
+            <div className="overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]">
               <label className="flex cursor-pointer items-start gap-2.5 p-3">
                 <input
                   type="checkbox"
@@ -296,14 +289,14 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
                   onChange={(e) =>
                     setEditor((prev) => (prev ? { ...prev, autoConnect: e.target.checked } : prev))
                   }
-                  className="mt-0.5 h-4 w-4 accent-[#417CDD]"
+                  className="mt-0.5 h-4 w-4 accent-[var(--accent)]"
                 />
                 <div className="min-w-0">
                   <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                    跟随启动自动连接
+                    开机自启
                   </div>
                   <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                    开启全局「自动连接 VPN」后随应用启动自动连接；取消勾选则不跟随，仅手动连接。
+                    开启全局「自动连接 VPN」后随应用启动自动连接此节点；取消勾选则仅手动连接。
                   </div>
                 </div>
               </label>
@@ -317,7 +310,7 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
                       prev ? { ...prev, autoReconnect: e.target.checked } : prev,
                     )
                   }
-                  className="mt-0.5 h-4 w-4 accent-[#417CDD]"
+                  className="mt-0.5 h-4 w-4 accent-[var(--accent)]"
                 />
                 <div className="min-w-0">
                   <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
@@ -332,7 +325,7 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
           </div>
 
           {/* Footer */}
-          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border-subtle)] px-5 py-3">
+          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-5 py-3">
             <Button variant="secondary" disabled={busy} onClick={onClose}>
               取消
             </Button>

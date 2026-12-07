@@ -47,11 +47,11 @@ const PASTEL_THEMES: Record<
     text: "#3B0764",
   },
   gray: {
-    bg: "#F4F4F5",
-    header: "#E4E4E7",
-    border: "#71717A55",
-    dot: "#A1A1AA",
-    text: "#18181B",
+    bg: "#F5F6F8",
+    header: "#ECEEF2",
+    border: "rgba(15, 23, 42, 0.14)",
+    dot: "#94A3B8",
+    text: "#111318",
   },
 };
 
@@ -269,13 +269,13 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
         color: palette.text,
         opacity,
       }}
-      className="flex h-screen w-screen flex-col overflow-hidden rounded-xl border transition-colors"
+      className="flex h-screen w-screen flex-col overflow-hidden rounded-2xl border shadow-[0_14px_34px_-10px_rgba(15,23,42,0.18)] transition-colors"
     >
       {/* Frameless drag header (single-click only so double-click never maximizes) */}
       <div
         onMouseDown={handleHeaderMouseDown}
         style={{ backgroundColor: palette.header, borderColor: palette.border }}
-        className="flex shrink-0 cursor-move items-center justify-between gap-2 border-b px-2.5 py-1.5 select-none"
+        className="flex shrink-0 cursor-move items-center justify-between gap-2 border-b px-3 py-2 select-none"
       >
         <input
           type="text"
@@ -292,7 +292,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
             void persistNow();
           }}
           placeholder="便签标题…"
-          className="min-w-0 flex-1 border-none bg-transparent text-[12.5px] font-semibold placeholder:opacity-45 focus:outline-none focus-visible:shadow-none"
+          className="min-w-0 flex-1 border-none bg-transparent text-[12.5px] font-semibold tracking-[-0.01em] placeholder:opacity-45 focus:outline-none focus-visible:shadow-none"
         />
 
         <div className="flex shrink-0 items-center gap-1">
@@ -300,7 +300,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
             type="button"
             onClick={() => setPreviewMode((v) => !v)}
             title={previewMode ? "切换到编辑" : "Markdown 预览"}
-            className="inline-flex h-6 w-6 items-center justify-center rounded-md opacity-70 transition hover:bg-black/10 hover:opacity-100"
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg opacity-70 transition hover:bg-black/10 hover:opacity-100"
           >
             {previewMode ? <Pencil className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
           </button>
@@ -308,7 +308,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
             type="button"
             onClick={cycleOpacity}
             title={`不透明度：${Math.round(opacity * 100)}%（点击切换）`}
-            className="inline-flex h-6 w-6 items-center justify-center rounded-md opacity-70 transition hover:bg-black/10 hover:opacity-100"
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg opacity-70 transition hover:bg-black/10 hover:opacity-100"
           >
             <EyeOff className="h-3.5 w-3.5" />
           </button>
@@ -316,7 +316,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
             type="button"
             onClick={() => void closeNote()}
             title="关闭便签窗口"
-            className="inline-flex h-6 w-6 items-center justify-center rounded-md opacity-70 transition hover:bg-black/15 hover:opacity-100"
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg opacity-70 transition hover:bg-black/15 hover:opacity-100"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -331,7 +331,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
           <div
             onClick={handlePreviewClick}
             onDoubleClick={() => setPreviewMode(false)}
-            className="space-y-1.5 text-[13px] leading-relaxed [&_blockquote]:border-l-2 [&_blockquote]:border-current/30 [&_blockquote]:pl-2.5 [&_blockquote]:opacity-80 [&_code]:rounded [&_code]:bg-black/10 [&_code]:px-1 [&_code]:font-mono [&_code]:text-[11.5px] [&_h1]:text-[16px] [&_h1]:font-bold [&_h2]:text-[14.5px] [&_h2]:font-semibold [&_li]:ml-4 [&_ol]:list-decimal [&_pre]:overflow-x-auto [&_pre]:rounded-md [&_pre]:bg-black/10 [&_pre]:p-2 [&_ul]:list-disc"
+            className="space-y-1.5 text-[13px] leading-relaxed [&_blockquote]:border-l-2 [&_blockquote]:border-current/30 [&_blockquote]:pl-2.5 [&_blockquote]:opacity-80 [&_code]:rounded-[5px] [&_code]:bg-black/10 [&_code]:px-1 [&_code]:font-mono [&_code]:text-[11.5px] [&_h1]:text-[16px] [&_h1]:font-bold [&_h2]:text-[14.5px] [&_h2]:font-semibold [&_li]:ml-4 [&_ol]:list-decimal [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:bg-black/10 [&_pre]:p-2.5 [&_ul]:list-disc"
             dangerouslySetInnerHTML={{ __html: renderedHtml }}
           />
         ) : (
@@ -364,7 +364,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
               }}
               aria-label={`颜色 ${ck}`}
               style={{ backgroundColor: PASTEL_THEMES[ck].dot }}
-              className={`h-3.5 w-3.5 rounded-full border border-black/20 transition-transform ${
+              className={`h-3.5 w-3.5 cursor-pointer rounded-full border border-black/20 transition-transform ${
                 color === ck ? "scale-120 ring-1 ring-black/45" : "opacity-75 hover:opacity-100"
               }`}
             />

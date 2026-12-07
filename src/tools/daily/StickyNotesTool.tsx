@@ -9,7 +9,6 @@ import {
   Pin,
   PinOff,
   Plus,
-  Search,
   StickyNote as StickyNoteIcon,
   Trash2,
 } from "lucide-react";
@@ -18,6 +17,8 @@ import {
   Button,
   CopyButton,
   EmptyState,
+  SearchInput,
+  SegmentedControl,
   ToolShell,
   formatRelativeTime,
 } from "@/components/ui";
@@ -39,44 +40,44 @@ const NOTE_COLORS: Record<
   yellow: {
     label: "暖黄",
     dot: "bg-amber-400",
-    card: "bg-amber-50/90 border-amber-200/80 dark:bg-amber-950/35 dark:border-amber-700/40",
-    activeRing: "ring-2 ring-amber-400/70",
-    editorBg: "bg-amber-50/40 dark:bg-amber-950/15",
+    card: "bg-amber-50/85 border-amber-200/75 dark:bg-amber-500/[0.09] dark:border-amber-400/22",
+    activeRing: "border-amber-400/80 ring-2 ring-amber-400/35 dark:border-amber-400/55 dark:ring-amber-400/25",
+    editorBg: "bg-amber-50/35 dark:bg-amber-500/[0.04]",
   },
   blue: {
     label: "天蓝",
     dot: "bg-sky-400",
-    card: "bg-sky-50/90 border-sky-200/80 dark:bg-sky-950/35 dark:border-sky-700/40",
-    activeRing: "ring-2 ring-sky-400/70",
-    editorBg: "bg-sky-50/40 dark:bg-sky-950/15",
+    card: "bg-sky-50/85 border-sky-200/75 dark:bg-sky-500/[0.09] dark:border-sky-400/22",
+    activeRing: "border-sky-400/80 ring-2 ring-sky-400/35 dark:border-sky-400/55 dark:ring-sky-400/25",
+    editorBg: "bg-sky-50/35 dark:bg-sky-500/[0.04]",
   },
   green: {
     label: "薄荷",
     dot: "bg-emerald-400",
-    card: "bg-emerald-50/90 border-emerald-200/80 dark:bg-emerald-950/35 dark:border-emerald-700/40",
-    activeRing: "ring-2 ring-emerald-400/70",
-    editorBg: "bg-emerald-50/40 dark:bg-emerald-950/15",
+    card: "bg-emerald-50/85 border-emerald-200/75 dark:bg-emerald-500/[0.09] dark:border-emerald-400/22",
+    activeRing: "border-emerald-400/80 ring-2 ring-emerald-400/35 dark:border-emerald-400/55 dark:ring-emerald-400/25",
+    editorBg: "bg-emerald-50/35 dark:bg-emerald-500/[0.04]",
   },
   pink: {
     label: "樱粉",
     dot: "bg-rose-400",
-    card: "bg-rose-50/90 border-rose-200/80 dark:bg-rose-950/35 dark:border-rose-700/40",
-    activeRing: "ring-2 ring-rose-400/70",
-    editorBg: "bg-rose-50/40 dark:bg-rose-950/15",
+    card: "bg-rose-50/85 border-rose-200/75 dark:bg-rose-500/[0.09] dark:border-rose-400/22",
+    activeRing: "border-rose-400/80 ring-2 ring-rose-400/35 dark:border-rose-400/55 dark:ring-rose-400/25",
+    editorBg: "bg-rose-50/35 dark:bg-rose-500/[0.04]",
   },
   purple: {
     label: "薰衣草",
     dot: "bg-violet-400",
-    card: "bg-violet-50/90 border-violet-200/80 dark:bg-violet-950/35 dark:border-violet-700/40",
-    activeRing: "ring-2 ring-violet-400/70",
-    editorBg: "bg-violet-50/40 dark:bg-violet-950/15",
+    card: "bg-violet-50/85 border-violet-200/75 dark:bg-violet-500/[0.09] dark:border-violet-400/22",
+    activeRing: "border-violet-400/80 ring-2 ring-violet-400/35 dark:border-violet-400/55 dark:ring-violet-400/25",
+    editorBg: "bg-violet-50/35 dark:bg-violet-500/[0.04]",
   },
   gray: {
     label: "雾灰",
-    dot: "bg-zinc-400",
-    card: "bg-zinc-100/90 border-zinc-200/90 dark:bg-zinc-800/60 dark:border-zinc-700/70",
-    activeRing: "ring-2 ring-zinc-400/70",
-    editorBg: "bg-zinc-50/60 dark:bg-zinc-900/30",
+    dot: "bg-slate-400",
+    card: "bg-[var(--bg-subtle)] border-[var(--border-color)]",
+    activeRing: "border-[var(--accent-border)] ring-2 ring-[var(--accent-soft)]",
+    editorBg: "bg-[var(--bg-subtle)]/40",
   },
 };
 
@@ -142,11 +143,11 @@ const MARKDOWN_PROSE_CLASS =
   "[&_h2]:mb-1.5 [&_h2]:mt-2.5 [&_h2]:text-[15px] [&_h2]:font-semibold " +
   "[&_h3]:mb-1 [&_h3]:mt-2 [&_h3]:text-[13.5px] [&_h3]:font-semibold " +
   "[&_p]:my-1.5 [&_ul]:my-1.5 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:my-1.5 [&_ol]:list-decimal [&_ol]:pl-5 " +
-  "[&_li]:my-0.5 [&_blockquote]:my-2 [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--accent)]/50 [&_blockquote]:pl-3 [&_blockquote]:italic [&_blockquote]:text-[var(--text-secondary)] " +
-  "[&_code]:rounded [&_code]:bg-black/8 [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[12px] dark:[&_code]:bg-white/10 " +
-  "[&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-lg [&_pre]:bg-black/8 [&_pre]:p-3 dark:[&_pre]:bg-black/35 [&_pre_code]:bg-transparent [&_pre_code]:p-0 " +
-  "[&_table]:my-2 [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-[var(--border-color)] [&_th]:bg-black/5 [&_th]:px-2 [&_th]:py-1 [&_th]:text-left dark:[&_th]:bg-white/5 " +
-  "[&_td]:border [&_td]:border-[var(--border-color)] [&_td]:px-2 [&_td]:py-1 [&_hr]:my-3 [&_hr]:border-[var(--border-color)]";
+  "[&_li]:my-0.5 [&_blockquote]:my-2 [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--accent)]/60 [&_blockquote]:pl-3 [&_blockquote]:italic [&_blockquote]:text-[var(--text-secondary)] " +
+  "[&_code]:rounded-[5px] [&_code]:bg-[var(--bg-chip)] [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[12px] " +
+  "[&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:border [&_pre]:border-[var(--border-subtle)] [&_pre]:bg-[var(--bg-subtle)] [&_pre]:p-3 [&_pre_code]:bg-transparent [&_pre_code]:p-0 " +
+  "[&_table]:my-2 [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-[var(--border-color)] [&_th]:bg-[var(--bg-subtle)] [&_th]:px-2 [&_th]:py-1 [&_th]:text-left " +
+  "[&_td]:border [&_td]:border-[var(--border-color)] [&_td]:px-2 [&_td]:py-1 [&_hr]:my-3 [&_hr]:border-[var(--border-subtle)]";
 
 export default function StickyNotesTool() {
   const toast = useAppStore((s) => s.toast);
@@ -562,56 +563,37 @@ export default function StickyNotesTool() {
       actions={
         <>
           <Badge tone="neutral">{notes.length} 条便签</Badge>
-          <Button variant="primary" onClick={() => void createNote()}>
+          <Button size="sm" variant="primary" onClick={() => void createNote()}>
             <Plus className="h-3.5 w-3.5" />
             新建便签
           </Button>
         </>
       }
     >
-      <div className="flex h-full min-h-0 gap-4">
+      <div className="grid h-full min-h-0 grid-cols-1 gap-4 md:grid-cols-[260px_minmax(0,1fr)] lg:grid-cols-[288px_minmax(0,1fr)]">
         {/* Left: Notes List / Grid */}
-        <div className="flex w-72 shrink-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
-          <div className="flex items-center gap-1.5 border-b border-[var(--border-color)] p-2.5">
-            <div className="relative flex-1">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="搜索标题或内容..."
-                className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] py-1.5 pr-2.5 pl-8 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-              />
-            </div>
-            <div className="flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
-              <button
-                type="button"
-                title="列表视图"
-                onClick={() => setLayout("list")}
-                className={`rounded-md p-1 transition ${
-                  layout === "list"
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <List className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                title="卡片网格"
-                onClick={() => setLayout("grid")}
-                className={`rounded-md p-1 transition ${
-                  layout === "grid"
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <LayoutGrid className="h-3.5 w-3.5" />
-              </button>
-            </div>
+        <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+          <div className="flex shrink-0 items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 p-2.5">
+            <SearchInput
+              value={search}
+              onChange={setSearch}
+              placeholder="搜索标题或内容…"
+              className="flex-1"
+            />
+            <SegmentedControl
+              ariaLabel="便签列表视图"
+              size="xs"
+              value={layout}
+              onChange={setLayout}
+              className="shrink-0"
+              options={[
+                { value: "list", label: <List className="h-3.5 w-3.5" />, title: "列表视图" },
+                { value: "grid", label: <LayoutGrid className="h-3.5 w-3.5" />, title: "卡片网格" },
+              ]}
+            />
           </div>
 
-          <div className="flex-1 overflow-y-auto p-2.5">
+          <div className="min-h-0 flex-1 overflow-y-auto p-2.5">
             {loading ? (
               <div className="py-10 text-center text-[12px] text-[var(--text-muted)]">
                 加载便签中...
@@ -634,7 +616,7 @@ export default function StickyNotesTool() {
                       key={note.id}
                       type="button"
                       onClick={() => void handleSelectNote(note)}
-                      className={`group flex flex-col rounded-xl border p-2.5 text-left transition ${style.card} ${
+                      className={`group flex cursor-pointer flex-col rounded-xl border p-2.5 text-left transition ${style.card} ${
                         isActive ? style.activeRing : "hover:brightness-97 dark:hover:brightness-110"
                       }`}
                     >
@@ -669,18 +651,18 @@ export default function StickyNotesTool() {
 
         {/* Right: Editor & Markdown Preview */}
         <div
-          className={`flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] ${
+          className={`flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] ${
             activeNote ? activeStyle.editorBg : ""
           }`}
         >
           {!activeNote ? (
             <div className="flex flex-1 items-center justify-center p-8">
               <EmptyState
-                icon={<StickyNoteIcon className="h-10 w-10" />}
+                icon={<StickyNoteIcon className="h-6 w-6" />}
                 title="选择或新建一条便签"
                 description="支持 Markdown 编辑预览、6 种柔和配色、透明度调节以及桌面置顶悬浮窗。"
                 action={
-                  <Button variant="primary" onClick={() => void createNote()}>
+                  <Button size="sm" variant="primary" onClick={() => void createNote()}>
                     <Plus className="h-3.5 w-3.5" />
                     新建便签
                   </Button>
@@ -690,7 +672,7 @@ export default function StickyNotesTool() {
           ) : (
             <>
               {/* Toolbar */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-color)] bg-[var(--bg-surface)]/80 px-4 py-2.5 backdrop-blur">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 px-4 py-2.5 backdrop-blur-sm">
                 <div className="flex items-center gap-3">
                   {/* Color swatches */}
                   <div className="flex items-center gap-1.5" role="group" aria-label="便签颜色">
@@ -700,7 +682,7 @@ export default function StickyNotesTool() {
                         type="button"
                         title={NOTE_COLORS[key].label}
                         onClick={() => updateDraft({ color: key }, true)}
-                        className={`h-4 w-4 rounded-full transition ${NOTE_COLORS[key].dot} ${
+                        className={`h-4 w-4 cursor-pointer rounded-full transition ${NOTE_COLORS[key].dot} ${
                           draftColor === key
                             ? "scale-110 ring-2 ring-[var(--text-primary)] ring-offset-2 ring-offset-[var(--bg-surface)]"
                             : "opacity-75 hover:opacity-100"
@@ -709,7 +691,7 @@ export default function StickyNotesTool() {
                     ))}
                   </div>
 
-                  <div className="h-4 w-px bg-[var(--border-color)]" />
+                  <div className="h-4 w-px bg-[var(--border-subtle)]" />
 
                   {/* Opacity slider */}
                   <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
@@ -731,29 +713,17 @@ export default function StickyNotesTool() {
 
                 <div className="flex items-center gap-1.5">
                   {/* Editor mode switch */}
-                  <div className="flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
-                    {(
-                      [
-                        ["edit", "编辑", Pencil],
-                        ["split", "分栏", Columns2],
-                        ["preview", "预览", Eye],
-                      ] as const
-                    ).map(([mode, label, Icon]) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        onClick={() => setEditorMode(mode)}
-                        className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
-                          editorMode === mode
-                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                            : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        <Icon className="h-3 w-3" />
-                        {label}
-                      </button>
-                    ))}
-                  </div>
+                  <SegmentedControl
+                    ariaLabel="编辑模式"
+                    size="xs"
+                    value={editorMode}
+                    onChange={setEditorMode}
+                    options={[
+                      { value: "edit", label: "编辑", icon: <Pencil className="h-3 w-3" /> },
+                      { value: "split", label: "分栏", icon: <Columns2 className="h-3 w-3" /> },
+                      { value: "preview", label: "预览", icon: <Eye className="h-3 w-3" /> },
+                    ]}
+                  />
 
                   <Button
                     size="xs"
@@ -799,7 +769,7 @@ export default function StickyNotesTool() {
                       variant="ghost"
                       title="删除便签"
                       onClick={() => setConfirmDeleteId(activeNote.id)}
-                      className="text-rose-500 hover:bg-rose-500/10 hover:text-rose-600"
+                      className="text-rose-600 hover:bg-rose-500/10 hover:text-rose-700 dark:text-rose-400"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
@@ -808,7 +778,7 @@ export default function StickyNotesTool() {
               </div>
 
               {/* Title bar */}
-              <div className="flex items-center justify-between gap-3 border-b border-[var(--border-color)]/60 px-5 py-2.5">
+              <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-2.5">
                 <input
                   type="text"
                   value={draftTitle}
@@ -827,7 +797,7 @@ export default function StickyNotesTool() {
 
               {/* Body */}
               <div
-                className="flex min-h-0 flex-1 divide-x divide-[var(--border-color)]/70 transition-opacity"
+                className="flex min-h-0 flex-1 divide-x divide-[var(--border-subtle)] transition-opacity"
                 style={{ opacity: draftOpacity }}
               >
                 {(editorMode === "edit" || editorMode === "split") && (
@@ -836,7 +806,7 @@ export default function StickyNotesTool() {
                     onChange={(e) => updateDraft({ content: e.target.value })}
                     placeholder="支持 Markdown 语法：# 标题、**加粗**、- [ ] 待办、```代码块```..."
                     spellCheck={false}
-                    className={`h-full resize-none bg-transparent p-5 font-mono text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none ${
+                    className={`h-full min-h-0 resize-none overflow-y-auto bg-transparent p-5 font-mono text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none ${
                       editorMode === "split" ? "w-1/2" : "w-full"
                     }`}
                   />
@@ -844,7 +814,7 @@ export default function StickyNotesTool() {
                 {(editorMode === "preview" || editorMode === "split") && (
                   <div
                     onClick={handlePreviewClick}
-                    className={`h-full overflow-y-auto p-5 ${
+                    className={`h-full min-h-0 overflow-y-auto p-5 ${
                       editorMode === "split" ? "w-1/2" : "w-full"
                     }`}
                   >

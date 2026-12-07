@@ -555,21 +555,8 @@ pub async fn run_ocr(
     state: State<'_, AppState>,
     image_data_url: Option<String>,
     image_path: Option<String>,
-    screen_translate_id: Option<String>,
     languages: Option<Vec<String>>,
 ) -> Result<OcrResult, String> {
-    let image_data_url = match screen_translate_id {
-        Some(id) => Some(
-            state
-                .screen_translations
-                .lock()
-                .map_err(|e| e.to_string())?
-                .get(&id)
-                .map(|item| item.data_url.clone())
-                .ok_or_else(|| "翻译截图已过期或不存在".to_string())?,
-        ),
-        None => image_data_url,
-    };
     let data_dir = state.db.data_dir.clone();
     let langs = sanitize_languages(languages);
     tokio::task::spawn_blocking(move || run_ocr_sync(&data_dir, image_data_url, image_path, langs))

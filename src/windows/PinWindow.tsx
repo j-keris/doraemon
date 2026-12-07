@@ -224,19 +224,16 @@ export default function PinWindow({ pinId }: { pinId: string }) {
     void getCurrentWindow().startDragging().catch(() => {});
   };
 
-  const pillClass = isDark
-    ? "border-white/10 bg-[#1F1F1F]/90 text-white/82"
-    : "border-black/[0.08] bg-[#FDFDF8]/90 text-black/88";
+  const hudClass =
+    "border-white/12 bg-[#161921]/94 text-[#f1f3f7] shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_14px_36px_-8px_rgba(0,0,0,0.62)] backdrop-blur-xl";
 
-  const iconBtnClass = isDark
-    ? "text-white/55 hover:bg-white/[0.06] hover:text-white/85"
-    : "text-black/56 hover:bg-black/[0.05] hover:text-black/88";
+  const iconBtnClass = "text-[#a0a8b8] hover:bg-white/[0.1] hover:text-[#f1f3f7]";
 
   if (!pin) {
     return (
       <div
         onMouseDown={handleStartDrag}
-        className={`flex h-screen w-screen items-center justify-center rounded-xl border text-[12px] ${pillClass}`}
+        className="flex h-screen w-screen items-center justify-center rounded-2xl border border-[var(--border-color)] bg-[var(--bg-glass)] text-[12px] text-[var(--text-secondary)] [box-shadow:var(--panel-shadow)] backdrop-blur-xl"
       >
         加载贴图中…
       </div>
@@ -266,37 +263,33 @@ export default function PinWindow({ pinId }: { pinId: string }) {
         }}
       />
 
-      {/* Devoo theme-aware crisp 1px inset hairline */}
+      {/* Theme-aware crisp 1px inset hairline */}
       {showBorder && (
         <div
           className="pointer-events-none absolute inset-0"
           style={{
             boxShadow: isDark
               ? "inset 0 0 0 1px rgba(255, 255, 255, 0.22)"
-              : "inset 0 0 0 1px rgba(0, 0, 0, 0.18)",
+              : "inset 0 0 0 1px rgba(15, 23, 42, 0.16)",
           }}
         />
       )}
 
-      {/* Transient zoom readout pill (matches devoo PinView) */}
+      {/* Transient zoom readout badge */}
       {showZoomBadge && (
         <div
-          className={`pointer-events-none absolute top-2 left-2 rounded-full border px-2 py-0.5 font-mono text-[11px] shadow-md tabular-nums ${pillClass}`}
+          className={`pointer-events-none absolute top-2 left-2 rounded-lg border px-2 py-0.5 font-mono text-[11px] tabular-nums ${hudClass}`}
         >
           {Math.round(zoom * 100)}%
         </div>
       )}
 
-      {/* Devoo status notice pill with tone indicator dot */}
+      {/* Status notice pill with tone indicator dot */}
       {notice?.text && (
         <div
           role="status"
           aria-live="polite"
-          className={`pointer-events-none absolute bottom-2 left-1/2 flex max-w-[calc(100%-16px)] -translate-x-1/2 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] leading-[1.35] shadow-md transition-transform duration-150 group-hover:-translate-y-10 ${
-            isDark
-              ? "border-white/12 bg-[#1F1F1F]/92 text-white/88"
-              : "border-black/[0.08] bg-[#FDFDF8]/94 text-black/88"
-          }`}
+          className={`pointer-events-none absolute bottom-2 left-1/2 flex max-w-[calc(100%-16px)] -translate-x-1/2 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] leading-[1.35] transition-transform duration-150 group-hover:-translate-y-10 ${hudClass}`}
         >
           <span
             className={`h-1.5 w-1.5 shrink-0 rounded-full ${
@@ -304,23 +297,19 @@ export default function PinWindow({ pinId }: { pinId: string }) {
                 ? "bg-emerald-400"
                 : notice.tone === "error"
                   ? "bg-rose-400"
-                  : "bg-[#417CDD]"
+                  : "bg-[#3B82F6]"
             }`}
           />
           <span className="truncate">{notice.text}</span>
         </div>
       )}
 
-      {/* Devoo-styled hover micro-toolbar (preserves all Doraemon pin controls + OCR) */}
+      {/* Deep Graphite hover micro-toolbar with Cobalt accent */}
       {!clickThrough && (
         <div
           onMouseDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
-          className={`absolute bottom-2 left-1/2 flex -translate-x-1/2 items-center gap-0.5 rounded-xl border p-1 opacity-0 shadow-lg transition-opacity duration-150 group-hover:opacity-100 ${
-            isDark
-              ? "border-white/10 bg-[#1F1F1F]/95 text-white/82"
-              : "border-black/[0.08] bg-[#FDFDF8]/95 text-black/88"
-          }`}
+          className={`absolute bottom-2 left-1/2 flex -translate-x-1/2 items-center gap-0.5 rounded-xl border p-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 ${hudClass}`}
         >
           <input
             type="range"
@@ -330,27 +319,21 @@ export default function PinWindow({ pinId }: { pinId: string }) {
             value={opacity}
             onChange={(e) => setOpacity(Number(e.target.value))}
             title={`不透明度 ${Math.round(opacity * 100)}%`}
-            className={`ml-1 h-1 w-14 cursor-pointer ${isDark ? "accent-white" : "accent-[#3C3F43]"}`}
+            className="ml-1 h-1 w-14 cursor-pointer accent-[#3B82F6]"
           />
-          <span
-            className={`w-7 text-center font-mono text-[10px] tabular-nums ${
-              isDark ? "text-white/55" : "text-black/56"
-            }`}
-          >
+          <span className="w-7 text-center font-mono text-[10px] text-[#a0a8b8] tabular-nums">
             {Math.round(opacity * 100)}%
           </span>
-          <span className={`mx-0.5 h-3.5 w-px ${isDark ? "bg-white/10" : "bg-black/[0.08]"}`} />
+          <span className="mx-0.5 h-3.5 w-px bg-white/12" />
           <button
             type="button"
             onClick={() => setShowBorder((b) => !b)}
             title={showBorder ? "隐藏边框" : "显示边框"}
             aria-label={showBorder ? "隐藏边框" : "显示边框"}
-            className={`inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-none bg-transparent transition-colors ${
+            className={`inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg border-none transition-colors ${
               showBorder
-                ? isDark
-                  ? "bg-white/12 text-[#EEEEEE]"
-                  : "bg-black/[0.08] text-[#1F1F1E]"
-                : iconBtnClass
+                ? "bg-[#3B82F6]/22 text-[#7DB4FF] ring-1 ring-inset ring-[#3B82F6]/40"
+                : `bg-transparent ${iconBtnClass}`
             }`}
           >
             <Square className="h-3 w-3" />
@@ -360,7 +343,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
             onClick={() => void handleToggleClickThrough()}
             title="开启鼠标穿透（可在主窗口恢复）"
             aria-label="开启鼠标穿透"
-            className={`inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-none bg-transparent transition-colors ${iconBtnClass}`}
+            className={`inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg border-none bg-transparent transition-colors ${iconBtnClass}`}
           >
             <MousePointerClick className="h-3 w-3" />
           </button>
@@ -369,7 +352,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
             onClick={() => void handleOcr()}
             title="OCR 识字 (⌘O)"
             aria-label="OCR 识字"
-            className={`inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-none bg-transparent transition-colors ${iconBtnClass}`}
+            className={`inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg border-none bg-transparent transition-colors ${iconBtnClass}`}
           >
             <ScanText className="h-3 w-3" />
           </button>
@@ -378,7 +361,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
             onClick={() => void handleCopy()}
             title="复制图片 (⌘C)"
             aria-label="复制图片"
-            className={`inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-none bg-transparent transition-colors ${iconBtnClass}`}
+            className={`inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg border-none bg-transparent transition-colors ${iconBtnClass}`}
           >
             {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
           </button>
@@ -387,7 +370,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
             onClick={() => void handleSave()}
             title="保存 PNG (⌘S)"
             aria-label="保存 PNG"
-            className={`inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-none bg-transparent transition-colors ${iconBtnClass}`}
+            className={`inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg border-none bg-transparent transition-colors ${iconBtnClass}`}
           >
             <Download className="h-3 w-3" />
           </button>
@@ -396,7 +379,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
             onClick={() => void closePin()}
             title="关闭贴图 (Esc / 双击)"
             aria-label="关闭贴图"
-            className={`inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border-none bg-transparent transition-colors ${iconBtnClass}`}
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg border-none bg-transparent text-[#a0a8b8] transition-colors hover:bg-rose-500/20 hover:text-rose-300"
           >
             <X className="h-3 w-3" />
           </button>

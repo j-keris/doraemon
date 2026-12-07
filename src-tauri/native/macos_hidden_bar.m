@@ -105,6 +105,243 @@ static BOOL hb_cgimage_has_visible_pixels(CGImageRef cgImg) {
     return visible;
 }
 
+static uint8_t *hb_cgimage_to_rgba(CGImageRef img, size_t *outW, size_t *outH) {
+    if (!img) return NULL;
+    size_t w = CGImageGetWidth(img);
+    size_t h = CGImageGetHeight(img);
+    if (w == 0 || h == 0 || w > 1024 || h > 256) return NULL;
+    uint8_t *buf = (uint8_t *)calloc(h, w * 4);
+    if (!buf) return NULL;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        buf, w, h, 8, w * 4, cs,
+        (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big)
+    );
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        free(buf);
+        return NULL;
+    }
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
+    CGContextRelease(ctx);
+    if (outW) *outW = w;
+    if (outH) *outH = h;
+    return buf;
+}
+
+static CGImageRef hb_rgba_to_cgimage(const uint8_t *buf, size_t w, size_t h) {
+    if (!buf || w == 0 || h == 0) return NULL;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        (void *)buf, w, h, 8, w * 4, cs,
+        (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big)
+    );
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NULL;
+    CGImageRef out = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return out;
+}
+
+// Extract a transparent menu bar icon from composited raw strip + desktop-excluded native strip
+// + wallpaper strip captured below Window Server's Menubar window (removes macOS 26/27 wallpaper bg).
+static CGImageRef hb_extract_transparent_menubar_icon(
+    CGImageRef rawStrip,
+    CGImageRef cleanStrip,
+    CGImageRef bgStrip,
+    CGRect cropPx
+) {
+    if (!rawStrip) return NULL;
+    CGImageRef rawCrop = CGImageCreateWithImageInRect(rawStrip, cropPx);
+    if (!rawCrop) return NULL;
+
+    CGImageRef cleanCrop = cleanStrip ? CGImageCreateWithImageInRect(cleanStrip, cropPx) : NULL;
+    CGImageRef bgCrop = bgStrip ? CGImageCreateWithImageInRect(bgStrip, cropPx) : NULL;
+
+    size_t w = 0, h = 0, cw = 0, ch = 0, bw = 0, bh = 0;
+    uint8_t *raw = hb_cgimage_to_rgba(rawCrop, &w, &h);
+    uint8_t *cln = cleanCrop ? hb_cgimage_to_rgba(cleanCrop, &cw, &ch) : NULL;
+    uint8_t *bg = bgCrop ? hb_cgimage_to_rgba(bgCrop, &bw, &bh) : NULL;
+
+    BOOL hasClean = (cln != NULL && cw == w && ch == h);
+    BOOL hasBg = (bg != NULL && bw == w && bh == h);
+
+    if (!raw || (!hasClean && !hasBg)) {
+        if (raw) free(raw);
+        if (cln) free(cln);
+        if (bg) free(bg);
+        if (cleanCrop) CGImageRelease(cleanCrop);
+        if (bgCrop) CGImageRelease(bgCrop);
+        return rawCrop;
+    }
+
+    uint8_t *out = (uint8_t *)calloc(h, w * 4);
+    if (!out) {
+        free(raw);
+        if (cln) free(cln);
+        if (bg) free(bg);
+        if (cleanCrop) CGImageRelease(cleanCrop);
+        if (bgCrop) CGImageRelease(bgCrop);
+        return rawCrop;
+    }
+
+    size_t total = w * h;
+    size_t visibleCount = 0;
+    for (size_t i = 0; i < total; i++) {
+        int ca = hasClean ? (int)cln[i * 4 + 3] : 0;
+        double outR = 0.0, outG = 0.0, outB = 0.0, outA = 0.0;
+
+        if (ca > 12) {
+            outR = (double)cln[i * 4 + 0];
+            outG = (double)cln[i * 4 + 1];
+            outB = (double)cln[i * 4 + 2];
+            outA = (double)ca;
+        } else if (hasBg) {
+            double rr = (double)raw[i * 4 + 0];
+            double rg = (double)raw[i * 4 + 1];
+            double rb = (double)raw[i * 4 + 2];
+            double br = (double)bg[i * 4 + 0];
+            double bgc = (double)bg[i * 4 + 1];
+            double bb = (double)bg[i * 4 + 2];
+            double dr = rr - br;
+            double dg = rg - bgc;
+            double db = rb - bb;
+            double maxDiff = fmax(fabs(dr), fmax(fabs(dg), fabs(db)));
+            double lumDiff = 0.299 * dr + 0.587 * dg + 0.114 * db;
+
+            if (maxDiff > 6.0) {
+                double soft = maxDiff < 12.0 ? (maxDiff - 6.0) / 6.0 : 1.0;
+                if (lumDiff > 0.0 && dr >= -6.0 && dg >= -6.0 && db >= -6.0) {
+                    double wr = fmax(0.0, 255.0 - br);
+                    double wg = fmax(0.0, 255.0 - bgc);
+                    double wb = fmax(0.0, 255.0 - bb);
+                    double denom = wr * wr + wg * wg + wb * wb;
+                    double aFit = denom > 100.0 ? (dr * wr + dg * wg + db * wb) / denom : 0.0;
+                    double errR = dr - aFit * wr;
+                    double errG = dg - aFit * wg;
+                    double errB = db - aFit * wb;
+                    double residBlend = sqrt((errR * errR + errG * errG + errB * errB) / 3.0);
+
+                    double vals[3];
+                    int nv = 0;
+                    if (rr < 248.0) vals[nv++] = dr;
+                    if (rg < 248.0) vals[nv++] = dg;
+                    if (rb < 248.0) vals[nv++] = db;
+                    double addSpread = 999.0;
+                    if (nv >= 2) {
+                        double vmin = vals[0], vmax = vals[0];
+                        for (int k = 1; k < nv; k++) {
+                            vmin = fmin(vmin, vals[k]);
+                            vmax = fmax(vmax, vals[k]);
+                        }
+                        addSpread = vmax - vmin;
+                    } else if (nv == 1 && vals[0] > 8.0) {
+                        addSpread = 0.0;
+                    }
+
+                    BOOL isWhiteTemplate =
+                        (aFit > 0.04 && residBlend < fmax(18.0, maxDiff * 0.34)) ||
+                        (addSpread < fmax(26.0, maxDiff * 0.40));
+                    if (isWhiteTemplate) {
+                        double a = fmin(1.0, fmax(aFit * 1.48, lumDiff / 115.0)) * soft;
+                        outA = a * 255.0;
+                        outR = outA;
+                        outG = outA;
+                        outB = outA;
+                    } else {
+                        double bgLum = 0.299 * br + 0.587 * bgc + 0.114 * bb;
+                        double a = fmin(1.0, (maxDiff / fmax(40.0, 255.0 - bgLum)) * 1.25) * soft;
+                        double inv = fmax(0.15, a);
+                        double fr = fmax(0.0, fmin(255.0, br + dr / inv));
+                        double fg = fmax(0.0, fmin(255.0, bgc + dg / inv));
+                        double fb = fmax(0.0, fmin(255.0, bb + db / inv));
+                        outA = a * 255.0;
+                        outR = fr * a;
+                        outG = fg * a;
+                        outB = fb * a;
+                    }
+                } else if (lumDiff < 0.0 && dr <= 6.0 && dg <= 6.0 && db <= 6.0) {
+                    double denom = br * br + bgc * bgc + bb * bb;
+                    double aFit = denom > 100.0 ? (-dr * br - dg * bgc - db * bb) / denom : 0.0;
+                    double errR = dr + aFit * br;
+                    double errG = dg + aFit * bgc;
+                    double errB = db + aFit * bb;
+                    double residBlend = sqrt((errR * errR + errG * errG + errB * errB) / 3.0);
+
+                    double vals[3];
+                    int nv = 0;
+                    if (rr > 8.0) vals[nv++] = -dr;
+                    if (rg > 8.0) vals[nv++] = -dg;
+                    if (rb > 8.0) vals[nv++] = -db;
+                    double subSpread = 999.0;
+                    if (nv >= 2) {
+                        double vmin = vals[0], vmax = vals[0];
+                        for (int k = 1; k < nv; k++) {
+                            vmin = fmin(vmin, vals[k]);
+                            vmax = fmax(vmax, vals[k]);
+                        }
+                        subSpread = vmax - vmin;
+                    } else if (nv == 1 && vals[0] > 8.0) {
+                        subSpread = 0.0;
+                    }
+
+                    BOOL isDarkTemplate =
+                        (aFit > 0.04 && residBlend < fmax(18.0, maxDiff * 0.34)) ||
+                        (subSpread < fmax(26.0, maxDiff * 0.40));
+                    if (isDarkTemplate) {
+                        double a = fmin(1.0, fmax(aFit * 1.48, -lumDiff / 115.0)) * soft;
+                        outA = a * 255.0;
+                        outR = 16.0 * a;
+                        outG = 16.0 * a;
+                        outB = 16.0 * a;
+                    } else {
+                        double bgLum = 0.299 * br + 0.587 * bgc + 0.114 * bb;
+                        double a = fmin(1.0, (maxDiff / fmax(40.0, bgLum)) * 1.25) * soft;
+                        double inv = fmax(0.15, a);
+                        double fr = fmax(0.0, fmin(255.0, br + dr / inv));
+                        double fg = fmax(0.0, fmin(255.0, bgc + dg / inv));
+                        double fb = fmax(0.0, fmin(255.0, bb + db / inv));
+                        outA = a * 255.0;
+                        outR = fr * a;
+                        outG = fg * a;
+                        outB = fb * a;
+                    }
+                } else {
+                    double a = fmin(1.0, maxDiff / 140.0) * soft;
+                    double inv = fmax(0.2, a);
+                    double fr = fmax(0.0, fmin(255.0, br + dr / inv));
+                    double fg = fmax(0.0, fmin(255.0, bgc + dg / inv));
+                    double fb = fmax(0.0, fmin(255.0, bb + db / inv));
+                    outA = a * 255.0;
+                    outR = fr * a;
+                    outG = fg * a;
+                    outB = fb * a;
+                }
+            }
+        }
+
+        uint8_t aByte = (uint8_t)fmax(0.0, fmin(255.0, lrint(outA)));
+        if (aByte > 16) visibleCount++;
+        out[i * 4 + 0] = (uint8_t)fmax(0.0, fmin(255.0, lrint(outR)));
+        out[i * 4 + 1] = (uint8_t)fmax(0.0, fmin(255.0, lrint(outG)));
+        out[i * 4 + 2] = (uint8_t)fmax(0.0, fmin(255.0, lrint(outB)));
+        out[i * 4 + 3] = aByte;
+    }
+
+    CGImageRef result = (visibleCount > 4) ? hb_rgba_to_cgimage(out, w, h) : NULL;
+    free(out);
+    free(raw);
+    if (cln) free(cln);
+    if (bg) free(bg);
+    if (cleanCrop) CGImageRelease(cleanCrop);
+    if (bgCrop) CGImageRelease(bgCrop);
+    if (result) {
+        CGImageRelease(rawCrop);
+        return result;
+    }
+    return rawCrop;
+}
+
 static NSString *hb_png_data_url_from_cgimage(CGImageRef cgImg) {
     if (!cgImg) return nil;
     size_t w = CGImageGetWidth(cgImg);
@@ -834,6 +1071,504 @@ static NSSet<NSNumber *> *hb_collect_pushed_left_wids(
     return set;
 }
 
+static const uint32_t kDoraAxSyntheticWidBit = 0x80000000u;
+
+static NSMutableDictionary<NSNumber *, NSDictionary *> *hb_ax_cache(void) {
+    static NSMutableDictionary<NSNumber *, NSDictionary *> *cache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cache = [NSMutableDictionary dictionary];
+    });
+    return cache;
+}
+
+static uint32_t hb_ax_synthetic_wid(NSString *key) {
+    const char *utf8 = [key UTF8String] ?: "";
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)utf8; *p; p++) {
+        h ^= (uint32_t)(*p);
+        h *= 16777619u;
+    }
+    h &= 0x7FFFFFFFu;
+    if (h == 0) h = 1;
+    return h | kDoraAxSyntheticWidBit;
+}
+
+static NSString *hb_ax_copy_string(AXUIElementRef el, CFStringRef attr) {
+    if (!el) return @"";
+    CFTypeRef ref = NULL;
+    if (AXUIElementCopyAttributeValue(el, attr, &ref) != kAXErrorSuccess || !ref) {
+        if (ref) CFRelease(ref);
+        return @"";
+    }
+    NSString *out = @"";
+    if (CFGetTypeID(ref) == CFStringGetTypeID()) {
+        out = (__bridge_transfer NSString *)ref;
+    } else {
+        CFRelease(ref);
+    }
+    return out ?: @"";
+}
+
+static BOOL hb_ax_copy_rect(AXUIElementRef el, CGRect *outRect) {
+    if (!el || !outRect) return NO;
+    CFTypeRef posRef = NULL;
+    CFTypeRef sizeRef = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &posRef) != kAXErrorSuccess || !posRef) {
+        if (posRef) CFRelease(posRef);
+        return NO;
+    }
+    if (AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &sizeRef) != kAXErrorSuccess || !sizeRef) {
+        CFRelease(posRef);
+        if (sizeRef) CFRelease(sizeRef);
+        return NO;
+    }
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    BOOL ok = (CFGetTypeID(posRef) == AXValueGetTypeID() &&
+               CFGetTypeID(sizeRef) == AXValueGetTypeID() &&
+               AXValueGetValue((AXValueRef)posRef, kAXValueCGPointType, &pt) &&
+               AXValueGetValue((AXValueRef)sizeRef, kAXValueCGSizeType, &sz));
+    CFRelease(posRef);
+    CFRelease(sizeRef);
+    if (!ok) return NO;
+    *outRect = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+    return YES;
+}
+
+static void hb_ax_collect_bar_children(
+    AXUIElementRef container,
+    int depth,
+    NSMutableArray *outElements
+) {
+    if (!container || depth > 4) return;
+    AXUIElementSetMessagingTimeout(container, 0.06f);
+    CFTypeRef childrenRef = NULL;
+    if (AXUIElementCopyAttributeValue(container, kAXChildrenAttribute, &childrenRef) != kAXErrorSuccess || !childrenRef) {
+        if (childrenRef) CFRelease(childrenRef);
+        return;
+    }
+    if (CFGetTypeID(childrenRef) != CFArrayGetTypeID()) {
+        CFRelease(childrenRef);
+        return;
+    }
+    NSArray *children = (__bridge_transfer NSArray *)childrenRef;
+    for (id obj in children) {
+        AXUIElementRef child = (__bridge AXUIElementRef)obj;
+        AXUIElementSetMessagingTimeout(child, 0.05f);
+        NSString *role = hb_ax_copy_string(child, kAXRoleAttribute);
+        if ([role isEqualToString:@"AXMenuBarItem"] ||
+            [role isEqualToString:@"AXButton"] ||
+            [role isEqualToString:@"AXCheckBox"] ||
+            [role isEqualToString:@"AXPopUpButton"] ||
+            [role isEqualToString:@"AXMenuButton"]) {
+            [outElements addObject:obj];
+        } else if (depth < 4 &&
+                   ([role isEqualToString:@"AXMenuBar"] ||
+                    [role isEqualToString:@"AXGroup"] ||
+                    [role isEqualToString:@"AXList"] ||
+                    [role isEqualToString:@"AXScrollArea"] ||
+                    [role isEqualToString:@"AXSplitGroup"] ||
+                    [role isEqualToString:@"AXLayoutArea"] ||
+                    [role isEqualToString:@"AXToolbar"] ||
+                    [role isEqualToString:@"AXWindow"])) {
+            hb_ax_collect_bar_children(child, depth + 1, outElements);
+        }
+    }
+}
+
+static BOOL hb_rects_close(CGRect a, CGRect b, double tol) {
+    double acx = a.origin.x + a.size.width * 0.5;
+    double bcx = b.origin.x + b.size.width * 0.5;
+    double acy = a.origin.y + a.size.height * 0.5;
+    double bcy = b.origin.y + b.size.height * 0.5;
+    return fabs(acx - bcx) <= tol && fabs(acy - bcy) <= tol;
+}
+
+static BOOL hb_rect_on_any_screen(CGRect r, NSArray<NSValue *> *screenFrames) {
+    double midX = r.origin.x + r.size.width * 0.5;
+    double midY = r.origin.y + r.size.height * 0.5;
+    for (NSValue *val in screenFrames) {
+        CGRect sf = NSRectToCGRect(val.rectValue);
+        // Tolerate macOS 26/27 MenuBarAgent slightly negative y (e.g. y = -17) while still within screen X span.
+        if (midX >= sf.origin.x && midX <= CGRectGetMaxX(sf) &&
+            midY >= sf.origin.y - 28.0 && midY <= sf.origin.y + 56.0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL hb_screen_max_x_for_point(double x, NSArray<NSValue *> *screenFrames, double *outMaxX) {
+    for (NSValue *val in screenFrames) {
+        CGRect sf = NSRectToCGRect(val.rectValue);
+        if (x >= sf.origin.x - 2.0 && x <= CGRectGetMaxX(sf) + 2.0) {
+            if (outMaxX) *outMaxX = CGRectGetMaxX(sf);
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSArray<NSDictionary *> *hb_snapshot_running_bar_apps_on_main(BOOL *outHasMenuBarAgent) {
+    NSMutableArray<NSDictionary *> *apps = [NSMutableArray array];
+    BOOL foundAgent = NO;
+    NSArray<NSRunningApplication *> *running = [[NSWorkspace sharedWorkspace] runningApplications];
+    for (NSRunningApplication *app in running) {
+        if (app.terminated || app.processIdentifier <= 0) continue;
+        NSString *bundleId = app.bundleIdentifier ?: @"";
+        NSString *name = app.localizedName ?: @"";
+        BOOL isMenuBarAgent = [bundleId isEqualToString:@"com.apple.MenuBarAgent"];
+        if (isMenuBarAgent) foundAgent = YES;
+
+        BOOL isSystemBarHost = isMenuBarAgent ||
+                               [bundleId isEqualToString:@"com.apple.controlcenter"] ||
+                               [bundleId isEqualToString:@"com.apple.systemuiserver"] ||
+                               [bundleId isEqualToString:@"com.apple.TextInputMenuAgent"] ||
+                               [bundleId isEqualToString:@"com.apple.Spotlight"];
+        if (!isSystemBarHost) {
+            if (app.activationPolicy == NSApplicationActivationPolicyProhibited) continue;
+            NSString *bidLow = bundleId.lowercaseString;
+            if ([bidLow hasPrefix:@"com.apple.webkit."] ||
+                [bidLow hasPrefix:@"com.apple.dock"] ||
+                [bidLow hasPrefix:@"com.apple.wallpaper"] ||
+                [bidLow hasPrefix:@"com.apple.virtualization"] ||
+                [bidLow isEqualToString:@"com.apple.loginwindow"] ||
+                [bidLow isEqualToString:@"com.apple.windowmanager"] ||
+                [bidLow containsString:@".helper"] ||
+                [name containsString:@"Helper ("] ||
+                [name hasSuffix:@" Web Content"] ||
+                [name hasSuffix:@" Networking"] ||
+                [name hasSuffix:@" Graphics and Media"]) {
+                continue;
+            }
+        }
+        [apps addObject:@{
+            @"pid" : @((int32_t)app.processIdentifier),
+            @"name" : name,
+            @"bundleId" : bundleId,
+            @"isMenuBarAgent" : @(isMenuBarAgent),
+        }];
+    }
+    if (outHasMenuBarAgent) *outHasMenuBarAgent = foundAgent;
+    return apps;
+}
+
+static NSMutableArray<NSDictionary *> *hb_scan_ax_candidates(
+    NSArray<NSDictionary *> *runningApps,
+    NSArray<NSValue *> *screenFrames,
+    CGRect toggleRect,
+    BOOL hasToggle,
+    CGRect sepRect,
+    BOOL hasSep,
+    CGRect alwaysRect,
+    BOOL hasAlwaysPos
+) {
+    NSMutableArray<NSDictionary *> *results = [NSMutableArray array];
+    if (!AXIsProcessTrusted()) return results;
+
+    NSMutableDictionary<NSNumber *, NSDictionary *> *appByPid = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSDictionary *> *appByBundle = [NSMutableDictionary dictionary];
+    for (NSDictionary *a in runningApps) {
+        appByPid[a[@"pid"]] = a;
+        NSString *bid = a[@"bundleId"];
+        if (bid.length > 0) {
+            appByBundle[bid.lowercaseString] = a;
+        }
+    }
+
+    pid_t selfPid = getpid();
+    // Process non-MenuBarAgent apps first so concrete app attribution wins deduplication.
+    NSArray<NSDictionary *> *orderedApps = [runningApps sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        BOOL am = [a[@"isMenuBarAgent"] boolValue];
+        BOOL bm = [b[@"isMenuBarAgent"] boolValue];
+        if (am != bm) return am ? NSOrderedDescending : NSOrderedAscending;
+        return NSOrderedSame;
+    }];
+
+    NSMutableDictionary<NSString *, NSNumber *> *perAppCounter = [NSMutableDictionary dictionary];
+    NSMutableSet<NSNumber *> *usedWids = [NSMutableSet set];
+    NSMutableDictionary<NSNumber *, NSDictionary *> *nextCache = [NSMutableDictionary dictionary];
+
+    for (NSDictionary *appInfo in orderedApps) {
+        pid_t appPid = (pid_t)[appInfo[@"pid"] intValue];
+        NSString *appName = appInfo[@"name"] ?: @"";
+        NSString *appBundle = appInfo[@"bundleId"] ?: @"";
+        BOOL isMenuBarAgent = [appInfo[@"isMenuBarAgent"] boolValue];
+
+        AXUIElementRef axApp = AXUIElementCreateApplication(appPid);
+        if (!axApp) continue;
+        AXUIElementSetMessagingTimeout(axApp, 0.08f);
+
+        NSMutableArray *elements = [NSMutableArray array];
+        CFTypeRef extrasRef = NULL;
+        if (AXUIElementCopyAttributeValue(axApp, kAXExtrasMenuBarAttribute, &extrasRef) == kAXErrorSuccess && extrasRef) {
+            if (CFGetTypeID(extrasRef) == AXUIElementGetTypeID()) {
+                hb_ax_collect_bar_children((AXUIElementRef)extrasRef, 0, elements);
+            }
+            CFRelease(extrasRef);
+        }
+        if (isMenuBarAgent) {
+            CFTypeRef mainBarRef = NULL;
+            if (AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute, &mainBarRef) == kAXErrorSuccess && mainBarRef) {
+                if (CFGetTypeID(mainBarRef) == AXUIElementGetTypeID()) {
+                    hb_ax_collect_bar_children((AXUIElementRef)mainBarRef, 0, elements);
+                }
+                CFRelease(mainBarRef);
+            }
+            if (elements.count == 0) {
+                hb_ax_collect_bar_children(axApp, 0, elements);
+            }
+        }
+        CFRelease(axApp);
+
+        for (id obj in elements) {
+            AXUIElementRef el = (__bridge AXUIElementRef)obj;
+            CGRect bounds = CGRectZero;
+            if (!hb_ax_copy_rect(el, &bounds)) continue;
+            if (bounds.size.width < 6.0 || bounds.size.width > 240.0) continue;
+            if (bounds.size.height < 12.0 || bounds.size.height > 52.0) continue;
+
+            // Skip our own toggle / separator status items.
+            if (appPid == selfPid) {
+                if ((hasToggle && hb_rects_close(bounds, toggleRect, 6.0)) ||
+                    (hasSep && hb_rects_close(bounds, sepRect, 6.0)) ||
+                    (hasAlwaysPos && hb_rects_close(bounds, alwaysRect, 6.0))) {
+                    continue;
+                }
+            }
+
+            NSString *title = hb_ax_copy_string(el, kAXTitleAttribute);
+            NSString *desc = hb_ax_copy_string(el, kAXDescriptionAttribute);
+            NSString *axId = hb_ax_copy_string(el, kAXIdentifierAttribute);
+            if ([title isEqualToString:@"Apple"] || [title isEqualToString:@""]) continue;
+
+            pid_t elPid = appPid;
+            pid_t reportedPid = 0;
+            if (AXUIElementGetPid(el, &reportedPid) == kAXErrorSuccess && reportedPid > 0) {
+                elPid = reportedPid;
+            }
+            NSString *ownerName = appName;
+            NSString *ownerBundle = appBundle;
+            if (elPid != appPid) {
+                NSDictionary *realApp = appByPid[@((int32_t)elPid)];
+                if (realApp) {
+                    ownerName = realApp[@"name"] ?: ownerName;
+                    ownerBundle = realApp[@"bundleId"] ?: ownerBundle;
+                }
+            }
+            if ([ownerBundle isEqualToString:@"com.apple.MenuBarAgent"] || [ownerName isEqualToString:@"MenuBarAgent"]) {
+                // Attempt to attribute MenuBarAgent-hosted items via identifier or description.
+                NSString *matchedBid = nil;
+                if (axId.length > 0) {
+                    NSDictionary *byId = appByBundle[axId.lowercaseString];
+                    if (byId) {
+                        ownerName = byId[@"name"] ?: ownerName;
+                        ownerBundle = byId[@"bundleId"] ?: ownerBundle;
+                        elPid = (pid_t)[byId[@"pid"] intValue];
+                        matchedBid = ownerBundle;
+                    }
+                }
+                if (!matchedBid) {
+                    NSString *friendly = desc.length > 0 ? desc : title;
+                    if (friendly.length > 0) {
+                        ownerName = friendly;
+                    }
+                }
+            }
+            if (ownerName.length == 0) {
+                ownerName = desc.length > 0 ? desc : (title.length > 0 ? title : ownerBundle);
+            }
+            if (ownerName.length == 0) continue;
+
+            NSString *displayTitle = title.length > 0 ? title : (desc.length > 0 && ![desc isEqualToString:ownerName] ? desc : @"");
+            if ([ownerName isEqualToString:@"Control Center"] && [displayTitle isEqualToString:@"BentoBox"] && bounds.size.width > 80.0) {
+                continue;
+            }
+
+            // Skip items overlapping our own control items even if reported via MenuBarAgent.
+            if ((hasToggle && hb_rects_close(bounds, toggleRect, 4.0)) ||
+                (hasSep && hb_rects_close(bounds, sepRect, 4.0)) ||
+                (hasAlwaysPos && hb_rects_close(bounds, alwaysRect, 4.0))) {
+                continue;
+            }
+
+            // Deduplicate items already discovered from a concrete app's AXExtrasMenuBar.
+            BOOL dup = NO;
+            for (NSDictionary *existing in results) {
+                CGRect er = CGRectMake(
+                    [existing[@"x"] doubleValue],
+                    [existing[@"y"] doubleValue],
+                    [existing[@"width"] doubleValue],
+                    [existing[@"height"] doubleValue]
+                );
+                if (hb_rects_close(bounds, er, 5.0)) {
+                    dup = YES;
+                    break;
+                }
+            }
+            if (dup) continue;
+
+            NSString *appKey = ownerBundle.length > 0 ? ownerBundle.lowercaseString : ownerName.lowercaseString;
+            NSInteger idx = perAppCounter[appKey].integerValue;
+            perAppCounter[appKey] = @(idx + 1);
+            NSString *stableKey = [NSString stringWithFormat:@"%@|%@|%@|%@|%ld",
+                appKey, axId ?: @"", title ?: @"", desc ?: @"", (long)idx];
+            uint32_t wid = hb_ax_synthetic_wid(stableKey);
+            while ([usedWids containsObject:@(wid)]) {
+                wid = ((wid + 1u) & 0x7FFFFFFFu) | kDoraAxSyntheticWidBit;
+            }
+            [usedWids addObject:@(wid)];
+
+            BOOL onScreen = hb_rect_on_any_screen(bounds, screenFrames);
+            NSDictionary *entry = @{
+                @"wid" : @(wid),
+                @"pid" : @((int32_t)elPid),
+                @"sourcePid" : @((int32_t)appPid),
+                @"ownerName" : ownerName,
+                @"bundleId" : ownerBundle ?: @"",
+                @"title" : displayTitle,
+                @"desc" : desc ?: @"",
+                @"axId" : axId ?: @"",
+                @"index" : @(idx),
+                @"onScreen" : @(onScreen),
+                @"x" : @(bounds.origin.x),
+                @"y" : @(bounds.origin.y),
+                @"width" : @(bounds.size.width),
+                @"height" : @(bounds.size.height),
+                @"fromAx" : @YES,
+            };
+            [results addObject:entry];
+            nextCache[@(wid)] = entry;
+        }
+    }
+
+    NSMutableDictionary<NSNumber *, NSDictionary *> *cache = hb_ax_cache();
+    @synchronized(cache) {
+        [cache removeAllObjects];
+        [cache addEntriesFromDictionary:nextCache];
+    }
+    return results;
+}
+
+static BOOL hb_query_ax_item_info(
+    uint32_t window_id,
+    int32_t expected_pid,
+    CGRect *out_bounds,
+    BOOL *out_onscreen,
+    AXUIElementRef *out_element
+) {
+    if (out_element) *out_element = NULL;
+    if ((window_id & kDoraAxSyntheticWidBit) == 0 || !AXIsProcessTrusted()) return NO;
+
+    NSDictionary *cached = nil;
+    NSMutableDictionary<NSNumber *, NSDictionary *> *cache = hb_ax_cache();
+    @synchronized(cache) {
+        cached = cache[@(window_id)];
+    }
+    if (!cached) return NO;
+
+    int32_t itemPid = [cached[@"pid"] intValue];
+    int32_t sourcePid = [cached[@"sourcePid"] intValue];
+    if (expected_pid > 0 && itemPid > 0 && itemPid != expected_pid && sourcePid != expected_pid) {
+        return NO;
+    }
+
+    NSString *wantAxId = cached[@"axId"] ?: @"";
+    NSString *wantTitle = cached[@"title"] ?: @"";
+    NSString *wantDesc = cached[@"desc"] ?: @"";
+    double wantX = [cached[@"x"] doubleValue];
+
+    __block NSMutableArray<NSValue *> *screenFrames = [NSMutableArray array];
+    __block pid_t menuBarAgentPid = 0;
+    hb_run_on_main_sync(^{
+        for (NSScreen *scr in [NSScreen screens]) {
+            CGRect sf = hb_cocoa_rect_to_top_left(scr.frame);
+            [screenFrames addObject:[NSValue valueWithRect:NSRectFromCGRect(sf)]];
+        }
+        for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
+            if ([app.bundleIdentifier isEqualToString:@"com.apple.MenuBarAgent"]) {
+                menuBarAgentPid = app.processIdentifier;
+                break;
+            }
+        }
+    });
+
+    NSMutableArray<NSNumber *> *pidsToQuery = [NSMutableArray array];
+    if (sourcePid > 0) [pidsToQuery addObject:@(sourcePid)];
+    if (itemPid > 0 && itemPid != sourcePid) [pidsToQuery addObject:@(itemPid)];
+    if (menuBarAgentPid > 0 && ![pidsToQuery containsObject:@(menuBarAgentPid)]) {
+        [pidsToQuery addObject:@(menuBarAgentPid)];
+    }
+
+    AXUIElementRef bestEl = NULL;
+    CGRect bestRect = CGRectZero;
+    int bestScore = -1;
+
+    for (NSNumber *pidNum in pidsToQuery) {
+        pid_t qPid = (pid_t)pidNum.intValue;
+        AXUIElementRef axApp = AXUIElementCreateApplication(qPid);
+        if (!axApp) continue;
+        AXUIElementSetMessagingTimeout(axApp, 0.08f);
+        NSMutableArray *elements = [NSMutableArray array];
+        CFTypeRef extrasRef = NULL;
+        if (AXUIElementCopyAttributeValue(axApp, kAXExtrasMenuBarAttribute, &extrasRef) == kAXErrorSuccess && extrasRef) {
+            if (CFGetTypeID(extrasRef) == AXUIElementGetTypeID()) {
+                hb_ax_collect_bar_children((AXUIElementRef)extrasRef, 0, elements);
+            }
+            CFRelease(extrasRef);
+        }
+        if (qPid == menuBarAgentPid) {
+            CFTypeRef mainBarRef = NULL;
+            if (AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute, &mainBarRef) == kAXErrorSuccess && mainBarRef) {
+                if (CFGetTypeID(mainBarRef) == AXUIElementGetTypeID()) {
+                    hb_ax_collect_bar_children((AXUIElementRef)mainBarRef, 0, elements);
+                }
+                CFRelease(mainBarRef);
+            }
+            if (elements.count == 0) {
+                hb_ax_collect_bar_children(axApp, 0, elements);
+            }
+        }
+        CFRelease(axApp);
+
+        for (id obj in elements) {
+            AXUIElementRef el = (__bridge AXUIElementRef)obj;
+            CGRect r = CGRectZero;
+            if (!hb_ax_copy_rect(el, &r)) continue;
+            if (r.size.width < 6.0 || r.size.width > 240.0 || r.size.height < 12.0 || r.size.height > 52.0) {
+                continue;
+            }
+            NSString *axId = hb_ax_copy_string(el, kAXIdentifierAttribute);
+            NSString *title = hb_ax_copy_string(el, kAXTitleAttribute);
+            NSString *desc = hb_ax_copy_string(el, kAXDescriptionAttribute);
+            int score = 0;
+            if (wantAxId.length > 0 && [axId isEqualToString:wantAxId]) score += 100;
+            if (wantDesc.length > 0 && [desc isEqualToString:wantDesc]) score += 40;
+            if (wantTitle.length > 0 && [title isEqualToString:wantTitle]) score += 30;
+            if (fabs(r.origin.x - wantX) <= 12.0) score += 20;
+            if (qPid == sourcePid && elements.count == 1) score += 25;
+            if (score > bestScore && score >= 20) {
+                if (bestEl) CFRelease(bestEl);
+                bestEl = (AXUIElementRef)CFRetain(el);
+                bestRect = r;
+                bestScore = score;
+            }
+        }
+        if (bestScore >= 100) break;
+    }
+
+    if (!bestEl) return NO;
+    if (out_bounds) *out_bounds = bestRect;
+    if (out_onscreen) *out_onscreen = hb_rect_on_any_screen(bestRect, screenFrames);
+    if (out_element) {
+        *out_element = bestEl;
+    } else {
+        CFRelease(bestEl);
+    }
+    return YES;
+}
+
 static void hb_wait_for_separator_expand(
     NSInteger sepWinNum,
     NSInteger alwaysWinNum,
@@ -841,13 +1576,17 @@ static void hb_wait_for_separator_expand(
     NSSet<NSNumber *> *expectedWids,
     double minScreenX
 ) {
+    BOOL sawLayer25Sep = NO;
     for (int i = 0; i < 15; i++) {
         BOOL ready = YES;
         BOOL sepOnScreen = NO;
         if (sepWinNum > 0) {
             CGRect sr = CGRectZero;
-            if (hb_query_window_info((uint32_t)sepWinNum, &sr, &sepOnScreen) && sr.size.width > 100.0) {
-                ready = NO;
+            if (hb_query_window_info((uint32_t)sepWinNum, &sr, &sepOnScreen)) {
+                sawLayer25Sep = YES;
+                if (sr.size.width > 100.0) {
+                    ready = NO;
+                }
             }
         }
         if (ready && waitAlways && alwaysWinNum > 0) {
@@ -858,9 +1597,11 @@ static void hb_wait_for_separator_expand(
         }
         if (ready && expectedWids.count > 0) {
             for (NSNumber *widNum in expectedWids) {
+                uint32_t wid = widNum.unsignedIntValue;
+                if ((wid & kDoraAxSyntheticWidBit) != 0) continue;
                 CGRect tr = CGRectZero;
                 BOOL on = NO;
-                if (hb_query_window_info(widNum.unsignedIntValue, &tr, &on)) {
+                if (hb_query_window_info(wid, &tr, &on)) {
                     if (tr.origin.x < minScreenX - 2.0 || (sepOnScreen && !on)) {
                         ready = NO;
                         break;
@@ -868,7 +1609,13 @@ static void hb_wait_for_separator_expand(
                 }
             }
         }
-        if (ready) break;
+        if (ready) {
+            if (!sawLayer25Sep && i == 0) {
+                // On macOS 26/27 (MenuBarAgent), give the menu bar layout a short beat to finish expanding.
+                usleep(45 * 1000);
+            }
+            break;
+        }
         usleep(20 * 1000);
     }
 }
@@ -884,6 +1631,9 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
         __block NSInteger alwaysWinNum = -1;
         __block double minScreenX = 0.0;
         __block NSMutableArray<NSNumber *> *screenTopYs = [NSMutableArray array];
+        __block NSMutableArray<NSValue *> *screenFrames = [NSMutableArray array];
+        __block NSArray<NSDictionary *> *runningBarApps = nil;
+        __block BOOL hasMenuBarAgent = NO;
 
         hb_run_on_main_sync(^{
             NSArray<NSScreen *> *screens = [NSScreen screens];
@@ -896,10 +1646,15 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
                 }
                 double topY = primaryH - (scr.frame.origin.y + scr.frame.size.height);
                 [screenTopYs addObject:@(topY)];
+                CGRect sf = hb_cocoa_rect_to_top_left(scr.frame);
+                [screenFrames addObject:[NSValue valueWithRect:NSRectFromCGRect(sf)]];
             }
             if (screenTopYs.count == 0) {
                 [screenTopYs addObject:@(0.0)];
             }
+            BOOL agentPresent = NO;
+            runningBarApps = hb_snapshot_running_bar_apps_on_main(&agentPresent);
+            hasMenuBarAgent = agentPresent;
             DoraHiddenBarController *ctrl = [DoraHiddenBarController shared];
             enabled = ctrl.enabled;
             if (!enabled) return;
@@ -934,6 +1689,9 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
         __block double toggleX = 0.0;
         __block double toggleY = 0.0;
         __block double alwaysRight = -1e9;
+        __block CGRect appKitToggleRect = CGRectZero;
+        __block CGRect appKitSepRect = CGRectZero;
+        __block CGRect appKitAlwaysRect = CGRectZero;
         __block BOOL hasToggle = NO;
         __block BOOL hasSep = NO;
         __block BOOL hasAlwaysPos = NO;
@@ -942,12 +1700,14 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
             DoraHiddenBarController *ctrl = [DoraHiddenBarController shared];
             if (ctrl.toggleItem.button.window) {
                 CGRect tr = hb_cocoa_rect_to_top_left(ctrl.toggleItem.button.window.frame);
+                appKitToggleRect = tr;
                 toggleX = tr.origin.x;
                 toggleY = tr.origin.y;
                 hasToggle = YES;
             }
             if (ctrl.separatorItem.button.window) {
                 CGRect sr = hb_cocoa_rect_to_top_left(ctrl.separatorItem.button.window.frame);
+                appKitSepRect = sr;
                 sepX = sr.origin.x;
                 sepRight = CGRectGetMaxX(sr);
                 sepY = sr.origin.y;
@@ -955,6 +1715,7 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
             }
             if (ctrl.alwaysSeparatorItem.button.window) {
                 CGRect ar = hb_cocoa_rect_to_top_left(ctrl.alwaysSeparatorItem.button.window.frame);
+                appKitAlwaysRect = ar;
                 alwaysRight = CGRectGetMaxX(ar);
                 hasAlwaysPos = YES;
             }
@@ -970,6 +1731,7 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
 
         CFArrayRef rawList = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
         NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
+        NSMutableArray<NSDictionary *> *menubarWinEntries = [NSMutableArray array];
         BOOL hasAnyOnScreen = NO;
         CGRect cgToggleRect = CGRectZero, cgSepRect = CGRectZero, cgAlwaysRect = CGRectZero;
         BOOL hasCgToggle = NO, hasCgSep = NO, hasCgAlways = NO;
@@ -978,7 +1740,33 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
             NSArray *winList = (__bridge_transfer NSArray *)rawList;
             for (NSDictionary *info in winList) {
                 NSNumber *layerNum = info[(id)kCGWindowLayer];
-                if (!layerNum || layerNum.integerValue != 25) continue;
+                if (!layerNum) continue;
+                NSInteger layerVal = layerNum.integerValue;
+                if (layerVal == 24) {
+                    NSString *mbOwner = info[(id)kCGWindowOwnerName] ?: @"";
+                    NSString *mbName = info[(id)kCGWindowName] ?: @"";
+                    BOOL mbOn = [info[(id)kCGWindowIsOnscreen] boolValue];
+                    NSDictionary *mbBd = info[(id)kCGWindowBounds];
+                    CGRect mbRect = CGRectZero;
+                    if (mbOn &&
+                        [mbOwner isEqualToString:@"Window Server"] &&
+                        [mbName isEqualToString:@"Menubar"] &&
+                        mbBd &&
+                        CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)mbBd, &mbRect) &&
+                        mbRect.size.width > 200.0 &&
+                        mbRect.size.height > 12.0 &&
+                        mbRect.size.height <= 64.0) {
+                        uint32_t mbWid = [info[(id)kCGWindowNumber] unsignedIntValue];
+                        if (mbWid > 0) {
+                            [menubarWinEntries addObject:@{
+                                @"wid" : @(mbWid),
+                                @"rect" : [NSValue valueWithRect:NSRectFromCGRect(mbRect)],
+                            }];
+                        }
+                    }
+                    continue;
+                }
+                if (layerVal != 25) continue;
 
                 NSNumber *widNum = info[(id)kCGWindowNumber];
                 if (!widNum) continue;
@@ -1065,6 +1853,113 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
             hasAlwaysPos = YES;
         }
 
+        // macOS 26/27 (Tahoe+ MenuBarAgent): status items are consolidated into MenuBarAgent
+        // and no longer appear as individual layer-25 windows in CGWindowListCopyWindowInfo.
+        // Always scan & merge AX candidates when MenuBarAgent is present or when layer-25 is empty,
+        // so a single stray layer-25 utility window never blocks macOS 27 menu bar discovery.
+        BOOL usingAxFallback = NO;
+        if (candidates.count == 0 || hasMenuBarAgent) {
+            NSMutableArray<NSDictionary *> *axCandidates = hb_scan_ax_candidates(
+                runningBarApps ?: @[],
+                screenFrames,
+                appKitToggleRect,
+                hasToggle,
+                appKitSepRect,
+                hasSep,
+                appKitAlwaysRect,
+                hasAlwaysPos
+            );
+            if (axCandidates.count > 0) {
+                usingAxFallback = YES;
+                if (candidates.count == 0) {
+                    candidates = axCandidates;
+                } else {
+                    for (NSDictionary *axItem in axCandidates) {
+                        CGRect ar = CGRectMake(
+                            [axItem[@"x"] doubleValue],
+                            [axItem[@"y"] doubleValue],
+                            [axItem[@"width"] doubleValue],
+                            [axItem[@"height"] doubleValue]
+                        );
+                        BOOL dup = NO;
+                        for (NSDictionary *existing in candidates) {
+                            CGRect er = CGRectMake(
+                                [existing[@"x"] doubleValue],
+                                [existing[@"y"] doubleValue],
+                                [existing[@"width"] doubleValue],
+                                [existing[@"height"] doubleValue]
+                            );
+                            if (hb_rects_close(ar, er, 5.0)) {
+                                dup = YES;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            [candidates addObject:axItem];
+                        }
+                    }
+                }
+                hasAnyOnScreen = NO;
+                for (NSDictionary *c in candidates) {
+                    if ([c[@"onScreen"] boolValue]) {
+                        hasAnyOnScreen = YES;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Pre-capture aligned screen-strip layers per display (raw, desktop-excluded native alpha,
+        // and wallpaper below Menubar window) so cropped AX icons have zero wallpaper background.
+        NSMutableArray<NSDictionary *> *displayStrips = nil;
+        if (usingAxFallback && captureFn) {
+            displayStrips = [NSMutableArray array];
+            for (NSValue *val in screenFrames) {
+                CGRect sf = NSRectToCGRect(val.rectValue);
+                if (sf.size.width <= 0.0 || sf.size.height <= 0.0) continue;
+                CGRect stripRect = CGRectMake(sf.origin.x, sf.origin.y, sf.size.width, 44.0);
+                CGImageRef strip = captureFn(
+                    stripRect,
+                    kCGWindowListOptionOnScreenOnly,
+                    kCGNullWindowID,
+                    kCGWindowImageBestResolution
+                );
+                if (!strip) continue;
+
+                CGImageRef cleanStrip = captureFn(
+                    stripRect,
+                    kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+                    kCGNullWindowID,
+                    kCGWindowImageBestResolution
+                );
+
+                uint32_t mbWid = 0;
+                for (NSDictionary *mbEntry in menubarWinEntries) {
+                    CGRect mr = NSRectToCGRect([mbEntry[@"rect"] rectValue]);
+                    if (fabs(mr.origin.x - sf.origin.x) <= 4.0 && fabs(mr.origin.y - sf.origin.y) <= 12.0) {
+                        mbWid = [mbEntry[@"wid"] unsignedIntValue];
+                        break;
+                    }
+                }
+                CGImageRef bgStrip = mbWid > 0
+                    ? captureFn(
+                        stripRect,
+                        kCGWindowListOptionOnScreenBelowWindow,
+                        (CGWindowID)mbWid,
+                        kCGWindowImageBestResolution
+                      )
+                    : NULL;
+
+                NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                    [NSValue valueWithRect:NSRectFromCGRect(stripRect)], @"rect",
+                    (__bridge_transfer id)strip, @"img",
+                    nil];
+                if (cleanStrip) entry[@"cleanImg"] = (__bridge_transfer id)cleanStrip;
+                if (bgStrip) entry[@"bgImg"] = (__bridge_transfer id)bgStrip;
+                [displayStrips addObject:entry];
+            }
+        }
+
         // When menu bar is slid off-top (auto-hide / fullscreen), pick the active bar row y so dead y=0 slots are ignored.
         double activeSlidY = 0.0;
         BOOL filterBySlidY = NO;
@@ -1107,31 +2002,95 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
                 [c[@"width"] doubleValue],
                 [c[@"height"] doubleValue]
             );
+            BOOL itemFromAx = [c[@"fromAx"] boolValue];
             double midX = bounds.origin.x + bounds.size.width * 0.5;
             // Drop off-screen ghost slots (e.g. IME/Control Center placeholders parked at (0,0) with onScreen=NO).
             if (!onScreen && bounds.origin.x == 0.0 && bounds.origin.y == 0.0) continue;
             BOOL pushedLeft = bounds.origin.x < minScreenX;
             BOOL wasPushedBeforeExpand = (prePushedWids != nil && [prePushedWids containsObject:@(wid)]);
 
-            if (hasAnyOnScreen) {
-                if (!onScreen && !pushedLeft && !wasPushedBeforeExpand) continue;
-            } else if (filterBySlidY) {
-                if (fabs(bounds.origin.y - activeSlidY) > 8.0) continue;
+            if (!itemFromAx) {
+                if (hasAnyOnScreen) {
+                    if (!onScreen && !pushedLeft && !wasPushedBeforeExpand) continue;
+                } else if (filterBySlidY) {
+                    if (fabs(bounds.origin.y - activeSlidY) > 8.0) continue;
+                }
             }
 
-            // Compare against separator's right edge so zone classification is invariant to collapsed width clamping.
+            // Compare against separator's right edge (using right-edge distance across secondary monitors)
+            // so zone classification is invariant to collapsed width clamping and dual-monitor X offsets.
             NSString *zone = @"visible";
-            if (enabled && hasSep && midX < sepRight) {
-                if (hadAlways && hasAlwaysPos && midX < alwaysRight) {
-                    zone = @"always_hidden";
+            if (enabled && hasSep) {
+                BOOL isLeftOfSep = NO;
+                double itemScreenMaxX = 0.0;
+                double sepScreenMaxX = 0.0;
+                if (pushedLeft) {
+                    isLeftOfSep = YES;
+                } else if (hb_screen_max_x_for_point(midX, screenFrames, &itemScreenMaxX) &&
+                           hb_screen_max_x_for_point(sepRight - 1.0, screenFrames, &sepScreenMaxX) &&
+                           fabs(itemScreenMaxX - sepScreenMaxX) > 1.0) {
+                    isLeftOfSep = (itemScreenMaxX - midX) > (sepScreenMaxX - sepRight);
                 } else {
-                    zone = @"hidden";
+                    isLeftOfSep = (midX < sepRight);
+                }
+
+                if (isLeftOfSep) {
+                    BOOL isLeftOfAlways = NO;
+                    if (hadAlways && hasAlwaysPos) {
+                        double alwaysScreenMaxX = 0.0;
+                        if (!pushedLeft &&
+                            itemScreenMaxX > 0.0 &&
+                            hb_screen_max_x_for_point(alwaysRight - 1.0, screenFrames, &alwaysScreenMaxX) &&
+                            fabs(itemScreenMaxX - alwaysScreenMaxX) > 1.0) {
+                            isLeftOfAlways = (itemScreenMaxX - midX) > (alwaysScreenMaxX - alwaysRight);
+                        } else {
+                            isLeftOfAlways = (midX < alwaysRight);
+                        }
+                    }
+                    zone = isLeftOfAlways ? @"always_hidden" : @"hidden";
                 }
             }
 
             NSString *iconUrl = nil;
             BOOL isNativeIcon = NO;
-            if (captureFn) {
+            if (itemFromAx) {
+                if (displayStrips && onScreen && bounds.origin.y >= -4.0) {
+                    double itemMidX = bounds.origin.x + bounds.size.width * 0.5;
+                    for (NSDictionary *stripEntry in displayStrips) {
+                        CGRect sRect = NSRectToCGRect([stripEntry[@"rect"] rectValue]);
+                        if (itemMidX < sRect.origin.x || itemMidX > CGRectGetMaxX(sRect)) continue;
+                        CGImageRef stripImg = (__bridge CGImageRef)stripEntry[@"img"];
+                        CGImageRef cleanImg = stripEntry[@"cleanImg"] ? (__bridge CGImageRef)stripEntry[@"cleanImg"] : NULL;
+                        CGImageRef bgImg = stripEntry[@"bgImg"] ? (__bridge CGImageRef)stripEntry[@"bgImg"] : NULL;
+                        size_t imgW = CGImageGetWidth(stripImg);
+                        size_t imgH = CGImageGetHeight(stripImg);
+                        if (imgW == 0 || imgH == 0 || sRect.size.width <= 0.0 || sRect.size.height <= 0.0) {
+                            continue;
+                        }
+                        double sx = (double)imgW / sRect.size.width;
+                        double sy = (double)imgH / sRect.size.height;
+                        double relX = fmax(0.0, bounds.origin.x - sRect.origin.x);
+                        double relY = fmax(0.0, bounds.origin.y - sRect.origin.y);
+                        double relW = fmin(bounds.size.width, sRect.size.width - relX);
+                        double relH = fmin(bounds.size.height, sRect.size.height - relY);
+                        if (relW >= 4.0 && relH >= 8.0) {
+                            CGRect cropPx = CGRectMake(
+                                floor(relX * sx),
+                                floor(relY * sy),
+                                ceil(relW * sx),
+                                ceil(relH * sy)
+                            );
+                            CGImageRef cropped = hb_extract_transparent_menubar_icon(stripImg, cleanImg, bgImg, cropPx);
+                            if (cropped) {
+                                iconUrl = hb_png_data_url_from_cgimage(cropped);
+                                CGImageRelease(cropped);
+                                if (iconUrl.length > 0) isNativeIcon = YES;
+                            }
+                        }
+                        break;
+                    }
+                }
+            } else if (captureFn) {
                 CGImageRef shot = captureFn(
                     bounds,
                     kCGWindowListOptionIncludingWindow,
@@ -1150,7 +2109,7 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
                 @"pid" : @((int32_t)pid),
                 @"ownerName" : ownerName,
                 @"title" : title,
-                @"bundleId" : @"",
+                @"bundleId" : c[@"bundleId"] ?: @"",
                 @"zone" : zone,
                 @"x" : @(bounds.origin.x),
                 @"y" : @(bounds.origin.y),
@@ -1166,7 +2125,7 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
             if (temporary_expand) {
                 DoraHiddenBarController *ctrl = [DoraHiddenBarController shared];
                 if (ctrl.enabled) {
-                    if (ctrl.collapsed && [ctrl isSeparatorSafelyLeftOfToggle]) {
+                    if (wasCollapsed && ctrl.collapsed && [ctrl isSeparatorSafelyLeftOfToggle]) {
                         ctrl.separatorItem.button.image = nil;
                         ctrl.separatorItem.button.alphaValue = 0.0;
                         ctrl.separatorItem.length = kDoraSeparatorCollapsedLen;
@@ -1181,13 +2140,16 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
             for (NSMutableDictionary *entry in items) {
                 NSNumber *pidKey = entry[@"pid"];
                 pid_t pid = (pid_t)pidKey.intValue;
-                NSString *bundleId = bundleIdCache[pidKey];
-                if (!bundleId) {
-                    NSRunningApplication *runApp = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-                    bundleId = runApp.bundleIdentifier ?: @"";
-                    bundleIdCache[pidKey] = bundleId;
+                NSString *existingBundle = entry[@"bundleId"];
+                if (existingBundle.length == 0) {
+                    NSString *bundleId = bundleIdCache[pidKey];
+                    if (!bundleId) {
+                        NSRunningApplication *runApp = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                        bundleId = runApp.bundleIdentifier ?: @"";
+                        bundleIdCache[pidKey] = bundleId;
+                    }
+                    entry[@"bundleId"] = bundleId;
                 }
-                entry[@"bundleId"] = bundleId;
 
                 NSString *existingIcon = entry[@"iconDataUrl"];
                 if (capture_images && existingIcon.length == 0) {
@@ -1211,11 +2173,13 @@ char *doraemon_hidden_bar_scan_items_json(bool capture_images, bool temporary_ex
             return NSOrderedSame;
         }];
 
+        BOOL axTrusted = AXIsProcessTrusted() ? YES : NO;
+        BOOL postTrusted = CGPreflightPostEventAccess() ? YES : NO;
         NSDictionary *payload = @{
             @"enabled" : @(enabled),
             @"screenRecording" : @(hasScreenRec),
             // Avoid @(cond ? YES : NO) integer promotion to int (0/1) on x86_64 where BOOL is signed char.
-            @"accessibility" : CGPreflightPostEventAccess() ? @YES : @NO,
+            @"accessibility" : (axTrusted && postTrusted) ? @YES : @NO,
             @"separatorX" : @(sepX),
             @"toggleX" : @(toggleX),
             @"alwaysHiddenEnabled" : @(hadAlways),
@@ -1249,8 +2213,14 @@ static NSDictionary *hb_lookup_window_info(uint32_t window_id) {
 }
 
 static BOOL hb_query_window_info(uint32_t window_id, CGRect *out_bounds, BOOL *out_onscreen) {
+    if ((window_id & kDoraAxSyntheticWidBit) != 0) {
+        return hb_query_ax_item_info(window_id, 0, out_bounds, out_onscreen, NULL);
+    }
     NSDictionary *info = hb_lookup_window_info(window_id);
     if (!info) return NO;
+    // Ignore non-status-item windows (e.g. macOS 27 full-bar layer-0 backing windows).
+    NSNumber *layerNum = info[(id)kCGWindowLayer];
+    if (!layerNum || layerNum.integerValue != 25) return NO;
     NSDictionary *bd = info[(id)kCGWindowBounds];
     CGRect r = CGRectZero;
     BOOL ok = (bd && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bd, &r) &&
@@ -1268,6 +2238,9 @@ static BOOL hb_query_status_item_info(
     CGRect *out_bounds,
     BOOL *out_onscreen
 ) {
+    if ((window_id & kDoraAxSyntheticWidBit) != 0) {
+        return hb_query_ax_item_info(window_id, expected_pid, out_bounds, out_onscreen, NULL);
+    }
     NSDictionary *info = hb_lookup_window_info(window_id);
     if (!info) return NO;
     NSNumber *layerNum = info[(id)kCGWindowLayer];
@@ -1400,7 +2373,13 @@ bool doraemon_hidden_bar_click_item(uint32_t window_id, bool right_click, int32_
 
         CGRect targetBounds = CGRectZero;
         BOOL targetOnScreen = NO;
-        BOOL found = hb_query_status_item_info(window_id, 0, &targetBounds, &targetOnScreen);
+        AXUIElementRef axTargetEl = NULL;
+        BOOL found = NO;
+        if ((window_id & kDoraAxSyntheticWidBit) != 0) {
+            found = hb_query_ax_item_info(window_id, 0, &targetBounds, &targetOnScreen, &axTargetEl);
+        } else {
+            found = hb_query_status_item_info(window_id, 0, &targetBounds, &targetOnScreen);
+        }
         BOOL inScreenBounds = NO;
         if (found && targetOnScreen) {
             for (NSValue *val in screenFrames) {
@@ -1416,11 +2395,23 @@ bool doraemon_hidden_bar_click_item(uint32_t window_id, bool right_click, int32_
         }
 
         if (!found || !targetOnScreen || !inScreenBounds) {
+            if (axTargetEl && !right_click) {
+                AXError pressErr = AXUIElementPerformAction(axTargetEl, kAXPressAction);
+                CFRelease(axTargetEl);
+                if (pressErr == kAXErrorSuccess) {
+                    return true;
+                }
+            } else if (axTargetEl) {
+                CFRelease(axTargetEl);
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 DoraHiddenBarController *ctrl = [DoraHiddenBarController shared];
                 if (ctrl.enabled) [ctrl refreshAppearanceNotify:NO];
             });
             return false;
+        }
+        if (axTargetEl) {
+            CFRelease(axTargetEl);
         }
 
         CGPoint clickPt = CGPointMake(
@@ -1725,11 +2716,10 @@ int32_t doraemon_hidden_bar_set_item_visible(
             for (int i = 0; i < maxChecks; i++) {
                 usleep(pollUs);
                 CGRect afterBounds = CGRectZero;
-                CGRect afterSep = sepRect;
-                if (sepWinNum > 0) {
-                    hb_query_window_info((uint32_t)sepWinNum, &afterSep, NULL);
-                }
-                double afterSepRight = CGRectGetMaxX(afterSep);
+                CGRect afterSep = sepRect, tmpT = CGRectZero, tmpA = CGRectZero;
+                BOOL hasAfterSep = NO, ht = NO, ha = NO;
+                readControlRects(&afterSep, &hasAfterSep, &tmpT, &ht, &tmpA, &ha);
+                double afterSepRight = hasAfterSep ? CGRectGetMaxX(afterSep) : CGRectGetMaxX(sepRect);
                 if (hb_query_status_item_info(window_id, expected_pid, &afterBounds, NULL)) {
                     double afterMidX = afterBounds.origin.x + afterBounds.size.width * 0.5;
                     if (visible ? (afterMidX >= afterSepRight) : (afterMidX < afterSepRight)) {

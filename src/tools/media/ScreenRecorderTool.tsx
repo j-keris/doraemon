@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
-  AlertTriangle,
   Circle,
   Film,
   FolderOpen,
@@ -12,12 +11,14 @@ import {
   Video,
 } from "lucide-react";
 import {
+  AlertBanner,
   Badge,
   Button,
   CopyButton,
   NativeOnlyNotice,
   PermissionNotice,
   SectionCard,
+  SegmentedControl,
   ToolShell,
   formatBytes,
 } from "@/components/ui";
@@ -364,6 +365,7 @@ export default function ScreenRecorderTool() {
     <ToolShell
       title="区域录屏 / GIF"
       description="轻量录制屏幕或指定区域，支持原生 MP4 与免依赖 Rust 内置 GIF 导出"
+      fullHeight
       actions={
         <div className="flex items-center gap-2">
           <Badge tone={hasFfmpeg ? "green" : "neutral"}>
@@ -373,24 +375,226 @@ export default function ScreenRecorderTool() {
         </div>
       }
     >
-      <NativeOnlyNotice message="屏幕录制需要原生系统录屏权限与编码器，请通过 pnpm tauri dev 在桌面端使用。" />
+      <div className="flex h-full min-h-0 flex-col">
+        <NativeOnlyNotice message="屏幕录制需要原生系统录屏权限与编码器，请通过 pnpm tauri dev 在桌面端使用。" />
 
-      <PermissionNotice
-        kind="screen_recording"
-        message="未授予 macOS「屏幕录制」权限，录屏可能仅捕获桌面壁纸或启动失败。"
-        className="mb-4"
-      />
+        <PermissionNotice
+          kind="screen_recording"
+          message="未授予 macOS「屏幕录制」权限，录屏可能仅捕获桌面壁纸或启动失败。"
+          className="mb-3 shrink-0"
+        />
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
-        {/* Left: Controls & Completed Result */}
-        <div className="space-y-4">
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto md:grid-cols-[minmax(0,1fr)_320px] md:grid-rows-[minmax(0,1fr)] md:overflow-hidden">
+          {/* Left: Full-Height Recording Stage / Preview & Primary Controls */}
+          <SectionCard
+            title={lastResult ? "录制舞台与成片预览" : "录制控制台"}
+            className="flex h-full min-h-0 flex-col"
+            bodyClassName="flex flex-1 min-h-0 flex-col gap-4 overflow-y-auto"
+            extra={
+              lastResult ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge tone="green">{lastResult.format.toUpperCase()}</Badge>
+                  <CopyButton text={lastResult.outputPath} label="复制路径" size="xs" />
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => handleReveal(lastResult.outputPath)}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    在访达中显示
+                  </Button>
+                </div>
+              ) : (
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  macOS 原生 screencapture (MP4) · 内置 GIF 编码器
+                </span>
+              )
+            }
+          >
+            {/* Stage / Completed Preview */}
+            {lastResult && !status.recording ? (
+              <div className="flex min-h-0 flex-1 flex-col gap-3">
+                {previewUrl && !previewFailed ? (
+                  <div className="bg-checkerboard flex min-h-[200px] flex-1 items-center justify-center overflow-hidden rounded-xl border border-[var(--border-color)] p-3">
+                    {lastResult.format.toLowerCase() === "gif" ? (
+                      <img
+                        src={previewUrl}
+                        alt="录制的 GIF 预览"
+                        onError={() => setPreviewFailed(true)}
+                        className="max-h-full max-w-full rounded-lg object-contain"
+                      />
+                    ) : (
+                      <video
+                        src={previewUrl}
+                        controls
+                        muted
+                        loop
+                        playsInline
+                        onError={() => setPreviewFailed(true)}
+                        className="max-h-full max-w-full rounded-lg object-contain"
+                      />
+                    )}
+                  </div>
+                ) : previewUrl && previewFailed ? (
+                  <div className="flex flex-1 flex-col items-center justify-center">
+                    <AlertBanner
+                      tone="warning"
+                      className="w-full"
+                      title={`应用内无法加载${lastResult.format.toLowerCase() === "gif" ? " GIF " : "视频"}预览`}
+                      action={
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          onClick={() => handleReveal(lastResult.outputPath)}
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                          {platformInfo?.os === "macos" ? "在访达中打开" : "在文件夹中打开"}
+                        </Button>
+                      }
+                    >
+                      录屏文件已保存到本地，可点击右侧按钮在系统文件管理器中打开播放。
+                    </AlertBanner>
+                  </div>
+                ) : null}
+
+                <div className="grid shrink-0 grid-cols-3 gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3 text-center">
+                  <div>
+                    <p className="text-[10.5px] text-[var(--text-muted)]">文件大小</p>
+                    <p className="mt-0.5 font-mono text-[13px] font-semibold text-[var(--text-primary)]">
+                      {lastResult.bytes > 0 ? formatBytes(lastResult.bytes) : "—"}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10.5px] text-[var(--text-muted)]">录制时长</p>
+                    <p className="mt-0.5 font-mono text-[13px] font-semibold text-[var(--text-primary)]">
+                      {formatDurationReadable(lastResult.durationMs)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[10.5px] text-[var(--text-muted)]">捕获帧数</p>
+                    <p className="mt-0.5 font-mono text-[13px] font-semibold text-[var(--text-primary)]">
+                      {lastResult.frameCount} 帧
+                    </p>
+                  </div>
+                </div>
+
+                <p className="shrink-0 truncate font-mono text-[11px] text-[var(--text-muted)]">
+                  {lastResult.outputPath}
+                </p>
+              </div>
+            ) : (
+              <div className="flex min-h-[220px] flex-1 flex-col items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-6 py-8 text-center">
+                {/* Status Indicator */}
+                <div className="mb-4 flex items-center gap-2">
+                  {status.recording ? (
+                    <>
+                      <span className="relative flex h-3 w-3">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-rose-400 opacity-75" />
+                        <span className="relative inline-flex h-3 w-3 rounded-full bg-rose-500" />
+                      </span>
+                      <span className="text-[13px] font-semibold text-rose-600 dark:text-rose-400">
+                        正在录制 {(status.format ?? format).toUpperCase()}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="h-2.5 w-2.5 rounded-full bg-[var(--text-muted)]/50" />
+                      <span className="text-[13px] text-[var(--text-muted)]">待机就绪</span>
+                    </>
+                  )}
+                </div>
+
+                {/* Elapsed Timer */}
+                <div className="font-mono text-[52px] leading-none font-semibold tracking-tight tabular-nums text-[var(--text-primary)]">
+                  {status.recording ? formatTimer(elapsedMs) : "00:00"}
+                </div>
+
+                {/* Live frame count / cap */}
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                  <Badge tone={status.recording ? "red" : "blue"}>
+                    {status.recording ? `已捕获 ${status.frameCount} 帧` : `${format.toUpperCase()} · ${activeFps} FPS`}
+                  </Badge>
+                  <Badge tone="neutral">
+                    {scope === "region" ? `区域 ${region.width}×${region.height}` : "全屏"}
+                  </Badge>
+                  {maxSeconds !== null && <Badge tone="neutral">上限 {maxSeconds}s</Badge>}
+                </div>
+
+                <p className="mt-5 max-w-md text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                  {format === "gif"
+                    ? "停止录制后将自动通过内置 Rust 编码器生成 GIF，帧数较多时请稍候片刻。"
+                    : "macOS 默认使用系统原生 screencapture 录制 MP4，低 CPU 占用且无需额外依赖。"}
+                </p>
+              </div>
+            )}
+
+            {!hasFfmpeg && platformInfo?.os !== "macos" && (
+              <AlertBanner tone="warning" className="shrink-0 text-left text-[11.5px]">
+                {platformInfo?.os === "windows"
+                  ? "Windows 平台录制 MP4 与 GIF 需要先安装 FFmpeg（winget install Gyan.FFmpeg）。"
+                  : "Linux 平台录制 MP4 / GIF 需要系统安装 FFmpeg。"}
+              </AlertBanner>
+            )}
+
+            {/* Primary Start / Stop Control Bar */}
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 p-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--text-primary)]">
+                  {status.recording ? (
+                    <>
+                      <span className="h-2 w-2 rounded-full bg-rose-500" />
+                      <span>录制进行中 · {formatTimer(elapsedMs)}</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="h-2 w-2 rounded-full bg-[var(--text-muted)]/50" />
+                      <span>准备就绪 · {format.toUpperCase()} ({activeFps} FPS)</span>
+                    </>
+                  )}
+                </div>
+                <p className="mt-0.5 truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                  输出至：{outputPath}
+                </p>
+              </div>
+              <div className="w-full shrink-0 sm:w-44">
+                {status.recording ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleStop()}
+                    className="inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-rose-600 px-4 text-[13px] font-semibold text-white shadow-sm transition-all hover:bg-rose-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {busy ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Square className="h-4 w-4 fill-current" />
+                    )}
+                    {busy ? "正在封装保存..." : "停止录制"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!native || busy}
+                    onClick={() => void handleStart()}
+                    className="inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-[var(--cta-bg)] px-4 text-[13px] font-semibold text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] transition-all hover:bg-[var(--cta-bg-hover)] active:scale-[0.98] active:bg-[var(--cta-bg-active)] disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100"
+                  >
+                    {busy ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Circle className="h-4 w-4 fill-rose-400 text-rose-200" />
+                    )}
+                    {busy ? "启动中..." : `开始录制 ${format.toUpperCase()}`}
+                  </button>
+                )}
+              </div>
+            </div>
+          </SectionCard>
+
+          {/* Right: Independently Scrollable Recording Parameters */}
           <SectionCard
             title="录制参数"
-            extra={
-              <span className="text-[11px] text-[var(--text-muted)]">
-                macOS 原生 screencapture (MP4) · Rust 零依赖内置 GIF 编码器
-              </span>
-            }
+            className="flex h-full min-h-0 flex-col"
+            bodyClassName="flex-1 min-h-0 overflow-y-auto"
           >
             <div className="space-y-4">
               {/* Format */}
@@ -398,23 +602,27 @@ export default function ScreenRecorderTool() {
                 <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
                   输出格式
                 </label>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 gap-2">
                   <button
                     type="button"
                     disabled={status.recording}
                     onClick={() => handleFormatChange("gif")}
-                    className={`flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-left transition disabled:opacity-50 ${
+                    className={`flex cursor-pointer items-center gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                       format === "gif"
                         ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-                        : "border-[var(--border-color)] bg-[var(--bg-subtle)] hover:border-[var(--accent)]/40"
+                        : "border-[var(--border-color)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)]"
                     }`}
                   >
-                    <Film
-                      className={`h-4 w-4 ${
-                        format === "gif" ? "text-[var(--accent)]" : "text-[var(--text-muted)]"
+                    <span
+                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+                        format === "gif"
+                          ? "border-transparent bg-[var(--accent)] text-white"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]"
                       }`}
-                    />
-                    <div>
+                    >
+                      <Film className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0">
                       <p className="text-[12.5px] font-semibold text-[var(--text-primary)]">
                         GIF 动图
                       </p>
@@ -427,18 +635,22 @@ export default function ScreenRecorderTool() {
                     type="button"
                     disabled={status.recording}
                     onClick={() => handleFormatChange("mp4")}
-                    className={`flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-left transition disabled:opacity-50 ${
+                    className={`flex cursor-pointer items-center gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                       format === "mp4"
                         ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-                        : "border-[var(--border-color)] bg-[var(--bg-subtle)] hover:border-[var(--accent)]/40"
+                        : "border-[var(--border-color)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)]"
                     }`}
                   >
-                    <Video
-                      className={`h-4 w-4 ${
-                        format === "mp4" ? "text-[var(--accent)]" : "text-[var(--text-muted)]"
+                    <span
+                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+                        format === "mp4"
+                          ? "border-transparent bg-[var(--accent)] text-white"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]"
                       }`}
-                    />
-                    <div>
+                    >
+                      <Video className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0">
                       <p className="text-[12.5px] font-semibold text-[var(--text-primary)]">
                         MP4 视频
                       </p>
@@ -464,7 +676,7 @@ export default function ScreenRecorderTool() {
                       userEditedPathRef.current = true;
                       setOutputPath(e.target.value);
                     }}
-                    className="min-w-0 flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[11.5px] outline-none focus:border-[var(--accent)] disabled:opacity-50"
+                    className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)] disabled:opacity-50"
                   />
                   <Button
                     variant="secondary"
@@ -473,7 +685,6 @@ export default function ScreenRecorderTool() {
                     onClick={() => void handlePickSavePath()}
                   >
                     <FolderOpen className="h-3.5 w-3.5" />
-                    选择
                   </Button>
                 </div>
               </div>
@@ -483,37 +694,30 @@ export default function ScreenRecorderTool() {
                 <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
                   录制范围
                 </label>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    disabled={status.recording}
-                    onClick={() => setScope("fullscreen")}
-                    className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition disabled:opacity-50 ${
-                      scope === "fullscreen"
-                        ? "border-[var(--accent)] bg-[var(--accent)] text-white"
-                        : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    <Monitor className="h-3.5 w-3.5" />
-                    全屏
-                  </button>
-                  <button
-                    type="button"
-                    disabled={status.recording}
-                    onClick={() => setScope("region")}
-                    className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition disabled:opacity-50 ${
-                      scope === "region"
-                        ? "border-[var(--accent)] bg-[var(--accent)] text-white"
-                        : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    <Scan className="h-3.5 w-3.5" />
-                    自定义区域
-                  </button>
-                </div>
+                <SegmentedControl
+                  ariaLabel="录制范围"
+                  size="sm"
+                  fullWidth
+                  value={scope}
+                  onChange={setScope}
+                  options={[
+                    {
+                      value: "fullscreen",
+                      label: "全屏",
+                      icon: <Monitor className="h-3.5 w-3.5" />,
+                      disabled: status.recording,
+                    },
+                    {
+                      value: "region",
+                      label: "自定义区域",
+                      icon: <Scan className="h-3.5 w-3.5" />,
+                      disabled: status.recording,
+                    },
+                  ]}
+                />
 
                 {scope === "region" && (
-                  <div className="mt-2.5 grid grid-cols-4 gap-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-2.5">
+                  <div className="mt-2.5 grid grid-cols-2 gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2.5">
                     {(
                       [
                         ["x", "X"],
@@ -523,7 +727,7 @@ export default function ScreenRecorderTool() {
                       ] as const
                     ).map(([field, label]) => (
                       <div key={field}>
-                        <span className="mb-0.5 block text-[10.5px] text-[var(--text-muted)]">
+                        <span className="mb-1 block text-[10.5px] text-[var(--text-muted)]">
                           {label} (px)
                         </span>
                         <input
@@ -537,7 +741,7 @@ export default function ScreenRecorderTool() {
                               [field]: Math.max(0, Math.round(Number(e.target.value) || 0)),
                             }))
                           }
-                          className="w-full rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[12px] outline-none focus:border-[var(--accent)]"
+                          className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)]"
                         />
                       </div>
                     ))}
@@ -586,242 +790,46 @@ export default function ScreenRecorderTool() {
                 )}
               </div>
 
-              {/* Max Width & Safety Cap */}
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
-                    最大宽度 (px)
-                  </label>
-                  <div className="flex flex-wrap gap-1">
-                    {MAX_WIDTH_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.label}
-                        type="button"
-                        disabled={status.recording}
-                        onClick={() => setMaxWidth(opt.value)}
-                        className={`rounded-md border px-2 py-1 font-mono text-[11px] font-medium transition disabled:opacity-45 ${
-                          maxWidth === opt.value
-                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                            : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div>
-                  <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
-                    最长录制保护
-                  </label>
-                  <div className="flex flex-wrap gap-1">
-                    {MAX_DURATION_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.label}
-                        type="button"
-                        disabled={status.recording}
-                        onClick={() => setMaxSeconds(opt.value)}
-                        className={`rounded-md border px-2.5 py-1 font-mono text-[11px] font-medium transition disabled:opacity-45 ${
-                          maxSeconds === opt.value
-                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                            : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+              {/* Max Width */}
+              <div>
+                <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
+                  最大宽度 (px)
+                </label>
+                <SegmentedControl
+                  ariaLabel="最大宽度"
+                  size="xs"
+                  fullWidth
+                  value={maxWidth === null ? "none" : String(maxWidth)}
+                  onChange={(val) => setMaxWidth(val === "none" ? null : Number(val))}
+                  options={MAX_WIDTH_OPTIONS.map((opt) => ({
+                    value: opt.value === null ? "none" : String(opt.value),
+                    label: <span className="font-mono">{opt.label}</span>,
+                    disabled: status.recording,
+                  }))}
+                />
+              </div>
+
+              {/* Safety Cap */}
+              <div>
+                <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
+                  最长录制保护
+                </label>
+                <SegmentedControl
+                  ariaLabel="最长录制保护"
+                  size="xs"
+                  fullWidth
+                  value={maxSeconds === null ? "none" : String(maxSeconds)}
+                  onChange={(val) => setMaxSeconds(val === "none" ? null : Number(val))}
+                  options={MAX_DURATION_OPTIONS.map((opt) => ({
+                    value: opt.value === null ? "none" : String(opt.value),
+                    label: <span className="font-mono">{opt.label}</span>,
+                    disabled: status.recording,
+                  }))}
+                />
               </div>
             </div>
           </SectionCard>
-
-          {/* Completed Recording Card */}
-          {lastResult && (
-            <SectionCard
-              title="录制完成"
-              extra={
-                <div className="flex items-center gap-1.5">
-                  <Badge tone="green">{lastResult.format.toUpperCase()}</Badge>
-                  <CopyButton text={lastResult.outputPath} label="复制路径" size="xs" />
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    onClick={() => handleReveal(lastResult.outputPath)}
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" />
-                    在访达中显示
-                  </Button>
-                </div>
-              }
-            >
-              <div className="space-y-3">
-                <div className="grid grid-cols-3 gap-2.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 text-center">
-                  <div>
-                    <p className="text-[10.5px] text-[var(--text-muted)]">文件大小</p>
-                    <p className="mt-0.5 font-mono text-[13px] font-semibold text-[var(--text-primary)]">
-                      {lastResult.bytes > 0 ? formatBytes(lastResult.bytes) : "—"}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[10.5px] text-[var(--text-muted)]">录制时长</p>
-                    <p className="mt-0.5 font-mono text-[13px] font-semibold text-[var(--text-primary)]">
-                      {formatDurationReadable(lastResult.durationMs)}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[10.5px] text-[var(--text-muted)]">捕获帧数</p>
-                    <p className="mt-0.5 font-mono text-[13px] font-semibold text-[var(--text-primary)]">
-                      {lastResult.frameCount} 帧
-                    </p>
-                  </div>
-                </div>
-
-                <p className="truncate font-mono text-[11px] text-[var(--text-muted)]">
-                  {lastResult.outputPath}
-                </p>
-
-                {previewUrl && !previewFailed && (
-                  <div className="bg-checkerboard flex max-h-72 items-center justify-center overflow-hidden rounded-xl border border-[var(--border-color)] p-2">
-                    {lastResult.format.toLowerCase() === "gif" ? (
-                      <img
-                        src={previewUrl}
-                        alt="录制的 GIF 预览"
-                        onError={() => setPreviewFailed(true)}
-                        className="max-h-64 rounded-lg object-contain"
-                      />
-                    ) : (
-                      <video
-                        src={previewUrl}
-                        controls
-                        muted
-                        loop
-                        playsInline
-                        onError={() => setPreviewFailed(true)}
-                        className="max-h-64 rounded-lg object-contain"
-                      />
-                    )}
-                  </div>
-                )}
-
-                {previewUrl && previewFailed && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3.5 py-3 text-[12px] text-amber-800 dark:text-amber-200">
-                    <div className="flex min-w-0 items-start gap-2">
-                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
-                      <div>
-                        <p className="font-medium">
-                          应用内无法加载
-                          {lastResult.format.toLowerCase() === "gif" ? " GIF " : "视频"}预览
-                        </p>
-                        <p className="mt-0.5 text-[11px] opacity-85">
-                          录屏文件已保存到本地，可点击右侧按钮在系统文件管理器中打开播放。
-                        </p>
-                      </div>
-                    </div>
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      onClick={() => handleReveal(lastResult.outputPath)}
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" />
-                      {platformInfo?.os === "macos" ? "在访达中打开" : "在文件夹中打开"}
-                    </Button>
-                  </div>
-                )}
-              </div>
-            </SectionCard>
-          )}
         </div>
-
-        {/* Right: Big Start / Stop Control Panel */}
-        <SectionCard title="控制台" className="h-fit">
-          <div className="flex flex-col items-center py-6 text-center">
-            {/* Status Indicator */}
-            <div className="mb-4 flex items-center gap-2">
-              {status.recording ? (
-                <>
-                  <span className="relative flex h-3 w-3">
-                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-rose-400 opacity-75" />
-                    <span className="relative inline-flex h-3 w-3 rounded-full bg-rose-500" />
-                  </span>
-                  <span className="text-[12.5px] font-semibold text-rose-600 dark:text-rose-400">
-                    正在录制 {(status.format ?? format).toUpperCase()}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="h-2.5 w-2.5 rounded-full bg-zinc-400/60" />
-                  <span className="text-[12.5px] text-[var(--text-muted)]">待机就绪</span>
-                </>
-              )}
-            </div>
-
-            {/* Elapsed Timer */}
-            <div className="font-mono text-[42px] leading-none font-semibold tracking-tight tabular-nums text-[var(--text-primary)]">
-              {status.recording ? formatTimer(elapsedMs) : "00:00"}
-            </div>
-
-            {/* Live frame count / cap */}
-            <div className="mt-3 flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
-              <Badge tone={status.recording ? "red" : "neutral"}>
-                {status.recording ? `已捕获 ${status.frameCount} 帧` : `${activeFps} FPS`}
-              </Badge>
-              {maxSeconds !== null && (
-                <Badge tone="neutral">上限 {maxSeconds}s</Badge>
-              )}
-            </div>
-
-            {/* Action Button */}
-            <div className="mt-7 w-full">
-              {status.recording ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleStop()}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-rose-600 px-5 py-3 text-[14px] font-semibold text-white shadow-sm transition hover:bg-rose-700 disabled:opacity-50"
-                >
-                  {busy ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Square className="h-4 w-4 fill-current" />
-                  )}
-                  {busy ? "正在封装保存..." : "停止录制"}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={!native || busy}
-                  onClick={() => void handleStart()}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-5 py-3 text-[14px] font-semibold text-white shadow-sm transition hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  {busy ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Circle className="h-4 w-4 fill-rose-400 text-rose-200" />
-                  )}
-                  {busy ? "启动中..." : `开始录制 ${format.toUpperCase()}`}
-                </button>
-              )}
-            </div>
-
-            {!hasFfmpeg && platformInfo?.os !== "macos" && (
-              <p className="mt-4 flex items-start gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/5 p-2.5 text-left text-[11px] text-amber-700 dark:text-amber-300">
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                <span>
-                  {platformInfo?.os === "windows"
-                    ? "Windows 平台录制 MP4 与 GIF 需要先安装 FFmpeg（winget install Gyan.FFmpeg）。"
-                    : "Linux 平台录制 MP4 / GIF 需要系统安装 FFmpeg。"}
-                </span>
-              </p>
-            )}
-
-            <p className="mt-4 text-[11px] leading-relaxed text-[var(--text-muted)]">
-              {format === "gif"
-                ? "停止录制后将自动通过内置 Rust 编码器生成 GIF，帧数较多时请稍候片刻。"
-                : "macOS 默认使用系统原生 screencapture 录制 MP4，低 CPU 占用且无需额外依赖。"}
-            </p>
-          </div>
-        </SectionCard>
       </div>
     </ToolShell>
   );

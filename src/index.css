@@ -18,159 +18,299 @@
   font-weight: 600;
 }
 
-/* Cindy Light (Warm Ivory — aligned with devoo & clipboard dock) */
+/* ============================================================================
+   Doraemon Studio Design System — Light (Alabaster Mist)
+   ============================================================================ */
 :root,
 :root.light {
   color-scheme: light;
 
-  --cindy-surface: #f2f2ed;
-  --cindy-surface-sidebar: #eaeae4;
-  --cindy-surface-elevated: #fdfdf8;
-  --cindy-surface-elevated-soft: #fafaf5;
-  --cindy-surface-chip: rgba(0, 0, 0, 0.05);
-  --cindy-surface-hover: rgba(0, 0, 0, 0.05);
-  --cindy-surface-hover-soft: rgba(0, 0, 0, 0.035);
-  --cindy-surface-selected: rgba(0, 0, 0, 0.08);
-  --cindy-border: rgba(0, 0, 0, 0.08);
-  --cindy-border-subtle: rgba(0, 0, 0, 0.05);
-  --cindy-border-strong: rgba(0, 0, 0, 0.16);
-  --cindy-accent-blue: #417cdd;
-  --cindy-accent-blue-hover: #5289e3;
-  --cindy-accent-blue-active: #356cc7;
-  --cindy-cta-bg: #417cdd;
-  --cindy-cta-bg-hover: #5289e3;
-  --cindy-cta-bg-active: #356cc7;
-  --cindy-cta-fg: #ffffff;
-  --cindy-neutral-cta-bg: #3c3f43;
-  --cindy-neutral-cta-fg: #fcfcfc;
-  --cindy-card-bg: var(--cindy-surface-elevated);
+  /* Core surfaces */
+  --bg-app: #f5f6f8;
+  --bg-sidebar: #eceef2;
+  --bg-sidebar-gradient: #eceef2;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f0f2f5;
+  --bg-elevated: #ffffff;
+  --bg-chip: rgba(15, 23, 42, 0.055);
+  --bg-hover: rgba(15, 23, 42, 0.048);
+  --bg-hover-soft: rgba(15, 23, 42, 0.028);
+  --bg-selected: rgba(37, 99, 235, 0.09);
+  --bg-glass: rgba(255, 255, 255, 0.92);
+  --bg-header-glass: rgba(245, 246, 248, 0.94);
 
-  --bg-app: var(--cindy-surface);
-  --bg-sidebar: var(--cindy-surface-sidebar);
-  --bg-sidebar-gradient: #eaeae4;
-  --bg-surface: var(--cindy-surface-elevated);
-  --bg-subtle: var(--cindy-surface-elevated-soft);
-  --bg-glass: rgba(242, 242, 237, 0.96);
-  --bg-header-glass: var(--cindy-surface);
-  --nav-active-bg: var(--cindy-surface-selected);
-  --nav-active-shadow: none;
-  --border-color: var(--cindy-border);
-  --border-subtle: var(--cindy-border-subtle);
-  --text-primary: rgba(0, 0, 0, 0.88);
-  --text-secondary: rgba(0, 0, 0, 0.58);
-  --text-muted: rgba(0, 0, 0, 0.44);
-  --accent: var(--cindy-accent-blue);
-  --accent-hover: var(--cindy-accent-blue-hover);
-  --accent-soft: rgba(65, 124, 221, 0.12);
-  --accent-text: #2b59a8;
-  --cta-bg: var(--cindy-cta-bg);
-  --cta-bg-hover: var(--cindy-cta-bg-hover);
-  --cta-bg-active: var(--cindy-cta-bg-active);
-  --cta-fg: var(--cindy-cta-fg);
-  --cta-shadow: none;
-  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.025);
-  --panel-shadow: 0 20px 44px -16px rgba(0, 0, 0, 0.14);
-  --scrollbar-thumb: rgba(0, 0, 0, 0.12);
-  --scrollbar-thumb-hover: rgba(0, 0, 0, 0.22);
-  --checker-a: #f1f1ec;
-  --checker-b: #e3e3dc;
-  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23000000' stroke-opacity='0.48' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  /* Borders */
+  --border-color: rgba(15, 23, 42, 0.095);
+  --border-subtle: rgba(15, 23, 42, 0.06);
+  --border-strong: rgba(15, 23, 42, 0.18);
+
+  /* Typography */
+  --text-primary: #111318;
+  --text-secondary: #4b5262;
+  --text-muted: #7c8496;
+
+  /* Accent (Precision macOS Cobalt) */
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-active: #1e40af;
+  --accent-soft: rgba(37, 99, 235, 0.1);
+  --accent-border: rgba(37, 99, 235, 0.24);
+  --accent-text: #1d4ed8;
+
+  /* Controls & depth */
+  --cta-bg: #2563eb;
+  --cta-bg-hover: #1d4ed8;
+  --cta-bg-active: #1e40af;
+  --cta-fg: #ffffff;
+  --cta-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1px 2px rgba(37, 99, 235, 0.24);
+  --btn-secondary-bg: #ffffff;
+  --btn-secondary-hover: #f8f9fb;
+  --btn-secondary-shadow: 0 1px 2px rgba(15, 23, 42, 0.045);
+
+  --nav-active-bg: #ffffff;
+  --nav-active-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 0.5px rgba(15, 23, 42, 0.06);
+  --seg-shadow: 0 1px 2px rgba(15, 23, 42, 0.08), 0 0 0 0.5px rgba(15, 23, 42, 0.05);
+  --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 3px rgba(15, 23, 42, 0.02);
+  --panel-shadow: 0 20px 50px -12px rgba(15, 23, 42, 0.16), 0 4px 14px -4px rgba(15, 23, 42, 0.06);
+
+  /* Scrollbars & misc */
+  --scrollbar-thumb: rgba(15, 23, 42, 0.14);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.26);
+  --checker-a: #f3f4f6;
+  --checker-b: #e5e7eb;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%234b5262' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
+  /* Compatibility aliases (mapped to core tokens) */
+  --cindy-surface: var(--bg-app);
+  --cindy-surface-sidebar: var(--bg-sidebar);
+  --cindy-surface-elevated: var(--bg-surface);
+  --cindy-surface-elevated-soft: var(--bg-subtle);
+  --cindy-surface-chip: var(--bg-chip);
+  --cindy-surface-hover: var(--bg-hover);
+  --cindy-surface-hover-soft: var(--bg-hover-soft);
+  --cindy-surface-selected: var(--bg-selected);
+  --cindy-border: var(--border-color);
+  --cindy-border-subtle: var(--border-subtle);
+  --cindy-border-strong: var(--border-strong);
+  --cindy-accent-blue: var(--accent);
+  --cindy-accent-blue-hover: var(--accent-hover);
+  --cindy-accent-blue-active: var(--accent-active);
+  --cindy-cta-bg: var(--cta-bg);
+  --cindy-cta-bg-hover: var(--cta-bg-hover);
+  --cindy-cta-bg-active: var(--cta-bg-active);
+  --cindy-cta-fg: var(--cta-fg);
+  --cindy-neutral-cta-bg: #1e222b;
+  --cindy-neutral-cta-fg: #ffffff;
+  --cindy-card-bg: var(--bg-surface);
 }
 
-/* Cindy Dark (Neutral Charcoal — aligned with devoo & clipboard dock) */
+/* ============================================================================
+   Doraemon Studio Design System — Dark (Deep Graphite)
+   ============================================================================ */
 :root.dark {
   color-scheme: dark;
 
-  --cindy-surface: #181818;
-  --cindy-surface-sidebar: #141414;
-  --cindy-surface-elevated: #1f1f1f;
-  --cindy-surface-elevated-soft: #1d1d1d;
-  --cindy-surface-chip: rgba(255, 255, 255, 0.06);
-  --cindy-surface-hover: rgba(255, 255, 255, 0.06);
-  --cindy-surface-hover-soft: rgba(255, 255, 255, 0.04);
-  --cindy-surface-selected: rgba(255, 255, 255, 0.1);
-  --cindy-border: rgba(255, 255, 255, 0.1);
-  --cindy-border-subtle: rgba(255, 255, 255, 0.06);
-  --cindy-border-strong: rgba(255, 255, 255, 0.18);
-  --cindy-accent-blue: #417cdd;
-  --cindy-accent-blue-hover: #5289e3;
-  --cindy-accent-blue-active: #356cc7;
-  --cindy-cta-bg: #417cdd;
-  --cindy-cta-bg-hover: #5289e3;
-  --cindy-cta-bg-active: #356cc7;
-  --cindy-cta-fg: #ffffff;
-  --cindy-neutral-cta-bg: #eeeeee;
-  --cindy-neutral-cta-fg: #151515;
-  --cindy-card-bg: var(--cindy-surface-elevated);
+  /* Core surfaces */
+  --bg-app: #12141a;
+  --bg-sidebar: #0d0f14;
+  --bg-sidebar-gradient: #0d0f14;
+  --bg-surface: #191c24;
+  --bg-subtle: #13161d;
+  --bg-elevated: #252a36;
+  --bg-chip: rgba(255, 255, 255, 0.07);
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --bg-hover-soft: rgba(255, 255, 255, 0.032);
+  --bg-selected: rgba(59, 130, 246, 0.16);
+  --bg-glass: rgba(22, 25, 33, 0.94);
+  --bg-header-glass: rgba(18, 20, 26, 0.94);
 
-  --bg-app: var(--cindy-surface);
-  --bg-sidebar: var(--cindy-surface-sidebar);
-  --bg-sidebar-gradient: #141414;
-  --bg-surface: var(--cindy-surface-elevated);
-  --bg-subtle: var(--cindy-surface-elevated-soft);
-  --bg-glass: rgba(24, 24, 24, 0.96);
-  --bg-header-glass: var(--cindy-surface);
-  --nav-active-bg: var(--cindy-surface-selected);
-  --nav-active-shadow: none;
-  --border-color: var(--cindy-border);
-  --border-subtle: var(--cindy-border-subtle);
-  --text-primary: rgba(255, 255, 255, 0.88);
-  --text-secondary: rgba(255, 255, 255, 0.58);
-  --text-muted: rgba(255, 255, 255, 0.42);
-  --accent: var(--cindy-accent-blue);
-  --accent-hover: var(--cindy-accent-blue-hover);
-  --accent-soft: rgba(65, 124, 221, 0.2);
-  --accent-text: #7ca8f0;
-  --cta-bg: var(--cindy-cta-bg);
-  --cta-bg-hover: var(--cindy-cta-bg-hover);
-  --cta-bg-active: var(--cindy-cta-bg-active);
-  --cta-fg: var(--cindy-cta-fg);
-  --cta-shadow: none;
-  --card-shadow: none;
-  --panel-shadow: 0 24px 64px -16px rgba(0, 0, 0, 0.65);
-  --scrollbar-thumb: rgba(255, 255, 255, 0.13);
-  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
-  --checker-a: #181818;
-  --checker-b: #232323;
-  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-opacity='0.55' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  /* Borders */
+  --border-color: rgba(255, 255, 255, 0.095);
+  --border-subtle: rgba(255, 255, 255, 0.055);
+  --border-strong: rgba(255, 255, 255, 0.18);
+
+  /* Typography */
+  --text-primary: #f1f3f7;
+  --text-secondary: #a0a8b8;
+  --text-muted: #6e7789;
+
+  /* Accent */
+  --accent: #3b82f6;
+  --accent-hover: #5496fa;
+  --accent-active: #2563eb;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --accent-border: rgba(59, 130, 246, 0.34);
+  --accent-text: #7db4ff;
+
+  /* Controls & depth */
+  --cta-bg: #3b82f6;
+  --cta-bg-hover: #4f90fa;
+  --cta-bg-active: #2563eb;
+  --cta-fg: #ffffff;
+  --cta-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1px 2px rgba(0, 0, 0, 0.32);
+  --btn-secondary-bg: #20242f;
+  --btn-secondary-hover: #272c39;
+  --btn-secondary-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 2px rgba(0, 0, 0, 0.22);
+
+  --nav-active-bg: #1f242e;
+  --nav-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 1px 2px rgba(0, 0, 0, 0.28);
+  --seg-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 2px rgba(0, 0, 0, 0.36);
+  --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03), 0 1px 3px rgba(0, 0, 0, 0.22);
+  --panel-shadow: 0 24px 64px -12px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.05);
+
+  /* Scrollbars & misc */
+  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.26);
+  --checker-a: #151820;
+  --checker-b: #1e222d;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23a0a8b8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+
+  /* Compatibility aliases */
+  --cindy-surface: var(--bg-app);
+  --cindy-surface-sidebar: var(--bg-sidebar);
+  --cindy-surface-elevated: var(--bg-surface);
+  --cindy-surface-elevated-soft: var(--bg-subtle);
+  --cindy-surface-chip: var(--bg-chip);
+  --cindy-surface-hover: var(--bg-hover);
+  --cindy-surface-hover-soft: var(--bg-hover-soft);
+  --cindy-surface-selected: var(--bg-selected);
+  --cindy-border: var(--border-color);
+  --cindy-border-subtle: var(--border-subtle);
+  --cindy-border-strong: var(--border-strong);
+  --cindy-accent-blue: var(--accent);
+  --cindy-accent-blue-hover: var(--accent-hover);
+  --cindy-accent-blue-active: var(--accent-active);
+  --cindy-cta-bg: var(--cta-bg);
+  --cindy-cta-bg-hover: var(--cta-bg-hover);
+  --cindy-cta-bg-active: var(--cta-bg-active);
+  --cindy-cta-fg: var(--cta-fg);
+  --cindy-neutral-cta-bg: #eef0f4;
+  --cindy-neutral-cta-fg: #12141a;
+  --cindy-card-bg: var(--bg-surface);
 }
 
 /* Prevent a light flash before JS applies .dark/.light on first paint */
 @media (prefers-color-scheme: dark) {
   :root:not(.light) {
     color-scheme: dark;
-    --cindy-surface: #181818;
-    --cindy-surface-sidebar: #141414;
-    --bg-app: #181818;
-    --bg-sidebar: #141414;
+    --bg-app: #12141a;
+    --bg-sidebar: #0d0f14;
+    --bg-surface: #191c24;
+    --bg-subtle: #13161d;
   }
 }
 
-html,
-body,
-#root {
-  height: 100%;
-  margin: 0;
-  padding: 0;
-  overflow: hidden;
-  font-family:
-    "Inter Variable",
-    Inter,
-    -apple-system,
-    BlinkMacSystemFont,
-    "SF Pro Text",
-    "SF Pro Display",
-    "PingFang SC",
-    "Hiragino Sans GB",
-    "HarmonyOS Sans SC",
-    "Microsoft YaHei UI",
-    "Segoe UI",
-    Roboto,
-    sans-serif;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  color: var(--text-primary);
-  background: var(--bg-app);
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family:
+      -apple-system,
+      BlinkMacSystemFont,
+      "SF Pro Text",
+      "SF Pro Display",
+      "Inter Variable",
+      Inter,
+      "PingFang SC",
+      "Hiragino Sans GB",
+      "HarmonyOS Sans SC",
+      "Microsoft YaHei UI",
+      "Segoe UI",
+      Roboto,
+      sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    color: var(--text-primary);
+    background: var(--bg-app);
+  }
+
+  /* Unified rounded-rectangle (8px) form controls — layered so Tailwind utilities can override */
+  :is(
+      input:not([type]),
+      input[type="text"],
+      input[type="search"],
+      input[type="number"],
+      input[type="password"],
+      input[type="url"],
+      input[type="email"],
+      input[type="tel"],
+      input[type="date"],
+      input[type="time"],
+      input[type="datetime-local"]
+    ):not(.bg-transparent),
+  select:not([multiple]):not([size]):not(.bg-transparent) {
+    border-radius: 8px;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+  }
+
+  :is(
+      input:not([type]),
+      input[type="text"],
+      input[type="search"],
+      input[type="number"],
+      input[type="password"],
+      input[type="url"],
+      input[type="email"],
+      input[type="tel"],
+      input[type="date"],
+      input[type="time"],
+      input[type="datetime-local"]
+    ):not(.bg-transparent):hover:not(:disabled):not(:focus) {
+    border-color: var(--border-strong);
+  }
+
+  textarea:not(.bg-transparent) {
+    border-radius: 10px;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  textarea:not(.bg-transparent):hover:not(:disabled):not(:focus) {
+    border-color: var(--border-strong);
+  }
+
+  input[type="checkbox"],
+  input[type="radio"],
+  input[type="range"] {
+    accent-color: var(--accent);
+  }
+
+  /* Match native <select> trigger chrome to text <input> across WKWebView / WebView2 */
+  select:not([multiple]):not([size]):hover:not(:disabled):not(:focus) {
+    border-color: var(--border-strong);
+  }
+  select:not([multiple]):not([size]):disabled {
+    cursor: not-allowed;
+  }
+  select option,
+  select optgroup {
+    background-color: var(--bg-surface);
+    color: var(--text-primary);
+  }
+
+  /* Crisp focus rings on bordered interactive form inputs */
+  input:not(.bg-transparent):focus-visible,
+  textarea:not(.bg-transparent):focus-visible,
+  select:not(.bg-transparent):focus-visible,
+  select:not([multiple]):not([size]):not(.bg-transparent):focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  /* Keyboard-only focus outline */
+  button:focus-visible,
+  a:focus-visible,
+  [role="button"]:focus-visible,
+  [role="tab"]:focus-visible,
+  [role="option"]:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
 }
 
 /* Transparent secondary windows (palette / capture overlay / floating pin / sticky note) */
@@ -180,9 +320,30 @@ html.window-transparent #root {
   background: transparent !important;
 }
 
-/* Subtle selection tint matching Cindy cobalt blue */
+/* Unlayered native <select> reset so Chromium/WKWebView never renders a duplicate native triangle */
+select:not([multiple]):not([size]) {
+  -webkit-appearance: none !important;
+  -moz-appearance: none !important;
+  appearance: none !important;
+  background-image: var(--select-chevron);
+  background-repeat: no-repeat;
+  background-position: right 0.6rem center;
+  background-size: 0.875rem 0.875rem;
+  padding-top: 0;
+  padding-bottom: 0;
+  padding-right: 1.95rem;
+  line-height: normal;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+}
+select:not([multiple]):not([size])::picker-icon {
+  display: none;
+}
+
+/* Subtle selection tint matching studio cobalt */
 ::selection {
-  background: rgba(65, 124, 221, 0.22);
+  background: rgba(37, 99, 235, 0.22);
   color: inherit;
 }
 
@@ -205,12 +366,18 @@ html.window-transparent #root {
 }
 
 .font-mono {
-  font-family: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-/* Cindy neutral utility primitives aligned with devoo */
+/* Shared surface helper primitives */
+.studio-card,
+.cindy-settings-card {
+  background-color: var(--bg-surface);
+  border-color: var(--border-color);
+}
+
 .cindy-status-neutral {
-  background-color: var(--cindy-surface-chip);
+  background-color: var(--bg-chip);
   border-color: transparent;
   color: var(--text-secondary);
 }
@@ -223,97 +390,7 @@ html.window-transparent #root {
   background-color: var(--text-secondary);
 }
 
-.cindy-settings-card {
-  background-color: var(--cindy-card-bg);
-  border-color: var(--cindy-border);
-}
-
-/* Global Cindy capsule geometry for bordered single-line inputs & selects */
-:is(
-    input:not([type]),
-    input[type="text"],
-    input[type="search"],
-    input[type="number"],
-    input[type="password"],
-    input[type="url"],
-    input[type="email"],
-    input[type="tel"],
-    input[type="date"],
-    input[type="time"],
-    input[type="datetime-local"]
-  ):not(.bg-transparent):not([data-cindy-shape="rect"]),
-select:not([multiple]):not([size]):not(.bg-transparent):not([data-cindy-shape="rect"]) {
-  border-radius: 9999px;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
-}
-
-:is(
-    input:not([type]),
-    input[type="text"],
-    input[type="search"],
-    input[type="number"],
-    input[type="password"],
-    input[type="url"],
-    input[type="email"],
-    input[type="tel"],
-    input[type="date"],
-    input[type="time"],
-    input[type="datetime-local"]
-  ):not(.bg-transparent):hover:not(:disabled):not(:focus) {
-  border-color: var(--cindy-border-strong);
-}
-
-/* Keep multiline textareas crisp rounded-rect rather than capsule */
-textarea:not(.bg-transparent):not([data-cindy-shape="rect"]) {
-  border-radius: 10px;
-}
-
-/* Match native <select> trigger chrome to text <input> across WKWebView / WebView2 */
-select:not([multiple]):not([size]) {
-  -webkit-appearance: none;
-  appearance: none;
-  background-image: var(--select-chevron);
-  background-repeat: no-repeat;
-  background-position: right 0.65rem center;
-  background-size: 0.875rem 0.875rem;
-  padding-right: 2rem;
-  text-overflow: ellipsis;
-  cursor: pointer;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
-}
-select:not([multiple]):not([size]):hover:not(:disabled):not(:focus) {
-  border-color: var(--cindy-border-strong);
-}
-select:not([multiple]):not([size]):disabled {
-  cursor: not-allowed;
-}
-select option,
-select optgroup {
-  background-color: var(--bg-surface);
-  color: var(--text-primary);
-}
-
-/* Smooth focus rings on bordered interactive form inputs (transparent inputs rely on wrapper focus-within) */
-input:not(.bg-transparent):focus-visible,
-textarea:not(.bg-transparent):focus-visible,
-select:not(.bg-transparent):focus-visible,
-select:not([multiple]):not([size]):not(.bg-transparent):focus {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(65, 124, 221, 0.16);
-}
-
-/* Keyboard-only focus outline matching devoo */
-button:focus-visible,
-a:focus-visible,
-[role="button"]:focus-visible,
-[role="tab"]:focus-visible,
-[role="option"]:focus-visible {
-  outline: 2px solid var(--cindy-accent-blue);
-  outline-offset: 2px;
-}
-
-/* Devoo-aligned warm/dark checkerboard for transparent image previews */
+/* Neutral checkerboard for transparent image previews */
 .bg-checkerboard {
   background-color: var(--checker-a);
   background-image:
@@ -325,25 +402,25 @@ a:focus-visible,
   background-position: 0 0, 0 7px, 7px -7px, -7px 0;
 }
 
-/* Devoo floating clipboard dock helpers */
+/* Floating clipboard dock checkerboard helpers */
 .clip-checkerboard-dark {
-  background-color: #181818;
+  background-color: #151820;
   background-image:
-    linear-gradient(45deg, #232323 25%, transparent 25%),
-    linear-gradient(-45deg, #232323 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #232323 75%),
-    linear-gradient(-45deg, transparent 75%, #232323 75%);
+    linear-gradient(45deg, #1e222d 25%, transparent 25%),
+    linear-gradient(-45deg, #1e222d 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #1e222d 75%),
+    linear-gradient(-45deg, transparent 75%, #1e222d 75%);
   background-size: 14px 14px;
   background-position: 0 0, 0 7px, 7px -7px, -7px 0;
 }
 
 .clip-checkerboard-light {
-  background-color: #f1f1ec;
+  background-color: #f3f4f6;
   background-image:
-    linear-gradient(45deg, #e3e3dc 25%, transparent 25%),
-    linear-gradient(-45deg, #e3e3dc 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #e3e3dc 75%),
-    linear-gradient(-45deg, transparent 75%, #e3e3dc 75%);
+    linear-gradient(45deg, #e5e7eb 25%, transparent 25%),
+    linear-gradient(-45deg, #e5e7eb 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #e5e7eb 75%),
+    linear-gradient(-45deg, transparent 75%, #e5e7eb 75%);
   background-size: 14px 14px;
   background-position: 0 0, 0 7px, 7px -7px, -7px 0;
 }
@@ -395,6 +472,49 @@ a:focus-visible,
   animation: quickRunnerEnter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+@keyframes overlayFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.overlay-fade-animate {
+  animation: overlayFadeIn 160ms ease-out both;
+}
+
+@keyframes drawerSlideInRight {
+  from {
+    opacity: 0.72;
+    transform: translateX(28px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.drawer-slide-right-animate {
+  animation: drawerSlideInRight 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes popoverEnter {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.popover-animate {
+  animation: popoverEnter 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
 /* Compact Markdown typography for AI selection popup replies */
 .ai-md > *:first-child {
   margin-top: 0;
@@ -432,7 +552,7 @@ a:focus-visible,
   padding: 0.25em 0.75em;
   border-left: 2.5px solid var(--accent);
   color: var(--text-secondary);
-  background: var(--cindy-surface-hover-soft);
+  background: var(--bg-hover-soft);
   border-radius: 0 6px 6px 0;
 }
 .ai-md code {
@@ -440,7 +560,7 @@ a:focus-visible,
   font-size: 0.88em;
   padding: 0.1em 0.36em;
   border-radius: 5px;
-  background: var(--cindy-surface-chip);
+  background: var(--bg-chip);
 }
 .ai-md pre {
   margin: 0.5em 0;
@@ -469,7 +589,7 @@ a:focus-visible,
   text-align: left;
 }
 .ai-md th {
-  background: var(--cindy-surface-hover-soft);
+  background: var(--bg-hover-soft);
   font-weight: 600;
 }
 .ai-md hr {
@@ -493,7 +613,7 @@ a:focus-visible,
   animation: aiCaretBlink 0.9s linear infinite;
 }
 
-/* View Transitions circular reveal for theme toggle (from devoo) */
+/* View Transitions circular reveal for theme toggle */
 ::view-transition-old(root),
 ::view-transition-new(root) {
   animation: none;
@@ -538,7 +658,11 @@ a:focus-visible,
 
 @media (prefers-reduced-motion: reduce) {
   .animate-ping,
-  .animate-pulse {
+  .animate-pulse,
+  .overlay-fade-animate,
+  .drawer-slide-right-animate,
+  .popover-animate,
+  .quick-runner-animate {
     animation: none !important;
   }
 }

@@ -1,6 +1,6 @@
 use crate::commands;
 use std::collections::{HashMap, HashSet};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 #[cfg(any(target_os = "macos", test))]
@@ -219,7 +219,8 @@ fn trigger_shortcut_action(app: &AppHandle, action: &str) {
             let _ = app.emit("doraemon://trigger-action", "ocr");
         }
         "screen_translate" => {
-            let _ = app.emit("doraemon://trigger-action", "screen-translate");
+            let state = app.state::<crate::db::AppState>();
+            let _ = crate::translate_bridge::try_dispatch_to_chromium_extension(&state);
         }
         "pin_clipboard" => {
             let _ = commands::system::show_main_window_internal(app, Some("pin".to_string()));

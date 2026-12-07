@@ -14,7 +14,7 @@ import {
   Trash2,
   Wand2,
 } from "lucide-react";
-import { Badge, Button, CopyButton, ToolShell } from "@/components/ui";
+import { AlertBanner, Badge, Button, CopyButton, SegmentedControl, ToolShell } from "@/components/ui";
 import {
   jsonToTypeScript,
   parseJsonWithLocation,
@@ -75,7 +75,7 @@ function TreeNode({
   if ((isArr || isObj) && ancestors.has(value as object)) {
     return (
       <div
-        className="group flex items-center gap-1.5 rounded px-1.5 py-0.5 font-mono text-[12px] hover:bg-[var(--bg-subtle)]"
+        className="group flex items-center gap-1.5 rounded-md px-1.5 py-0.5 font-mono text-[12px] hover:bg-[var(--bg-hover)]"
         style={{ paddingLeft: `${depth * 14 + 18}px` }}
       >
         {label !== undefined && (
@@ -112,7 +112,7 @@ function TreeNode({
 
     return (
       <div
-        className="group flex items-baseline gap-1.5 rounded px-1.5 py-0.5 font-mono text-[12px] hover:bg-[var(--bg-subtle)]"
+        className="group flex items-baseline gap-1.5 rounded-md px-1.5 py-0.5 font-mono text-[12px] hover:bg-[var(--bg-hover)]"
         style={{ paddingLeft: `${depth * 14 + 18}px` }}
       >
         {label !== undefined && (
@@ -149,7 +149,7 @@ function TreeNode({
   return (
     <div>
       <div
-        className="flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[12px] hover:bg-[var(--bg-subtle)]"
+        className="flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[12px] hover:bg-[var(--bg-hover)]"
         style={{ paddingLeft: `${depth * 14 + 4}px` }}
       >
         <button
@@ -397,15 +397,15 @@ export default function JsonTool() {
       fullHeight
       actions={
         <>
-          <Button size="xs" onClick={handleFormatInput} disabled={!parsed.ok}>
+          <Button size="sm" onClick={handleFormatInput} disabled={!parsed.ok}>
             <Wand2 className="h-3.5 w-3.5" />
             格式化
           </Button>
-          <Button size="xs" onClick={handleMinifyInput} disabled={!parsed.ok}>
+          <Button size="sm" onClick={handleMinifyInput} disabled={!parsed.ok}>
             <Minimize2 className="h-3.5 w-3.5" />
             压缩
           </Button>
-          <Button size="xs" onClick={handleSortKeys} disabled={!parsed.ok}>
+          <Button size="sm" onClick={handleSortKeys} disabled={!parsed.ok}>
             <ArrowDownUp className="h-3.5 w-3.5" />
             键排序
           </Button>
@@ -416,14 +416,14 @@ export default function JsonTool() {
               setMinified(false);
             }}
             aria-label="缩进空格"
-            className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)] outline-none"
+            className="h-8 rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] pl-2.5 pr-8 text-[12px] font-medium text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] outline-none focus:border-[var(--accent)]"
           >
             <option value="2">2 空格</option>
             <option value="4">4 空格</option>
             <option value="tab">Tab</option>
           </select>
           <Button
-            size="xs"
+            size="sm"
             variant="ghost"
             onClick={() => {
               setInputFormat("json");
@@ -436,7 +436,7 @@ export default function JsonTool() {
             示例
           </Button>
           <Button
-            size="xs"
+            size="sm"
             variant="ghost"
             onClick={() => {
               setInput("");
@@ -451,7 +451,7 @@ export default function JsonTool() {
     >
       <div className="flex h-full flex-col gap-3 overflow-hidden">
         {/* JSONPath bar + validation status */}
-        <div className="flex flex-wrap items-center gap-2 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2 focus-within:border-[var(--accent)]">
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2 [box-shadow:var(--card-shadow)] transition-[border-color,box-shadow] duration-150 hover:border-[var(--border-strong)] focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
           <div className="flex min-w-[240px] flex-1 items-center gap-2">
             <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
             <input
@@ -465,7 +465,7 @@ export default function JsonTool() {
               <button
                 type="button"
                 onClick={() => setJsonPath("")}
-                className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 清除
               </button>
@@ -492,28 +492,25 @@ export default function JsonTool() {
         </div>
 
         {/* Two-pane workspace */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 lg:grid-cols-2">
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 md:grid-cols-2">
           {/* Input pane */}
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
-            <div className="flex items-center justify-between border-b border-[var(--border-color)] px-3 py-2">
-              <div className="flex items-center gap-1">
-                <span className="mr-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
+          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+              <div className="flex items-center gap-2">
+                <span className="text-[12px] font-semibold text-[var(--text-secondary)]">
                   输入
                 </span>
-                {(["json", "yaml", "toml"] as InputFormat[]).map((fmt) => (
-                  <button
-                    key={fmt}
-                    type="button"
-                    onClick={() => setInputFormat(fmt)}
-                    className={`rounded-md px-2 py-0.5 text-[11px] font-medium uppercase transition ${
-                      inputFormat === fmt
-                        ? "bg-[var(--accent)] text-white"
-                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
-                    }`}
-                  >
-                    {fmt}
-                  </button>
-                ))}
+                <SegmentedControl<InputFormat>
+                  size="xs"
+                  value={inputFormat}
+                  onChange={setInputFormat}
+                  ariaLabel="输入格式"
+                  options={[
+                    { value: "json", label: "JSON" },
+                    { value: "yaml", label: "YAML" },
+                    { value: "toml", label: "TOML" },
+                  ]}
+                />
               </div>
               <div className="flex items-center gap-1.5">
                 {inputFormat !== "json" && parsed.ok && (
@@ -532,43 +529,33 @@ export default function JsonTool() {
               className="min-h-0 flex-1 resize-none bg-transparent p-3.5 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
             />
             {!parsed.ok && !parsed.empty && (
-              <div className="border-t border-rose-500/20 bg-rose-500/8 px-3.5 py-2 font-mono text-[11.5px] text-rose-600 dark:text-rose-300">
+              <div className="border-t border-rose-500/25 bg-rose-500/10 px-3.5 py-2 font-mono text-[11.5px] text-rose-700 dark:text-rose-200">
                 {parsed.error}
               </div>
             )}
           </div>
 
           {/* Output pane */}
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-color)] px-3 py-2">
-              <div className="flex items-center gap-1">
-                {(
-                  [
-                    ["json", "JSON"],
-                    ["yaml", "YAML"],
-                    ["toml", "TOML"],
-                    ["typescript", "TypeScript"],
-                    ["tree", "Tree View"],
-                  ] as [OutputMode, string][]
-                ).map(([mode, label]) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    onClick={() => {
-                      setOutputMode(mode);
-                      if (mode !== "json") setMinified(false);
-                    }}
-                    className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
-                      outputMode === mode
-                        ? "bg-[var(--accent)] text-white"
-                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <div className="flex items-center gap-1.5">
+          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+              <SegmentedControl<OutputMode>
+                size="xs"
+                value={outputMode}
+                onChange={(mode) => {
+                  setOutputMode(mode);
+                  if (mode !== "json") setMinified(false);
+                }}
+                ariaLabel="输出格式"
+                className="flex-nowrap"
+                options={[
+                  { value: "json", label: "JSON" },
+                  { value: "yaml", label: "YAML" },
+                  { value: "toml", label: "TOML" },
+                  { value: "typescript", label: "TS", title: "TypeScript 类型定义" },
+                  { value: "tree", label: "树形", title: "Tree View 树形浏览" },
+                ]}
+              />
+              <div className="flex shrink-0 items-center gap-1.5">
                 {outputMode === "typescript" && (
                   <input
                     type="text"
@@ -576,7 +563,7 @@ export default function JsonTool() {
                     onChange={(e) => setRootTypeName(e.target.value)}
                     placeholder="Root"
                     title="根接口名称"
-                    className="w-20 rounded-md border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)] outline-none"
+                    className="h-7 w-24 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                   />
                 )}
                 {(outputMode === "json" || outputMode === "yaml" || outputMode === "toml") && (
@@ -597,16 +584,16 @@ export default function JsonTool() {
 
             {output.error ? (
               <div className="flex flex-1 items-start p-4">
-                <div className="w-full rounded-lg border border-amber-500/25 bg-amber-500/8 px-3.5 py-2.5 text-[12px] text-amber-700 dark:text-amber-300">
+                <AlertBanner tone="warning" className="w-full">
                   {output.error}
-                </div>
+                </AlertBanner>
               </div>
             ) : outputMode === "tree" && parsed.ok ? (
-              <div className="min-h-0 flex-1 overflow-auto p-3">
+              <div className="min-h-0 flex-1 overflow-auto p-3.5">
                 {output.warning && (
-                  <div className="mb-2.5 rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-[11.5px] text-amber-700 dark:text-amber-300">
+                  <AlertBanner tone="warning" className="mb-2.5">
                     {output.warning}
-                  </div>
+                  </AlertBanner>
                 )}
                 <p className="mb-2 text-[11px] text-[var(--text-muted)]">
                   提示：点击任意键名可自动填入上方 JSONPath 查询栏

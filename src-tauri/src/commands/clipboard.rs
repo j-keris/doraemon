@@ -1618,7 +1618,7 @@ pub async fn get_clipboard_app_icons(
             .map_err(|e| format!("渲染应用图标失败: {e}"))?;
 
             if let Ok(mut cache) = state.clipboard_app_icons.lock() {
-                if cache.len() > 256 {
+                if cache.len() > 512 {
                     cache.clear();
                 }
                 for (bid, icon) in rendered {

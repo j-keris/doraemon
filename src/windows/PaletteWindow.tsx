@@ -35,11 +35,11 @@ export default function PaletteWindow() {
   }, [hideWindow]);
 
   return (
-    <div className="flex h-screen w-screen flex-col bg-transparent p-3 select-none">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-transparent p-3 select-none">
       <CommandPaletteContent
         mode="window"
         onClose={() => void hideWindow()}
-        className="w-full"
+        className="w-full !bg-[var(--bg-glass)] backdrop-blur-[32px] backdrop-saturate-[160%]"
       />
       <ToastHost />
     </div>

@@ -14,7 +14,6 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
-  Languages,
   MessageSquare,
   Pencil,
   Pin,
@@ -640,19 +639,6 @@ export default function AiPopupWindow() {
     await api.openAiSettings().catch(() => {});
   };
 
-  const handleScreenTranslate = async () => {
-    if (!native) {
-      flashToast("整页截屏翻译需要在桌面端运行");
-      return;
-    }
-    await stopActiveStream();
-    try {
-      await api.quickScreenTranslate();
-    } catch (err) {
-      flashToast(`打开整页翻译失败: ${String(err)}`);
-    }
-  };
-
   const handlePasteReplace = async (text: string) => {
     if (!text) return;
     if (!native) {
@@ -696,13 +682,9 @@ export default function AiPopupWindow() {
       <div className="clip-dock-shell flex h-dvh w-full items-center justify-center overflow-hidden bg-transparent p-2 select-none">
         <div
           key={`bar-${openAnimKey}`}
-          className={`clip-dock-animate flex h-[38px] items-center gap-0.5 rounded-full border px-1.5 backdrop-blur-[28px] backdrop-saturate-[160%] ${
-            isDark
-              ? "border-white/14 bg-[rgba(28,28,28,0.95)] text-white/90 shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_10px_28px_rgba(0,0,0,0.52)]"
-              : "border-black/10 bg-[rgba(253,253,248,0.97)] text-black/88 shadow-[0_10px_26px_rgba(0,0,0,0.16),0_2px_6px_rgba(0,0,0,0.06)]"
-          }`}
+          className="clip-dock-animate flex h-[38px] items-center gap-0.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-glass)] px-1.5 text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-[28px] backdrop-saturate-[160%]"
         >
-          <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[#417CDD]">
+          <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-[var(--accent)]">
             <Sparkles className="h-3.5 w-3.5" />
           </span>
 
@@ -712,11 +694,7 @@ export default function AiPopupWindow() {
               type="button"
               onClick={() => void runPresetAction(preset.id)}
               title={`${preset.label} (⌘${preset.shortcutNum})`}
-              className={`inline-flex h-7 cursor-pointer items-center rounded-full px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
-                isDark
-                  ? "text-white/85 hover:bg-white/[0.11] hover:text-white active:bg-white/[0.16]"
-                  : "text-black/82 hover:bg-black/[0.065] hover:text-black active:bg-black/[0.10]"
-              }`}
+              className="inline-flex h-7 cursor-pointer items-center rounded-lg px-2.5 text-[11.5px] font-medium whitespace-nowrap text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:bg-[var(--bg-chip)]"
             >
               {preset.shortLabel}
             </button>
@@ -724,40 +702,22 @@ export default function AiPopupWindow() {
 
           <button
             type="button"
-            onClick={() => void handleScreenTranslate()}
-            title="自动截取当前屏并透明原位翻译"
-            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-emerald-500/14 px-2.5 text-[11.5px] font-medium whitespace-nowrap text-emerald-700 transition-colors hover:bg-emerald-500/22 dark:bg-emerald-500/22 dark:text-emerald-300 dark:hover:bg-emerald-500/32"
-          >
-            <Languages className="h-3 w-3" />
-            整页翻
-          </button>
-
-          <button
-            type="button"
             onClick={() => void expandToAsk()}
             title="打开自由提问面板"
-            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full bg-[#417CDD]/14 px-2.5 text-[11.5px] font-medium whitespace-nowrap text-[#2B59A8] transition-colors hover:bg-[#417CDD]/22 dark:bg-[#417CDD]/24 dark:text-[#7CA8F0] dark:hover:bg-[#417CDD]/32"
+            className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 text-[11.5px] font-medium whitespace-nowrap text-[var(--accent-text)] transition-colors hover:bg-[var(--accent)]/18"
           >
             <MessageSquare className="h-3 w-3" />
             提问
           </button>
 
-          <span
-            className={`mx-0.5 h-3.5 w-px shrink-0 ${
-              isDark ? "bg-white/12" : "bg-black/10"
-            }`}
-          />
+          <span className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--border-color)]" />
 
           <button
             type="button"
             onClick={() => void flashCopied(sourceText, "bar-copy", "已复制")}
             title="复制选中文本"
             aria-label="复制选中文本"
-            className={`inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${
-              isDark
-                ? "text-white/60 hover:bg-white/[0.10] hover:text-white"
-                : "text-black/55 hover:bg-black/[0.06] hover:text-black"
-            }`}
+            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             {copiedId === "bar-copy" ? (
               <Check className="h-3.5 w-3.5 text-emerald-500" />
@@ -771,11 +731,7 @@ export default function AiPopupWindow() {
             onClick={() => void hideWindow(false)}
             title="关闭 (Esc)"
             aria-label="关闭浮条"
-            className={`inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${
-              isDark
-                ? "text-white/45 hover:bg-white/[0.10] hover:text-white/90"
-                : "text-black/42 hover:bg-black/[0.06] hover:text-black/85"
-            }`}
+            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -784,23 +740,15 @@ export default function AiPopupWindow() {
     );
   }
 
-  // Expanded Cindy analysis & multi-turn follow-up panel
+  // Expanded AI analysis & multi-turn follow-up panel
   return (
     <div className="clip-dock-shell box-border flex h-dvh min-h-0 w-full flex-col overflow-hidden bg-transparent p-2 select-none">
       <div
         key={`panel-${openAnimKey}`}
-        className={`clip-dock-animate relative isolate flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-[20px] border backdrop-blur-[32px] backdrop-saturate-[160%] ${
-          isDark
-            ? "border-white/10 bg-[rgba(24,24,24,0.96)] text-white/90 shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_24px_60px_-15px_rgba(0,0,0,0.65),0_6px_20px_rgba(0,0,0,0.40)]"
-            : "border-black/[0.08] bg-[#F2F2ED] text-black/88 shadow-[0_24px_60px_-15px_rgba(0,0,0,0.24),0_6px_20px_rgba(0,0,0,0.08)]"
-        }`}
+        className="clip-dock-animate relative isolate flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[rgba(245,246,248,0.96)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-[32px] backdrop-saturate-[160%] dark:bg-[rgba(18,20,26,0.96)]"
       >
-        {/* Top Header + Action pills */}
-        <div
-          className={`flex shrink-0 flex-col gap-2 border-b px-3.5 pt-2.5 pb-2.5 ${
-            isDark ? "border-white/[0.08]" : "border-black/[0.08]"
-          }`}
-        >
+        {/* Top Header + Action buttons */}
+        <div className="flex shrink-0 flex-col gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-header-glass)] px-3.5 pt-2.5 pb-2.5">
           <div
             onMouseDown={handleDragMouseDown}
             className="flex h-7 cursor-default items-center justify-between gap-2"
@@ -822,16 +770,12 @@ export default function AiPopupWindow() {
                   className="h-3 w-3 cursor-pointer rounded-full border-none bg-[#FFBD2E] p-0 shadow-xs transition-all hover:brightness-85"
                 />
               </div>
-              <span className="inline-flex items-center gap-1 text-[12.5px] font-semibold tracking-[-0.01em]">
-                <Sparkles className="h-3.5 w-3.5 text-[#417CDD]" />
+              <span className="inline-flex items-center gap-1 text-[12.5px] font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+                <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
                 AI 划词分析
               </span>
               {sourceApp && (
-                <span
-                  className={`max-w-[100px] truncate rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                    isDark ? "bg-white/[0.07] text-white/55" : "bg-black/[0.055] text-black/52"
-                  }`}
-                >
+                <span className="max-w-[100px] truncate rounded-full bg-[var(--bg-chip)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
                   {sourceApp}
                 </span>
               )}
@@ -842,11 +786,7 @@ export default function AiPopupWindow() {
                 type="button"
                 onClick={() => void handleOpenSettings()}
                 title={`当前模型: ${modelName}（点击修改）`}
-                className={`max-w-[118px] cursor-pointer truncate rounded-full border px-2 py-0.5 font-mono text-[10px] transition-colors ${
-                  isDark
-                    ? "border-white/10 bg-white/[0.05] text-white/65 hover:border-white/20 hover:text-white/90"
-                    : "border-black/[0.08] bg-[#FDFDF8] text-black/62 hover:border-black/18 hover:text-black/88"
-                }`}
+                className="max-w-[118px] cursor-pointer truncate rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] [box-shadow:var(--btn-secondary-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] hover:text-[var(--text-primary)]"
               >
                 {modelName}
               </button>
@@ -862,11 +802,7 @@ export default function AiPopupWindow() {
                   }}
                   title="清空对话"
                   aria-label="清空对话"
-                  className={`inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-full transition-colors ${
-                    isDark
-                      ? "text-white/52 hover:bg-white/[0.08] hover:text-white/90"
-                      : "text-black/52 hover:bg-black/[0.06] hover:text-black/88"
-                  }`}
+                  className="inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   <Trash2 className="h-[12.5px] w-[12.5px]" />
                 </button>
@@ -877,11 +813,7 @@ export default function AiPopupWindow() {
                 onClick={() => void handleOpenSettings()}
                 title="AI 模型设置"
                 aria-label="AI 模型设置"
-                className={`inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-full transition-colors ${
-                  isDark
-                    ? "text-white/52 hover:bg-white/[0.08] hover:text-white/90"
-                    : "text-black/52 hover:bg-black/[0.06] hover:text-black/88"
-                }`}
+                className="inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <Settings className="h-[12.5px] w-[12.5px]" />
               </button>
@@ -892,12 +824,10 @@ export default function AiPopupWindow() {
                 title={isPinned ? "已固定（失焦不自动隐藏）" : "固定浮窗"}
                 aria-label="固定浮窗"
                 aria-pressed={isPinned}
-                className={`inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-full border transition-colors ${
+                className={`inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-lg border transition-colors ${
                   isPinned
-                    ? "border-[#417CDD] bg-[#417CDD] text-white shadow-xs"
-                    : isDark
-                      ? "border-transparent text-white/52 hover:bg-white/[0.08] hover:text-white/90"
-                      : "border-transparent text-black/52 hover:bg-black/[0.06] hover:text-black/88"
+                    ? "border-[var(--cta-bg)] bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)]"
+                    : "border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
                 <Pin className={`h-[12px] w-[12px] ${isPinned ? "fill-current" : ""}`} />
@@ -905,42 +835,35 @@ export default function AiPopupWindow() {
             </div>
           </div>
 
-          {/* Preset action pills */}
+          {/* Preset action switcher */}
           <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto py-0.5">
             {AI_ACTION_PRESETS.map((preset) => {
               const active = activeAction === preset.id;
+              const isExplain = preset.id === "explain";
               return (
                 <button
                   key={preset.id}
                   type="button"
                   onClick={() => void runPresetAction(preset.id)}
                   title={`${preset.label} (⌘${preset.shortcutNum})`}
-                  className={`inline-flex h-6.5 shrink-0 cursor-pointer items-center gap-1 rounded-full px-3 text-[11.5px] font-semibold whitespace-nowrap transition-all ${
+                  className={`inline-flex h-6.5 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-all ${
                     active
-                      ? isDark
-                        ? "shadow-xs ring-1 ring-white/15"
-                        : "shadow-xs ring-1 ring-black/10"
-                      : "opacity-88 hover:opacity-100"
+                      ? isExplain
+                        ? "bg-[var(--cta-bg)] font-semibold text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)]"
+                        : "font-semibold shadow-xs ring-1 ring-inset ring-black/8 dark:ring-white/14"
+                      : "bg-[var(--bg-chip)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   }`}
-                  style={{
-                    backgroundColor: active
-                      ? isDark
-                        ? preset.badgeBgDark
-                        : preset.badgeBgLight
-                      : isDark
-                        ? "rgba(255, 255, 255, 0.06)"
-                        : "rgba(0, 0, 0, 0.048)",
-                    color: active
-                      ? isDark
-                        ? preset.badgeTextDark
-                        : preset.badgeTextLight
-                      : isDark
-                        ? "rgba(255, 255, 255, 0.72)"
-                        : "rgba(0, 0, 0, 0.68)",
-                  }}
+                  style={
+                    active && !isExplain
+                      ? {
+                          backgroundColor: isDark ? preset.badgeBgDark : preset.badgeBgLight,
+                          color: isDark ? preset.badgeTextDark : preset.badgeTextLight,
+                        }
+                      : undefined
+                  }
                 >
                   <span>{preset.label}</span>
-                  <span className="font-mono text-[9.5px] opacity-55">
+                  <span className="font-mono text-[9.5px] opacity-60">
                     ⌘{preset.shortcutNum}
                   </span>
                 </button>
@@ -961,13 +884,7 @@ export default function AiPopupWindow() {
         >
           {/* Missing API key notice */}
           {missingKey && (
-            <div
-              className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[11.5px] ${
-                isDark
-                  ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
-                  : "border-amber-500/30 bg-amber-500/10 text-amber-800"
-              }`}
-            >
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-200">
               <span className="flex items-center gap-1.5">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 尚未配置 API Key（本地 Ollama/代理可留空）
@@ -975,7 +892,7 @@ export default function AiPopupWindow() {
               <button
                 type="button"
                 onClick={() => void handleOpenSettings()}
-                className="shrink-0 cursor-pointer rounded-full bg-[#417CDD] px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[#5289E3]"
+                className="shrink-0 cursor-pointer rounded-lg bg-[var(--cta-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] transition hover:bg-[var(--cta-bg-hover)]"
               >
                 去配置
               </button>
@@ -983,15 +900,9 @@ export default function AiPopupWindow() {
           )}
 
           {/* Source snippet card */}
-          <div
-            className={`rounded-[14px] border px-3 py-2.5 ${
-              isDark
-                ? "border-white/[0.08] bg-[#1F1F1F]"
-                : "border-black/[0.08] bg-[#FDFDF8] shadow-2xs"
-            }`}
-          >
+          <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-2.5 [box-shadow:var(--card-shadow)]">
             <div className="mb-1 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-[10.5px] font-medium opacity-55">
+              <div className="flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--text-muted)]">
                 <span>选中文本</span>
                 {charCount > 0 && <span className="font-mono tabular-nums">{charCount} 字</span>}
                 {truncated && <span className="text-amber-500">· 已截断</span>}
@@ -1002,11 +913,7 @@ export default function AiPopupWindow() {
                     type="button"
                     onClick={() => void flashCopied(sourceText, "src", "已复制原文")}
                     title="复制原文"
-                    className={`inline-flex h-5.5 cursor-pointer items-center gap-0.5 rounded-full px-1.5 text-[10.5px] transition-colors ${
-                      isDark
-                        ? "text-white/55 hover:bg-white/[0.08] hover:text-white/90"
-                        : "text-black/52 hover:bg-black/[0.05] hover:text-black/85"
-                    }`}
+                    className="inline-flex h-5.5 cursor-pointer items-center gap-0.5 rounded-md px-1.5 text-[10.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
                     {copiedId === "src" ? (
                       <Check className="h-3 w-3 text-emerald-500" />
@@ -1019,12 +926,10 @@ export default function AiPopupWindow() {
                   type="button"
                   onClick={() => setEditingSource((v) => !v)}
                   title={editingSource ? "完成编辑" : "编辑原文"}
-                  className={`inline-flex h-5.5 cursor-pointer items-center gap-0.5 rounded-full px-1.5 text-[10.5px] transition-colors ${
+                  className={`inline-flex h-5.5 cursor-pointer items-center gap-0.5 rounded-md px-1.5 text-[10.5px] transition-colors ${
                     editingSource
-                      ? "bg-[#417CDD]/18 text-[#417CDD] dark:text-[#7CA8F0]"
-                      : isDark
-                        ? "text-white/55 hover:bg-white/[0.08] hover:text-white/90"
-                        : "text-black/52 hover:bg-black/[0.05] hover:text-black/85"
+                      ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                      : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   }`}
                 >
                   <Pencil className="h-3 w-3" />
@@ -1033,11 +938,7 @@ export default function AiPopupWindow() {
                   <button
                     type="button"
                     onClick={() => setSourceExpanded((v) => !v)}
-                    className={`inline-flex h-5.5 cursor-pointer items-center rounded-full px-1 text-[10.5px] transition-colors ${
-                      isDark
-                        ? "text-white/55 hover:bg-white/[0.08] hover:text-white/90"
-                        : "text-black/52 hover:bg-black/[0.05] hover:text-black/85"
-                    }`}
+                    className="inline-flex h-5.5 cursor-pointer items-center rounded-md px-1 text-[10.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
                     {sourceExpanded ? (
                       <ChevronUp className="h-3.5 w-3.5" />
@@ -1058,17 +959,13 @@ export default function AiPopupWindow() {
                 }}
                 rows={3}
                 placeholder="粘贴或输入待分析的文本，然后点上方动作（⌘1–5）或直接下方提问…"
-                className={`w-full resize-y rounded-lg border px-2.5 py-2 text-[12px] leading-relaxed outline-none ${
-                  isDark
-                    ? "border-white/10 bg-[#181818] text-white/90 placeholder:text-white/35 focus:border-[#417CDD]"
-                    : "border-black/[0.08] bg-[#FAFAF5] text-black/88 placeholder:text-black/38 focus:border-[#417CDD]"
-                }`}
+                className="w-full resize-y rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-2 text-[12px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
               />
             ) : (
               <p
-                className={`m-0 text-[12px] leading-relaxed whitespace-pre-wrap break-words ${
+                className={`m-0 text-[12px] leading-relaxed whitespace-pre-wrap break-words text-[var(--text-secondary)] ${
                   sourceExpanded ? "max-h-48 overflow-y-auto" : "line-clamp-3"
-                } ${isDark ? "text-white/76" : "text-black/74"}`}
+                }`}
               >
                 {sourceText.trim() || "未检测到选中文本，点右上角编辑图标或直接在下方输入问题。"}
               </p>
@@ -1078,17 +975,13 @@ export default function AiPopupWindow() {
           {/* Empty state hint before first action */}
           {turns.length === 0 ? (
             <div className="flex flex-col items-center justify-center px-4 py-10 text-center">
-              <div
-                className={`mb-2.5 flex h-10 w-10 items-center justify-center rounded-full ${
-                  isDark ? "bg-white/[0.06] text-[#7CA8F0]" : "bg-[#417CDD]/10 text-[#417CDD]"
-                }`}
-              >
+              <div className="mb-2.5 flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]">
                 <Sparkles className="h-5 w-5" />
               </div>
-              <p className={`text-[13px] font-medium ${isDark ? "text-white/84" : "text-black/82"}`}>
+              <p className="text-[13px] font-medium text-[var(--text-primary)]">
                 选择一个动作开始分析，或在下方自由提问
               </p>
-              <p className={`mt-1 text-[11.5px] ${isDark ? "text-white/44" : "text-black/46"}`}>
+              <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">
                 支持 ⌘1–⌘5 快捷切换动作 · 流式输出 · Esc 停止/关闭
               </p>
             </div>
@@ -1098,7 +991,7 @@ export default function AiPopupWindow() {
                 if (turn.role === "user") {
                   return (
                     <div key={turn.id} className="flex justify-end">
-                      <div className="max-w-[85%] rounded-[14px] rounded-br-[5px] bg-[#417CDD] px-3 py-2 text-[12.5px] leading-relaxed whitespace-pre-wrap break-words text-white shadow-2xs">
+                      <div className="max-w-[85%] rounded-xl rounded-br-[4px] bg-[var(--cta-bg)] px-3 py-2 text-[12.5px] leading-relaxed whitespace-pre-wrap break-words text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)]">
                         {turn.content}
                       </div>
                     </div>
@@ -1112,29 +1005,19 @@ export default function AiPopupWindow() {
                 return (
                   <div
                     key={turn.id}
-                    className={`rounded-[14px] border px-3.5 py-2.5 ${
-                      isDark
-                        ? "border-white/[0.09] bg-[#1F1F1F]"
-                        : "border-black/[0.08] bg-[#FDFDF8] shadow-2xs"
-                    }`}
+                    className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2.5 [box-shadow:var(--card-shadow)]"
                   >
                     {turn.displayLabel && (
-                      <div className="mb-1.5 flex items-center justify-between text-[10.5px] font-medium opacity-55">
+                      <div className="mb-1.5 flex items-center justify-between text-[10.5px] font-medium text-[var(--text-muted)]">
                         <span>{turn.displayLabel}</span>
-                        {isStreaming && <span className="text-[#417CDD]">生成中…</span>}
+                        {isStreaming && <span className="text-[var(--accent)]">生成中…</span>}
                         {turn.status === "aborted" && <span>已停止</span>}
                       </div>
                     )}
 
                     {/* Collapsible reasoning content for thinking models */}
                     {turn.reasoning && (
-                      <div
-                        className={`mb-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
-                          isDark
-                            ? "border-white/[0.07] bg-white/[0.03] text-white/55"
-                            : "border-black/[0.06] bg-black/[0.025] text-black/55"
-                        }`}
-                      >
+                      <div className="mb-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
                         <button
                           type="button"
                           onClick={() =>
@@ -1167,8 +1050,8 @@ export default function AiPopupWindow() {
                         onClick={handleMarkdownClick}
                       />
                     ) : isStreaming ? (
-                      <div className="flex items-center gap-1.5 py-1 text-[12px] opacity-55">
-                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#417CDD]" />
+                      <div className="flex items-center gap-1.5 py-1 text-[12px] text-[var(--text-muted)]">
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
                         <span>正在思考…</span>
                       </div>
                     ) : null}
@@ -1182,20 +1065,12 @@ export default function AiPopupWindow() {
 
                     {/* Per-reply action bar */}
                     {!isStreaming && (turn.content || turn.status === "error") && (
-                      <div
-                        className={`mt-2 flex flex-wrap items-center justify-end gap-1 border-t pt-2 ${
-                          isDark ? "border-white/[0.06]" : "border-black/[0.05]"
-                        }`}
-                      >
+                      <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5 border-t border-[var(--border-subtle)] pt-2">
                         {turn.content && (
                           <button
                             type="button"
                             onClick={() => void flashCopied(turn.content, turn.id, "已复制回答")}
-                            className={`inline-flex h-6 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors ${
-                              isDark
-                                ? "bg-white/[0.06] text-white/75 hover:bg-white/[0.11] hover:text-white"
-                                : "bg-black/[0.045] text-black/72 hover:bg-black/[0.08] hover:text-black"
-                            }`}
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] hover:text-[var(--text-primary)]"
                           >
                             {copiedId === turn.id ? (
                               <Check className="h-3 w-3 text-emerald-500" />
@@ -1210,11 +1085,7 @@ export default function AiPopupWindow() {
                             type="button"
                             onClick={() => void handlePasteReplace(turn.content)}
                             title="粘贴到刚才的应用（若仍处于选中状态则直接替换）"
-                            className={`inline-flex h-6 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors ${
-                              isDark
-                                ? "bg-[#417CDD]/20 text-[#7CA8F0] hover:bg-[#417CDD]/30"
-                                : "bg-[#417CDD]/12 text-[#2B59A8] hover:bg-[#417CDD]/20"
-                            }`}
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 text-[11px] font-medium text-[var(--accent-text)] transition-colors hover:bg-[var(--accent)]/20"
                           >
                             <Send className="h-2.5 w-2.5" />
                             粘贴替换
@@ -1224,11 +1095,7 @@ export default function AiPopupWindow() {
                           <button
                             type="button"
                             onClick={() => void handleRetryLast()}
-                            className={`inline-flex h-6 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors ${
-                              isDark
-                                ? "text-white/55 hover:bg-white/[0.08] hover:text-white/90"
-                                : "text-black/52 hover:bg-black/[0.06] hover:text-black/85"
-                            }`}
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                           >
                             <RotateCcw className="h-2.5 w-2.5" />
                             重试
@@ -1244,18 +1111,8 @@ export default function AiPopupWindow() {
         </div>
 
         {/* Bottom follow-up composer */}
-        <div
-          className={`shrink-0 border-t px-3.5 py-2.5 ${
-            isDark ? "border-white/[0.08] bg-[#181818]/90" : "border-black/[0.08] bg-[#EAEAE4]/65"
-          }`}
-        >
-          <div
-            className={`flex items-end gap-2 rounded-[16px] border px-3 py-1.5 transition-colors ${
-              isDark
-                ? "border-white/[0.11] bg-[#1F1F1F] focus-within:border-[#417CDD]"
-                : "border-black/[0.09] bg-[#FDFDF8] focus-within:border-[#417CDD]"
-            }`}
-          >
+        <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/75 px-3.5 py-2.5">
+          <div className="flex items-end gap-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-1.5 transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_2px_var(--accent-soft)]">
             <textarea
               ref={inputRef}
               value={followUp}
@@ -1267,18 +1124,14 @@ export default function AiPopupWindow() {
                   ? "继续追问… (Enter 发送 / Shift+Enter 换行)"
                   : "输入自定义问题… (Enter 发送)"
               }
-              className={`max-h-24 min-h-[24px] flex-1 resize-none border-none bg-transparent py-0.5 text-[12.5px] leading-relaxed outline-none ${
-                isDark
-                  ? "text-white/90 placeholder:text-white/38"
-                  : "text-black/88 placeholder:text-black/40"
-              }`}
+              className="max-h-24 min-h-[24px] flex-1 resize-none border-none bg-transparent py-0.5 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
             />
             {streamingReqId ? (
               <button
                 type="button"
                 onClick={() => void stopActiveStream()}
                 title="停止生成 (Esc)"
-                className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full bg-rose-500 px-2.5 text-[11px] font-medium text-white transition hover:bg-rose-600"
+                className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-rose-500 px-2.5 text-[11px] font-medium text-white transition hover:bg-rose-600"
               >
                 <Square className="h-2.5 w-2.5 fill-current" />
                 停止
@@ -1290,7 +1143,7 @@ export default function AiPopupWindow() {
                 onClick={() => void handleSendFollowUp()}
                 title="发送 (Enter)"
                 aria-label="发送"
-                className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#417CDD] text-white transition hover:bg-[#5289E3] active:bg-[#356CC7] disabled:cursor-not-allowed disabled:opacity-35"
+                className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] transition hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)] disabled:cursor-not-allowed disabled:opacity-35"
               >
                 <ArrowUp className="h-3.5 w-3.5" strokeWidth={2.4} />
               </button>
@@ -1301,7 +1154,7 @@ export default function AiPopupWindow() {
         {/* Inline transient toast */}
         {toastMsg && (
           <div className="pointer-events-none absolute right-0 bottom-14 left-0 flex justify-center">
-            <span className="rounded-full border border-white/12 bg-[#1F1F1F]/95 px-3 py-1 text-[11px] font-medium text-white/92 shadow-lg backdrop-blur-md">
+            <span className="rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)]/95 px-3 py-1 text-[11px] font-medium text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-md">
               {toastMsg}
             </span>
           </div>

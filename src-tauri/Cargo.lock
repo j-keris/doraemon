@@ -996,6 +996,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "crc32fast",
+ "futures-core",
  "gif 0.13.3",
  "globset",
  "hex",

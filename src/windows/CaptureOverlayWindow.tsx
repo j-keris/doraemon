@@ -19,7 +19,6 @@ import {
   Droplet,
   Grid2x2,
   Highlighter,
-  Languages,
   ListOrdered,
   Minus,
   Pencil,
@@ -33,7 +32,6 @@ import {
   X,
 } from "lucide-react";
 import { api, copyImageDataUrl, copyText, isTauri, pickSavePath } from "@/lib/tauri";
-import { useAppStore } from "@/store/useAppStore";
 import type { CaptureRect, CaptureSnapshot, DetectedWindow, ToolId } from "@/types/tools";
 import {
   DEVOO_ANNOTATION_COLORS,
@@ -375,38 +373,38 @@ function makeBrowserDemoSnapshot(displayLabel: string): CaptureSnapshot {
     id: 103,
     pid: 1003,
     owner: "Palette",
-    title: "Cindy Swatches",
+    title: "Studio Swatches",
     x: Math.round(w * 0.14),
     y: Math.round(h * 0.54),
     width: Math.round(w * 0.38),
     height: Math.round(h * 0.2),
   };
 
-  ctx.fillStyle = "#f2f2ed";
+  ctx.fillStyle = "#f5f6f8";
   ctx.fillRect(win1.x, win1.y, win1.width, win1.height);
-  ctx.fillStyle = "#eaeae4";
+  ctx.fillStyle = "#eceef2";
   ctx.fillRect(win1.x, win1.y, win1.width, 40);
-  ctx.fillStyle = "#18181b";
+  ctx.fillStyle = "#111318";
   ctx.font = "600 18px -apple-system, sans-serif";
-  ctx.fillText("Doraemon 截图预览画布（Devoo 样式 · 吸附 / 滚轮切层级 / 放大镜）", win1.x + 24, win1.y + 92);
-  ctx.fillStyle = "#52525b";
+  ctx.fillText("Doraemon 截图预览画布（吸附 / 滚轮切层级 / 放大镜）", win1.x + 24, win1.y + 92);
+  ctx.fillStyle = "#4b5262";
   ctx.font = "14px -apple-system, sans-serif";
   ctx.fillText("Alt 临时取消吸附 · C 复制色值 · R 重复上次区域 · 方向键微调", win1.x + 24, win1.y + 124);
 
-  ctx.fillStyle = "#fdfdf8";
+  ctx.fillStyle = "#ffffff";
   ctx.fillRect(win3.x, win3.y, win3.width, win3.height);
-  const colors = ["#FF3B30", "#FFCC00", "#34C759", "#007AFF", "#000000", "#FFFFFF"];
+  const colors = ["#FF3B30", "#FFCC00", "#34C759", "#3B82F6", "#12141A", "#FFFFFF"];
   const sw = Math.floor((win3.width - 40) / colors.length) - 8;
   colors.forEach((hex, i) => {
     ctx.fillStyle = hex;
     ctx.fillRect(win3.x + 20 + i * (sw + 8), win3.y + 24, sw, Math.max(36, win3.height - 48));
   });
 
-  ctx.fillStyle = "#181818";
+  ctx.fillStyle = "#12141a";
   ctx.fillRect(win2.x, win2.y, win2.width, win2.height);
-  ctx.fillStyle = "#262626";
+  ctx.fillStyle = "#191c24";
   ctx.fillRect(win2.x, win2.y, win2.width, 32);
-  ctx.fillStyle = "#56b3a8";
+  ctx.fillStyle = "#7db4ff";
   ctx.font = "13px monospace";
   ctx.fillText("$ pnpm tauri dev", win2.x + 18, win2.y + 66);
   ctx.fillStyle = "#e4e4e7";
@@ -456,15 +454,13 @@ function mockDemoElements(win: DetectedWindow, pt: Point): CaptureRect[] {
   return out;
 }
 
-/** Custom lightweight CSS tooltip matching devoo ScreenshotToolbar.tsx */
+/** Custom lightweight CSS tooltip for Deep Graphite HUD */
 function CssTooltip({
   label,
-  isDark,
   placeBelow = false,
   children,
 }: {
   label: string;
-  isDark: boolean;
   placeBelow?: boolean;
   children: ReactNode;
 }) {
@@ -473,12 +469,8 @@ function CssTooltip({
       {children}
       <span
         role="tooltip"
-        className={`pointer-events-none absolute left-1/2 z-40 -translate-x-1/2 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] leading-[1.35] shadow-md opacity-0 transition-opacity duration-150 delay-200 ${
+        className={`pointer-events-none absolute left-1/2 z-40 -translate-x-1/2 whitespace-nowrap rounded-lg border border-white/12 bg-[#161921]/95 px-2 py-0.5 text-[11px] leading-[1.35] text-[#f1f3f7] shadow-[0_8px_24px_rgba(0,0,0,0.48)] backdrop-blur-md opacity-0 transition-opacity duration-150 delay-200 ${
           placeBelow ? "top-full mt-1.5" : "bottom-full mb-1.5"
-        } ${
-          isDark
-            ? "border border-white/12 bg-[#141414]/95 text-white/90"
-            : "border border-black/10 bg-[#1F1F1E]/95 text-white/95"
         }`}
       >
         {label}
@@ -491,7 +483,6 @@ function ToolbarIconButton({
   label,
   active = false,
   disabled = false,
-  isDark,
   placeBelow = false,
   onClick,
   children,
@@ -499,13 +490,12 @@ function ToolbarIconButton({
   label: string;
   active?: boolean;
   disabled?: boolean;
-  isDark: boolean;
   placeBelow?: boolean;
   onClick: () => void;
   children: ReactNode;
 }) {
   return (
-    <CssTooltip label={label} isDark={isDark} placeBelow={placeBelow}>
+    <CssTooltip label={label} placeBelow={placeBelow}>
       <button
         type="button"
         aria-label={label}
@@ -513,20 +503,14 @@ function ToolbarIconButton({
         aria-disabled={disabled || undefined}
         onMouseDown={(e) => e.preventDefault()}
         onClick={disabled ? undefined : onClick}
-        className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#417CDD] ${
+        className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#3B82F6] ${
           active
-            ? isDark
-              ? "bg-white/12 text-[#EEEEEE]"
-              : "bg-black/[0.08] text-[#1F1F1E]"
-            : isDark
-              ? "bg-transparent text-white/55"
-              : "bg-transparent text-black/56"
+            ? "bg-[#3B82F6]/22 text-[#7DB4FF] ring-1 ring-inset ring-[#3B82F6]/40"
+            : "bg-transparent text-[#a0a8b8]"
         } ${
           disabled
             ? "cursor-default opacity-35"
-            : isDark
-              ? "cursor-pointer hover:bg-white/[0.06] hover:text-white/85"
-              : "cursor-pointer hover:bg-black/[0.05] hover:text-black/88"
+            : "cursor-pointer hover:bg-white/[0.08] hover:text-[#f1f3f7]"
         }`}
       >
         {children}
@@ -535,8 +519,8 @@ function ToolbarIconButton({
   );
 }
 
-const ToolbarDivider = ({ isDark }: { isDark: boolean }) => (
-  <span className={`mx-1 h-4 w-px shrink-0 ${isDark ? "bg-white/10" : "bg-black/[0.08]"}`} />
+const ToolbarDivider = () => (
+  <span className="mx-1 h-4 w-px shrink-0 bg-white/12" />
 );
 
 interface MagnifierTrackerHandle {
@@ -552,7 +536,6 @@ const MagnifierTracker = memo(
     MagnifierTrackerHandle,
     {
       active: boolean;
-      isDark: boolean;
       colorMode: boolean;
       frame: HTMLCanvasElement | null;
       frameData: ImageData | null;
@@ -561,7 +544,7 @@ const MagnifierTracker = memo(
       scaleFactor: number;
     }
   >(function MagnifierTracker(
-    { active, isDark, colorMode, frame, frameData, frameVersion, viewport, scaleFactor },
+    { active, colorMode, frame, frameData, frameVersion, viewport, scaleFactor },
     ref,
   ) {
     const [point, setPoint] = useState<Point | null>(null);
@@ -653,42 +636,32 @@ const MagnifierTracker = memo(
 
     return (
       <div
-        className={`pointer-events-none fixed z-30 overflow-hidden rounded-xl border shadow-lg ${
-          isDark
-            ? "border-white/10 bg-[#1F1F1F]/95 text-white/82"
-            : "border-black/[0.08] bg-[#FDFDF8]/95 text-black/88"
-        }`}
+        className="pointer-events-none fixed z-30 overflow-hidden rounded-xl border border-white/12 bg-[#161921]/95 text-[#f1f3f7] shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_16px_40px_-8px_rgba(0,0,0,0.68)] backdrop-blur-xl"
         style={{ left, top, width }}
       >
         <canvas ref={canvasRef} style={{ width: MAG_VIEW, height: MAG_VIEW, display: "block" }} />
-        <div
-          className={`flex flex-col gap-0.5 border-t px-2 py-1.5 font-mono text-[11px] leading-[1.35] tabular-nums ${
-            isDark ? "border-white/10" : "border-black/[0.08]"
-          }`}
-        >
-          <div className={isDark ? "text-white/55" : "text-black/56"}>
+        <div className="flex flex-col gap-0.5 border-t border-white/10 px-2 py-1.5 font-mono text-[11px] leading-[1.35] tabular-nums">
+          <div className="text-[#a0a8b8]">
             {Math.floor(effectivePoint.x * scaleFactor)}, {Math.floor(effectivePoint.y * scaleFactor)}
           </div>
           <div className="flex items-center gap-1.5">
             <span
-              className={`inline-block h-3 w-3 shrink-0 rounded-sm border ${
-                isDark ? "border-white/20" : "border-black/15"
-              }`}
+              className="inline-block h-3 w-3 shrink-0 rounded-[4px] border border-white/20"
               style={{ background: sampled ? hex : "transparent" }}
             />
-            <span className="font-semibold">{hex}</span>
+            <span className="font-semibold text-[#f1f3f7]">{hex}</span>
           </div>
           {colorMode && sampled ? (
             <>
-              <div className={`truncate text-[9.5px] ${isDark ? "text-white/58" : "text-black/58"}`}>
+              <div className="truncate text-[9.5px] text-[#a0a8b8]">
                 rgb({sampled.color.r},{sampled.color.g},{sampled.color.b})
               </div>
-              <div className={`truncate text-[9px] ${isDark ? "text-white/40" : "text-black/44"}`}>
+              <div className="truncate text-[9px] text-[#6e7789]">
                 {rgbToHsl(sampled.color)}
               </div>
             </>
           ) : (
-            <div className={`font-sans text-[10px] ${isDark ? "text-white/40" : "text-black/44"}`}>
+            <div className="font-sans text-[10px] text-[#6e7789]">
               按 C 复制色值
             </div>
           )}
@@ -715,10 +688,9 @@ export default function CaptureOverlayWindow({
   mode,
   displayLabel,
 }: {
-  mode: "screenshot" | "color" | "ocr" | "translate" | "qr";
+  mode: "screenshot" | "color" | "ocr" | "qr";
   displayLabel?: string;
 }) {
-  const isDark = useAppStore((s) => s.resolvedTheme === "dark");
   const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
   const modLabel = isMac ? "⌘" : "Ctrl+";
   const resolvedLabel = displayLabel || "capture-0";
@@ -910,7 +882,6 @@ export default function CaptureOverlayWindow({
         snap.mode === "screenshot" ||
         snap.mode === "color" ||
         snap.mode === "ocr" ||
-        snap.mode === "translate" ||
         snap.mode === "qr"
       ) {
         setActiveMode(snap.mode);
@@ -1330,7 +1301,7 @@ export default function CaptureOverlayWindow({
   );
 
   const runAction = useCallback(
-    async (action: "copy" | "save" | "pin" | "ocr" | "translate" | "qr", rectOverride?: Rect) => {
+    async (action: "copy" | "save" | "pin" | "ocr" | "qr", rectOverride?: Rect) => {
       const rect = rectOverride ?? selection;
       if (!rect || rect.w < MIN_SELECTION || rect.h < MIN_SELECTION || busy) return;
       const list = commitEditing();
@@ -1385,20 +1356,6 @@ export default function CaptureOverlayWindow({
         } else if (action === "ocr") {
           await emitHandoffAndOpen("ocr", { imageDataUrl: cropped.dataUrl });
           await closeOverlay(false);
-        } else if (action === "translate") {
-          if (isTauri()) {
-            await api.createScreenTranslateWindow({
-              imageDataUrl: cropped.dataUrl,
-              x: (snapshot?.displayX ?? 0) + rect.x,
-              y: (snapshot?.displayY ?? 0) + rect.y,
-              width: Math.max(1, rect.w),
-              height: Math.max(1, rect.h),
-            });
-            await closeOverlay(false);
-          } else {
-            flashStatus("已启动原位翻译（桌面端会弹出覆盖浮窗）");
-            setBusy(false);
-          }
         } else if (action === "qr") {
           await emitHandoffAndOpen("qrcode", { imageDataUrl: cropped.dataUrl });
           await closeOverlay(false);
@@ -1417,8 +1374,6 @@ export default function CaptureOverlayWindow({
       flashStatus,
       resolvedLabel,
       selection,
-      snapshot?.displayX,
-      snapshot?.displayY,
     ],
   );
 
@@ -1466,7 +1421,6 @@ export default function CaptureOverlayWindow({
       setSelection(normalized);
       notifySelectionStarted();
       if (activeMode === "ocr") void runAction("ocr", normalized);
-      else if (activeMode === "translate") void runAction("translate", normalized);
       else if (activeMode === "qr") void runAction("qr", normalized);
     },
     [activeMode, notifySelectionStarted, runAction, snapshot?.scaleFactor, viewport],
@@ -1624,11 +1578,6 @@ export default function CaptureOverlayWindow({
       if (!mod && !e.altKey && !e.shiftKey && k === "o") {
         e.preventDefault();
         void runAction("ocr");
-        return;
-      }
-      if (!mod && !e.altKey && !e.shiftKey && k === "g") {
-        e.preventDefault();
-        void runAction("translate");
         return;
       }
       if (!mod && !e.altKey && !e.shiftKey && k === "q") {
@@ -1926,7 +1875,6 @@ export default function CaptureOverlayWindow({
       const norm = normalizeSelectionToPixelGrid(selection, viewport, scale) ?? selection;
       setSelection(norm);
       if (activeMode === "ocr") void runAction("ocr", norm);
-      else if (activeMode === "translate") void runAction("translate", norm);
       else if (activeMode === "qr") void runAction("qr", norm);
     } else if (current.kind === "move" || current.kind === "resize") {
       if (selection) {
@@ -2048,12 +1996,10 @@ export default function CaptureOverlayWindow({
         : "stroke";
   const showStyleColors = styleTool !== null && styleTool !== "mosaic" && styleTool !== "blur";
 
-  const surfaceClass = isDark
-    ? "border-white/10 bg-[#1F1F1F]/95 text-white/82"
-    : "border-black/[0.08] bg-[#FDFDF8]/95 text-black/88";
-  const pillSurfaceClass = isDark
-    ? "border-white/10 bg-[#1F1F1F]/90 text-white/82"
-    : "border-black/[0.08] bg-[#FDFDF8]/90 text-black/88";
+  const surfaceClass =
+    "border-white/12 bg-[#161921]/94 text-[#f1f3f7] shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_18px_44px_-10px_rgba(0,0,0,0.68)] backdrop-blur-xl";
+  const pillSurfaceClass =
+    "border-white/12 bg-[#161921]/92 text-[#f1f3f7] shadow-[0_10px_28px_-6px_rgba(0,0,0,0.58)] backdrop-blur-md";
 
   const frameReady = Boolean(snapshot && (!snapshot.dataUrl || frameReadyUrl === snapshot.dataUrl));
 
@@ -2188,10 +2134,10 @@ export default function CaptureOverlayWindow({
           );
         })()}
 
-      {/* Compact theme-aware physical dimension badge (matches devoo RegionScreenshotOverlay) */}
+      {/* Compact Deep Graphite physical dimension badge */}
       {snapshot && sizeLabel && highlight && (
         <div
-          className={`pointer-events-none absolute rounded-lg border px-2 py-0.5 font-mono text-[11px] shadow-md tabular-nums ${pillSurfaceClass}`}
+          className={`pointer-events-none absolute rounded-lg border px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums ${pillSurfaceClass}`}
           style={{
             left: Math.max(8, Math.min(highlight.x, viewport.w - 120)),
             top: sizeLabelTop,
@@ -2201,25 +2147,17 @@ export default function CaptureOverlayWindow({
         </div>
       )}
 
-      {/* Minimal top instruction pill */}
+      {/* Minimal top instruction bar */}
       {snapshot && activeDisplay && (!selection || activeMode === "color") && !drag && (
         <div
           style={{ left: viewport.w / 2, top: 24 }}
-          className={`pointer-events-none absolute -translate-x-1/2 rounded-full border px-3.5 py-1.5 text-[12px] whitespace-nowrap shadow-md ${
-            isDark
-              ? "border-white/10 bg-[#1F1F1F]/90 text-white/55"
-              : "border-black/[0.08] bg-[#FDFDF8]/90 text-black/56"
-          }`}
+          className="pointer-events-none absolute -translate-x-1/2 rounded-xl border border-white/12 bg-[#161921]/90 px-3.5 py-1.5 text-[12px] whitespace-nowrap text-[#a0a8b8] shadow-[0_12px_30px_-6px_rgba(0,0,0,0.55)] backdrop-blur-xl"
         >
           {activeMode === "color"
             ? "移动放大镜取色 · 点击复制 HEX · Shift+点击复制 RGB · Esc 退出"
             : activeMode === "ocr"
               ? "拖拽框选或单击窗口识字 · 滚轮切换层级 · 空格全屏 · Esc 退出"
-              : activeMode === "translate"
-                ? lastRegion
-                  ? "拖拽框选或单击窗口原位翻译 · 滚轮切换层级 · R 重复上次区域 · 空格全屏 · Esc 退出"
-                  : "拖拽框选或单击窗口原位翻译 · 滚轮切换层级 · 空格全屏 · Esc 退出"
-                : activeMode === "qr"
+              : activeMode === "qr"
                 ? "拖拽框选或单击窗口扫码 · 滚轮切换层级 · 空格全屏 · Esc 退出"
                 : lastRegion
                   ? "拖拽框选或单击窗口 · 滚轮切换层级 · R 重复上次区域 · 空格全屏 · Esc 退出"
@@ -2232,14 +2170,14 @@ export default function CaptureOverlayWindow({
         <div
           role="status"
           aria-live="polite"
-          className={`pointer-events-none absolute bottom-6 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] leading-[1.35] shadow-md ${pillSurfaceClass}`}
+          className={`pointer-events-none absolute bottom-6 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] leading-[1.35] ${pillSurfaceClass}`}
         >
-          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#3B82F6]" />
           <span className="whitespace-nowrap">{statusText}</span>
         </div>
       )}
 
-      {/* Borderless WYSIWYG inline text editor matching devoo */}
+      {/* Borderless WYSIWYG inline text editor */}
       {editing && editingBounds && (
         <textarea
           ref={textAreaRef}
@@ -2269,7 +2207,7 @@ export default function CaptureOverlayWindow({
         />
       )}
 
-      {/* Devoo floating ScreenshotToolbar + right-aligned ScreenshotStyleBar */}
+      {/* Floating Deep Graphite ScreenshotToolbar + right-aligned StyleBar */}
       {toolbarPlacement && (
         <div
           className={`absolute z-20 flex flex-col items-end gap-2 ${
@@ -2281,7 +2219,7 @@ export default function CaptureOverlayWindow({
         >
           <div
             ref={toolbarRef}
-            className={`pointer-events-auto relative flex items-center gap-0.5 rounded-xl border p-1 shadow-lg ${surfaceClass}`}
+            className={`pointer-events-auto relative flex items-center gap-0.5 rounded-xl border p-1 ${surfaceClass}`}
             onPointerDown={(e) => e.stopPropagation()}
             onContextMenu={(e) => e.stopPropagation()}
             onDoubleClick={(e) => e.stopPropagation()}
@@ -2293,7 +2231,6 @@ export default function CaptureOverlayWindow({
               return (
                 <ToolbarIconButton
                   key={t.id}
-                  isDark={isDark}
                   placeBelow={toolbarPlacement.tooltipBelow}
                   label={`${t.label} (${t.key})`}
                   active={active}
@@ -2311,10 +2248,9 @@ export default function CaptureOverlayWindow({
               );
             })}
 
-            <ToolbarDivider isDark={isDark} />
+            <ToolbarDivider />
 
             <ToolbarIconButton
-              isDark={isDark}
               placeBelow={toolbarPlacement.tooltipBelow}
               label={`撤销 (${modLabel}Z)`}
               disabled={undoStack.length === 0}
@@ -2323,7 +2259,6 @@ export default function CaptureOverlayWindow({
               <Undo2 className="h-[15px] w-[15px]" strokeWidth={1.75} />
             </ToolbarIconButton>
             <ToolbarIconButton
-              isDark={isDark}
               placeBelow={toolbarPlacement.tooltipBelow}
               label={`重做 (${modLabel}⇧Z)`}
               disabled={redoStack.length === 0}
@@ -2332,10 +2267,9 @@ export default function CaptureOverlayWindow({
               <Redo2 className="h-[15px] w-[15px]" strokeWidth={1.75} />
             </ToolbarIconButton>
 
-            <ToolbarDivider isDark={isDark} />
+            <ToolbarDivider />
 
             <ToolbarIconButton
-              isDark={isDark}
               placeBelow={toolbarPlacement.tooltipBelow}
               label="OCR 识字 (O)"
               onClick={() => void runAction("ocr")}
@@ -2343,15 +2277,6 @@ export default function CaptureOverlayWindow({
               <ScanText className="h-[15px] w-[15px]" strokeWidth={1.75} />
             </ToolbarIconButton>
             <ToolbarIconButton
-              isDark={isDark}
-              placeBelow={toolbarPlacement.tooltipBelow}
-              label="原位翻译 (G)"
-              onClick={() => void runAction("translate")}
-            >
-              <Languages className="h-[15px] w-[15px]" strokeWidth={1.75} />
-            </ToolbarIconButton>
-            <ToolbarIconButton
-              isDark={isDark}
               placeBelow={toolbarPlacement.tooltipBelow}
               label="识别二维码 (Q)"
               onClick={() => void runAction("qr")}
@@ -2359,10 +2284,9 @@ export default function CaptureOverlayWindow({
               <QrCode className="h-[15px] w-[15px]" strokeWidth={1.75} />
             </ToolbarIconButton>
 
-            <ToolbarDivider isDark={isDark} />
+            <ToolbarDivider />
 
             <ToolbarIconButton
-              isDark={isDark}
               placeBelow={toolbarPlacement.tooltipBelow}
               label={`钉在屏幕上 (${modLabel}T)`}
               onClick={() => void runAction("pin")}
@@ -2370,7 +2294,6 @@ export default function CaptureOverlayWindow({
               <Pin className="h-[15px] w-[15px]" strokeWidth={1.75} />
             </ToolbarIconButton>
             <ToolbarIconButton
-              isDark={isDark}
               placeBelow={toolbarPlacement.tooltipBelow}
               label={`保存图片 (${modLabel}S)`}
               onClick={() => void runAction("save")}
@@ -2378,10 +2301,9 @@ export default function CaptureOverlayWindow({
               <Download className="h-[15px] w-[15px]" strokeWidth={1.75} />
             </ToolbarIconButton>
 
-            <ToolbarDivider isDark={isDark} />
+            <ToolbarDivider />
 
             <ToolbarIconButton
-              isDark={isDark}
               placeBelow={toolbarPlacement.tooltipBelow}
               label="取消 (Esc)"
               onClick={() => void closeOverlay(true)}
@@ -2391,7 +2313,6 @@ export default function CaptureOverlayWindow({
 
             <CssTooltip
               label="复制到剪贴板 (Enter)"
-              isDark={isDark}
               placeBelow={toolbarPlacement.tooltipBelow}
             >
               <button
@@ -2399,11 +2320,7 @@ export default function CaptureOverlayWindow({
                 aria-label="复制到剪贴板"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => void runAction("copy")}
-                className={`ml-1 inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#417CDD] ${
-                  isDark
-                    ? "bg-[#EEEEEE] text-[#151515] hover:bg-white"
-                    : "bg-[#3C3F43] text-[#FCFCFC] hover:bg-[#2F3236]"
-                }`}
+                className="ml-1 inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border-none bg-[#3B82F6] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_1px_3px_rgba(37,99,235,0.45)] outline-none transition-colors hover:bg-[#5496FA] active:bg-[#2563EB] focus-visible:ring-2 focus-visible:ring-[#3B82F6]"
               >
                 <Check className="h-4 w-4" strokeWidth={2.2} />
               </button>
@@ -2412,7 +2329,7 @@ export default function CaptureOverlayWindow({
 
           {styleTool && activeStyle && (
             <div
-              className={`pointer-events-auto flex items-center gap-1 rounded-xl border p-1 shadow-lg ${surfaceClass}`}
+              className={`pointer-events-auto flex items-center gap-1 rounded-xl border p-1 ${surfaceClass}`}
               onPointerDown={(e) => e.stopPropagation()}
               onContextMenu={(e) => e.stopPropagation()}
               onWheel={(e) => e.stopPropagation()}
@@ -2420,7 +2337,6 @@ export default function CaptureOverlayWindow({
               {([0, 1, 2] as const).map((value) => (
                 <ToolbarIconButton
                   key={value}
-                  isDark={isDark}
                   placeBelow={toolbarPlacement.tooltipBelow && toolbarPlacement.flipAbove}
                   label={SIZE_LABELS[sizeKey][value]}
                   active={activeStyle.size === value}
@@ -2432,13 +2348,12 @@ export default function CaptureOverlayWindow({
                   />
                 </ToolbarIconButton>
               ))}
-              {showStyleColors && <ToolbarDivider isDark={isDark} />}
+              {showStyleColors && <ToolbarDivider />}
               {showStyleColors &&
                 DEVOO_ANNOTATION_COLORS.map((c) => (
                   <CssTooltip
                     key={c.hex}
                     label={c.label}
-                    isDark={isDark}
                     placeBelow={toolbarPlacement.tooltipBelow && toolbarPlacement.flipAbove}
                   >
                     <button
@@ -2447,20 +2362,14 @@ export default function CaptureOverlayWindow({
                       aria-pressed={activeStyle.color === c.hex || undefined}
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => applyStyle({ color: c.hex })}
-                      className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#417CDD] ${
+                      className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#3B82F6] ${
                         activeStyle.color === c.hex
-                          ? isDark
-                            ? "bg-white/15 ring-1 ring-white/30"
-                            : "bg-black/[0.08] ring-1 ring-black/22"
-                          : isDark
-                            ? "bg-transparent hover:bg-white/10"
-                            : "bg-transparent hover:bg-black/[0.05]"
+                          ? "bg-[#3B82F6]/22 ring-1 ring-[#3B82F6]/60"
+                          : "bg-transparent hover:bg-white/[0.08]"
                       }`}
                     >
                       <span
-                        className={`h-4 w-4 rounded-full border ${
-                          isDark ? "border-white/25" : "border-black/15"
-                        }`}
+                        className="h-4 w-4 rounded-full border border-white/25"
                         style={{ background: c.hex }}
                       />
                     </button>
@@ -2475,7 +2384,6 @@ export default function CaptureOverlayWindow({
       <MagnifierTracker
         ref={magnifierRef}
         active={showMagnifier}
-        isDark={isDark}
         colorMode={activeMode === "color"}
         frame={frameCanvasRef.current}
         frameData={frameDataRef.current}

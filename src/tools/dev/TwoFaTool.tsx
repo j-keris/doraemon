@@ -21,10 +21,12 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  AlertBanner,
   Badge,
   Button,
   EmptyState,
   SectionCard,
+  SegmentedControl,
   ToolShell,
 } from "@/components/ui";
 import {
@@ -142,7 +144,7 @@ function SensitiveCopyButton({
       type="button"
       onClick={() => void handleClick()}
       disabled={disabled || !text}
-      className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-color)] bg-black/[0.03] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--cindy-border-strong)] hover:bg-black/[0.06] hover:text-[var(--text-primary)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-38 dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
+      className="inline-flex h-7 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] [box-shadow:var(--btn-secondary-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] hover:text-[var(--text-primary)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100"
     >
       {copied ? (
         <Check className="h-3.5 w-3.5 text-emerald-500" />
@@ -299,7 +301,7 @@ function OtpAccountCard({
   const subtitleText = account.issuer && account.account !== account.issuer ? account.account : "";
 
   return (
-    <div className="rounded-[14px] border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] transition hover:border-[var(--cindy-border-strong)]">
+    <div className="overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] transition hover:border-[var(--border-strong)]">
       <div className="p-4">
         {/* Card header */}
         <div className="flex flex-wrap items-start justify-between gap-2">
@@ -330,10 +332,9 @@ function OtpAccountCard({
 
         {/* Live OTP code area */}
         {codeState.error ? (
-          <div className="mt-3 flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3.5 py-2.5 text-[12px] text-amber-700 dark:text-amber-300">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>{codeState.error}</span>
-          </div>
+          <AlertBanner tone="warning" className="mt-3">
+            {codeState.error}
+          </AlertBanner>
         ) : (
           <div className="mt-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-4 py-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -502,7 +503,7 @@ function OtpAccountCard({
 
       {/* Collapsible detail panel */}
       {expanded && (
-        <div className="border-t border-[var(--border-subtle)] bg-[var(--cindy-surface-hover-soft)] p-4">
+        <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 p-4">
           <div className={showQr ? "grid gap-4 md:grid-cols-[minmax(0,1fr)_184px]" : "space-y-3"}>
             <div className="space-y-3 min-w-0">
               <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
@@ -597,11 +598,11 @@ function OtpAccountCard({
                     className="h-40 w-40 object-contain"
                   />
                 ) : (
-                  <div className="flex h-40 w-40 items-center justify-center text-[11px] text-zinc-400">
+                  <div className="flex h-40 w-40 items-center justify-center text-[11px] text-slate-400">
                     生成中...
                   </div>
                 )}
-                <span className="mt-1.5 text-[10.5px] text-zinc-500">可供其他验证器扫码导入</span>
+                <span className="mt-1.5 text-[10.5px] text-slate-500">可供其他验证器扫码导入</span>
               </div>
             )}
           </div>
@@ -819,14 +820,15 @@ export default function TwoFaTool() {
     <ToolShell
       title="2FA / OTP 解析"
       description="解析 otpauth://、Google Authenticator 批量迁移码与 Base32 密钥，实时离线生成 TOTP / HOTP 动态口令"
+      fullHeight
       actions={
-        <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
-          <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
+        <Badge tone="green" className="gap-1.5 px-2.5 py-1 text-[11.5px]">
+          <ShieldCheck className="h-3.5 w-3.5" />
           <span>纯离线内存解析，不明文落盘</span>
-        </div>
+        </Badge>
       }
     >
-      <div className="space-y-4">
+      <div className="grid h-full min-h-0 grid-cols-1 gap-4 md:grid-cols-[360px_minmax(0,1fr)]">
         <input
           ref={fileInputRef}
           type="file"
@@ -839,52 +841,53 @@ export default function TwoFaTool() {
           }}
         />
 
-        {/* Input Section */}
+        {/* Left: Full-height Input / QR Import / Raw Options */}
         <SectionCard
           title="输入密钥、URI 或导入二维码"
-          extra={
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button size="xs" variant="secondary" onClick={() => void handlePasteText()}>
-                <ClipboardPaste className="h-3.5 w-3.5" />
-                粘贴
-              </Button>
+          className="flex h-full min-h-0 flex-col"
+          bodyClassName="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto"
+        >
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            <Button size="xs" variant="secondary" onClick={() => void handlePasteText()}>
+              <ClipboardPaste className="h-3.5 w-3.5" />
+              粘贴
+            </Button>
+            <Button
+              size="xs"
+              variant="secondary"
+              onClick={() => void handlePickImage()}
+              disabled={decodingQr}
+            >
+              {decodingQr ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ImagePlus className="h-3.5 w-3.5" />
+              )}
+              识别二维码
+            </Button>
+            {native && (
               <Button
                 size="xs"
                 variant="secondary"
-                onClick={() => void handlePickImage()}
-                disabled={decodingQr}
+                onClick={() => void handleCaptureQr()}
+                title="截图扫码识别后可在二维码工具中一键转入 2FA 解析"
               >
-                {decodingQr ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <ImagePlus className="h-3.5 w-3.5" />
-                )}
-                识别二维码
+                <Scissors className="h-3.5 w-3.5" />
+                截图扫码
               </Button>
-              {native && (
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  onClick={() => void handleCaptureQr()}
-                  title="截图扫码识别后可在二维码工具中一键转入 2FA 解析"
-                >
-                  <Scissors className="h-3.5 w-3.5" />
-                  截图扫码
-                </Button>
-              )}
-              <Button size="xs" variant="ghost" onClick={() => setRawInput(SAMPLE_INPUT)}>
-                <Sparkles className="h-3.5 w-3.5" />
-                示例
+            )}
+            <Button size="xs" variant="ghost" onClick={() => setRawInput(SAMPLE_INPUT)}>
+              <Sparkles className="h-3.5 w-3.5" />
+              示例
+            </Button>
+            {rawInput && (
+              <Button size="xs" variant="ghost" onClick={() => setRawInput("")}>
+                <Trash2 className="h-3.5 w-3.5" />
+                清空
               </Button>
-              {rawInput && (
-                <Button size="xs" variant="ghost" onClick={() => setRawInput("")}>
-                  <Trash2 className="h-3.5 w-3.5" />
-                  清空
-                </Button>
-              )}
-            </div>
-          }
-        >
+            )}
+          </div>
+
           <div
             onDragOver={(e) => {
               e.preventDefault();
@@ -899,7 +902,7 @@ export default function TwoFaTool() {
                 void fileToDataUrl(file).then((url) => decodeImageDataUrl(url));
               }
             }}
-            className={`rounded-xl transition ${dragOver ? "ring-2 ring-[var(--accent)]" : ""}`}
+            className={`flex min-h-[160px] flex-1 flex-col rounded-xl transition ${dragOver ? "ring-2 ring-[var(--accent)]" : ""}`}
           >
             <textarea
               value={rawInput}
@@ -913,143 +916,144 @@ export default function TwoFaTool() {
                 e.preventDefault();
                 void handleCopyCode(el.value.slice(start, end), "密钥内容");
               }}
-              rows={3}
               spellCheck={false}
               placeholder={
                 "支持单条或多行批量粘贴：\n• otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&issuer=GitHub\n• otpauth-migration://offline?data=...（Google Authenticator 导出二维码）\n• 纯 Base32 密钥（如 JBSW Y3DP EHPK 3PXP）\n也可直接拖拽二维码图片到此处，或按 Cmd+V 粘贴二维码截图"
               }
-              className="w-full resize-y rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3.5 py-2.5 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)]"
+              className="min-h-[160px] w-full flex-1 resize-none rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3.5 py-2.5 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] outline-none transition focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
             />
           </div>
 
           {/* Inline options only when raw Base32 secret is present */}
           {hasRawAccount && (
-            <div className="mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--cindy-surface-hover-soft)] px-3 py-2 text-[12px]">
-              <span className="font-medium text-[var(--text-secondary)]">纯密钥默认参数</span>
-              <label className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
-                类型
-                <select
+            <div className="shrink-0 space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3 text-[12px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-[var(--text-secondary)]">纯密钥默认参数</span>
+                <SegmentedControl<OtpType>
+                  size="xs"
                   value={rawType}
-                  onChange={(e) => setRawType(e.target.value as OtpType)}
-                  className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 text-[12px] text-[var(--text-primary)]"
-                >
-                  <option value="totp">TOTP</option>
-                  <option value="hotp">HOTP</option>
-                </select>
-              </label>
-              <label className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
-                算法
-                <select
-                  value={rawAlgorithm}
-                  onChange={(e) => setRawAlgorithm(e.target.value as OtpAlgorithm)}
-                  className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 text-[12px] text-[var(--text-primary)]"
-                >
-                  <option value="SHA1">SHA1</option>
-                  <option value="SHA256">SHA256</option>
-                  <option value="SHA512">SHA512</option>
-                </select>
-              </label>
-              <label className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
-                位数
-                <select
-                  value={rawDigits}
-                  onChange={(e) => setRawDigits(Number(e.target.value))}
-                  className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 text-[12px] text-[var(--text-primary)]"
-                >
-                  <option value={6}>6 位</option>
-                  <option value={7}>7 位</option>
-                  <option value={8}>8 位</option>
-                </select>
-              </label>
-              {rawType === "totp" ? (
-                <label className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
-                  周期(秒)
-                  <input
-                    type="number"
-                    min={1}
-                    max={300}
-                    value={rawPeriod}
-                    onChange={(e) => {
-                      const val = Number(e.target.value);
-                      if (Number.isFinite(val)) {
-                        setRawPeriod(Math.max(1, Math.min(300, Math.round(val))));
-                      }
-                    }}
-                    className="w-18 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[12px] text-[var(--text-primary)]"
-                  />
+                  onChange={setRawType}
+                  ariaLabel="OTP 类型"
+                  options={[
+                    { value: "totp", label: "TOTP" },
+                    { value: "hotp", label: "HOTP" },
+                  ]}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="flex flex-col gap-1 text-[11px] text-[var(--text-muted)]">
+                  算法
+                  <select
+                    value={rawAlgorithm}
+                    onChange={(e) => setRawAlgorithm(e.target.value as OtpAlgorithm)}
+                    className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] pl-2.5 pr-8 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                  >
+                    <option value="SHA1">SHA1</option>
+                    <option value="SHA256">SHA256</option>
+                    <option value="SHA512">SHA512</option>
+                  </select>
                 </label>
-              ) : (
-                <label className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
-                  初始计数
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    value={rawCounter}
-                    onChange={(e) => setRawCounter(e.target.value.replace(/[^\d]/g, ""))}
-                    className="w-24 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[12px] text-[var(--text-primary)]"
-                  />
+                <label className="flex flex-col gap-1 text-[11px] text-[var(--text-muted)]">
+                  位数
+                  <select
+                    value={rawDigits}
+                    onChange={(e) => setRawDigits(Number(e.target.value))}
+                    className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] pl-2.5 pr-8 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                  >
+                    <option value={6}>6 位</option>
+                    <option value={7}>7 位</option>
+                    <option value={8}>8 位</option>
+                  </select>
                 </label>
-              )}
+                {rawType === "totp" ? (
+                  <label className="col-span-2 flex flex-col gap-1 text-[11px] text-[var(--text-muted)]">
+                    周期 (秒)
+                    <input
+                      type="number"
+                      min={1}
+                      max={300}
+                      value={rawPeriod}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        if (Number.isFinite(val)) {
+                          setRawPeriod(Math.max(1, Math.min(300, Math.round(val))));
+                        }
+                      }}
+                      className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                    />
+                  </label>
+                ) : (
+                  <label className="col-span-2 flex flex-col gap-1 text-[11px] text-[var(--text-muted)]">
+                    初始计数
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={rawCounter}
+                      onChange={(e) => setRawCounter(e.target.value.replace(/[^\d]/g, ""))}
+                      className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                    />
+                  </label>
+                )}
+              </div>
             </div>
           )}
 
           {/* Parse errors */}
           {parsed.errors.length > 0 && (
-            <div className="mt-3 space-y-1.5">
+            <div className="shrink-0 space-y-1.5">
               {parsed.errors.map((err) => (
-                <div
-                  key={`${err.line}-${err.message}`}
-                  className="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/8 px-3 py-2 text-[12px] text-rose-700 dark:text-rose-300"
-                >
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <AlertBanner key={`${err.line}-${err.message}`} tone="error">
                   <span className="break-all">
                     第 {err.line} 行：{err.message}
                   </span>
-                </div>
+                </AlertBanner>
               ))}
             </div>
           )}
         </SectionCard>
 
-        {/* Results */}
-        {parsed.accounts.length === 0 ? (
-          <EmptyState
-            icon={<KeySquare className="h-10 w-10" />}
-            title="等待输入 2FA 密钥或二维码"
-            description="支持标准 otpauth:// 链接、Google Authenticator 批量迁移导出码（otpauth-migration://）及纯 Base32 密钥；支持多图连续导入"
-            action={
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                <Button variant="primary" onClick={() => void handlePickImage()}>
-                  <ImagePlus className="h-4 w-4" />
-                  选择二维码图片
-                </Button>
-                <Button variant="secondary" onClick={() => setRawInput(SAMPLE_INPUT)}>
-                  <Sparkles className="h-4 w-4" />
-                  载入示例
-                </Button>
-              </div>
-            }
-          />
-        ) : (
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
-              <div className="flex items-center gap-2">
-                <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-                  解析结果
-                </span>
+        {/* Right: Full-height scrollable OTP account cards */}
+        <SectionCard
+          title="实时动态口令"
+          className="flex h-full min-h-0 flex-col"
+          bodyClassName="flex min-h-0 flex-1 flex-col overflow-y-auto"
+          extra={
+            <div className="flex items-center gap-2">
+              {parsed.accounts.length > 0 && (
                 <Badge tone="green">{parsed.accounts.length} 个账户</Badge>
-              </div>
+              )}
               {parsed.accounts.length > 1 && (
                 <SensitiveCopyButton
                   text={allCanonicalUris}
-                  label="复制全部 otpauth:// URI"
+                  label="复制全部 URI"
                   toastLabel="全部 otpauth:// URI"
                   onCopied={handleCopyCode}
                 />
               )}
             </div>
-
-            <div className="grid gap-3 xl:grid-cols-2">
+          }
+        >
+          {parsed.accounts.length === 0 ? (
+            <EmptyState
+              className="my-auto flex-1 justify-center border-0 bg-transparent"
+              icon={<KeySquare className="h-6 w-6" />}
+              title="等待输入 2FA 密钥或二维码"
+              description="支持标准 otpauth:// 链接、Google Authenticator 批量迁移导出码（otpauth-migration://）及纯 Base32 密钥；支持多图连续导入"
+              action={
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <Button variant="primary" onClick={() => void handlePickImage()}>
+                    <ImagePlus className="h-4 w-4" />
+                    选择二维码图片
+                  </Button>
+                  <Button variant="secondary" onClick={() => setRawInput(SAMPLE_INPUT)}>
+                    <Sparkles className="h-4 w-4" />
+                    载入示例
+                  </Button>
+                </div>
+              }
+            />
+          ) : (
+            <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
               {parsed.accounts.map((account) => (
                 <OtpAccountCard
                   key={`${account.id}-${account.secretBase32}`}
@@ -1060,8 +1064,8 @@ export default function TwoFaTool() {
                 />
               ))}
             </div>
-          </div>
-        )}
+          )}
+        </SectionCard>
       </div>
     </ToolShell>
   );

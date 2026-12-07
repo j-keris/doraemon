@@ -11,7 +11,16 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { Badge, Button, PermissionNotice, SectionCard, ToolShell } from "@/components/ui";
+import {
+  Badge,
+  Button,
+  PermissionNotice,
+  Popover,
+  SectionCard,
+  SegmentedControl,
+  Toggle,
+  ToolShell,
+} from "@/components/ui";
 import { api, isTauri, sendDesktopNotification } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type { PomodoroStats } from "@/types/tools";
@@ -477,82 +486,85 @@ export default function PomodoroTool() {
     <ToolShell
       title="番茄钟与倒计时"
       description="环形专注计时器、系统托盘同步、久坐喝水提醒与 7 日专注统计"
+      maxWidth="lg"
       actions={
         <>
           <Badge tone={meta.badgeTone}>今日 {stats.todayCount} 番茄 · {stats.todayMinutes} 分钟</Badge>
-          <Button
-            size="sm"
-            variant={showDurations ? "primary" : "secondary"}
-            onClick={() => setShowDurations((v) => !v)}
+          <Popover
+            open={showDurations}
+            onOpenChange={setShowDurations}
+            title="专注与休息时长"
+            align="right"
+            widthClass="w-[320px]"
+            trigger={
+              <Button
+                size="sm"
+                variant={showDurations ? "primary" : "secondary"}
+                onClick={() => setShowDurations((v) => !v)}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                时长设置
+              </Button>
+            }
           >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            时长设置
-          </Button>
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2.5">
+                {(
+                  [
+                    ["focusMin", "focus", "专注 (分)", prefs.focusMin],
+                    ["shortBreakMin", "short_break", "短休 (分)", prefs.shortBreakMin],
+                    ["longBreakMin", "long_break", "长休 (分)", prefs.longBreakMin],
+                    ["customMin", "custom", "自定义 (分)", prefs.customMin],
+                  ] as const
+                ).map(([key, targetMode, label, value]) => (
+                  <label key={key} className="block text-[11.5px] text-[var(--text-secondary)]">
+                    <span className="mb-1 block font-medium">{label}</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={240}
+                      value={value}
+                      onChange={(e) => updateDuration(key, targetMode, e.target.value)}
+                      className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 text-center font-mono text-[13px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:bg-[var(--bg-surface)] focus:shadow-[0_0_0_3px_var(--accent-soft)] focus:outline-none"
+                    />
+                  </label>
+                ))}
+              </div>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                修改后立即生效（范围 1–240 分钟），计时暂停时将同步刷新剩余时间。
+              </p>
+            </div>
+          </Popover>
         </>
       }
     >
-      <div className="mx-auto max-w-5xl space-y-4">
+      <div className="space-y-4">
         <PermissionNotice
           kind="notifications"
           when={notifMissing}
           message="尚未开启系统通知权限，专注结束与久坐提醒可能无法弹出系统通知。"
         />
-        <div className="grid gap-5 lg:grid-cols-[1.25fr_1fr]">
-        {/* Left: Main Timer Card */}
-        <div className="flex flex-col items-center rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-6">
-          {/* Mode Tabs */}
-          <div className="flex w-full flex-wrap justify-center gap-1.5 rounded-xl bg-[var(--bg-subtle)] p-1">
-            {(
-              [
-                ["focus", `专注 (${prefs.focusMin}m)`],
-                ["short_break", `短休 (${prefs.shortBreakMin}m)`],
-                ["long_break", `长休 (${prefs.longBreakMin}m)`],
-                ["custom", `自定义 (${prefs.customMin}m)`],
-              ] as const
-            ).map(([m, label]) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => switchMode(m)}
-                className={`flex-1 rounded-lg px-2.5 py-1.5 text-[12px] font-medium whitespace-nowrap transition ${
-                  mode === m
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
 
-          {/* Inline Duration Settings */}
-          {showDurations && (
-            <div className="mt-4 grid w-full grid-cols-2 gap-2.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/60 p-3 sm:grid-cols-4">
-              {(
-                [
-                  ["focusMin", "focus", "专注 (分)", prefs.focusMin],
-                  ["shortBreakMin", "short_break", "短休 (分)", prefs.shortBreakMin],
-                  ["longBreakMin", "long_break", "长休 (分)", prefs.longBreakMin],
-                  ["customMin", "custom", "自定义 (分)", prefs.customMin],
-                ] as const
-              ).map(([key, targetMode, label, value]) => (
-                <label key={key} className="block text-[11px] text-[var(--text-secondary)]">
-                  <span className="mb-1 block">{label}</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={240}
-                    value={value}
-                    onChange={(e) => updateDuration(key, targetMode, e.target.value)}
-                    className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 text-center font-mono text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                  />
-                </label>
-              ))}
-            </div>
-          )}
+        {/* Top: Full-width Main Timer Card */}
+        <div className="flex flex-col items-center rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-6 [box-shadow:var(--card-shadow)]">
+          {/* Mode Tabs */}
+          <SegmentedControl
+            fullWidth
+            size="sm"
+            ariaLabel="计时模式"
+            value={mode}
+            onChange={switchMode}
+            className="max-w-xl flex-nowrap"
+            options={[
+              { value: "focus", label: `专注 (${prefs.focusMin}m)` },
+              { value: "short_break", label: `短休 (${prefs.shortBreakMin}m)` },
+              { value: "long_break", label: `长休 (${prefs.longBreakMin}m)` },
+              { value: "custom", label: `自定义 (${prefs.customMin}m)` },
+            ]}
+          />
 
           {/* Circular SVG Progress Ring */}
-          <div className="relative my-7 flex h-64 w-64 items-center justify-center">
+          <div className="relative my-6 flex h-60 w-60 items-center justify-center sm:h-64 sm:w-64">
             <svg className="h-full w-full -rotate-90" viewBox="0 0 240 240">
               <circle
                 cx="120"
@@ -609,7 +621,7 @@ export default function PomodoroTool() {
               size="md"
               variant="primary"
               onClick={toggleRun}
-              className="min-w-[132px] rounded-full px-6"
+              className="min-w-[136px] px-6"
             >
               {running ? (
                 <>
@@ -629,15 +641,15 @@ export default function PomodoroTool() {
             </Button>
           </div>
 
-          {/* Toggle Pills */}
-          <div className="mt-6 flex w-full flex-wrap items-center justify-center gap-2 border-t border-[var(--border-color)] pt-4">
+          {/* Toggle Options */}
+          <div className="mt-6 flex w-full flex-wrap items-center justify-center gap-2.5 border-t border-[var(--border-subtle)] pt-4">
             <button
               type="button"
               onClick={() => updatePref("autoStartNext", !prefs.autoStartNext)}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium transition ${
+              className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium whitespace-nowrap transition ${
                 prefs.autoStartNext
-                  ? "border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)]"
-                  : "border-[var(--border-color)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                  : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               }`}
             >
               自动开始下一轮
@@ -650,10 +662,10 @@ export default function PomodoroTool() {
                 updatePref("soundEnabled", next);
                 if (next) playGentleChime("timer");
               }}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium transition ${
+              className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium whitespace-nowrap transition ${
                 prefs.soundEnabled
-                  ? "border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)]"
-                  : "border-[var(--border-color)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                  : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               }`}
             >
               {prefs.soundEnabled ? (
@@ -668,10 +680,10 @@ export default function PomodoroTool() {
               type="button"
               onClick={() => updatePref("syncTray", !prefs.syncTray)}
               title="运行时在菜单栏/系统托盘显示剩余倒计时"
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium transition ${
+              className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium whitespace-nowrap transition ${
                 prefs.syncTray
-                  ? "border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)]"
-                  : "border-[var(--border-color)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                  : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               }`}
             >
               同步到系统托盘
@@ -679,45 +691,46 @@ export default function PomodoroTool() {
           </div>
         </div>
 
-        {/* Right: Break Reminder + Daily Stats */}
-        <div className="flex flex-col gap-5">
+        {/* Bottom: Break Reminder + 7-Day Stats Side-by-Side */}
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {/* Hydration / Posture Reminder */}
           <SectionCard
             title="久坐 / 喝水提醒"
+            className="flex flex-col"
+            bodyClassName="flex flex-1 flex-col justify-between gap-3"
             extra={
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !prefs.breakReminderEnabled;
-                  reminderEndRef.current = next
-                    ? Date.now() + prefs.breakReminderIntervalMin * 60 * 1000
-                    : null;
-                  updatePref("breakReminderEnabled", next);
-                  if (next) toast("已开启久坐 / 喝水提醒", "success");
-                }}
-                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
-                  prefs.breakReminderEnabled
-                    ? "bg-sky-500/15 text-sky-600 dark:text-sky-300"
-                    : "bg-[var(--bg-subtle)] text-[var(--text-muted)]"
-                }`}
-              >
-                {prefs.breakReminderEnabled ? (
-                  <>
-                    <Bell className="h-3 w-3" />
-                    已开启
-                  </>
-                ) : (
-                  <>
-                    <BellOff className="h-3 w-3" />
-                    未开启
-                  </>
-                )}
-              </button>
+              <div className="flex items-center gap-2">
+                <Badge tone={prefs.breakReminderEnabled ? "blue" : "neutral"} className="gap-1">
+                  {prefs.breakReminderEnabled ? (
+                    <>
+                      <Bell className="h-3 w-3" />
+                      已开启
+                    </>
+                  ) : (
+                    <>
+                      <BellOff className="h-3 w-3" />
+                      未开启
+                    </>
+                  )}
+                </Badge>
+                <Toggle
+                  size="sm"
+                  label="开启久坐喝水提醒"
+                  checked={prefs.breakReminderEnabled}
+                  onChange={(next) => {
+                    reminderEndRef.current = next
+                      ? Date.now() + prefs.breakReminderIntervalMin * 60 * 1000
+                      : null;
+                    updatePref("breakReminderEnabled", next);
+                    if (next) toast("已开启久坐 / 喝水提醒", "success");
+                  }}
+                />
+              </div>
             }
           >
-            <div className="flex items-center justify-between gap-3 rounded-xl bg-[var(--bg-subtle)]/70 p-3.5">
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
               <div className="flex items-center gap-3">
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-sky-500/15 text-sky-500">
+                <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-sky-500/12 text-sky-600 dark:text-sky-400">
                   <Droplets className="h-5 w-5" />
                 </div>
                 <div>
@@ -742,53 +755,65 @@ export default function PomodoroTool() {
               )}
             </div>
 
-            <div className="mt-3 flex flex-wrap items-center gap-1.5">
-              {[30, 45, 60, 90].map((min) => (
-                <button
-                  key={min}
-                  type="button"
-                  onClick={() => {
-                    updatePref("breakReminderIntervalMin", min);
-                    setReminderSec(min * 60);
-                    if (prefs.breakReminderEnabled) {
-                      reminderEndRef.current = Date.now() + min * 60 * 1000;
-                    }
-                  }}
-                  className={`rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition ${
-                    prefs.breakReminderIntervalMin === min
-                      ? "border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)]"
-                      : "border-[var(--border-color)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
-                  }`}
-                >
-                  每 {min} 分钟
-                </button>
-              ))}
-              <div className="ml-auto inline-flex shrink-0 items-center gap-1">
-                <input
-                  type="number"
-                  min={5}
-                  max={240}
-                  value={prefs.breakReminderIntervalMin}
-                  onChange={(e) => {
-                    const val = Math.max(5, Math.min(240, Number.parseInt(e.target.value, 10) || 45));
-                    updatePref("breakReminderIntervalMin", val);
-                    setReminderSec(val * 60);
-                    if (prefs.breakReminderEnabled) {
-                      reminderEndRef.current = Date.now() + val * 60 * 1000;
-                    }
-                  }}
-                  aria-label="提醒间隔分钟"
-                  className="w-16 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-1 text-center font-mono text-[11.5px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                />
-                <span className="whitespace-nowrap text-[11px] text-[var(--text-muted)]">分</span>
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-4 gap-1.5">
+                {[30, 45, 60, 90].map((min) => (
+                  <button
+                    key={min}
+                    type="button"
+                    onClick={() => {
+                      updatePref("breakReminderIntervalMin", min);
+                      setReminderSec(min * 60);
+                      if (prefs.breakReminderEnabled) {
+                        reminderEndRef.current = Date.now() + min * 60 * 1000;
+                      }
+                    }}
+                    className={`h-8 cursor-pointer rounded-lg border px-1.5 text-[11.5px] font-medium whitespace-nowrap transition ${
+                      prefs.breakReminderIntervalMin === min
+                        ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                        : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {min} 分钟
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2">
+                <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                  自定义提醒间隔
+                </span>
+                <div className="inline-flex shrink-0 items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={5}
+                    max={240}
+                    value={prefs.breakReminderIntervalMin}
+                    onChange={(e) => {
+                      const val = Math.max(5, Math.min(240, Number.parseInt(e.target.value, 10) || 45));
+                      updatePref("breakReminderIntervalMin", val);
+                      setReminderSec(val * 60);
+                      if (prefs.breakReminderEnabled) {
+                        reminderEndRef.current = Date.now() + val * 60 * 1000;
+                      }
+                    }}
+                    aria-label="提醒间隔分钟"
+                    className="h-7 w-16 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 text-center font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:shadow-[0_0_0_3px_var(--accent-soft)] focus:outline-none"
+                  />
+                  <span className="whitespace-nowrap text-[11.5px] text-[var(--text-muted)]">分钟</span>
+                </div>
               </div>
             </div>
           </SectionCard>
 
           {/* Daily & 7-Day Stats */}
-          <SectionCard title="专注统计（近 7 天）">
+          <SectionCard
+            title="专注统计（近 7 天）"
+            className="flex flex-col"
+            bodyClassName="flex flex-1 flex-col justify-between gap-3.5"
+          >
             <div className="grid grid-cols-2 gap-3">
-              <div className="rounded-xl bg-[var(--bg-subtle)]/70 p-3">
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
                 <div className="text-[11px] text-[var(--text-muted)]">今日完成</div>
                 <div className="mt-1 flex items-baseline gap-1">
                   <span className="font-mono text-[24px] font-semibold text-[var(--text-primary)] tabular-nums">
@@ -799,7 +824,7 @@ export default function PomodoroTool() {
                   </span>
                 </div>
               </div>
-              <div className="rounded-xl bg-[var(--bg-subtle)]/70 p-3">
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
                 <div className="text-[11px] text-[var(--text-muted)]">累计专注</div>
                 <div className="mt-1 flex items-baseline gap-1">
                   <span className="font-mono text-[24px] font-semibold text-[var(--text-primary)] tabular-nums">
@@ -813,7 +838,7 @@ export default function PomodoroTool() {
             </div>
 
             {/* Mini 7-day bar chart */}
-            <div className="mt-4 flex h-36 items-end justify-between gap-2 rounded-xl border border-[var(--border-color)]/70 bg-[var(--bg-subtle)]/30 px-3 pt-5 pb-2.5">
+            <div className="flex h-36 flex-1 items-end justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 pt-5 pb-2.5">
               {stats.recentDays.map((day) => {
                 const pct = day.minutes > 0 ? Math.max(10, Math.round((day.minutes / maxDayMinutes) * 100)) : 4;
                 const isToday = day.day === todayKey();
@@ -830,17 +855,17 @@ export default function PomodoroTool() {
                     <div className="flex w-full flex-1 items-end justify-center">
                       <div
                         style={{ height: `${pct}%` }}
-                        className={`w-full max-w-[28px] rounded-t-md transition-all duration-300 ${
+                        className={`w-full max-w-[28px] rounded-t-[6px] transition-all duration-300 ${
                           day.minutes === 0
-                            ? "bg-[var(--border-color)]/70"
+                            ? "bg-[var(--border-color)]"
                             : isToday
                               ? "bg-rose-500"
-                              : "bg-[var(--accent)]/75"
+                              : "bg-[var(--accent)]/80"
                         }`}
                       />
                     </div>
                     <span
-                      className={`font-mono text-[10px] tabular-nums ${
+                      className={`font-mono text-[10px] whitespace-nowrap tabular-nums ${
                         isToday
                           ? "font-semibold text-[var(--text-primary)]"
                           : "text-[var(--text-muted)]"
@@ -853,7 +878,6 @@ export default function PomodoroTool() {
               })}
             </div>
           </SectionCard>
-        </div>
         </div>
       </div>
     </ToolShell>

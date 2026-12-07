@@ -11,7 +11,16 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import { Badge, Button, CopyButton, SectionCard, ToolShell, formatBytes } from "@/components/ui";
+import {
+  AlertBanner,
+  Badge,
+  Button,
+  CopyButton,
+  SectionCard,
+  SegmentedControl,
+  ToolShell,
+  formatBytes,
+} from "@/components/ui";
 import {
   base64ToUtf8,
   decodeJwt,
@@ -330,591 +339,541 @@ export default function CodecTool() {
     <ToolShell
       title="编解码与 JWT"
       description="Base64（文本 / 图片）、URL 参数编辑、Unicode、HTML 实体与 JWT 解析校验"
+      fullHeight
     >
-      <div className="mb-4 flex flex-wrap gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-1.5">
-        {tabs.map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setTab(t.id)}
-            className={`rounded-lg px-3 py-1.5 text-[12px] font-medium transition ${
-              tab === t.id
-                ? "bg-[var(--accent)] text-white shadow-xs"
-                : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
+      <div className="flex h-full min-h-0 flex-col gap-3.5 overflow-hidden">
+        <div className="shrink-0">
+          <SegmentedControl<CodecTab>
+            size="sm"
+            value={tab}
+            onChange={setTab}
+            ariaLabel="编解码模式"
+            options={tabs.map((t) => ({ value: t.id, label: t.label }))}
+          />
+        </div>
 
-      {tab === "base64" && (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <div className="inline-flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] p-0.5">
-                {(
-                  [
-                    ["encode", "编码 Encode"],
-                    ["decode", "解码 Decode"],
-                  ] as const
-                ).map(([m, label]) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setB64Mode(m)}
-                    className={`rounded-md px-3 py-1 text-[12px] font-medium transition ${
-                      b64Mode === m
-                        ? "bg-[var(--accent)] text-white"
-                        : "text-[var(--text-secondary)]"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
-                <input
-                  type="checkbox"
-                  checked={b64UrlSafe}
-                  onChange={(e) => setB64UrlSafe(e.target.checked)}
-                  className="rounded"
+        {tab === "base64" && (
+          <div className="flex min-h-0 flex-1 flex-col gap-3">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-3">
+                <SegmentedControl<"encode" | "decode">
+                  size="sm"
+                  value={b64Mode}
+                  onChange={setB64Mode}
+                  ariaLabel="Base64 方向"
+                  options={[
+                    { value: "encode", label: "编码 Encode" },
+                    { value: "decode", label: "解码 Decode" },
+                  ]}
                 />
-                URL-Safe（- / _ 且无 =）
-              </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                  <input
+                    type="checkbox"
+                    checked={b64UrlSafe}
+                    onChange={(e) => setB64UrlSafe(e.target.checked)}
+                    className="rounded"
+                  />
+                  URL-Safe（- / _ 且无 =）
+                </label>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  size="sm"
+                  disabled={!b64Output.text}
+                  onClick={() => {
+                    setB64Input(b64Output.text);
+                    setB64Mode((m) => (m === "encode" ? "decode" : "encode"));
+                  }}
+                >
+                  <ArrowLeftRight className="h-3.5 w-3.5" />
+                  反转并交换
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => setB64Input("")}>
+                  清空
+                </Button>
+              </div>
             </div>
-            <div className="flex items-center gap-1.5">
+
+            <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 md:grid-cols-2">
+              <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+                  <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                    {b64Mode === "encode" ? "明文 (UTF-8)" : "Base64 字符串"}
+                  </span>
+                  <CopyButton text={b64Input} size="xs" />
+                </div>
+                <textarea
+                  value={b64Input}
+                  onChange={(e) => setB64Input(e.target.value)}
+                  spellCheck={false}
+                  placeholder="输入待处理文本..."
+                  className="min-h-0 flex-1 resize-none bg-transparent p-3.5 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+                />
+              </div>
+              <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+                  <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                    {b64Mode === "encode" ? "Base64 结果" : "解码明文 (UTF-8)"}
+                  </span>
+                  <CopyButton text={b64Output.text} size="xs" />
+                </div>
+                <textarea
+                  readOnly
+                  value={b64Output.text}
+                  spellCheck={false}
+                  className="min-h-0 flex-1 resize-none bg-transparent p-3.5 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] outline-none"
+                />
+                {b64Output.error && (
+                  <div className="shrink-0 border-t border-rose-500/25 bg-rose-500/10 px-3.5 py-2 text-[12px] text-rose-700 dark:text-rose-200">
+                    {b64Output.error}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === "base64-image" && (
+          <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 md:grid-cols-2">
+            <SectionCard
+              title="图片上传 / 预览"
+              className="flex h-full min-h-0 flex-col"
+              bodyClassName="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto"
+              extra={
+                normalizedImgSrc && (
+                  <Button size="xs" onClick={() => void handleDownloadImage()}>
+                    <Download className="h-3.5 w-3.5" />
+                    下载图片
+                  </Button>
+                )
+              }
+            >
+              <div
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const file = e.dataTransfer.files?.[0];
+                  if (file && file.type.startsWith("image/")) handleImageFile(file);
+                }}
+                onClick={() => fileInputRef.current?.click()}
+                className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-color)] bg-[var(--bg-subtle)]/60 px-4 text-center transition hover:border-[var(--accent)] hover:bg-[var(--bg-subtle)] ${
+                  normalizedImgSrc ? "shrink-0 py-4" : "flex-1 py-8"
+                }`}
+              >
+                <ImagePlus className="mb-2 h-7 w-7 text-[var(--text-muted)]" />
+                <p className="text-[13px] font-medium text-[var(--text-primary)]">
+                  点击选择或拖拽图片到此
+                </p>
+                <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                  支持 PNG / JPG / WebP / SVG / GIF，自动转为 Data URL
+                </p>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) handleImageFile(f);
+                  }}
+                />
+              </div>
+
+              {normalizedImgSrc && (
+                <div className="flex min-h-0 flex-1 flex-col gap-2">
+                  <div className="bg-checkerboard flex min-h-[180px] flex-1 items-center justify-center overflow-hidden rounded-xl border border-[var(--border-color)] p-3">
+                    <img
+                      src={normalizedImgSrc}
+                      alt="Base64 预览"
+                      onLoad={(e) => {
+                        const img = e.currentTarget;
+                        setImgMeta((prev) => ({
+                          ...prev,
+                          w: img.naturalWidth,
+                          h: img.naturalHeight,
+                        }));
+                      }}
+                      className="max-h-full max-w-full rounded object-contain"
+                    />
+                  </div>
+                  <div className="flex shrink-0 flex-wrap gap-2">
+                    {imgMeta.w && imgMeta.h && (
+                      <Badge tone="blue">
+                        {imgMeta.w} × {imgMeta.h}
+                      </Badge>
+                    )}
+                    {imgMeta.size !== undefined && (
+                      <Badge tone="neutral">原始 {formatBytes(imgMeta.size)}</Badge>
+                    )}
+                    <Badge tone="neutral">Base64 {formatBytes(imgDataUrl.length)}</Badge>
+                  </div>
+                </div>
+              )}
+            </SectionCard>
+
+            <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+                <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                  Data URL / Base64 字符串
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <CopyButton text={normalizedImgSrc} label="复制 Data URL" size="xs" />
+                  <CopyButton
+                    text={normalizedImgSrc ? `<img src="${normalizedImgSrc}" alt="" />` : ""}
+                    label="<img>"
+                    size="xs"
+                  />
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => {
+                      setImgDataUrl("");
+                      setImgMeta({});
+                    }}
+                  >
+                    清空
+                  </Button>
+                </div>
+              </div>
+              <textarea
+                value={imgDataUrl}
+                onChange={(e) => {
+                  setImgDataUrl(e.target.value);
+                  setImgMeta({});
+                }}
+                spellCheck={false}
+                placeholder="在此粘贴 data:image/png;base64,... 或纯 Base64 字符串即可实时预览..."
+                className="min-h-0 flex-1 resize-none bg-transparent p-3.5 font-mono text-[11.5px] leading-relaxed break-all text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+              />
+            </div>
+          </div>
+        )}
+
+        {tab === "url" && (
+          <div className="flex min-h-0 flex-1 flex-col gap-3">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <SegmentedControl<"decode" | "encode">
+                  size="sm"
+                  value={urlDir}
+                  onChange={setUrlDir}
+                  ariaLabel="URL 编解码方向"
+                  options={[
+                    { value: "decode", label: "解码" },
+                    { value: "encode", label: "编码" },
+                  ]}
+                />
+                <SegmentedControl<"component" | "uri">
+                  size="sm"
+                  value={urlMode}
+                  onChange={setUrlMode}
+                  ariaLabel="URL 编码方法"
+                  options={[
+                    {
+                      value: "component",
+                      label: <span className="font-mono text-[11.5px]">encodeURIComponent</span>,
+                    },
+                    {
+                      value: "uri",
+                      label: <span className="font-mono text-[11.5px]">encodeURI</span>,
+                    },
+                  ]}
+                />
+              </div>
               <Button
-                size="xs"
-                disabled={!b64Output.text}
+                size="sm"
+                disabled={!urlOutput.text}
                 onClick={() => {
-                  setB64Input(b64Output.text);
-                  setB64Mode((m) => (m === "encode" ? "decode" : "encode"));
+                  syncFromRawUrl(urlOutput.text);
+                  setUrlDir((d) => (d === "encode" ? "decode" : "encode"));
                 }}
               >
                 <ArrowLeftRight className="h-3.5 w-3.5" />
-                反转并交换
-              </Button>
-              <Button size="xs" variant="ghost" onClick={() => setB64Input("")}>
-                清空
+                交换
               </Button>
             </div>
-          </div>
 
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <SectionCard
-              title={b64Mode === "encode" ? "明文 (UTF-8)" : "Base64 字符串"}
-              extra={<CopyButton text={b64Input} size="xs" />}
-            >
-              <textarea
-                value={b64Input}
-                onChange={(e) => setB64Input(e.target.value)}
-                rows={10}
-                spellCheck={false}
-                placeholder="输入待处理文本..."
-                className="w-full resize-y rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-              />
-            </SectionCard>
-            <SectionCard
-              title={b64Mode === "encode" ? "Base64 结果" : "解码明文 (UTF-8)"}
-              extra={<CopyButton text={b64Output.text} size="xs" />}
-            >
-              <textarea
-                readOnly
-                value={b64Output.text}
-                rows={10}
-                spellCheck={false}
-                className="w-full resize-y rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12.5px] text-[var(--text-primary)] outline-none"
-              />
-              {b64Output.error && (
-                <p className="mt-2 text-[12px] text-rose-500">{b64Output.error}</p>
-              )}
-            </SectionCard>
-          </div>
-        </div>
-      )}
-
-      {tab === "base64-image" && (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <SectionCard
-            title="图片上传 / 预览"
-            extra={
-              normalizedImgSrc && (
-                <Button size="xs" onClick={() => void handleDownloadImage()}>
-                  <Download className="h-3.5 w-3.5" />
-                  下载图片
-                </Button>
-              )
-            }
-          >
-            <div
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={(e) => {
-                e.preventDefault();
-                const file = e.dataTransfer.files?.[0];
-                if (file && file.type.startsWith("image/")) handleImageFile(file);
-              }}
-              onClick={() => fileInputRef.current?.click()}
-              className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-color)] bg-[var(--bg-subtle)]/50 px-4 py-6 text-center transition hover:border-[var(--accent)]"
-            >
-              <ImagePlus className="mb-2 h-7 w-7 text-[var(--text-muted)]" />
-              <p className="text-[13px] font-medium text-[var(--text-primary)]">
-                点击选择或拖拽图片到此
-              </p>
-              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                支持 PNG / JPG / WebP / SVG / GIF，自动转为 Data URL
-              </p>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) handleImageFile(f);
-                }}
-              />
-            </div>
-
-            {normalizedImgSrc && (
-              <div className="mt-4 space-y-2">
-                <div className="bg-checkerboard flex max-h-[280px] items-center justify-center overflow-hidden rounded-xl border border-[var(--border-color)] p-3">
-                  <img
-                    src={normalizedImgSrc}
-                    alt="Base64 预览"
-                    onLoad={(e) => {
-                      const img = e.currentTarget;
-                      setImgMeta((prev) => ({
-                        ...prev,
-                        w: img.naturalWidth,
-                        h: img.naturalHeight,
-                      }));
-                    }}
-                    className="max-h-[250px] max-w-full rounded object-contain"
-                  />
+            <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 md:grid-cols-2">
+              <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+                  <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                    原始 URL / 文本
+                  </span>
+                  <CopyButton text={urlInput} size="xs" />
                 </div>
-                <div className="flex flex-wrap gap-2">
-                  {imgMeta.w && imgMeta.h && (
-                    <Badge tone="blue">
-                      {imgMeta.w} × {imgMeta.h}
-                    </Badge>
-                  )}
-                  {imgMeta.size !== undefined && (
-                    <Badge tone="neutral">原始 {formatBytes(imgMeta.size)}</Badge>
-                  )}
-                  <Badge tone="neutral">Base64 {formatBytes(imgDataUrl.length)}</Badge>
-                </div>
-              </div>
-            )}
-          </SectionCard>
-
-          <SectionCard
-            title="Data URL / Base64 字符串"
-            extra={
-              <>
-                <CopyButton text={normalizedImgSrc} label="复制 Data URL" size="xs" />
-                <CopyButton
-                  text={normalizedImgSrc ? `<img src="${normalizedImgSrc}" alt="" />` : ""}
-                  label="<img>"
-                  size="xs"
+                <textarea
+                  value={urlInput}
+                  onChange={(e) => syncFromRawUrl(e.target.value)}
+                  spellCheck={false}
+                  className="min-h-0 flex-1 resize-none bg-transparent p-3.5 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] outline-none"
                 />
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  onClick={() => {
-                    setImgDataUrl("");
-                    setImgMeta({});
-                  }}
-                >
-                  清空
-                </Button>
-              </>
-            }
-          >
-            <textarea
-              value={imgDataUrl}
-              onChange={(e) => {
-                setImgDataUrl(e.target.value);
-                setImgMeta({});
-              }}
-              rows={13}
-              spellCheck={false}
-              placeholder="在此粘贴 data:image/png;base64,... 或纯 Base64 字符串即可实时预览..."
-              className="w-full resize-y rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[11.5px] break-all text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-            />
-          </SectionCard>
-        </div>
-      )}
-
-      {tab === "url" && (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] p-0.5">
-                {(
-                  [
-                    ["decode", "解码"],
-                    ["encode", "编码"],
-                  ] as const
-                ).map(([d, l]) => (
-                  <button
-                    key={d}
-                    type="button"
-                    onClick={() => setUrlDir(d)}
-                    className={`rounded-md px-3 py-1 text-[12px] font-medium ${
-                      urlDir === d ? "bg-[var(--accent)] text-white" : "text-[var(--text-secondary)]"
-                    }`}
-                  >
-                    {l}
-                  </button>
-                ))}
               </div>
-              <div className="inline-flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] p-0.5">
-                {(
-                  [
-                    ["component", "encodeURIComponent"],
-                    ["uri", "encodeURI"],
-                  ] as const
-                ).map(([m, l]) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setUrlMode(m)}
-                    className={`rounded-md px-2.5 py-1 font-mono text-[11px] ${
-                      urlMode === m
-                        ? "bg-[var(--bg-subtle)] font-semibold text-[var(--text-primary)]"
-                        : "text-[var(--text-muted)]"
-                    }`}
-                  >
-                    {l}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <Button
-              size="xs"
-              disabled={!urlOutput.text}
-              onClick={() => {
-                syncFromRawUrl(urlOutput.text);
-                setUrlDir((d) => (d === "encode" ? "decode" : "encode"));
-              }}
-            >
-              <ArrowLeftRight className="h-3.5 w-3.5" />
-              交换
-            </Button>
-          </div>
 
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <SectionCard title="原始 URL / 文本" extra={<CopyButton text={urlInput} size="xs" />}>
-              <textarea
-                value={urlInput}
-                onChange={(e) => syncFromRawUrl(e.target.value)}
-                rows={5}
-                spellCheck={false}
-                className="w-full resize-y rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-              />
-            </SectionCard>
-            <SectionCard
-              title={urlDir === "encode" ? "编码结果" : "解码结果"}
-              extra={<CopyButton text={urlOutput.text} size="xs" />}
-            >
-              <textarea
-                readOnly
-                value={urlOutput.text}
-                rows={5}
-                spellCheck={false}
-                className="w-full resize-y rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12px] text-[var(--text-primary)] outline-none"
-              />
-              {urlOutput.error && (
-                <p className="mt-1.5 text-[12px] text-rose-500">{urlOutput.error}</p>
-              )}
-            </SectionCard>
-          </div>
-
-          <SectionCard
-            title="Query Parameters 实时编辑表"
-            extra={
-              <Button
-                size="xs"
-                onClick={() =>
-                  updateQueryRows([
-                    ...urlRows,
-                    { id: `${Date.now()}-${Math.random()}`, key: "", value: "", enabled: true },
-                  ])
-                }
-              >
-                <Plus className="h-3.5 w-3.5" />
-                添加参数
-              </Button>
-            }
-          >
-            {urlRows.length === 0 ? (
-              <p className="text-[12px] text-[var(--text-muted)]">
-                当前输入中暂无 Query 参数，点击“添加参数”或粘贴包含 <code>?key=value</code> 的 URL。
-              </p>
-            ) : (
-              <div className="space-y-2">
-                {urlRows.map((row) => (
-                  <div key={row.id} className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={row.enabled}
-                      onChange={(e) =>
-                        updateQueryRows(
-                          urlRows.map((r) =>
-                            r.id === row.id ? { ...r, enabled: e.target.checked } : r,
-                          ),
-                        )
-                      }
-                    />
-                    <input
-                      type="text"
-                      value={row.key}
-                      placeholder="参数名 (key)"
-                      onChange={(e) =>
-                        updateQueryRows(
-                          urlRows.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r)),
-                        )
-                      }
-                      className="w-48 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-                    />
-                    <span className="text-[var(--text-muted)]">=</span>
-                    <input
-                      type="text"
-                      value={row.value}
-                      placeholder="参数值 (value)"
-                      onChange={(e) =>
-                        updateQueryRows(
-                          urlRows.map((r) =>
-                            r.id === row.id ? { ...r, value: e.target.value } : r,
-                          ),
-                        )
-                      }
-                      className="flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => updateQueryRows(urlRows.filter((r) => r.id !== row.id))}
-                      className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-rose-500"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+              <div className="flex h-full min-h-0 flex-col gap-3.5">
+                <div className="flex min-h-0 flex-[0.85] flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+                  <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+                    <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                      {urlDir === "encode" ? "编码结果" : "解码结果"}
+                    </span>
+                    <CopyButton text={urlOutput.text} size="xs" />
                   </div>
-                ))}
-              </div>
-            )}
-          </SectionCard>
-        </div>
-      )}
+                  <textarea
+                    readOnly
+                    value={urlOutput.text}
+                    spellCheck={false}
+                    className="min-h-0 flex-1 resize-none bg-transparent p-3.5 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] outline-none"
+                  />
+                  {urlOutput.error && (
+                    <div className="shrink-0 border-t border-rose-500/25 bg-rose-500/10 px-3.5 py-2 text-[12px] text-rose-700 dark:text-rose-200">
+                      {urlOutput.error}
+                    </div>
+                  )}
+                </div>
 
-      {tab === "unicode" && (
-        <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="inline-flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] p-0.5">
-              {(
-                [
-                  ["encode", "中文 / Emoji → \\uXXXX"],
-                  ["decode", "\\uXXXX → 原文"],
-                ] as const
-              ).map(([d, label]) => (
-                <button
-                  key={d}
-                  type="button"
-                  onClick={() => setUniDir(d)}
-                  className={`rounded-md px-3 py-1 text-[12px] font-medium ${
-                    uniDir === d ? "bg-[var(--accent)] text-white" : "text-[var(--text-secondary)]"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <Button
-              size="xs"
-              disabled={!uniOutput}
-              onClick={() => {
-                setUniInput(uniOutput);
-                setUniDir((d) => (d === "encode" ? "decode" : "encode"));
-              }}
-            >
-              <ArrowLeftRight className="h-3.5 w-3.5" />
-              交换
-            </Button>
-          </div>
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <SectionCard title="输入" extra={<CopyButton text={uniInput} size="xs" />}>
-              <textarea
-                value={uniInput}
-                onChange={(e) => setUniInput(e.target.value)}
-                rows={9}
-                spellCheck={false}
-                className="w-full resize-y rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-              />
-            </SectionCard>
-            <SectionCard title="输出" extra={<CopyButton text={uniOutput} size="xs" />}>
-              <textarea
-                readOnly
-                value={uniOutput}
-                rows={9}
-                spellCheck={false}
-                className="w-full resize-y rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12.5px] text-[var(--text-primary)] outline-none"
-              />
-            </SectionCard>
-          </div>
-        </div>
-      )}
-
-      {tab === "html" && (
-        <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="inline-flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] p-0.5">
-              {(
-                [
-                  ["encode", "转义 HTML 实体"],
-                  ["decode", "还原 HTML 实体"],
-                ] as const
-              ).map(([d, label]) => (
-                <button
-                  key={d}
-                  type="button"
-                  onClick={() => setHtmlDir(d)}
-                  className={`rounded-md px-3 py-1 text-[12px] font-medium ${
-                    htmlDir === d ? "bg-[var(--accent)] text-white" : "text-[var(--text-secondary)]"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <Button
-              size="xs"
-              disabled={!htmlOutput}
-              onClick={() => {
-                setHtmlInput(htmlOutput);
-                setHtmlDir((d) => (d === "encode" ? "decode" : "encode"));
-              }}
-            >
-              <ArrowLeftRight className="h-3.5 w-3.5" />
-              交换
-            </Button>
-          </div>
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <SectionCard title="输入" extra={<CopyButton text={htmlInput} size="xs" />}>
-              <textarea
-                value={htmlInput}
-                onChange={(e) => setHtmlInput(e.target.value)}
-                rows={9}
-                spellCheck={false}
-                className="w-full resize-y rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-              />
-            </SectionCard>
-            <SectionCard title="输出" extra={<CopyButton text={htmlOutput} size="xs" />}>
-              <textarea
-                readOnly
-                value={htmlOutput}
-                rows={9}
-                spellCheck={false}
-                className="w-full resize-y rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12.5px] text-[var(--text-primary)] outline-none"
-              />
-            </SectionCard>
-          </div>
-        </div>
-      )}
-
-      {tab === "jwt" && (
-        <div className="space-y-4">
-          <SectionCard
-            title="JWT 令牌（自动忽略 Bearer 前缀）"
-            extra={
-              <>
-                <Button
-                  size="xs"
-                  onClick={() => {
-                    void createSampleHs256Token(jwtSecret || "doraemon-secret").then((tok) => {
-                      if (!jwtSecret) setJwtSecret("doraemon-secret");
-                      setJwtToken(tok);
-                    });
-                  }}
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  生成 HS256 示例
-                </Button>
-                <Button size="xs" variant="ghost" onClick={() => setJwtToken("")}>
-                  清空
-                </Button>
-              </>
-            }
-          >
-            <textarea
-              value={jwtToken}
-              onChange={(e) => setJwtToken(e.target.value)}
-              rows={4}
-              spellCheck={false}
-              placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-              className="w-full resize-y rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12px] break-all text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-            />
-            {jwtDecoded && !jwtDecoded.ok && (
-              <p className="mt-2 text-[12px] text-rose-500">{jwtDecoded.error}</p>
-            )}
-          </SectionCard>
-
-          {jwtDecoded && jwtDecoded.ok && (
-            <>
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge tone="blue">算法: {jwtDecoded.alg}</Badge>
-                {jwtDecoded.isExpired ? (
-                  <Badge tone="red" className="gap-1">
-                    <XCircle className="h-3 w-3" />
-                    已过期 (exp)
-                  </Badge>
-                ) : jwtDecoded.isNotYetValid ? (
-                  <Badge tone="amber">尚未生效 (nbf)</Badge>
-                ) : jwtDecoded.expiresAt !== undefined ? (
-                  <Badge tone="green" className="gap-1">
-                    <CheckCircle2 className="h-3 w-3" />
-                    在有效期内
-                  </Badge>
-                ) : (
-                  <Badge tone="neutral">无过期时间</Badge>
-                )}
-                <Badge tone="neutral">签发 iat: {formatJwtEpoch(jwtDecoded.issuedAt)}</Badge>
-                <Badge tone="neutral">过期 exp: {formatJwtEpoch(jwtDecoded.expiresAt)}</Badge>
-                {jwtDecoded.notBefore !== undefined && (
-                  <Badge tone="neutral">生效 nbf: {formatJwtEpoch(jwtDecoded.notBefore)}</Badge>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                 <SectionCard
-                  title="Header"
+                  title="Query Parameters 实时编辑表"
+                  className="flex min-h-0 flex-[1.15] flex-col"
+                  bodyClassName="min-h-0 flex-1 overflow-y-auto"
                   extra={
-                    <CopyButton text={JSON.stringify(jwtDecoded.header, null, 2)} size="xs" />
+                    <Button
+                      size="xs"
+                      onClick={() =>
+                        updateQueryRows([
+                          ...urlRows,
+                          { id: `${Date.now()}-${Math.random()}`, key: "", value: "", enabled: true },
+                        ])
+                      }
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      添加参数
+                    </Button>
                   }
                 >
-                  <pre className="overflow-auto rounded-lg bg-[var(--bg-subtle)] p-3 font-mono text-[12px] text-rose-600 dark:text-rose-300">
-                    {JSON.stringify(jwtDecoded.header, null, 2)}
-                  </pre>
-                </SectionCard>
-                <SectionCard
-                  title="Payload"
-                  extra={
-                    <CopyButton text={JSON.stringify(jwtDecoded.payload, null, 2)} size="xs" />
-                  }
-                >
-                  <pre className="overflow-auto rounded-lg bg-[var(--bg-subtle)] p-3 font-mono text-[12px] text-purple-600 dark:text-purple-300">
-                    {JSON.stringify(jwtDecoded.payload, null, 2)}
-                  </pre>
+                  {urlRows.length === 0 ? (
+                    <p className="text-[12px] text-[var(--text-muted)]">
+                      当前输入中暂无 Query 参数，点击“添加参数”或粘贴包含 <code>?key=value</code> 的 URL。
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {urlRows.map((row) => (
+                        <div
+                          key={row.id}
+                          className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-1.5"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={row.enabled}
+                            onChange={(e) =>
+                              updateQueryRows(
+                                urlRows.map((r) =>
+                                  r.id === row.id ? { ...r, enabled: e.target.checked } : r,
+                                ),
+                              )
+                            }
+                          />
+                          <input
+                            type="text"
+                            value={row.key}
+                            placeholder="key"
+                            onChange={(e) =>
+                              updateQueryRows(
+                                urlRows.map((r) =>
+                                  r.id === row.id ? { ...r, key: e.target.value } : r,
+                                ),
+                              )
+                            }
+                            className="h-8 w-[36%] min-w-[90px] rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                          />
+                          <span className="text-[var(--text-muted)]">=</span>
+                          <input
+                            type="text"
+                            value={row.value}
+                            placeholder="value"
+                            onChange={(e) =>
+                              updateQueryRows(
+                                urlRows.map((r) =>
+                                  r.id === row.id ? { ...r, value: e.target.value } : r,
+                                ),
+                              )
+                            }
+                            className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => updateQueryRows(urlRows.filter((r) => r.id !== row.id))}
+                            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-rose-500"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </SectionCard>
               </div>
+            </div>
+          </div>
+        )}
 
-              <SectionCard title="HS256 签名验证（本地 Web Crypto HMAC-SHA256，不上传密钥）">
-                <div className="flex flex-wrap items-center gap-3">
+        {tab === "unicode" && (
+          <div className="flex min-h-0 flex-1 flex-col gap-3">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+              <SegmentedControl<"encode" | "decode">
+                size="sm"
+                value={uniDir}
+                onChange={setUniDir}
+                ariaLabel="Unicode 转换方向"
+                options={[
+                  { value: "encode", label: "中文 / Emoji → \\uXXXX" },
+                  { value: "decode", label: "\\uXXXX → 原文" },
+                ]}
+              />
+              <Button
+                size="sm"
+                disabled={!uniOutput}
+                onClick={() => {
+                  setUniInput(uniOutput);
+                  setUniDir((d) => (d === "encode" ? "decode" : "encode"));
+                }}
+              >
+                <ArrowLeftRight className="h-3.5 w-3.5" />
+                交换
+              </Button>
+            </div>
+            <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 md:grid-cols-2">
+              <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+                  <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">输入</span>
+                  <CopyButton text={uniInput} size="xs" />
+                </div>
+                <textarea
+                  value={uniInput}
+                  onChange={(e) => setUniInput(e.target.value)}
+                  spellCheck={false}
+                  className="min-h-0 flex-1 resize-none bg-transparent p-3.5 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] outline-none"
+                />
+              </div>
+              <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+                  <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">输出</span>
+                  <CopyButton text={uniOutput} size="xs" />
+                </div>
+                <textarea
+                  readOnly
+                  value={uniOutput}
+                  spellCheck={false}
+                  className="min-h-0 flex-1 resize-none bg-transparent p-3.5 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] outline-none"
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === "html" && (
+          <div className="flex min-h-0 flex-1 flex-col gap-3">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+              <SegmentedControl<"encode" | "decode">
+                size="sm"
+                value={htmlDir}
+                onChange={setHtmlDir}
+                ariaLabel="HTML 实体转换方向"
+                options={[
+                  { value: "encode", label: "转义 HTML 实体" },
+                  { value: "decode", label: "还原 HTML 实体" },
+                ]}
+              />
+              <Button
+                size="sm"
+                disabled={!htmlOutput}
+                onClick={() => {
+                  setHtmlInput(htmlOutput);
+                  setHtmlDir((d) => (d === "encode" ? "decode" : "encode"));
+                }}
+              >
+                <ArrowLeftRight className="h-3.5 w-3.5" />
+                交换
+              </Button>
+            </div>
+            <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 md:grid-cols-2">
+              <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+                  <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">输入</span>
+                  <CopyButton text={htmlInput} size="xs" />
+                </div>
+                <textarea
+                  value={htmlInput}
+                  onChange={(e) => setHtmlInput(e.target.value)}
+                  spellCheck={false}
+                  className="min-h-0 flex-1 resize-none bg-transparent p-3.5 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] outline-none"
+                />
+              </div>
+              <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+                  <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">输出</span>
+                  <CopyButton text={htmlOutput} size="xs" />
+                </div>
+                <textarea
+                  readOnly
+                  value={htmlOutput}
+                  spellCheck={false}
+                  className="min-h-0 flex-1 resize-none bg-transparent p-3.5 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] outline-none"
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === "jwt" && (
+          <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 md:grid-cols-2">
+            <div className="flex h-full min-h-0 flex-col gap-3.5">
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+                  <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                    JWT 令牌（自动忽略 Bearer 前缀）
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      onClick={() => {
+                        void createSampleHs256Token(jwtSecret || "doraemon-secret").then((tok) => {
+                          if (!jwtSecret) setJwtSecret("doraemon-secret");
+                          setJwtToken(tok);
+                        });
+                      }}
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      生成 HS256 示例
+                    </Button>
+                    <Button size="xs" variant="ghost" onClick={() => setJwtToken("")}>
+                      清空
+                    </Button>
+                  </div>
+                </div>
+                <textarea
+                  value={jwtToken}
+                  onChange={(e) => setJwtToken(e.target.value)}
+                  spellCheck={false}
+                  placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+                  className="min-h-0 flex-1 resize-none bg-transparent p-3.5 font-mono text-[12px] leading-relaxed break-all text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+                />
+                {jwtDecoded && !jwtDecoded.ok && (
+                  <div className="shrink-0 p-3 pt-0">
+                    <AlertBanner tone="error">{jwtDecoded.error}</AlertBanner>
+                  </div>
+                )}
+              </div>
+
+              <SectionCard
+                title="HS256 签名验证（本地 Web Crypto HMAC-SHA256）"
+                className="shrink-0"
+              >
+                <div className="flex flex-wrap items-center gap-2.5">
                   <input
                     type="text"
                     value={jwtSecret}
                     onChange={(e) => setJwtSecret(e.target.value)}
                     placeholder="输入 HMAC-SHA256 Secret..."
-                    className="min-w-[240px] flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                    className="h-9 min-w-[180px] flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                   />
                   {jwtVerifyState.checked &&
                     (jwtVerifyState.valid ? (
@@ -930,10 +889,72 @@ export default function CodecTool() {
                     ))}
                 </div>
               </SectionCard>
-            </>
-          )}
-        </div>
-      )}
+            </div>
+
+            {jwtDecoded && jwtDecoded.ok ? (
+              <div className="flex h-full min-h-0 flex-col gap-3">
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2.5 [box-shadow:var(--card-shadow)]">
+                  <Badge tone="blue">算法: {jwtDecoded.alg}</Badge>
+                  {jwtDecoded.isExpired ? (
+                    <Badge tone="red" className="gap-1">
+                      <XCircle className="h-3 w-3" />
+                      已过期 (exp)
+                    </Badge>
+                  ) : jwtDecoded.isNotYetValid ? (
+                    <Badge tone="amber">尚未生效 (nbf)</Badge>
+                  ) : jwtDecoded.expiresAt !== undefined ? (
+                    <Badge tone="green" className="gap-1">
+                      <CheckCircle2 className="h-3 w-3" />
+                      在有效期内
+                    </Badge>
+                  ) : (
+                    <Badge tone="neutral">无过期时间</Badge>
+                  )}
+                  <Badge tone="neutral">签发 iat: {formatJwtEpoch(jwtDecoded.issuedAt)}</Badge>
+                  <Badge tone="neutral">过期 exp: {formatJwtEpoch(jwtDecoded.expiresAt)}</Badge>
+                  {jwtDecoded.notBefore !== undefined && (
+                    <Badge tone="neutral">生效 nbf: {formatJwtEpoch(jwtDecoded.notBefore)}</Badge>
+                  )}
+                </div>
+
+                <SectionCard
+                  title="Header"
+                  className="flex min-h-0 flex-[0.75] flex-col"
+                  bodyClassName="flex min-h-0 flex-1 flex-col"
+                  extra={
+                    <CopyButton text={JSON.stringify(jwtDecoded.header, null, 2)} size="xs" />
+                  }
+                >
+                  <pre className="min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3 font-mono text-[12px] text-rose-600 dark:text-rose-300">
+                    {JSON.stringify(jwtDecoded.header, null, 2)}
+                  </pre>
+                </SectionCard>
+                <SectionCard
+                  title="Payload"
+                  className="flex min-h-0 flex-[1.25] flex-col"
+                  bodyClassName="flex min-h-0 flex-1 flex-col"
+                  extra={
+                    <CopyButton text={JSON.stringify(jwtDecoded.payload, null, 2)} size="xs" />
+                  }
+                >
+                  <pre className="min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3 font-mono text-[12px] text-purple-600 dark:text-purple-300">
+                    {JSON.stringify(jwtDecoded.payload, null, 2)}
+                  </pre>
+                </SectionCard>
+              </div>
+            ) : (
+              <div className="flex h-full min-h-0 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-color)] bg-[var(--bg-surface)]/70 px-6 text-center">
+                <p className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                  等待解析 JWT 令牌
+                </p>
+                <p className="mt-1.5 max-w-sm text-[12px] text-[var(--text-muted)]">
+                  在左侧粘贴标准三段式 JWT 字符串，或点击「生成 HS256 示例」立即查看 Header、Payload 与签名状态。
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </ToolShell>
   );
 }

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { AlertCircle, CalendarClock, CheckCircle2, RefreshCw } from "lucide-react";
-import { Badge, Button, CopyButton, SectionCard, ToolShell } from "@/components/ui";
+import { AlertCircle, CheckCircle2, RefreshCw } from "lucide-react";
+import { AlertBanner, Badge, Button, CopyButton, SectionCard, SegmentedControl, ToolShell } from "@/components/ui";
 import { CRON_PRESETS, describeCronZh, getNextCronRuns, parseCron } from "@/lib/cronUtils";
 
 interface FieldMeta {
@@ -176,186 +176,175 @@ export default function CronParserTool() {
     <ToolShell
       title="Cron 解析"
       description="5/6 位 Cron 表达式中文解读、可视化构建与未来执行时间预测"
+      fullHeight
       actions={
         <>
-          <div className="inline-flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
-            <button
-              type="button"
-              onClick={() => switchMode(false)}
-              className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
-                !hasSeconds
-                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                  : "text-[var(--text-secondary)]"
-              }`}
-            >
-              5 位标准
-            </button>
-            <button
-              type="button"
-              onClick={() => switchMode(true)}
-              className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
-                hasSeconds
-                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                  : "text-[var(--text-secondary)]"
-              }`}
-            >
-              6 位含秒
-            </button>
-          </div>
-          <CopyButton text={expr.trim()} label="复制表达式" size="xs" />
+          <SegmentedControl<"5" | "6">
+            size="xs"
+            value={hasSeconds ? "6" : "5"}
+            onChange={(v) => switchMode(v === "6")}
+            ariaLabel="Cron 格式位数"
+            options={[
+              { value: "5", label: "5 位标准" },
+              { value: "6", label: "6 位含秒" },
+            ]}
+          />
+          <CopyButton text={expr.trim()} label="复制表达式" size="sm" />
         </>
       }
     >
-      <div className="space-y-4">
-        {/* Main expression input & Chinese description banner */}
-        <SectionCard>
-          <input
-            type="text"
-            value={expr}
-            onChange={(e) => {
-              const v = e.target.value;
-              setExpr(v);
-              const count = v.trim().split(/\s+/).filter(Boolean).length;
-              if (count === 6 && !hasSeconds) setHasSeconds(true);
-              if (count === 5 && hasSeconds) setHasSeconds(false);
-            }}
-            spellCheck={false}
-            placeholder={hasSeconds ? "0 30 9 * * 1-5" : "30 9 * * 1-5"}
-            className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-4 py-3 text-center font-mono text-[22px] font-semibold tracking-[0.12em] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-          />
-
-          <div
-            className={`mt-3 flex items-center justify-center gap-2 rounded-xl border px-4 py-2.5 text-[13.5px] font-medium ${
-              parsed.valid
-                ? "border-emerald-500/25 bg-emerald-500/8 text-emerald-700 dark:text-emerald-300"
-                : "border-rose-500/25 bg-rose-500/8 text-rose-700 dark:text-rose-300"
-            }`}
-          >
-            {parsed.valid ? (
-              <CheckCircle2 className="h-4 w-4 shrink-0" />
-            ) : (
-              <AlertCircle className="h-4 w-4 shrink-0" />
-            )}
-            <span>{description}</span>
-          </div>
-
-          {/* Individual field inputs */}
-          <div
-            className={`mt-4 grid gap-2 ${
-              hasSeconds ? "grid-cols-3 sm:grid-cols-6" : "grid-cols-2 sm:grid-cols-5"
-            }`}
-          >
-            {fieldMetas.map((meta, idx) => {
-              const active = idx === safeActiveIdx;
-              return (
-                <div
-                  key={meta.key}
-                  onClick={() => setActiveFieldIdx(idx)}
-                  className={`cursor-pointer rounded-xl border p-2.5 transition ${
-                    active
-                      ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-                      : "border-[var(--border-color)] bg-[var(--bg-subtle)]/50 hover:bg-[var(--bg-subtle)]"
-                  }`}
-                >
-                  <p className="text-[11px] font-medium text-[var(--text-primary)]">{meta.label}</p>
-                  <input
-                    type="text"
-                    value={tokens[idx] ?? "*"}
-                    onFocus={() => setActiveFieldIdx(idx)}
-                    onChange={(e) => updateFieldAt(idx, e.target.value.replace(/\s+/g, ""))}
-                    spellCheck={false}
-                    className="mt-1 w-full rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 text-center font-mono text-[13px] font-semibold text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-                  />
-                  <p className="mt-1 text-center text-[10px] text-[var(--text-muted)]">
-                    {meta.range}
-                  </p>
-                </div>
-              );
-            })}
-          </div>
-
-          {/* Interactive quick builder for active field */}
-          {activeMeta && (
-            <div className="mt-3 flex flex-wrap items-center gap-1.5 rounded-lg bg-[var(--bg-subtle)] px-3 py-2">
-              <span className="mr-1 text-[11px] font-medium text-[var(--text-secondary)]">
-                快捷设置「{activeMeta.label}」:
-              </span>
-              {activeMeta.quick.map((q) => (
-                <button
-                  key={q.value}
-                  type="button"
-                  onClick={() => updateFieldAt(safeActiveIdx, q.value)}
-                  className={`rounded-md border px-2 py-0.5 font-mono text-[11px] transition ${
-                    tokens[safeActiveIdx] === q.value
-                      ? "border-[var(--accent)] bg-[var(--accent)] text-white"
-                      : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--accent)]"
-                  }`}
-                >
-                  {q.label}
-                </button>
-              ))}
-              <span className="ml-auto text-[10.5px] text-[var(--text-muted)]">
-                支持 <code className="font-mono">*</code>、<code className="font-mono">a-b</code>、
-                <code className="font-mono">*/n</code>、<code className="font-mono">a,b</code>
-              </span>
+      <div className="flex h-full min-h-0 flex-col gap-3.5 overflow-hidden">
+        {/* Compact expression input + Chinese description strip */}
+        <div className="shrink-0 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2.5 [box-shadow:var(--card-shadow)]">
+          <div className="grid grid-cols-1 items-center gap-2.5 md:grid-cols-[minmax(0,0.88fr)_minmax(0,1.12fr)]">
+            <input
+              type="text"
+              value={expr}
+              onChange={(e) => {
+                const v = e.target.value;
+                setExpr(v);
+                const count = v.trim().split(/\s+/).filter(Boolean).length;
+                if (count === 6 && !hasSeconds) setHasSeconds(true);
+                if (count === 5 && hasSeconds) setHasSeconds(false);
+              }}
+              spellCheck={false}
+              placeholder={hasSeconds ? "0 30 9 * * 1-5" : "30 9 * * 1-5"}
+              className="h-11 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3.5 text-center font-mono text-[18px] font-semibold tracking-[0.1em] text-[var(--text-primary)] outline-none transition focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
+            />
+            <div
+              className={`flex min-h-[44px] items-center gap-2 rounded-xl border px-3.5 py-2 text-[13px] font-medium ${
+                parsed.valid
+                  ? "border-emerald-500/28 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200"
+                  : "border-rose-500/28 bg-rose-500/10 text-rose-800 dark:text-rose-200"
+              }`}
+            >
+              {parsed.valid ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+              )}
+              <span className="leading-snug">{description}</span>
             </div>
-          )}
-        </SectionCard>
+          </div>
+        </div>
 
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-5">
-          {/* Presets */}
-          <SectionCard title="常用预设模板" className="lg:col-span-2">
-            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-1">
-              {CRON_PRESETS.map((preset) => (
-                <button
-                  key={preset.expr}
-                  type="button"
-                  onClick={() => {
-                    setHasSeconds(preset.hasSeconds);
-                    setExpr(preset.expr);
-                  }}
-                  className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition ${
-                    expr.trim() === preset.expr
-                      ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-                      : "border-[var(--border-color)] bg-[var(--bg-subtle)]/40 hover:bg-[var(--bg-subtle)]"
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <p className="truncate text-[12px] font-medium text-[var(--text-primary)]">
-                      {preset.label}
-                    </p>
-                    <p className="truncate text-[10.5px] text-[var(--text-muted)]">{preset.note}</p>
-                  </div>
-                  <code className="shrink-0 rounded bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                    {preset.expr}
-                  </code>
-                </button>
-              ))}
-            </div>
-          </SectionCard>
-
-          {/* Next N execution runs */}
-          <SectionCard
-            title={`未来 ${runCount} 次执行时间`}
-            className="lg:col-span-3"
-            extra={
-              <>
-                <div className="inline-flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
-                  {([10, 20, 50] as const).map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      onClick={() => setRunCount(n)}
-                      className={`rounded-md px-2 py-0.5 font-mono text-[11px] ${
-                        runCount === n
-                          ? "bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-xs"
-                          : "text-[var(--text-muted)]"
+        {/* Full-height Left builder+presets & Right execution preview */}
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
+          {/* Left: scrollable visual field builder + presets */}
+          <div className="min-h-0 space-y-3.5 overflow-y-auto pr-0.5">
+            <SectionCard title="字段可视化构建">
+              <div
+                className={`grid gap-2 ${
+                  hasSeconds ? "grid-cols-2 sm:grid-cols-3" : "grid-cols-2 sm:grid-cols-5"
+                }`}
+              >
+                {fieldMetas.map((meta, idx) => {
+                  const active = idx === safeActiveIdx;
+                  return (
+                    <div
+                      key={meta.key}
+                      onClick={() => setActiveFieldIdx(idx)}
+                      className={`cursor-pointer rounded-xl border p-2.5 transition ${
+                        active
+                          ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:border-[var(--border-color)]"
                       }`}
                     >
-                      {n}
+                      <p className="truncate text-[11px] font-medium text-[var(--text-primary)]">
+                        {meta.label}
+                      </p>
+                      <input
+                        type="text"
+                        value={tokens[idx] ?? "*"}
+                        onFocus={() => setActiveFieldIdx(idx)}
+                        onChange={(e) => updateFieldAt(idx, e.target.value.replace(/\s+/g, ""))}
+                        spellCheck={false}
+                        className="mt-1.5 h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 text-center font-mono text-[13px] font-semibold text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                      />
+                      <p className="mt-1 truncate text-center text-[10px] text-[var(--text-muted)]">
+                        {meta.range}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {activeMeta && (
+                <div className="mt-3 flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2">
+                  <span className="mr-1 text-[11px] font-medium text-[var(--text-secondary)]">
+                    快捷「{activeMeta.label}」:
+                  </span>
+                  {activeMeta.quick.map((q) => (
+                    <button
+                      key={q.value}
+                      type="button"
+                      onClick={() => updateFieldAt(safeActiveIdx, q.value)}
+                      className={`cursor-pointer rounded-lg border px-2.5 py-0.5 font-mono text-[11px] font-medium transition ${
+                        tokens[safeActiveIdx] === q.value
+                          ? "border-transparent bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)]"
+                          : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {q.label}
                     </button>
                   ))}
+                  <span className="ml-auto text-[10.5px] text-[var(--text-muted)]">
+                    支持 <code className="font-mono">*</code>、<code className="font-mono">a-b</code>、
+                    <code className="font-mono">*/n</code>、<code className="font-mono">a,b</code>
+                  </span>
                 </div>
+              )}
+            </SectionCard>
+
+            <SectionCard title="常用预设模板">
+              <div className="grid grid-cols-1 gap-1.5 xl:grid-cols-2">
+                {CRON_PRESETS.map((preset) => (
+                  <button
+                    key={preset.expr}
+                    type="button"
+                    onClick={() => {
+                      setHasSeconds(preset.hasSeconds);
+                      setExpr(preset.expr);
+                    }}
+                    className={`flex cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition ${
+                      expr.trim() === preset.expr
+                        ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:border-[var(--border-color)]"
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                        {preset.label}
+                      </p>
+                      <p className="truncate text-[10.5px] text-[var(--text-muted)]">{preset.note}</p>
+                    </div>
+                    <code className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                      {preset.expr}
+                    </code>
+                  </button>
+                ))}
+              </div>
+            </SectionCard>
+          </div>
+
+          {/* Right: Full-height Next N execution runs */}
+          <SectionCard
+            title={`未来 ${runCount} 次执行时间`}
+            className="flex h-full min-h-0 flex-col"
+            bodyClassName="min-h-0 flex-1 overflow-y-auto"
+            extra={
+              <>
+                <SegmentedControl<"10" | "20" | "50">
+                  size="xs"
+                  value={String(runCount) as "10" | "20" | "50"}
+                  onChange={(v) => setRunCount(Number(v) as 10 | 20 | 50)}
+                  ariaLabel="预测次数"
+                  options={[
+                    { value: "10", label: <span className="font-mono">10</span> },
+                    { value: "20", label: <span className="font-mono">20</span> },
+                    { value: "50", label: <span className="font-mono">50</span> },
+                  ]}
+                />
                 <Button size="xs" variant="ghost" onClick={() => setNowMs(Date.now())}>
                   <RefreshCw className="h-3.5 w-3.5" />
                 </Button>
@@ -371,16 +360,15 @@ export default function CronParserTool() {
             {!parsed.valid ? (
               <p className="text-[12px] text-[var(--text-muted)]">请先修正 Cron 表达式语法错误。</p>
             ) : nextRuns.length === 0 ? (
-              <div className="flex items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2.5 text-[12px] text-amber-700 dark:text-amber-300">
-                <CalendarClock className="h-4 w-4 shrink-0" />
-                <span>未来 12 年内没有符合条件的日期（例如 2 月 31 日不会出现）。</span>
-              </div>
+              <AlertBanner tone="warning">
+                未来 12 年内没有符合条件的日期（例如 2 月 31 日不会出现）。
+              </AlertBanner>
             ) : (
-              <div className="max-h-[460px] divide-y divide-[var(--border-color)] overflow-y-auto">
+              <div className="space-y-1.5">
                 {nextRuns.map((date, idx) => (
                   <div
                     key={date.getTime()}
-                    className="flex items-center justify-between gap-3 py-2 text-[12.5px]"
+                    className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-[12.5px]"
                   >
                     <div className="flex items-center gap-2.5">
                       <span className="w-6 font-mono text-[11px] text-[var(--text-muted)]">

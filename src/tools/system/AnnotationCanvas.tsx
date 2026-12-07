@@ -25,6 +25,7 @@ import {
   Undo2,
   X,
 } from "lucide-react";
+import { Button } from "@/components/ui";
 
 export type AnnotationTool =
   | "select"
@@ -1247,9 +1248,9 @@ export const AnnotationCanvas = forwardRef<
         : ["细线条", "中线条", "粗线条"];
 
   return (
-    <div className={`flex h-full min-h-0 flex-col gap-2.5 ${className}`}>
-      {/* Devoo-aligned Annotation Toolbar */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-black/[0.08] bg-[#FDFDF8]/95 px-2 py-1 text-black/88 shadow-xs dark:border-white/10 dark:bg-[#1F1F1F]/95 dark:text-white/82">
+    <div className={`flex min-h-0 flex-1 flex-col gap-2.5 ${className}`}>
+      {/* Annotation Toolbar */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[var(--text-primary)] [box-shadow:var(--card-shadow)]">
         <div className="flex flex-wrap items-center gap-0.5">
           {TOOL_BUTTONS.map((btn) => {
             const Icon = btn.icon;
@@ -1267,10 +1268,10 @@ export const AnnotationCanvas = forwardRef<
                   if (btn.id !== "crop") setCropRect(null);
                   if (btn.id === "highlighter" && color === "#FF3B30") setColor("#FFCC00");
                 }}
-                className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#417CDD] ${
+                className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
                   active
-                    ? "bg-black/[0.08] text-[#1F1F1E] dark:bg-white/12 dark:text-[#EEEEEE]"
-                    : "bg-transparent text-black/56 hover:bg-black/[0.05] hover:text-black/88 dark:text-white/55 dark:hover:bg-white/[0.06] dark:hover:text-white/85"
+                    ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                    : "bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
                 <Icon className="h-[15px] w-[15px]" />
@@ -1278,7 +1279,7 @@ export const AnnotationCanvas = forwardRef<
             );
           })}
 
-          <span className="mx-1 h-4 w-px bg-black/[0.08] dark:bg-white/10" />
+          <span className="mx-1 h-4 w-px bg-[var(--border-color)]" />
 
           {/* Stroke / Strength size dots */}
           {showSizeBar && (
@@ -1291,10 +1292,10 @@ export const AnnotationCanvas = forwardRef<
                   aria-label={sizeLabels[s]}
                   aria-pressed={size === s}
                   onClick={() => setSize(s)}
-                  className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#417CDD] ${
+                  className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
                     size === s
-                      ? "bg-black/[0.08] text-[#1F1F1E] dark:bg-white/12 dark:text-[#EEEEEE]"
-                      : "text-black/56 hover:bg-black/[0.05] hover:text-black/88 dark:text-white/55 dark:hover:bg-white/[0.06] dark:hover:text-white/85"
+                      ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   }`}
                 >
                   <span
@@ -1309,7 +1310,7 @@ export const AnnotationCanvas = forwardRef<
           {/* Color swatches */}
           {showColorBar && (
             <>
-              <span className="mx-1 h-4 w-px bg-black/[0.08] dark:bg-white/10" />
+              <span className="mx-1 h-4 w-px bg-[var(--border-color)]" />
               <div className="flex items-center gap-0.5">
                 {ANNOTATION_COLORS.map((c) => (
                   <button
@@ -1319,14 +1320,14 @@ export const AnnotationCanvas = forwardRef<
                     aria-label={`颜色 ${c.label}`}
                     aria-pressed={color === c.hex}
                     onClick={() => setColor(c.hex)}
-                    className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#417CDD] ${
+                    className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
                       color === c.hex
-                        ? "bg-black/[0.08] ring-1 ring-black/22 dark:bg-white/15 dark:ring-white/30"
-                        : "bg-transparent hover:bg-black/[0.05] dark:hover:bg-white/10"
+                        ? "bg-[var(--bg-hover)] ring-1 ring-[var(--border-strong)]"
+                        : "bg-transparent hover:bg-[var(--bg-hover)]"
                     }`}
                   >
                     <span
-                      className="h-4 w-4 rounded-full border border-black/15 dark:border-white/25"
+                      className="h-4 w-4 rounded-full border border-[var(--border-color)]"
                       style={{ backgroundColor: c.hex }}
                     />
                   </button>
@@ -1335,7 +1336,7 @@ export const AnnotationCanvas = forwardRef<
             </>
           )}
 
-          <span className="mx-1 h-4 w-px bg-black/[0.08] dark:bg-white/10" />
+          <span className="mx-1 h-4 w-px bg-[var(--border-color)]" />
 
           {/* Undo / Redo / Reset */}
           <button
@@ -1344,7 +1345,7 @@ export const AnnotationCanvas = forwardRef<
             onClick={undo}
             title="撤销 (⌘Z)"
             aria-label="撤销"
-            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-black/56 transition-colors hover:bg-black/[0.05] hover:text-black/88 disabled:cursor-default disabled:opacity-35 dark:text-white/55 dark:hover:bg-white/[0.06] dark:hover:text-white/85"
+            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-default disabled:opacity-35"
           >
             <Undo2 className="h-[15px] w-[15px]" />
           </button>
@@ -1354,7 +1355,7 @@ export const AnnotationCanvas = forwardRef<
             onClick={redo}
             title="重做 (⌘⇧Z)"
             aria-label="重做"
-            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-black/56 transition-colors hover:bg-black/[0.05] hover:text-black/88 disabled:cursor-default disabled:opacity-35 dark:text-white/55 dark:hover:bg-white/[0.06] dark:hover:text-white/85"
+            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-default disabled:opacity-35"
           >
             <Redo2 className="h-[15px] w-[15px]" />
           </button>
@@ -1364,7 +1365,7 @@ export const AnnotationCanvas = forwardRef<
             onClick={resetAnnotations}
             title="清空所有标注"
             aria-label="清空所有标注"
-            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-black/56 transition-colors hover:bg-black/[0.05] hover:text-rose-500 disabled:cursor-default disabled:opacity-35 dark:text-white/55 dark:hover:bg-white/[0.06] dark:hover:text-rose-400"
+            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-rose-500/10 hover:text-rose-500 disabled:cursor-default disabled:opacity-35"
           >
             <RotateCcw className="h-[15px] w-[15px]" />
           </button>
@@ -1375,33 +1376,25 @@ export const AnnotationCanvas = forwardRef<
 
       {/* Crop confirmation bar */}
       {cropRect && cropRect.w >= 6 && cropRect.h >= 6 && !cropAnchor && (
-        <div className="flex shrink-0 items-center justify-between rounded-2xl border border-[var(--accent)]/30 bg-[var(--accent)]/8 px-3.5 py-1.5 text-[12px]">
+        <div className="flex shrink-0 items-center justify-between rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3.5 py-2 text-[12px]">
           <span className="font-mono text-[var(--text-primary)] tabular-nums">
             裁剪区域：{Math.round(cropRect.w)} × {Math.round(cropRect.h)} px
           </span>
           <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setCropRect(null)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover)]"
-            >
+            <Button size="xs" variant="secondary" onClick={() => setCropRect(null)}>
               <X className="h-3 w-3" />
               取消
-            </button>
-            <button
-              type="button"
-              onClick={applyCrop}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[var(--cta-bg)] px-3 py-1 text-[11px] font-medium text-[var(--cta-fg)] hover:bg-[var(--cta-bg-hover)]"
-            >
+            </Button>
+            <Button size="xs" variant="primary" onClick={applyCrop}>
               <Check className="h-3 w-3" />
               应用裁剪 (↵)
-            </button>
+            </Button>
           </div>
         </div>
       )}
 
       {/* Main Canvas Stage */}
-      <div className="bg-checkerboard relative flex min-h-0 flex-1 items-center justify-center overflow-auto rounded-2xl border border-[var(--border-color)] p-4">
+      <div className="bg-checkerboard relative flex min-h-0 flex-1 items-center justify-center overflow-auto rounded-xl border border-[var(--border-color)] p-4">
         <div className="relative inline-block max-h-full max-w-full shadow-lg">
           <canvas
             ref={canvasRef}
@@ -1442,7 +1435,7 @@ export const AnnotationCanvas = forwardRef<
         </div>
 
         {imgSize && (
-          <div className="pointer-events-none absolute right-3 bottom-3 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)]/90 px-2.5 py-0.5 font-mono text-[11px] text-[var(--text-muted)] shadow-xs backdrop-blur tabular-nums">
+          <div className="pointer-events-none absolute right-3 bottom-3 rounded-full border border-[var(--border-color)] bg-[var(--bg-glass)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--text-muted)] shadow-xs backdrop-blur tabular-nums">
             {imgSize.width} × {imgSize.height} px · {annotations.length} 处标注
           </div>
         )}

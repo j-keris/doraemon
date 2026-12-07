@@ -7,7 +7,7 @@ import {
   type Change,
 } from "diff";
 import { ArrowLeftRight, Sparkles, Trash2 } from "lucide-react";
-import { Badge, Button, CopyButton, SectionCard, ToolShell } from "@/components/ui";
+import { Badge, Button, CopyButton, SectionCard, SegmentedControl, ToolShell } from "@/components/ui";
 import { useAppStore } from "@/store/useAppStore";
 
 type DiffGranularity = "lines" | "words" | "chars";
@@ -250,10 +250,11 @@ export default function TextDiffTool() {
     <ToolShell
       title="文本对比 (Diff)"
       description="逐行、逐词或逐字符高亮差异，支持分栏 / 统一视图与 Unified Patch 导出"
+      fullHeight
       actions={
         <>
           <Button
-            size="xs"
+            size="sm"
             onClick={() => {
               setLeft(right);
               setRight(left);
@@ -263,7 +264,7 @@ export default function TextDiffTool() {
             交换左右
           </Button>
           <Button
-            size="xs"
+            size="sm"
             variant="ghost"
             onClick={() => {
               setLeft(SAMPLE_LEFT);
@@ -274,7 +275,7 @@ export default function TextDiffTool() {
             示例
           </Button>
           <Button
-            size="xs"
+            size="sm"
             variant="ghost"
             onClick={() => {
               setLeft("");
@@ -284,58 +285,36 @@ export default function TextDiffTool() {
             <Trash2 className="h-3.5 w-3.5" />
             清空
           </Button>
-          <CopyButton text={patchText} label="复制 Patch" size="xs" />
+          <CopyButton text={patchText} label="复制 Patch" size="sm" />
         </>
       }
     >
-      <div className="space-y-4">
+      <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden">
         {/* Controls bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2.5">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2.5 [box-shadow:var(--card-shadow)]">
           <div className="flex flex-wrap items-center gap-3">
-            <div className="inline-flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
-              {(
-                [
-                  ["lines", "行级"],
-                  ["words", "词级"],
-                  ["chars", "字符级"],
-                ] as const
-              ).map(([m, label]) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => setMode(m)}
-                  className={`rounded-md px-2.5 py-1 text-[11.5px] font-medium transition ${
-                    mode === m
-                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                      : "text-[var(--text-secondary)]"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            <SegmentedControl<DiffGranularity>
+              size="xs"
+              value={mode}
+              onChange={setMode}
+              ariaLabel="对比粒度"
+              options={[
+                { value: "lines", label: "行级" },
+                { value: "words", label: "词级" },
+                { value: "chars", label: "字符级" },
+              ]}
+            />
 
-            <div className="inline-flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5">
-              {(
-                [
-                  ["split", "分栏 Side-by-Side"],
-                  ["unified", "统一 Unified"],
-                ] as const
-              ).map(([v, label]) => (
-                <button
-                  key={v}
-                  type="button"
-                  onClick={() => setView(v)}
-                  className={`rounded-md px-2.5 py-1 text-[11.5px] font-medium transition ${
-                    view === v
-                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                      : "text-[var(--text-secondary)]"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            <SegmentedControl<DiffViewMode>
+              size="xs"
+              value={view}
+              onChange={setView}
+              ariaLabel="对比视图"
+              options={[
+                { value: "split", label: "分栏 Side-by-Side" },
+                { value: "unified", label: "统一 Unified" },
+              ]}
+            />
 
             <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
               <input
@@ -365,183 +344,194 @@ export default function TextDiffTool() {
           </div>
         </div>
 
-        {/* Inputs */}
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-          <SectionCard title="原始文本" extra={<Badge tone="neutral">{left.split("\n").length} 行</Badge>}>
-            <textarea
-              value={left}
-              onChange={(e) => setLeft(e.target.value)}
-              rows={7}
-              spellCheck={false}
-              placeholder="粘贴原始文本..."
-              className="w-full resize-y rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-            />
-          </SectionCard>
-          <SectionCard title="目标文本" extra={<Badge tone="neutral">{right.split("\n").length} 行</Badge>}>
-            <textarea
-              value={right}
-              onChange={(e) => setRight(e.target.value)}
-              rows={7}
-              spellCheck={false}
-              placeholder="粘贴目标文本..."
-              className="w-full resize-y rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-            />
-          </SectionCard>
-        </div>
-
-        {/* Diff result */}
-        <SectionCard
-          title="对比结果"
-          extra={
-            stats.added === 0 && stats.removed === 0 ? (
-              <Badge tone="green">两段文本完全一致</Badge>
-            ) : null
-          }
-        >
-          {mode === "lines" && view === "split" && (
-            <div className="overflow-x-auto rounded-lg border border-[var(--border-color)] font-mono text-[12px]">
-              <table className="w-full table-fixed border-collapse">
-                <tbody>
-                  {lineRows.split.map((row, idx) => (
-                    <tr key={idx} className="border-b border-[var(--border-color)]/60 last:border-b-0">
-                      <td className="w-10 select-none border-r border-[var(--border-color)] bg-[var(--bg-subtle)]/70 px-2 py-0.5 text-right text-[11px] text-[var(--text-muted)]">
-                        {row.leftNum ?? ""}
-                      </td>
-                      <td
-                        className={`w-1/2 border-r border-[var(--border-color)] px-2.5 py-0.5 whitespace-pre-wrap break-all ${
-                          row.leftKind === "removed"
-                            ? "bg-rose-500/15 text-rose-800 dark:text-rose-200"
-                            : row.leftKind === "empty"
-                              ? "bg-[var(--bg-subtle)]/40"
-                              : "text-[var(--text-primary)]"
-                        }`}
-                      >
-                        {row.leftKind === "removed" && (
-                          <span className="mr-1.5 select-none text-rose-500">-</span>
-                        )}
-                        {row.leftText ?? ""}
-                      </td>
-                      <td className="w-10 select-none border-r border-[var(--border-color)] bg-[var(--bg-subtle)]/70 px-2 py-0.5 text-right text-[11px] text-[var(--text-muted)]">
-                        {row.rightNum ?? ""}
-                      </td>
-                      <td
-                        className={`w-1/2 px-2.5 py-0.5 whitespace-pre-wrap break-all ${
-                          row.rightKind === "added"
-                            ? "bg-emerald-500/15 text-emerald-800 dark:text-emerald-200"
-                            : row.rightKind === "empty"
-                              ? "bg-[var(--bg-subtle)]/40"
-                              : "text-[var(--text-primary)]"
-                        }`}
-                      >
-                        {row.rightKind === "added" && (
-                          <span className="mr-1.5 select-none text-emerald-500">+</span>
-                        )}
-                        {row.rightText ?? ""}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+        {/* Full-height Top-Bottom: Side-by-side inputs on top + full-width Diff result below */}
+        <div className="flex min-h-0 flex-1 flex-col gap-3">
+          {/* Top: Original & Target side-by-side */}
+          <div className="grid h-[34%] min-h-[156px] shrink-0 grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+                <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">原始文本</span>
+                <Badge tone="neutral">{left.split("\n").length} 行</Badge>
+              </div>
+              <textarea
+                value={left}
+                onChange={(e) => setLeft(e.target.value)}
+                spellCheck={false}
+                placeholder="粘贴原始文本..."
+                className="min-h-0 flex-1 resize-none bg-transparent p-3 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+              />
             </div>
-          )}
-
-          {mode === "lines" && view === "unified" && (
-            <div className="overflow-x-auto rounded-lg border border-[var(--border-color)] font-mono text-[12px]">
-              <table className="w-full border-collapse">
-                <tbody>
-                  {lineRows.unified.map((row, idx) => (
-                    <tr
-                      key={idx}
-                      className={`border-b border-[var(--border-color)]/60 last:border-b-0 ${
-                        row.kind === "added"
-                          ? "bg-emerald-500/15 text-emerald-800 dark:text-emerald-200"
-                          : row.kind === "removed"
-                            ? "bg-rose-500/15 text-rose-800 dark:text-rose-200"
-                            : "text-[var(--text-primary)]"
-                      }`}
-                    >
-                      <td className="w-10 select-none border-r border-[var(--border-color)] px-2 py-0.5 text-right text-[11px] text-[var(--text-muted)]">
-                        {row.leftNum ?? ""}
-                      </td>
-                      <td className="w-10 select-none border-r border-[var(--border-color)] px-2 py-0.5 text-right text-[11px] text-[var(--text-muted)]">
-                        {row.rightNum ?? ""}
-                      </td>
-                      <td className="w-6 select-none px-1.5 py-0.5 text-center font-bold">
-                        {row.kind === "added" ? "+" : row.kind === "removed" ? "-" : " "}
-                      </td>
-                      <td className="px-2 py-0.5 whitespace-pre-wrap break-all">{row.text}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+                <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">目标文本</span>
+                <Badge tone="neutral">{right.split("\n").length} 行</Badge>
+              </div>
+              <textarea
+                value={right}
+                onChange={(e) => setRight(e.target.value)}
+                spellCheck={false}
+                placeholder="粘贴目标文本..."
+                className="min-h-0 flex-1 resize-none bg-transparent p-3 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+              />
             </div>
-          )}
+          </div>
 
-          {mode !== "lines" && view === "unified" && (
-            <pre className="max-h-[420px] overflow-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3.5 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap break-all">
-              {changes.map((ch, idx) => {
-                if (ch.added) {
-                  return (
-                    <mark
-                      key={idx}
-                      className="rounded bg-emerald-500/25 px-0.5 text-emerald-900 dark:text-emerald-200"
-                    >
-                      {ch.value}
-                    </mark>
-                  );
-                }
-                if (ch.removed) {
-                  return (
-                    <del
-                      key={idx}
-                      className="rounded bg-rose-500/25 px-0.5 text-rose-900 dark:text-rose-200"
-                    >
-                      {ch.value}
-                    </del>
-                  );
-                }
-                return <span key={idx}>{ch.value}</span>;
-              })}
-            </pre>
-          )}
+          {/* Bottom: Full-width Diff result filling remaining height */}
+          <SectionCard
+            title="对比结果"
+            className="flex min-h-0 flex-1 flex-col"
+            bodyClassName="flex min-h-0 flex-1 flex-col overflow-hidden"
+            extra={
+              stats.added === 0 && stats.removed === 0 ? (
+                <Badge tone="green">两段文本完全一致</Badge>
+              ) : null
+            }
+          >
+            {mode === "lines" && view === "split" && (
+              <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-color)] font-mono text-[12px]">
+                <table className="w-full table-fixed border-collapse">
+                  <tbody>
+                    {lineRows.split.map((row, idx) => (
+                      <tr key={idx} className="border-b border-[var(--border-subtle)] last:border-b-0">
+                        <td className="w-9 select-none border-r border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-1.5 py-0.5 text-right text-[11px] text-[var(--text-muted)]">
+                          {row.leftNum ?? ""}
+                        </td>
+                        <td
+                          className={`w-1/2 border-r border-[var(--border-color)] px-2.5 py-0.5 whitespace-pre-wrap break-words ${
+                            row.leftKind === "removed"
+                              ? "bg-rose-500/15 text-rose-800 dark:text-rose-200"
+                              : row.leftKind === "empty"
+                                ? "bg-[var(--bg-subtle)]/40"
+                                : "text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {row.leftKind === "removed" && (
+                            <span className="mr-1.5 select-none text-rose-500">-</span>
+                          )}
+                          {row.leftText ?? ""}
+                        </td>
+                        <td className="w-9 select-none border-r border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-1.5 py-0.5 text-right text-[11px] text-[var(--text-muted)]">
+                          {row.rightNum ?? ""}
+                        </td>
+                        <td
+                          className={`w-1/2 px-2.5 py-0.5 whitespace-pre-wrap break-words ${
+                            row.rightKind === "added"
+                              ? "bg-emerald-500/15 text-emerald-800 dark:text-emerald-200"
+                              : row.rightKind === "empty"
+                                ? "bg-[var(--bg-subtle)]/40"
+                                : "text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {row.rightKind === "added" && (
+                            <span className="mr-1.5 select-none text-emerald-500">+</span>
+                          )}
+                          {row.rightText ?? ""}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
 
-          {mode !== "lines" && view === "split" && (
-            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-              <pre className="max-h-[420px] overflow-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3.5 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap break-all">
-                {changes
-                  .filter((ch) => !ch.added)
-                  .map((ch, idx) =>
-                    ch.removed ? (
-                      <del
+            {mode === "lines" && view === "unified" && (
+              <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-color)] font-mono text-[12px]">
+                <table className="w-full border-collapse">
+                  <tbody>
+                    {lineRows.unified.map((row, idx) => (
+                      <tr
                         key={idx}
-                        className="rounded bg-rose-500/25 px-0.5 text-rose-900 dark:text-rose-200"
+                        className={`border-b border-[var(--border-subtle)] last:border-b-0 ${
+                          row.kind === "added"
+                            ? "bg-emerald-500/15 text-emerald-800 dark:text-emerald-200"
+                            : row.kind === "removed"
+                              ? "bg-rose-500/15 text-rose-800 dark:text-rose-200"
+                              : "text-[var(--text-primary)]"
+                        }`}
                       >
-                        {ch.value}
-                      </del>
-                    ) : (
-                      <span key={idx}>{ch.value}</span>
-                    ),
-                  )}
-              </pre>
-              <pre className="max-h-[420px] overflow-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3.5 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap break-all">
-                {changes
-                  .filter((ch) => !ch.removed)
-                  .map((ch, idx) =>
-                    ch.added ? (
+                        <td className="w-9 select-none border-r border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 px-1.5 py-0.5 text-right text-[11px] text-[var(--text-muted)]">
+                          {row.leftNum ?? ""}
+                        </td>
+                        <td className="w-9 select-none border-r border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 px-1.5 py-0.5 text-right text-[11px] text-[var(--text-muted)]">
+                          {row.rightNum ?? ""}
+                        </td>
+                        <td className="w-6 select-none px-1.5 py-0.5 text-center font-bold">
+                          {row.kind === "added" ? "+" : row.kind === "removed" ? "-" : " "}
+                        </td>
+                        <td className="px-2 py-0.5 whitespace-pre-wrap break-words">{row.text}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {mode !== "lines" && view === "unified" && (
+              <pre className="min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap break-all">
+                {changes.map((ch, idx) => {
+                  if (ch.added) {
+                    return (
                       <mark
                         key={idx}
                         className="rounded bg-emerald-500/25 px-0.5 text-emerald-900 dark:text-emerald-200"
                       >
                         {ch.value}
                       </mark>
-                    ) : (
-                      <span key={idx}>{ch.value}</span>
-                    ),
-                  )}
+                    );
+                  }
+                  if (ch.removed) {
+                    return (
+                      <del
+                        key={idx}
+                        className="rounded bg-rose-500/25 px-0.5 text-rose-900 dark:text-rose-200"
+                      >
+                        {ch.value}
+                      </del>
+                    );
+                  }
+                  return <span key={idx}>{ch.value}</span>;
+                })}
               </pre>
-            </div>
-          )}
-        </SectionCard>
+            )}
+
+            {mode !== "lines" && view === "split" && (
+              <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 sm:grid-cols-2">
+                <pre className="h-full min-h-0 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap break-all">
+                  {changes
+                    .filter((ch) => !ch.added)
+                    .map((ch, idx) =>
+                      ch.removed ? (
+                        <del
+                          key={idx}
+                          className="rounded bg-rose-500/25 px-0.5 text-rose-900 dark:text-rose-200"
+                        >
+                          {ch.value}
+                        </del>
+                      ) : (
+                        <span key={idx}>{ch.value}</span>
+                      ),
+                    )}
+                </pre>
+                <pre className="h-full min-h-0 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap break-all">
+                  {changes
+                    .filter((ch) => !ch.removed)
+                    .map((ch, idx) =>
+                      ch.added ? (
+                        <mark
+                          key={idx}
+                          className="rounded bg-emerald-500/25 px-0.5 text-emerald-900 dark:text-emerald-200"
+                        >
+                          {ch.value}
+                        </mark>
+                      ) : (
+                        <span key={idx}>{ch.value}</span>
+                      ),
+                    )}
+                </pre>
+              </div>
+            )}
+          </SectionCard>
+        </div>
       </div>
     </ToolShell>
   );

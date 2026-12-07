@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
-  AlertTriangle,
   AppWindow,
   Check,
   FileCode,
@@ -11,12 +10,14 @@ import {
   Sparkles,
 } from "lucide-react";
 import {
+  AlertBanner,
   Badge,
   Button,
   CopyButton,
-  EmptyState,
   NativeOnlyNotice,
   SectionCard,
+  SegmentedControl,
+  Toggle,
   ToolShell,
 } from "@/components/ui";
 import { api, isTauri, pickFiles, revealInFileManager } from "@/lib/tauri";
@@ -208,17 +209,29 @@ export default function IconGeneratorTool() {
   const isNonSquare = dimensions && dimensions.w !== dimensions.h;
   const isLowRes = dimensions && Math.min(dimensions.w, dimensions.h) < 512;
 
+  const activePreset =
+    PRESETS.find(
+      (preset) =>
+        preset.ico === generateIco &&
+        preset.icns === generateIcns &&
+        preset.manifest === generateManifest &&
+        preset.sizes.length === selectedSizes.length &&
+        preset.sizes.every((s) => selectedSizes.includes(s)),
+    )?.label ?? "";
+
   return (
     <ToolShell
       title="应用图标生成"
       description="一键从单张图导出 .icns / .ico / Favicon 与多尺寸 PNG 套件"
+      fullHeight
       actions={
         <>
-          <Button variant="secondary" onClick={() => void handlePickSource()}>
+          <Button size="sm" variant="secondary" onClick={() => void handlePickSource()}>
             <ImagePlus className="h-3.5 w-3.5" />
             选择源图
           </Button>
           <Button
+            size="sm"
             variant="primary"
             disabled={!native || !inputPath || running}
             onClick={() => void handleGenerate()}
@@ -233,359 +246,474 @@ export default function IconGeneratorTool() {
         </>
       }
     >
-      <NativeOnlyNotice message="浏览器预览模式支持拖入图片实时预览 macOS / iOS / 圆形 / Favicon 裁切效果；导出 .icns / .ico / 多尺寸 PNG 文件需在桌面端使用。" />
+      <div className="flex h-full min-h-0 flex-col">
+        <NativeOnlyNotice message="浏览器预览模式支持拖入图片实时预览 macOS / iOS / 圆形 / Favicon 裁切效果；导出 .icns / .ico / 多尺寸 PNG 文件需在桌面端使用。" />
 
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="image/*"
-        className="hidden"
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) loadBrowserFile(file);
-          e.target.value = "";
-        }}
-      />
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) loadBrowserFile(file);
+            e.target.value = "";
+          }}
+        />
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_380px]">
-        {/* Left: Live Shape Preview & Result */}
-        <div className="space-y-4">
-          <SectionCard
-            title="源图与多平台形态预览"
-            extra={
-              dimensions ? (
-                <div className="flex items-center gap-1.5">
-                  <Badge tone="neutral">
-                    {dimensions.w} × {dimensions.h}
-                  </Badge>
-                  {isNonSquare && <Badge tone="amber">非正方形</Badge>}
-                  {isLowRes && <Badge tone="amber">建议 ≥ 512px</Badge>}
-                </div>
-              ) : undefined
+        {/* Hidden probe image to read natural dimensions reliably */}
+        {previewUrl && (
+          <img
+            src={previewUrl}
+            alt=""
+            className="hidden"
+            onLoad={(e) =>
+              setDimensions({
+                w: e.currentTarget.naturalWidth,
+                h: e.currentTarget.naturalHeight,
+              })
             }
+          />
+        )}
+
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto md:grid-cols-[340px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:overflow-hidden">
+          {/* Left: Source Dropzone & Export Options */}
+          <SectionCard
+            title="源图与导出配置"
+            className="flex h-full min-h-0 flex-col"
+            bodyClassName="flex-1 min-h-0 overflow-y-auto"
           >
-            <div
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragOver(true);
-              }}
-              onDragLeave={() => setDragOver(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragOver(false);
-                if (native) {
-                  toast("桌面端请点击「选择源图」使用系统文件选择器导入图片", "info");
-                  return;
-                }
-                const file = e.dataTransfer.files?.[0];
-                if (file) loadBrowserFile(file);
-              }}
-              className={`rounded-xl transition ${dragOver ? "ring-2 ring-[var(--accent)]" : ""}`}
-            >
-              {!previewUrl ? (
-                <EmptyState
-                  icon={<AppWindow className="h-10 w-10" />}
-                  title="选择或拖入源图标图片"
-                  description="推荐使用 1024×1024 透明底 PNG，可实时预览 macOS 圆角、iOS、圆形与浏览器标签页效果"
-                  action={
-                    <Button variant="primary" onClick={() => void handlePickSource()}>
-                      <ImagePlus className="h-4 w-4" />
-                      选择源图
-                    </Button>
-                  }
-                />
-              ) : (
-                <div className="space-y-4">
-                  {/* Hidden probe image to read natural dimensions reliably */}
-                  <img
-                    src={previewUrl}
-                    alt=""
-                    className="hidden"
-                    onLoad={(e) =>
-                      setDimensions({
-                        w: e.currentTarget.naturalWidth,
-                        h: e.currentTarget.naturalHeight,
-                      })
-                    }
-                  />
-
-                  <div className="bg-checkerboard grid grid-cols-2 gap-5 rounded-xl border border-[var(--border-color)] p-6 sm:grid-cols-4">
-                    {/* macOS squircle */}
-                    <div className="flex flex-col items-center gap-2">
-                      <div className="flex h-20 w-20 items-center justify-center rounded-[22.5%] bg-white/10 shadow-[0_8px_20px_rgba(0,0,0,0.22)] ring-1 ring-black/10 overflow-hidden">
-                        <img
-                          src={previewUrl}
-                          alt="macOS icon preview"
-                          className="h-full w-full object-cover"
-                        />
-                      </div>
-                      <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                        macOS Squircle
-                      </span>
-                    </div>
-
-                    {/* iOS rounded */}
-                    <div className="flex flex-col items-center gap-2">
-                      <div className="h-20 w-20 overflow-hidden rounded-[18px] shadow-md ring-1 ring-black/10">
-                        <img
-                          src={previewUrl}
-                          alt="iOS icon preview"
-                          className="h-full w-full object-cover"
-                        />
-                      </div>
-                      <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                        iOS / iPadOS
-                      </span>
-                    </div>
-
-                    {/* Circle */}
-                    <div className="flex flex-col items-center gap-2">
-                      <div className="h-20 w-20 overflow-hidden rounded-full shadow-md ring-1 ring-black/10">
-                        <img
-                          src={previewUrl}
-                          alt="Circle icon preview"
-                          className="h-full w-full object-cover"
-                        />
-                      </div>
-                      <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                        圆形 / Android
-                      </span>
-                    </div>
-
-                    {/* Favicon tab mockup */}
-                    <div className="flex flex-col items-center justify-center gap-2">
-                      <div className="flex h-20 flex-col items-center justify-center gap-2">
-                        <div className="flex items-center gap-1.5 rounded-t-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1.5 shadow-xs">
-                          <img
-                            src={previewUrl}
-                            alt="Favicon 16"
-                            className="h-4 w-4 rounded-[3px] object-cover"
-                          />
-                          <span className="text-[10px] text-[var(--text-secondary)]">My App</span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <img
-                            src={previewUrl}
-                            alt="Favicon 32"
-                            className="h-8 w-8 rounded-md object-cover shadow-xs"
-                          />
-                          <img
-                            src={previewUrl}
-                            alt="Favicon 24"
-                            className="h-6 w-6 rounded object-cover shadow-xs"
-                          />
-                        </div>
-                      </div>
-                      <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                        Favicon 16 / 32
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
-                    <span className="truncate font-mono text-[11px]">
-                      {inputPath || sourceName}
-                    </span>
-                    <Button size="xs" variant="ghost" onClick={() => void handlePickSource()}>
+            <div className="space-y-4">
+              {/* Source picker / dropzone */}
+              <div>
+                <div className="mb-1.5 flex items-center justify-between text-[12px]">
+                  <span className="font-medium text-[var(--text-secondary)]">源图标图片</span>
+                  {previewUrl && (
+                    <button
+                      type="button"
+                      onClick={() => void handlePickSource()}
+                      className="cursor-pointer text-[11.5px] font-medium text-[var(--accent-text)] hover:underline"
+                    >
                       更换源图
-                    </Button>
-                  </div>
-
-                  {(isNonSquare || isLowRes) && (
-                    <div className="flex items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[11.5px] text-amber-700 dark:text-amber-300">
-                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                      <span>
-                        {isNonSquare && "源图不是正方形，导出时可能会拉伸或裁切。"}
-                        {isLowRes && "源图分辨率低于 512px，放大至 512/1024px 可能出现模糊。"}
-                      </span>
+                    </button>
+                  )}
+                </div>
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOver(true);
+                  }}
+                  onDragLeave={() => setDragOver(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragOver(false);
+                    if (native) {
+                      toast("桌面端请点击「选择源图」使用系统文件选择器导入图片", "info");
+                      return;
+                    }
+                    const file = e.dataTransfer.files?.[0];
+                    if (file) loadBrowserFile(file);
+                  }}
+                  onClick={() => {
+                    if (!previewUrl) void handlePickSource();
+                  }}
+                  className={`rounded-xl border border-dashed p-3 transition-colors ${
+                    !previewUrl ? "cursor-pointer" : ""
+                  } ${
+                    dragOver
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                      : "border-[var(--border-strong)] bg-[var(--bg-surface)] hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]/50"
+                  }`}
+                >
+                  {!previewUrl ? (
+                    <div className="flex flex-col items-center py-3 text-center">
+                      <div
+                        className={`mb-2 flex h-10 w-10 items-center justify-center rounded-xl border transition-colors ${
+                          dragOver
+                            ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                            : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)]"
+                        }`}
+                      >
+                        <ImagePlus className="h-5 w-5" />
+                      </div>
+                      <p className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                        点击或拖入 1024×1024 PNG
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                        支持 PNG / JPG / WebP / BMP
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-3">
+                      <img
+                        src={previewUrl}
+                        alt={sourceName || "源图"}
+                        className="bg-checkerboard h-11 w-11 shrink-0 rounded-lg border border-[var(--border-color)] object-cover"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                          {sourceName || basename(inputPath)}
+                        </p>
+                        <p className="mt-0.5 truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                          {dimensions ? `${dimensions.w} × ${dimensions.h} px` : inputPath || "已加载"}
+                        </p>
+                      </div>
                     </div>
                   )}
                 </div>
-              )}
+                {(isNonSquare || isLowRes) && (
+                  <AlertBanner tone="warning" className="mt-2.5">
+                    {isNonSquare && "源图不是正方形，导出时可能会拉伸或裁切。"}
+                    {isLowRes && "源图分辨率低于 512px，放大至 512/1024px 可能出现模糊。"}
+                  </AlertBanner>
+                )}
+              </div>
+
+              {/* Presets */}
+              <div>
+                <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
+                  快速预设
+                </label>
+                <SegmentedControl
+                  ariaLabel="快速预设"
+                  size="xs"
+                  fullWidth
+                  value={activePreset}
+                  onChange={(label) => {
+                    const preset = PRESETS.find((p) => p.label === label);
+                    if (preset) applyPreset(preset);
+                  }}
+                  options={PRESETS.map((preset) => ({
+                    value: preset.label,
+                    label: preset.label,
+                  }))}
+                />
+              </div>
+
+              {/* PNG size checklist */}
+              <div>
+                <div className="mb-1.5 flex items-center justify-between text-[12px]">
+                  <span className="font-medium text-[var(--text-secondary)]">
+                    PNG 尺寸 ({selectedSizes.length}/{ALL_SIZES.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedSizes(
+                        selectedSizes.length === ALL_SIZES.length ? [] : [...ALL_SIZES],
+                      )
+                    }
+                    className="cursor-pointer text-[11.5px] font-medium text-[var(--accent-text)] hover:underline"
+                  >
+                    {selectedSizes.length === ALL_SIZES.length ? "取消全选" : "全选"}
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {ALL_SIZES.map((size) => {
+                    const checked = selectedSizes.includes(size);
+                    return (
+                      <button
+                        key={size}
+                        type="button"
+                        onClick={() => toggleSize(size)}
+                        className={`inline-flex h-8 cursor-pointer items-center justify-center gap-1 rounded-lg border px-2 font-mono text-[11.5px] transition-colors ${
+                          checked
+                            ? "border-[var(--accent-border)] bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
+                            : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {checked && <Check className="h-3 w-3" />}
+                        {size}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Package outputs */}
+              <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
+                <p className="text-[11.5px] font-medium text-[var(--text-secondary)]">附加打包产物</p>
+                <div className="flex items-center justify-between text-[12px]">
+                  <span className="text-[var(--text-primary)]">favicon.ico</span>
+                  <Toggle
+                    size="sm"
+                    label="生成 favicon.ico"
+                    checked={generateIco}
+                    onChange={setGenerateIco}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[12px]">
+                  <span className="text-[var(--text-primary)]">AppIcon.icns (macOS)</span>
+                  <Toggle
+                    size="sm"
+                    label="生成 AppIcon.icns"
+                    checked={generateIcns}
+                    onChange={setGenerateIcns}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[12px]">
+                  <span className="text-[var(--text-primary)]">manifest.json (Web/PWA)</span>
+                  <Toggle
+                    size="sm"
+                    label="生成 manifest.json"
+                    checked={generateManifest}
+                    onChange={setGenerateManifest}
+                  />
+                </div>
+              </div>
+
+              {/* Output dir */}
+              <div>
+                <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
+                  输出目录
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={outputDir}
+                    onChange={(e) => setOutputDir(e.target.value)}
+                    disabled={!native}
+                    placeholder={native ? "选择输出文件夹..." : "仅桌面端可用"}
+                    className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)] disabled:opacity-50"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={!native}
+                    onClick={() => void handlePickOutputDir()}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </div>
             </div>
           </SectionCard>
 
-          {/* Generated Files Output */}
-          {result && (
+          {/* Right: Live Shape Preview & Generated Files */}
+          <div className="flex h-full min-h-0 flex-col gap-4">
             <SectionCard
-              title={`已生成文件 (${result.generatedFiles.length})`}
+              title="多平台形态预览"
+              className={result ? "flex shrink-0 flex-col" : "flex min-h-0 flex-1 flex-col"}
+              bodyClassName={result ? "" : "flex flex-1 min-h-0 flex-col"}
               extra={
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  onClick={() =>
-                    void revealInFileManager(result.outputDir).catch((e) =>
-                      toast(`无法打开文件位置: ${String(e)}`, "error"),
-                    )
-                  }
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  打开输出目录
-                </Button>
+                dimensions ? (
+                  <div className="flex items-center gap-1.5">
+                    <Badge tone="neutral">
+                      {dimensions.w} × {dimensions.h}
+                    </Badge>
+                    {isNonSquare && <Badge tone="amber">非正方形</Badge>}
+                    {isLowRes && <Badge tone="amber">建议 ≥ 512px</Badge>}
+                  </div>
+                ) : undefined
               }
             >
-              <div className="max-h-60 divide-y divide-[var(--border-color)] overflow-y-auto rounded-lg border border-[var(--border-color)]">
-                {result.generatedFiles.map((filePath) => (
-                  <div
-                    key={filePath}
-                    className="flex items-center justify-between gap-2 px-3 py-1.5 text-[12px] hover:bg-[var(--bg-subtle)]"
-                  >
-                    <span className="truncate font-mono text-[11.5px] text-[var(--text-primary)]">
-                      {basename(filePath)}
-                    </span>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      onClick={() =>
-                        void revealInFileManager(filePath).catch((e) =>
-                          toast(`无法打开文件位置: ${String(e)}`, "error"),
-                        )
-                      }
-                    >
-                      定位
-                    </Button>
-                  </div>
-                ))}
-              </div>
-
-              {result.manifestJson && (
-                <div className="mt-4">
-                  <div className="mb-1.5 flex items-center justify-between">
-                    <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
-                      <FileCode className="h-3.5 w-3.5" />
-                      manifest.json 预览
-                    </span>
-                    <CopyButton text={result.manifestJson} size="xs" />
-                  </div>
-                  <pre className="max-h-56 overflow-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">
-                    {result.manifestJson}
-                  </pre>
-                </div>
-              )}
-            </SectionCard>
-          )}
-        </div>
-
-        {/* Right: Sizes & Packaging Options */}
-        <SectionCard title="导出配置" className="h-fit">
-          <div className="space-y-4">
-            {/* Presets */}
-            <div>
-              <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
-                快速预设
-              </label>
-              <div className="grid grid-cols-2 gap-1.5">
-                {PRESETS.map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    onClick={() => applyPreset(preset)}
-                    className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent)]/50 hover:text-[var(--text-primary)]"
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* PNG size checklist */}
-            <div>
-              <div className="mb-1.5 flex items-center justify-between text-[12px]">
-                <span className="font-medium text-[var(--text-secondary)]">
-                  PNG 尺寸 ({selectedSizes.length}/{ALL_SIZES.length})
-                </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSelectedSizes(
-                      selectedSizes.length === ALL_SIZES.length ? [] : [...ALL_SIZES],
-                    )
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOver(false);
+                  if (native) {
+                    toast("桌面端请点击「选择源图」使用系统文件选择器导入图片", "info");
+                    return;
                   }
-                  className="text-[11px] text-[var(--accent)] hover:underline"
-                >
-                  {selectedSizes.length === ALL_SIZES.length ? "取消全选" : "全选"}
-                </button>
-              </div>
-              <div className="grid grid-cols-3 gap-1.5">
-                {ALL_SIZES.map((size) => {
-                  const checked = selectedSizes.includes(size);
-                  return (
-                    <button
-                      key={size}
-                      type="button"
-                      onClick={() => toggleSize(size)}
-                      className={`inline-flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 font-mono text-[11.5px] transition ${
-                        checked
-                          ? "border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
-                          : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  const file = e.dataTransfer.files?.[0];
+                  if (file) loadBrowserFile(file);
+                }}
+                className={`flex min-h-0 flex-1 flex-col rounded-xl transition-all ${
+                  dragOver && previewUrl ? "ring-2 ring-[var(--accent)]/60" : ""
+                }`}
+              >
+                {!previewUrl ? (
+                  <div
+                    className={`flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed px-6 py-10 text-center transition-colors ${
+                      dragOver
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                        : "border-[var(--border-strong)] bg-[var(--bg-surface)] hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]/50"
+                    }`}
+                  >
+                    <div
+                      className={`mb-3 flex h-10 w-10 items-center justify-center rounded-xl border transition-colors ${
+                        dragOver
+                          ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)]"
                       }`}
                     >
-                      {checked && <Check className="h-3 w-3" />}
-                      {size}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+                      <AppWindow className="h-5 w-5" />
+                    </div>
+                    <p className="m-0 text-[13.5px] font-semibold text-[var(--text-primary)]">
+                      选择或拖入源图标图片
+                    </p>
+                    <p className="mt-1.5 max-w-md text-[12px] leading-relaxed text-[var(--text-muted)]">
+                      推荐使用 1024×1024 透明底 PNG，可实时预览 macOS 圆角、iOS、圆形与浏览器标签页效果
+                    </p>
+                    <div className="mt-4">
+                      <Button size="sm" variant="primary" onClick={() => void handlePickSource()}>
+                        <ImagePlus className="h-3.5 w-3.5" />
+                        选择源图
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex min-h-0 flex-1 flex-col gap-3">
+                    <div className="bg-checkerboard grid flex-1 grid-cols-2 place-items-center gap-5 rounded-xl border border-[var(--border-color)] p-6 sm:grid-cols-4">
+                      {/* macOS squircle */}
+                      <div className="flex flex-col items-center gap-2">
+                        <div className="flex h-20 w-20 items-center justify-center overflow-hidden rounded-[22.5%] bg-[var(--bg-surface)]/10 shadow-[0_8px_20px_rgba(0,0,0,0.2)] ring-1 ring-black/10 dark:ring-white/12">
+                          <img
+                            src={previewUrl}
+                            alt="macOS icon preview"
+                            className="h-full w-full object-cover"
+                          />
+                        </div>
+                        <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                          macOS Squircle
+                        </span>
+                      </div>
 
-            {/* Package outputs */}
-            <div className="space-y-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3">
-              <p className="text-[11.5px] font-medium text-[var(--text-secondary)]">附加打包产物</p>
-              <label className="flex cursor-pointer items-center justify-between text-[12px]">
-                <span className="text-[var(--text-primary)]">favicon.ico</span>
-                <input
-                  type="checkbox"
-                  checked={generateIco}
-                  onChange={(e) => setGenerateIco(e.target.checked)}
-                  className="rounded accent-[var(--accent)]"
-                />
-              </label>
-              <label className="flex cursor-pointer items-center justify-between text-[12px]">
-                <span className="text-[var(--text-primary)]">AppIcon.icns (macOS)</span>
-                <input
-                  type="checkbox"
-                  checked={generateIcns}
-                  onChange={(e) => setGenerateIcns(e.target.checked)}
-                  className="rounded accent-[var(--accent)]"
-                />
-              </label>
-              <label className="flex cursor-pointer items-center justify-between text-[12px]">
-                <span className="text-[var(--text-primary)]">manifest.json (Web/PWA)</span>
-                <input
-                  type="checkbox"
-                  checked={generateManifest}
-                  onChange={(e) => setGenerateManifest(e.target.checked)}
-                  className="rounded accent-[var(--accent)]"
-                />
-              </label>
-            </div>
+                      {/* iOS rounded */}
+                      <div className="flex flex-col items-center gap-2">
+                        <div className="h-20 w-20 overflow-hidden rounded-2xl shadow-md ring-1 ring-black/10 dark:ring-white/12">
+                          <img
+                            src={previewUrl}
+                            alt="iOS icon preview"
+                            className="h-full w-full object-cover"
+                          />
+                        </div>
+                        <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                          iOS / iPadOS
+                        </span>
+                      </div>
 
-            {/* Output dir */}
-            <div>
-              <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
-                输出目录
-              </label>
-              <div className="flex gap-1.5">
-                <input
-                  type="text"
-                  value={outputDir}
-                  onChange={(e) => setOutputDir(e.target.value)}
-                  disabled={!native}
-                  placeholder={native ? "选择输出文件夹..." : "仅桌面端可用"}
-                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-[var(--accent)] disabled:opacity-50"
-                />
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={!native}
-                  onClick={() => void handlePickOutputDir()}
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                </Button>
+                      {/* Circle */}
+                      <div className="flex flex-col items-center gap-2">
+                        <div className="h-20 w-20 overflow-hidden rounded-full shadow-md ring-1 ring-black/10 dark:ring-white/12">
+                          <img
+                            src={previewUrl}
+                            alt="Circle icon preview"
+                            className="h-full w-full object-cover"
+                          />
+                        </div>
+                        <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                          圆形 / Android
+                        </span>
+                      </div>
+
+                      {/* Favicon tab mockup */}
+                      <div className="flex flex-col items-center justify-center gap-2">
+                        <div className="flex h-20 flex-col items-center justify-center gap-2">
+                          <div className="flex items-center gap-1.5 rounded-t-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1.5 [box-shadow:var(--card-shadow)]">
+                            <img
+                              src={previewUrl}
+                              alt="Favicon 16"
+                              className="h-4 w-4 rounded-sm object-cover"
+                            />
+                            <span className="text-[10px] text-[var(--text-secondary)]">My App</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <img
+                              src={previewUrl}
+                              alt="Favicon 32"
+                              className="h-8 w-8 rounded-md object-cover shadow-xs"
+                            />
+                            <img
+                              src={previewUrl}
+                              alt="Favicon 24"
+                              className="h-6 w-6 rounded-md object-cover shadow-xs"
+                            />
+                          </div>
+                        </div>
+                        <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                          Favicon 16 / 32
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
+                      <span className="truncate font-mono text-[11px]">
+                        {inputPath || sourceName}
+                      </span>
+                      <Button size="xs" variant="ghost" onClick={() => void handlePickSource()}>
+                        更换源图
+                      </Button>
+                    </div>
+                  </div>
+                )}
               </div>
-            </div>
+            </SectionCard>
+
+            {/* Generated Files Output */}
+            {result && (
+              <SectionCard
+                title={`已生成文件 (${result.generatedFiles.length})`}
+                className="flex min-h-0 flex-1 flex-col"
+                bodyClassName="flex flex-1 min-h-0 flex-col gap-4 overflow-y-auto"
+                extra={
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() =>
+                      void revealInFileManager(result.outputDir).catch((e) =>
+                        toast(`无法打开文件位置: ${String(e)}`, "error"),
+                      )
+                    }
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    打开输出目录
+                  </Button>
+                }
+              >
+                <div className="overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
+                  <div className="flex items-center justify-between border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/80 px-3 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                    <span>生成文件</span>
+                    <span>操作</span>
+                  </div>
+                  <div className="max-h-60 divide-y divide-[var(--border-subtle)] overflow-y-auto">
+                    {result.generatedFiles.map((filePath) => (
+                      <div
+                        key={filePath}
+                        className="flex items-center justify-between gap-2 px-3 py-2 text-[12px] transition-colors hover:bg-[var(--bg-hover-soft)]"
+                      >
+                        <span className="truncate font-mono text-[11.5px] text-[var(--text-primary)]">
+                          {basename(filePath)}
+                        </span>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() =>
+                            void revealInFileManager(filePath).catch((e) =>
+                              toast(`无法打开文件位置: ${String(e)}`, "error"),
+                            )
+                          }
+                        >
+                          定位
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {result.manifestJson && (
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
+                        <FileCode className="h-3.5 w-3.5" />
+                        manifest.json 预览
+                      </span>
+                      <CopyButton text={result.manifestJson} size="xs" />
+                    </div>
+                    <pre className="max-h-56 overflow-auto rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">
+                      {result.manifestJson}
+                    </pre>
+                  </div>
+                )}
+              </SectionCard>
+            )}
           </div>
-        </SectionCard>
+        </div>
       </div>
     </ToolShell>
   );

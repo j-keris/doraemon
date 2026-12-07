@@ -12,6 +12,7 @@ import {
   WrapText,
 } from "lucide-react";
 import {
+  AlertBanner,
   Badge,
   Button,
   CopyButton,
@@ -282,7 +283,11 @@ export default function OcrTool() {
       }
     >
       <div className="flex h-full min-h-0 flex-col gap-3">
-        <NativeOnlyNotice message="浏览器预览模式不支持调用本地 OCR 引擎；通过 pnpm tauri dev 启动桌面端即可完全离线高精度识别。" />
+        {!isTauri() && (
+          <div className="shrink-0 [&>div]:mb-0">
+            <NativeOnlyNotice message="浏览器预览模式不支持调用本地 OCR 引擎；通过 pnpm tauri dev 启动桌面端即可完全离线高精度识别。" />
+          </div>
+        )}
         <PermissionNotice
           kind="screen_recording"
           message="未授予 macOS「屏幕录制」权限，截图 OCR 可能失败（粘贴或上传本地图片不受影响）。"
@@ -290,7 +295,7 @@ export default function OcrTool() {
         />
 
         {/* Language multi-select bar */}
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2 [box-shadow:var(--card-shadow)]">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2 [box-shadow:var(--card-shadow)]">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="mr-1 text-[11.5px] font-medium text-[var(--text-muted)]">
               识别语言:
@@ -301,11 +306,12 @@ export default function OcrTool() {
                 <button
                   key={lang.code}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => toggleLanguage(lang.code)}
-                  className={`cursor-pointer rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                  className={`cursor-pointer rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
                     active
-                      ? "border-[var(--cindy-border-strong)] bg-[var(--cindy-surface-selected)] text-[var(--text-primary)]"
-                      : "border-[var(--border-color)] bg-[var(--cindy-surface-chip)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                      : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                   }`}
                 >
                   {lang.label}
@@ -326,7 +332,7 @@ export default function OcrTool() {
         </div>
 
         {/* Split view: image left, editable text right */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 lg:grid-cols-2">
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 md:grid-cols-2">
           {/* Left: Source image */}
           <div
             onDragOver={(e) => {
@@ -342,12 +348,14 @@ export default function OcrTool() {
                 void fileToDataUrl(f).then((url) => executeOcr(url));
               }
             }}
-            className={`flex min-h-0 flex-col overflow-hidden rounded-xl border bg-[var(--bg-surface)] transition-colors ${
-              dragOver ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/20" : "border-[var(--border-color)]"
+            className={`flex min-h-0 flex-col overflow-hidden rounded-xl border bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] transition-colors ${
+              dragOver
+                ? "border-[var(--accent)] ring-2 ring-[var(--accent-soft)]"
+                : "border-[var(--border-color)]"
             }`}
           >
-            <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-color)] px-3.5 py-2">
-              <span className="text-[12.5px] font-medium text-[var(--text-primary)]">源图片</span>
+            <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-3.5 py-2">
+              <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">源图片</span>
               {imageDataUrl && (
                 <div className="flex items-center gap-1.5">
                   <Button
@@ -362,6 +370,8 @@ export default function OcrTool() {
                   <Button
                     size="xs"
                     variant="ghost"
+                    aria-label="清空图片"
+                    title="清空图片"
                     onClick={() => {
                       reqIdRef.current += 1;
                       setRunning(false);
@@ -387,11 +397,13 @@ export default function OcrTool() {
                 />
               ) : (
                 <div className="flex flex-col items-center px-6 text-center">
-                  <ScanText className="mb-3 h-10 w-10 text-[var(--text-muted)] opacity-55" />
-                  <p className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                  <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-muted)]">
+                    <ScanText className="h-5 w-5" />
+                  </div>
+                  <p className="m-0 text-[13.5px] font-semibold text-[var(--text-primary)]">
                     拖放图片到此处，或按 {pasteShortcut} 粘贴截图
                   </p>
-                  <p className="mt-1 text-[12px] text-[var(--text-muted)]">
+                  <p className="mt-1.5 text-[12px] text-[var(--text-muted)]">
                     点击右上角「截图并识别」可直接框选屏幕任意区域自动提取文字
                   </p>
                   <Button
@@ -409,10 +421,10 @@ export default function OcrTool() {
           </div>
 
           {/* Right: Extracted text editor */}
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-color)] px-3.5 py-2">
+          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-3.5 py-2">
               <div className="flex items-center gap-2">
-                <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
                   识别结果
                 </span>
                 {running && (
@@ -455,8 +467,8 @@ export default function OcrTool() {
             </div>
 
             {errorMsg && (
-              <div className="shrink-0 border-b border-amber-500/25 bg-amber-500/8 px-3.5 py-2 text-[11.5px] text-amber-700 dark:text-amber-300">
-                {errorMsg}
+              <div className="shrink-0 px-3.5 pt-3">
+                <AlertBanner tone="warning">{errorMsg}</AlertBanner>
               </div>
             )}
 
@@ -467,7 +479,7 @@ export default function OcrTool() {
               className="min-h-0 flex-1 resize-none bg-transparent p-4 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
 
-            <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-color)] bg-[var(--bg-subtle)]/40 px-3.5 py-1.5 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+            <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-3.5 py-1.5 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
               <span>
                 {stats.chars} 字符 · {stats.lines} 行
               </span>

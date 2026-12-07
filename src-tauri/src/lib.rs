@@ -3,6 +3,7 @@ pub mod db;
 pub mod models;
 pub mod shortcuts;
 pub mod sync;
+pub mod translate_bridge;
 pub mod tray;
 pub mod vpn;
 
@@ -71,6 +72,7 @@ pub fn run() {
             commands::ai::sync_selection_monitor(app.handle(), settings.ai.selection_enabled);
             commands::sync::init_sync_background(app.handle().clone());
             commands::vpn::init_vpn_auto_connect(app.handle().clone());
+            translate_bridge::init_translate_bridge(app.handle().clone());
 
             let start_minimized =
                 settings.start_minimized || std::env::args().any(|a| a == "--minimized");
@@ -220,10 +222,6 @@ pub fn run() {
             commands::capture::get_pin_item,
             commands::capture::close_pin_window,
             commands::capture::set_pin_click_through,
-            commands::capture::create_screen_translate_window,
-            commands::capture::quick_screen_translate,
-            commands::capture::get_screen_translate_item,
-            commands::capture::close_screen_translate_window,
             commands::capture::list_color_history,
             commands::capture::add_color_history,
             commands::capture::delete_color_history,
@@ -314,7 +312,14 @@ pub fn run() {
             commands::ai::set_ai_popup_pinned,
             commands::ai::paste_ai_result,
             commands::ai::trigger_ai_selection_shortcut,
+            commands::ai::list_selectable_apps,
             commands::ai::open_ai_settings,
+            // translate bridge & shared cache
+            translate_bridge::get_translate_bridge_status,
+            translate_bridge::export_chrome_extension,
+            translate_bridge::lookup_translation_cache,
+            translate_bridge::save_translation_cache,
+            translate_bridge::clear_translation_cache,
             // local OpenVPN (#33)
             commands::vpn::vpn_list,
             commands::vpn::vpn_logs,

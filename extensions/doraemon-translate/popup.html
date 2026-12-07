@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Doraemon 沉浸式整页翻译</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f2f2ed;
+      --card: #fdfdf8;
+      --subtle: #eaeae4;
+      --border: rgba(0, 0, 0, 0.09);
+      --text: rgba(0, 0, 0, 0.88);
+      --muted: rgba(0, 0, 0, 0.50);
+      --accent: #417cdd;
+      --accent-hover: #356cc7;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #181818;
+        --card: #202020;
+        --subtle: #141414;
+        --border: rgba(255, 255, 255, 0.10);
+        --text: rgba(255, 255, 255, 0.90);
+        --muted: rgba(255, 255, 255, 0.48);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      width: 310px;
+      margin: 0;
+      padding: 12px;
+      background: var(--bg);
+      color: var(--text);
+      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 13.5px;
+    }
+    .brand img { width: 22px; height: 22px; border-radius: 6px; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      max-width: 145px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .dot { width: 6px; height: 6px; border-radius: 999px; flex-shrink: 0; background: #9ca3af; }
+    .dot.ok { background: #10b981; }
+    .dot.err { background: #ef4444; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 11px 12px;
+      margin-bottom: 10px;
+    }
+    .primary-btn {
+      width: 100%;
+      border: none;
+      border-radius: 999px;
+      padding: 9px 14px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 140ms ease;
+    }
+    .primary-btn:hover { background: var(--accent-hover); }
+    .primary-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .primary-btn.stop { background: #3c3f43; }
+    .hint {
+      margin-top: 7px;
+      text-align: center;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .row:first-child { padding-top: 0; }
+    .row:last-child { padding-bottom: 0; border-bottom: none; }
+    .row-label { font-size: 12.5px; font-weight: 500; }
+    .row-sub { font-size: 11px; color: var(--muted); }
+    .seg {
+      display: inline-flex;
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .seg button {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .seg button.active {
+      background: var(--card);
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+    }
+    select, input[type="text"], input[type="number"] {
+      border: 1px solid var(--border);
+      background: var(--subtle);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 4px 8px;
+      font-size: 12px;
+      outline: none;
+    }
+    .err-box {
+      display: none;
+      margin-top: 8px;
+      padding: 7px 9px;
+      border-radius: 10px;
+      background: rgba(239, 68, 68, 0.12);
+      color: #dc2626;
+      font-size: 11.5px;
+      line-height: 1.4;
+    }
+    @media (prefers-color-scheme: dark) {
+      .err-box { color: #fca5a5; }
+    }
+    details summary {
+      cursor: pointer;
+      font-size: 11.5px;
+      color: var(--muted);
+      list-style: none;
+      user-select: none;
+    }
+    .adv-grid {
+      margin-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .adv-grid input { width: 100%; }
+    .save-btn {
+      align-self: flex-end;
+      border: 1px solid var(--border);
+      background: var(--subtle);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 4px 12px;
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <img src="icons/icon-48.png" alt="" />
+      <span>Doraemon 整页翻译</span>
+    </div>
+    <span class="badge" id="status-badge">
+      <span class="dot" id="status-dot"></span>
+      <span id="status-text">连接中…</span>
+    </span>
+  </div>
+
+  <div class="card">
+    <button type="button" id="toggle-btn" class="primary-btn">翻译当前网页</button>
+    <div class="hint" id="page-hint">支持全局 ⌘⌥T 或扩展 ⌥T 一键切换，页面可自由滚动</div>
+    <div class="err-box" id="err-box"></div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <span class="row-label">展示方式</span>
+      <div class="seg">
+        <button type="button" id="mode-bilingual">双语对照</button>
+        <button type="button" id="mode-replace">原位替换</button>
+      </div>
+    </div>
+    <div class="row">
+      <span class="row-label">目标语言</span>
+      <select id="target-lang">
+        <option value="auto">自动（中↔英）</option>
+        <option value="zh-CN">简体中文</option>
+        <option value="en">English</option>
+        <option value="ja">日本語</option>
+        <option value="ko">한국어</option>
+        <option value="zh-TW">繁體中文</option>
+      </select>
+    </div>
+    <div class="row" id="auto-site-row" style="display:none">
+      <div>
+        <div class="row-label">此网站自动翻译</div>
+        <div class="row-sub" id="site-host"></div>
+      </div>
+      <input type="checkbox" id="auto-site-check" />
+    </div>
+  </div>
+
+  <div class="card">
+    <details>
+      <summary>本地桥接连接设置（默认自动配对，无需修改）</summary>
+      <div class="adv-grid">
+        <input type="number" id="cfg-port" placeholder="端口，默认 39427" />
+        <input type="text" id="cfg-token" placeholder="本地桥接 Token" />
+        <button type="button" id="save-conn" class="save-btn">保存并重连</button>
+      </div>
+    </details>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

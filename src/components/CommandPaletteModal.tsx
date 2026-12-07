@@ -6,7 +6,6 @@ import {
   Copy,
   CornerDownLeft,
   FileCode2,
-  Languages,
   Pin,
   Pipette,
   ScanText,
@@ -289,26 +288,6 @@ export function CommandPaletteContent({
           } else {
             onClose?.();
             setActiveTool("ocr");
-          }
-        },
-      },
-      {
-        id: "act-screen-translate",
-        title: "整页截屏翻译",
-        subtitle: "悬停单击窗口、框选区域或空格全屏原位覆盖翻译",
-        keywords: ["translate", "screen", "page", "ocr", "ai", "翻译", "整页", "截屏", "屏译"],
-        icon: <Languages className="h-4 w-4 text-[#417CDD]" />,
-        run: async () => {
-          if (isTauri()) {
-            if (!isWindow) onClose?.();
-            try {
-              await api.quickScreenTranslate();
-            } catch (e) {
-              toast(`打开整页翻译失败: ${String(e)}`, "error");
-            }
-          } else {
-            onClose?.();
-            setActiveTool("translator");
           }
         },
       },
@@ -615,7 +594,7 @@ export function CommandPaletteContent({
   return (
     <div
       onKeyDown={handleKeyDown}
-      className={`quick-runner-animate flex flex-col overflow-hidden rounded-[16px] border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] backdrop-blur-2xl [box-shadow:var(--panel-shadow)] ${className}`}
+      className={`quick-runner-animate flex flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] backdrop-blur-2xl [box-shadow:var(--panel-shadow)] ${className}`}
     >
       {/* Search bar */}
       <div
@@ -628,7 +607,7 @@ export function CommandPaletteContent({
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="搜索 29 个工具、快捷动作、剪贴板、片段，或输入算式如 100 km to mi…"
+          placeholder="搜索工具、快捷动作、剪贴板、片段，或输入算式如 100 km to mi…"
           className="min-w-0 flex-1 border-none bg-transparent text-[14px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus-visible:shadow-none"
         />
         {query && (
@@ -639,7 +618,7 @@ export function CommandPaletteContent({
               inputRef.current?.focus();
             }}
             aria-label="清空搜索"
-            className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -647,7 +626,7 @@ export function CommandPaletteContent({
         {mode !== "embedded" && onClose && (
           <kbd
             onClick={onClose}
-            className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+            className="cursor-pointer rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
           >
             ESC
           </kbd>
@@ -671,7 +650,7 @@ export function CommandPaletteContent({
               return (
                 <div
                   key={`hdr-${row.section}`}
-                  className="mt-2 mb-1 px-2.5 text-[10.5px] font-semibold tracking-wider text-[var(--text-muted)] uppercase first:mt-0.5"
+                  className="mt-2.5 mb-1 px-2.5 text-[11px] font-medium text-[var(--text-muted)] first:mt-0.5"
                 >
                   {SECTION_TITLES[row.section]}
                 </div>
@@ -687,19 +666,19 @@ export function CommandPaletteContent({
                 data-palette-idx={idx}
                 onMouseEnter={() => setSelectedIndex(idx)}
                 onClick={() => void entry.run()}
-                className={`flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 text-left transition-colors ${
-                  isCalc ? "py-3" : "py-2"
+                className={`flex w-full cursor-pointer items-center gap-3 rounded-lg px-2.5 text-left transition-colors ${
+                  isCalc ? "py-2.5" : "py-2"
                 } ${
                   active
-                    ? "bg-[var(--cindy-surface-selected)] text-[var(--text-primary)]"
-                    : "hover:bg-[var(--cindy-surface-hover-soft)]"
+                    ? "bg-[var(--bg-selected)] text-[var(--text-primary)]"
+                    : "hover:bg-[var(--bg-hover-soft)]"
                 }`}
               >
                 <span
                   className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
-                    isCalc
-                      ? "border-[var(--accent)]/25 bg-[var(--accent)]/10"
-                      : "border-[var(--border-subtle)] bg-[var(--cindy-surface-chip)]"
+                    isCalc || active
+                      ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
                   }`}
                 >
                   {entry.icon}
@@ -721,12 +700,12 @@ export function CommandPaletteContent({
                   )}
                 </div>
                 {entry.badge && (
-                  <span className="shrink-0 rounded-full bg-[var(--cindy-surface-chip)] px-2.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
+                  <span className="shrink-0 rounded-full bg-[var(--bg-chip)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
                     {entry.badge}
                   </span>
                 )}
                 {active && (
-                  <span className="inline-flex shrink-0 items-center text-[var(--text-secondary)]">
+                  <span className="inline-flex shrink-0 items-center text-[var(--accent)]">
                     {isCalc ? (
                       <Copy className="h-3.5 w-3.5" />
                     ) : (
@@ -784,13 +763,13 @@ export function CommandPaletteModal() {
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setOpen(false);
       }}
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/32 px-4 pt-[12vh] backdrop-blur-[8px] backdrop-saturate-[115%] dark:bg-black/56"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/32 px-4 pt-[12vh] backdrop-blur-[8px] backdrop-saturate-[115%] dark:bg-black/58"
     >
       <div className="w-full max-w-[640px]">
         <CommandPaletteContent
           mode="modal"
           onClose={() => setOpen(false)}
-          className="shadow-[0_24px_60px_-20px_rgba(0,0,0,0.18)] dark:shadow-[0_24px_64px_-16px_rgba(0,0,0,0.65)]"
+          className="[box-shadow:var(--panel-shadow)]"
         />
       </div>
     </div>

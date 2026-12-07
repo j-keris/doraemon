@@ -14,7 +14,6 @@ const ClipboardWindow = lazy(() => import("@/windows/ClipboardWindow"));
 const AiPopupWindow = lazy(() => import("@/windows/AiPopupWindow"));
 const CaptureOverlayWindow = lazy(() => import("@/windows/CaptureOverlayWindow"));
 const PinWindow = lazy(() => import("@/windows/PinWindow"));
-const ScreenTranslateWindow = lazy(() => import("@/windows/ScreenTranslateWindow"));
 const StickyNoteWindow = lazy(() => import("@/windows/StickyNoteWindow"));
 
 const TOOL_COMPONENTS: Record<ToolId, React.LazyExoticComponent<React.ComponentType>> = {
@@ -106,7 +105,6 @@ export default function App() {
       windowKind === "ai-popup" ||
       windowKind === "capture" ||
       windowKind === "pin" ||
-      windowKind === "screen-translate" ||
       windowKind === "note"
     ) {
       document.documentElement.classList.add("window-transparent");
@@ -192,12 +190,6 @@ export default function App() {
           }
         });
         await bind<string>("doraemon://trigger-action", (payload) => {
-          if (payload === "screen-translate") {
-            void api.quickScreenTranslate().catch((e) => {
-              toast(`打开整页翻译失败: ${String(e)}`, "error");
-            });
-            return;
-          }
           if (payload === "screenshot") {
             void api.openCaptureWindow("screenshot").catch((e) => {
               toast(`启动选区截图失败: ${String(e)}`, "error");
@@ -276,7 +268,7 @@ export default function App() {
       <Suspense fallback={null}>
         <CaptureOverlayWindow
           mode={
-            (params.get("mode") as "screenshot" | "color" | "ocr" | "translate" | "qr") ||
+            (params.get("mode") as "screenshot" | "color" | "ocr" | "qr") ||
             "screenshot"
           }
           displayLabel={params.get("label") || "capture-0"}
@@ -288,13 +280,6 @@ export default function App() {
     return (
       <Suspense fallback={null}>
         <PinWindow pinId={params.get("id") || ""} />
-      </Suspense>
-    );
-  }
-  if (windowKind === "screen-translate") {
-    return (
-      <Suspense fallback={null}>
-        <ScreenTranslateWindow itemId={params.get("id") || ""} />
       </Suspense>
     );
   }

@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { diffLines } from "diff";
 import {
-  AlertTriangle,
   ArrowDown,
   ArrowLeftRight,
   ArrowRight,
@@ -20,20 +19,23 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
-  ShieldAlert,
+  ScrollText,
+  SlidersHorizontal,
   Trash2,
   Unlink,
   Wifi,
   WifiOff,
-  X,
 } from "lucide-react";
 import {
+  AlertBanner,
   Badge,
   Button,
   CopyButton,
   EmptyState,
+  Modal,
   NativeOnlyNotice,
   SectionCard,
+  Toggle,
   ToolShell,
   formatBytes,
   formatRelativeTime,
@@ -118,38 +120,6 @@ const TRASH_REASON: Record<string, string> = {
   conflict_resolved: "冲突裁决",
   restore_backup: "还原前备份",
 };
-
-function Toggle({
-  checked,
-  onChange,
-  disabled = false,
-  label,
-}: {
-  checked: boolean;
-  onChange: (v: boolean) => void;
-  disabled?: boolean;
-  label?: string;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-[22px] w-[38px] shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-        checked ? "bg-[var(--accent)]" : "bg-black/15 dark:bg-white/18"
-      }`}
-    >
-      <span
-        className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform ${
-          checked ? "translate-x-[18px]" : "translate-x-[2px]"
-        }`}
-      />
-    </button>
-  );
-}
 
 function mirrorRemoteMode(remoteMode: string): string {
   if (remoteMode === "send_only") return "receive_only";
@@ -741,6 +711,7 @@ export default function FileSyncTool() {
       <ToolShell
         title="Tailscale 文件同步"
         description="基于 Tailscale 的双机文件夹双向同步，零 SSH 依赖、支持实时监听与安全回收站"
+        fullHeight
       >
         <NativeOnlyNotice message="Tailscale 双机文件同步需要在 Tauri 桌面客户端中运行。" />
       </ToolShell>
@@ -749,19 +720,33 @@ export default function FileSyncTool() {
 
   const preferredIp = tsStatus?.selfIps.find((ip) => ip.includes(".")) ?? tsStatus?.selfIps[0];
 
-  const TABS: Array<{ id: SyncTab; label: string; warn?: boolean }> = [
-    { id: "folders", label: `目录同步 (${folders.length})` },
-    { id: "peers", label: `设备配对 (${peers.length})` },
-    { id: "conflicts", label: `冲突 (${conflicts.length})`, warn: conflicts.length > 0 },
-    { id: "trash", label: `回收站 (${trashItems.length})` },
-    { id: "logs", label: "活动日志" },
-    { id: "settings", label: "保护设置" },
+  const TABS: Array<{
+    id: SyncTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    count?: number;
+    warn?: boolean;
+  }> = [
+    { id: "folders", label: "同步目录", icon: FolderSync, count: folders.length },
+    { id: "peers", label: "配对设备", icon: Laptop, count: peers.length },
+    {
+      id: "conflicts",
+      label: "冲突处理",
+      icon: GitCompareArrows,
+      count: conflicts.length,
+      warn: conflicts.length > 0,
+    },
+    { id: "trash", label: "安全回收站", icon: Trash2, count: trashItems.length },
+    { id: "logs", label: "活动日志", icon: ScrollText },
+    { id: "settings", label: "高级设置", icon: SlidersHorizontal },
   ];
 
   return (
     <ToolShell
       title="Tailscale 文件同步"
       description="双 Mac 通过 Tailscale 加密内网点对点双向同步文件夹，支持三方 Diff、重命名零流量复用、冲突对比与安全回收站"
+      fullHeight
+      flush
       actions={
         <>
           <Button
@@ -785,205 +770,178 @@ export default function FileSyncTool() {
         </>
       }
     >
-      <div className="mx-auto flex max-w-5xl flex-col gap-4">
-        {/* Service Status Banner */}
-        <SectionCard>
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="flex min-w-0 items-center gap-3">
-              <div
-                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border ${
-                  tsStatus?.serverListening
-                    ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
-                    : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)]"
-                }`}
-              >
-                {tsStatus?.running ? (
-                  <Wifi className="h-5 w-5" />
-                ) : (
-                  <WifiOff className="h-5 w-5" />
-                )}
-              </div>
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                    {settings.sync.deviceName || tsStatus?.selfHostName || "本机 Mac"}
+      <div className="flex h-full min-h-0 flex-col md:flex-row">
+        {/* Left macOS Vertical Navigation Sidebar */}
+        <aside className="flex w-full shrink-0 flex-col border-b border-[var(--border-color)] bg-[var(--bg-surface)]/60 p-3 md:h-full md:w-[176px] md:overflow-y-auto md:border-r md:border-b-0">
+          <nav
+            aria-label="文件同步功能分区"
+            className="flex gap-1 overflow-x-auto md:flex-col md:overflow-visible"
+          >
+            {TABS.map((t) => {
+              const Icon = t.icon;
+              const active = tab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setTab(t.id)}
+                  className={`flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] transition-colors md:w-full ${
+                    active
+                      ? "bg-[var(--bg-selected)] font-medium text-[var(--accent-text)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Icon
+                      className={`h-4 w-4 shrink-0 ${
+                        active ? "text-[var(--accent)]" : "opacity-75"
+                      }`}
+                    />
+                    <span className="truncate">{t.label}</span>
                   </span>
-                  {tsStatus?.running ? (
-                    <Badge tone="green">Tailscale 在线</Badge>
-                  ) : tsStatus?.installed === false ? (
-                    <Badge tone="red">未安装 Tailscale</Badge>
-                  ) : (
-                    <Badge tone="amber">Tailscale 未连接</Badge>
-                  )}
-                  {tsStatus?.serverListening ? (
-                    <Badge tone="blue">监听 {tsStatus.serverBindAddr}</Badge>
-                  ) : settings.sync.enabled ? (
-                    <Badge tone="amber">等待监听</Badge>
-                  ) : (
-                    <Badge tone="neutral">服务已关闭</Badge>
-                  )}
-                </div>
-                <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
-                  <span>
-                    {preferredIp ? (
-                      <>
-                        本机 IP：<code className="font-mono text-[var(--text-secondary)]">{preferredIp}</code>
-                        {tsStatus?.selfDnsName ? ` (${tsStatus.selfDnsName})` : ""}
-                      </>
-                    ) : (
-                      tsStatus?.error || "仅绑定 Tailscale 网卡 IP，不会暴露到局域网或公网"
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    {t.warn && (
+                      <span
+                        className="h-1.5 w-1.5 rounded-full bg-amber-500"
+                        title="存在待处理同步冲突"
+                      />
+                    )}
+                    {typeof t.count === "number" && (
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none ${
+                          active
+                            ? "bg-[var(--accent)]/15 text-[var(--accent-text)]"
+                            : "bg-[var(--bg-chip)] text-[var(--text-muted)]"
+                        }`}
+                      >
+                        {t.count}
+                      </span>
                     )}
                   </span>
-                  {preferredIp && <CopyButton text={preferredIp} label="复制 IP" size="xs" />}
-                </div>
-              </div>
-            </div>
+                </button>
+              );
+            })}
+          </nav>
 
-            <div className="flex shrink-0 items-center gap-3">
-              {settings.sync.enabled && !tsStatus?.serverListening && (
-                <Button size="xs" variant="secondary" onClick={() => void handleRestartServer()}>
-                  重试绑定
-                </Button>
-              )}
-              <div className="flex items-center gap-2">
-                <span className="text-[12px] font-medium text-[var(--text-secondary)]">
-                  同步服务
-                </span>
-                <Toggle
-                  label="启用 Tailscale 同步服务"
-                  checked={settings.sync.enabled}
-                  onChange={(v) => void handleToggleService(v)}
-                />
-              </div>
+          <div className="mt-auto hidden border-t border-[var(--border-subtle)] pt-3 md:block">
+            <div className="flex items-center gap-2 px-1 text-[11px] text-[var(--text-muted)]">
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  tsStatus?.serverListening
+                    ? "bg-emerald-500"
+                    : tsStatus?.running
+                      ? "bg-amber-500"
+                      : "bg-[var(--text-muted)]/50"
+                }`}
+              />
+              <span className="truncate">
+                {tsStatus?.serverListening
+                  ? "服务监听中"
+                  : tsStatus?.running
+                    ? "Tailscale 在线"
+                    : "Tailscale 未连接"}
+              </span>
             </div>
           </div>
+        </aside>
 
-          {tsStatus?.serverError && settings.sync.enabled && (
-            <div className="mt-3 flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-200">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-              <span>{tsStatus.serverError}</span>
-            </div>
-          )}
-        </SectionCard>
+        {/* Right Full-Height Independently Scrollable Workspace */}
+        <div className="min-w-0 flex-1 overflow-y-auto px-5 py-4">
+          <div className="space-y-4">
+            {/* Service Status Banner */}
+            <SectionCard>
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div
+                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
+                      tsStatus?.serverListening
+                        ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                        : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)]"
+                    }`}
+                  >
+                    {tsStatus?.running ? (
+                      <Wifi className="h-5 w-5" />
+                    ) : (
+                      <WifiOff className="h-5 w-5" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                        {settings.sync.deviceName || tsStatus?.selfHostName || "本机 Mac"}
+                      </span>
+                      {tsStatus?.running ? (
+                        <Badge tone="green">Tailscale 在线</Badge>
+                      ) : tsStatus?.installed === false ? (
+                        <Badge tone="red">未安装 Tailscale</Badge>
+                      ) : (
+                        <Badge tone="amber">Tailscale 未连接</Badge>
+                      )}
+                      {tsStatus?.serverListening ? (
+                        <Badge tone="blue">监听 {tsStatus.serverBindAddr}</Badge>
+                      ) : settings.sync.enabled ? (
+                        <Badge tone="amber">等待监听</Badge>
+                      ) : (
+                        <Badge tone="neutral">服务已关闭</Badge>
+                      )}
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
+                      <span>
+                        {preferredIp ? (
+                          <>
+                            本机 IP：<code className="font-mono text-[var(--text-secondary)]">{preferredIp}</code>
+                            {tsStatus?.selfDnsName ? ` (${tsStatus.selfDnsName})` : ""}
+                          </>
+                        ) : (
+                          tsStatus?.error || "仅绑定 Tailscale 网卡 IP，不会暴露到局域网或公网"
+                        )}
+                      </span>
+                      {preferredIp && <CopyButton text={preferredIp} label="复制 IP" size="xs" />}
+                    </div>
+                  </div>
+                </div>
 
-        {/* Tabs */}
-        <div className="flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-[11px] border border-[var(--border-subtle)] bg-[var(--cindy-surface-chip)] p-1">
-          {TABS.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-[12px] font-medium transition-all ${
-                tab === t.id
-                  ? "bg-[var(--nav-active-bg)] text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              <span>{t.label}</span>
-              {t.warn && <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />}
-            </button>
-          ))}
-        </div>
-
-        {/* Dry-Run Preview Modal Card */}
-        {preview && (
-          <SectionCard
-            title={`同步差异预演 · ${preview.folderName}${preview.isInitialSync ? "（首次同步）" : ""}`}
-            extra={
-              <button
-                type="button"
-                onClick={() => setPreview(null)}
-                className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--cindy-surface-hover)] hover:text-[var(--text-primary)]"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            }
-          >
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center gap-2 text-[12px]">
-                <Badge tone="blue">↑ 上传 {preview.uploads}</Badge>
-                <Badge tone="green">↓ 下载 {preview.downloads}</Badge>
-                <Badge tone="neutral">⇄ 移动 {preview.moves}</Badge>
-                <Badge tone={preview.deletesRemote > 0 ? "red" : "neutral"}>
-                  删对端 {preview.deletesRemote}
-                </Badge>
-                <Badge tone={preview.deletesLocal > 0 ? "red" : "neutral"}>
-                  删本机 {preview.deletesLocal}
-                </Badge>
-                <Badge tone={preview.conflicts > 0 ? "amber" : "neutral"}>
-                  冲突 {preview.conflicts}
-                </Badge>
-                <Badge tone="neutral">已一致 {preview.converged}</Badge>
-                <span className="ml-auto font-mono text-[11.5px] text-[var(--text-muted)]">
-                  预计传输 {formatBytes(preview.transferBytes)}
-                </span>
+                <div className="flex shrink-0 items-center gap-3">
+                  {settings.sync.enabled && !tsStatus?.serverListening && (
+                    <Button size="xs" variant="secondary" onClick={() => void handleRestartServer()}>
+                      重试绑定
+                    </Button>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                      同步服务
+                    </span>
+                    <Toggle
+                      label="启用 Tailscale 同步服务"
+                      checked={settings.sync.enabled}
+                      onChange={(v) => void handleToggleService(v)}
+                    />
+                  </div>
+                </div>
               </div>
 
-              {preview.massDeleteTriggered && (
-                <div className="flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2.5 text-[12px] text-rose-800 dark:text-rose-200">
-                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
-                  <span>{preview.massDeleteReason}</span>
-                </div>
+              {tsStatus?.serverError && settings.sync.enabled && (
+                <AlertBanner tone="warning" className="mt-3">
+                  {tsStatus.serverError}
+                </AlertBanner>
               )}
+            </SectionCard>
 
-              {preview.conflicts > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px]">
-                  <span className="text-amber-800 dark:text-amber-200">
-                    本次检测到 {preview.conflicts} 个冲突文件，选择处理方式：
-                  </span>
-                  <select
-                    value={initialConflictChoice}
-                    onChange={(e) =>
-                      setInitialConflictChoice(
-                        e.target.value as "keep_both" | "prefer_local" | "prefer_remote",
-                      )
-                    }
-                    className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)]"
-                  >
-                    <option value="keep_both">保留双份（冲突副本，推荐）</option>
-                    <option value="prefer_local">以本机为准（覆盖对端，旧版入回收站）</option>
-                    <option value="prefer_remote">以对端为准（覆盖本机，旧版入回收站）</option>
-                  </select>
-                </div>
-              )}
-
-              {preview.actions.length === 0 ? (
-                <div className="rounded-xl bg-[var(--bg-subtle)] px-3 py-4 text-center text-[12px] text-[var(--text-muted)]">
-                  双端文件已完全一致，无需传输。
-                </div>
-              ) : (
-                <div className="max-h-56 divide-y divide-[var(--border-subtle)] overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]">
-                  {preview.actions.slice(0, 200).map((a, idx) => {
-                    const meta = ACTION_BADGE[a.action] ?? { label: a.action, tone: "neutral" as const };
-                    return (
-                      <div
-                        key={`${a.action}-${a.relPath}-${idx}`}
-                        className="flex items-center justify-between gap-2 px-3 py-1.5 text-[11.5px]"
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          <Badge tone={meta.tone} className="shrink-0">
-                            {meta.label}
-                          </Badge>
-                          <span className="truncate font-mono text-[var(--text-primary)]">
-                            {a.fromPath ? `${a.fromPath} → ${a.relPath}` : a.relPath}
-                          </span>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-2 text-[10.5px] text-[var(--text-muted)]">
-                          <span>{a.reason}</span>
-                          {a.bytes > 0 && <span className="font-mono">{formatBytes(a.bytes)}</span>}
-                        </div>
-                      </div>
-                    );
-                  })}
-                  {preview.actions.length > 200 && (
-                    <div className="px-3 py-1.5 text-center text-[11px] text-[var(--text-muted)]">
-                      仅展示前 200 条，共 {preview.actions.length} 项变更
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <div className="flex justify-end gap-2">
+        {/* Dry-Run Preview Modal */}
+        <Modal
+          open={Boolean(preview)}
+          onClose={() => setPreview(null)}
+          title={
+            preview
+              ? `同步差异预演 · ${preview.folderName}${preview.isInitialSync ? "（首次同步）" : ""}`
+              : "同步差异预演"
+          }
+          description="确认本次文件变更清单与预计传输量后再执行同步"
+          icon={<GitCompareArrows className="h-4 w-4" />}
+          maxWidth="xl"
+          footer={
+            preview ? (
+              <>
                 <Button size="sm" variant="secondary" onClick={() => setPreview(null)}>
                   关闭
                 </Button>
@@ -1005,10 +963,103 @@ export default function FileSyncTool() {
                     {preview.massDeleteTriggered ? "我已确认，放行删除并同步" : "确认执行同步"}
                   </Button>
                 )}
+              </>
+            ) : undefined
+          }
+        >
+          {preview && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                <Badge tone="blue">↑ 上传 {preview.uploads}</Badge>
+                <Badge tone="green">↓ 下载 {preview.downloads}</Badge>
+                <Badge tone="neutral">⇄ 移动 {preview.moves}</Badge>
+                <Badge tone={preview.deletesRemote > 0 ? "red" : "neutral"}>
+                  删对端 {preview.deletesRemote}
+                </Badge>
+                <Badge tone={preview.deletesLocal > 0 ? "red" : "neutral"}>
+                  删本机 {preview.deletesLocal}
+                </Badge>
+                <Badge tone={preview.conflicts > 0 ? "amber" : "neutral"}>
+                  冲突 {preview.conflicts}
+                </Badge>
+                <Badge tone="neutral">已一致 {preview.converged}</Badge>
+                <span className="ml-auto font-mono text-[11.5px] text-[var(--text-muted)]">
+                  预计传输 {formatBytes(preview.transferBytes)}
+                </span>
               </div>
+
+              {preview.massDeleteTriggered && (
+                <AlertBanner tone="error">{preview.massDeleteReason}</AlertBanner>
+              )}
+
+              {preview.conflicts > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-[12px]">
+                  <span className="text-amber-800 dark:text-amber-200">
+                    本次检测到 {preview.conflicts} 个冲突文件，选择处理方式：
+                  </span>
+                  <select
+                    value={initialConflictChoice}
+                    onChange={(e) =>
+                      setInitialConflictChoice(
+                        e.target.value as "keep_both" | "prefer_local" | "prefer_remote",
+                      )
+                    }
+                    className="h-8 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] pl-2.5 pr-7 text-[11.5px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)]"
+                  >
+                    <option value="keep_both">保留双份（冲突副本，推荐）</option>
+                    <option value="prefer_local">以本机为准（覆盖对端，旧版入回收站）</option>
+                    <option value="prefer_remote">以对端为准（覆盖本机，旧版入回收站）</option>
+                  </select>
+                </div>
+              )}
+
+              {preview.actions.length === 0 ? (
+                <EmptyState
+                  compact
+                  icon={<CheckCircle2 className="h-5 w-5 text-emerald-500" />}
+                  title="双端文件已完全一致"
+                  description="本次预演未发现差异，无需传输任何文件。"
+                />
+              ) : (
+                <div className="overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
+                  <div className="flex items-center justify-between border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/80 px-3 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                    <span>操作与路径</span>
+                    <span>说明与大小</span>
+                  </div>
+                  <div className="max-h-[44vh] divide-y divide-[var(--border-subtle)] overflow-y-auto">
+                    {preview.actions.slice(0, 200).map((a, idx) => {
+                      const meta = ACTION_BADGE[a.action] ?? { label: a.action, tone: "neutral" as const };
+                      return (
+                        <div
+                          key={`${a.action}-${a.relPath}-${idx}`}
+                          className="flex items-center justify-between gap-2 px-3 py-2 text-[11.5px] transition-colors hover:bg-[var(--bg-hover-soft)]"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <Badge tone={meta.tone} className="shrink-0">
+                              {meta.label}
+                            </Badge>
+                            <span className="truncate font-mono text-[var(--text-primary)]">
+                              {a.fromPath ? `${a.fromPath} → ${a.relPath}` : a.relPath}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2 text-[10.5px] text-[var(--text-muted)]">
+                            <span>{a.reason}</span>
+                            {a.bytes > 0 && <span className="font-mono">{formatBytes(a.bytes)}</span>}
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {preview.actions.length > 200 && (
+                      <div className="px-3 py-2 text-center text-[11px] text-[var(--text-muted)]">
+                        仅展示前 200 条，共 {preview.actions.length} 项变更
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
-          </SectionCard>
-        )}
+          )}
+        </Modal>
 
         {/* TAB 1: Folders */}
         {tab === "folders" && (
@@ -1020,7 +1071,7 @@ export default function FileSyncTool() {
                   {remoteOffers.map(({ peer, offer }) => (
                     <div
                       key={`${peer.id}-${offer.id}`}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--accent)]/25 bg-[var(--accent)]/6 px-3.5 py-2.5"
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)]/70 px-3.5 py-2.5"
                     >
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 text-[12.5px] font-medium text-[var(--text-primary)]">
@@ -1056,21 +1107,26 @@ export default function FileSyncTool() {
               </SectionCard>
             )}
 
-            {/* Add / Edit Folder Form */}
-            {editorOpen && (
-              <SectionCard
-                title={editingId ? "编辑同步目录" : "添加同步目录"}
-                extra={
-                  <button
-                    type="button"
-                    onClick={() => setEditorOpen(false)}
-                    className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--cindy-surface-hover)]"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                }
-              >
-                <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+            {/* Add / Edit Folder Modal */}
+            <Modal
+              open={editorOpen}
+              onClose={() => setEditorOpen(false)}
+              title={editingId ? "编辑同步目录" : "添加同步目录"}
+              description="配置本机目录路径、对端设备、同步方向与忽略规则"
+              icon={<FolderPlus className="h-4 w-4" />}
+              maxWidth="lg"
+              footer={
+                <>
+                  <Button size="sm" variant="secondary" onClick={() => setEditorOpen(false)}>
+                    取消
+                  </Button>
+                  <Button size="sm" variant="primary" onClick={() => void handleSaveFolder()}>
+                    保存目录
+                  </Button>
+                </>
+              }
+            >
+              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
                   <div>
                     <label className="mb-1 block text-[12px] font-medium text-[var(--text-primary)]">
                       对端设备
@@ -1078,7 +1134,7 @@ export default function FileSyncTool() {
                     <select
                       value={formPeerId}
                       onChange={(e) => setFormPeerId(e.target.value)}
-                      className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[12.5px] text-[var(--text-primary)]"
+                      className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-2.5 pr-7 text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                     >
                       {peers.map((p) => (
                         <option key={p.id} value={p.id}>
@@ -1097,7 +1153,7 @@ export default function FileSyncTool() {
                       value={formName}
                       onChange={(e) => setFormName(e.target.value)}
                       placeholder="例如：工作文档 / Notes"
-                      className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[12.5px] text-[var(--text-primary)]"
+                      className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                     />
                   </div>
 
@@ -1111,7 +1167,7 @@ export default function FileSyncTool() {
                         value={formPath}
                         onChange={(e) => setFormPath(e.target.value)}
                         placeholder="~/Documents/Notes"
-                        className="min-w-0 flex-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12px] text-[var(--text-primary)]"
+                        className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                       />
                       <Button size="sm" variant="secondary" onClick={() => void handlePickFolder()}>
                         <FolderOpen className="h-3.5 w-3.5" />
@@ -1130,7 +1186,7 @@ export default function FileSyncTool() {
                       disabled={Boolean(editingId)}
                       onChange={(e) => setFormId(e.target.value)}
                       placeholder="留空自动生成；绑定已有目录时填对端 ID"
-                      className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12px] text-[var(--text-primary)] disabled:opacity-60"
+                      className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)] disabled:opacity-60"
                     />
                   </div>
 
@@ -1141,7 +1197,7 @@ export default function FileSyncTool() {
                     <select
                       value={formMode}
                       onChange={(e) => setFormMode(e.target.value)}
-                      className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[12.5px] text-[var(--text-primary)]"
+                      className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-2.5 pr-7 text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                     >
                       {MODE_OPTIONS.map((o) => (
                         <option key={o.value} value={o.value}>
@@ -1158,7 +1214,7 @@ export default function FileSyncTool() {
                     <select
                       value={formConflict}
                       onChange={(e) => setFormConflict(e.target.value)}
-                      className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[12.5px] text-[var(--text-primary)]"
+                      className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-2.5 pr-7 text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                     >
                       {CONFLICT_OPTIONS.map((o) => (
                         <option key={o.value} value={o.value}>
@@ -1175,7 +1231,7 @@ export default function FileSyncTool() {
                     <select
                       value={formInterval}
                       onChange={(e) => setFormInterval(Number(e.target.value))}
-                      className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[12.5px] text-[var(--text-primary)]"
+                      className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-2.5 pr-7 text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                     >
                       {INTERVAL_OPTIONS.map((o) => (
                         <option key={o.value} value={o.value}>
@@ -1185,7 +1241,7 @@ export default function FileSyncTool() {
                     </select>
                   </div>
 
-                  <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 sm:col-span-2">
+                  <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2.5 sm:col-span-2">
                     <div>
                       <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
                         实时文件监听（macOS FSEvents）
@@ -1215,24 +1271,14 @@ export default function FileSyncTool() {
                       value={formIgnores}
                       onChange={(e) => setFormIgnores(e.target.value)}
                       placeholder={"*.log\nnode_modules/\n.git/"}
-                      className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[11.5px] text-[var(--text-primary)]"
+                      className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                     />
                     <p className="mt-1 text-[10.5px] text-[var(--text-muted)]">
                       提示：代码仓库建议忽略 <code>.git/</code> 或直接使用 Git 同步，避免并发提交造成对象锁冲突。
                     </p>
                   </div>
                 </div>
-
-                <div className="mt-4 flex justify-end gap-2">
-                  <Button size="sm" variant="secondary" onClick={() => setEditorOpen(false)}>
-                    取消
-                  </Button>
-                  <Button size="sm" variant="primary" onClick={() => void handleSaveFolder()}>
-                    保存目录
-                  </Button>
-                </div>
-              </SectionCard>
-            )}
+            </Modal>
 
             {/* Folders List */}
             <SectionCard
@@ -1257,7 +1303,7 @@ export default function FileSyncTool() {
             >
               {folders.length === 0 ? (
                 <EmptyState
-                  icon={<FolderSync className="h-8 w-8" />}
+                  icon={<FolderSync className="h-5 w-5" />}
                   title={peers.length === 0 ? "第一步：先配对另一台 Mac" : "尚未添加同步文件夹"}
                   description={
                     peers.length === 0
@@ -1315,7 +1361,7 @@ export default function FileSyncTool() {
                     return (
                       <div
                         key={f.id}
-                        className="rounded-2xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/70 p-3.5"
+                        className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/70 p-3.5 transition-colors hover:border-[var(--border-strong)]"
                       >
                         <div className="flex flex-wrap items-start justify-between gap-3">
                           <div className="min-w-0 flex-1">
@@ -1439,9 +1485,9 @@ export default function FileSyncTool() {
                                 {prog.doneFiles}/{prog.totalFiles} · {pct}%
                               </span>
                             </div>
-                            <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+                            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-chip)]">
                               <div
-                                className="h-full rounded-full bg-[var(--accent)] transition-all"
+                                className="h-full rounded-full bg-[var(--accent)] transition-all duration-200"
                                 style={{ width: `${pct}%` }}
                               />
                             </div>
@@ -1449,43 +1495,45 @@ export default function FileSyncTool() {
                         )}
 
                         {f.lastStatus === "guard_blocked" && f.lastError && (
-                          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11.5px] text-rose-800 dark:text-rose-200">
-                            <span className="flex items-center gap-1.5">
-                              <ShieldAlert className="h-4 w-4 shrink-0 text-rose-500" />
-                              {f.lastError}
-                            </span>
-                            <div className="flex items-center gap-1.5">
-                              <Button
-                                size="xs"
-                                variant="secondary"
-                                onClick={() => void handlePreviewFolder(f.id)}
-                              >
-                                查看差异
-                              </Button>
-                              <Button
-                                size="xs"
-                                variant="danger"
-                                onClick={() =>
-                                  void handleRunSync(f.id, { allowMassDelete: true })
-                                }
-                              >
-                                放行本次删除
-                              </Button>
-                            </div>
-                          </div>
+                          <AlertBanner
+                            tone="error"
+                            className="mt-2.5"
+                            action={
+                              <div className="flex items-center gap-1.5">
+                                <Button
+                                  size="xs"
+                                  variant="secondary"
+                                  onClick={() => void handlePreviewFolder(f.id)}
+                                >
+                                  查看差异
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="danger"
+                                  onClick={() =>
+                                    void handleRunSync(f.id, { allowMassDelete: true })
+                                  }
+                                >
+                                  放行本次删除
+                                </Button>
+                              </div>
+                            }
+                          >
+                            {f.lastError}
+                          </AlertBanner>
                         )}
 
                         {f.lastStatus === "error" && f.lastError && (
-                          <div className="mt-2 rounded-xl border border-rose-500/25 bg-rose-500/8 px-3 py-1.5 text-[11.5px] text-rose-700 dark:text-rose-300">
+                          <AlertBanner tone="error" className="mt-2.5">
                             {f.lastError}
-                          </div>
+                          </AlertBanner>
                         )}
 
                         {f.conflictCount > 0 && (
                           <button
                             type="button"
                             onClick={() => setTab("conflicts")}
-                            className="mt-2 flex w-full cursor-pointer items-center justify-between rounded-xl border border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-[11.5px] font-medium text-amber-800 hover:bg-amber-500/15 dark:text-amber-200"
+                            className="mt-2.5 flex w-full cursor-pointer items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] font-medium text-amber-800 transition-colors hover:bg-amber-500/16 dark:text-amber-200"
                           >
                             <span>存在 {f.conflictCount} 个冲突副本等待确认</span>
                             <span>前往对比解决 →</span>
@@ -1519,7 +1567,7 @@ export default function FileSyncTool() {
               }
             >
               {pairingCode ? (
-                <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[var(--accent)]/30 bg-[var(--accent)]/8 px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-3.5">
                   <div>
                     <div className="text-[11.5px] text-[var(--text-secondary)]">
                       在另一台 Mac 上选择「{pairingCode.deviceName}」并输入以下配对码（剩余{" "}
@@ -1552,75 +1600,84 @@ export default function FileSyncTool() {
             {/* Paired Peers */}
             <SectionCard title="已配对设备">
               {peers.length === 0 ? (
-                <div className="py-5 text-center text-[12px] text-[var(--text-muted)]">
-                  暂无已配对设备，请从下方 Tailscale 列表中选择另一台 Mac 进行配对。
-                </div>
+                <EmptyState
+                  compact
+                  icon={<Laptop className="h-5 w-5" />}
+                  title="暂无已配对设备"
+                  description="请从下方 Tailscale 列表中选择另一台 Mac 进行配对。"
+                />
               ) : (
-                <div className="divide-y divide-[var(--border-subtle)]">
-                  {peers.map((p) => {
-                    const online =
-                      (p.tailscaleNodeId && onlinePeerKeys.has(p.tailscaleNodeId)) ||
-                      onlinePeerKeys.has(p.address);
-                    const ping = pingMap[p.id];
-                    return (
-                      <div
-                        key={p.id}
-                        className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <Laptop className="h-4 w-4 text-[var(--text-secondary)]" />
-                            <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                              {p.name}
-                            </span>
-                            <Badge tone={online ? "green" : "neutral"}>
-                              {online ? "Tailscale 在线" : "离线/未知"}
-                            </Badge>
-                            {ping && (
-                              <Badge tone={ping.reachable ? "blue" : "red"}>
-                                {ping.reachable
-                                  ? `连通 ${ping.latencyMs ?? 0}ms`
-                                  : "服务未响应"}
+                <div className="overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
+                  <div className="flex items-center justify-between border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/80 px-3.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                    <span>设备与地址</span>
+                    <span>操作</span>
+                  </div>
+                  <div className="divide-y divide-[var(--border-subtle)]">
+                    {peers.map((p) => {
+                      const online =
+                        (p.tailscaleNodeId && onlinePeerKeys.has(p.tailscaleNodeId)) ||
+                        onlinePeerKeys.has(p.address);
+                      const ping = pingMap[p.id];
+                      return (
+                        <div
+                          key={p.id}
+                          className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-[var(--bg-hover-soft)]"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <Laptop className="h-4 w-4 text-[var(--text-secondary)]" />
+                              <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                                {p.name}
+                              </span>
+                              <Badge tone={online ? "green" : "neutral"}>
+                                {online ? "Tailscale 在线" : "离线/未知"}
                               </Badge>
-                            )}
+                              {ping && (
+                                <Badge tone={ping.reachable ? "blue" : "red"}>
+                                  {ping.reachable
+                                    ? `连通 ${ping.latencyMs ?? 0}ms`
+                                    : "服务未响应"}
+                                </Badge>
+                              )}
+                            </div>
+                            <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+                              {p.address}:{p.port}
+                              {p.lastSeenAt ? ` · 上次通信 ${formatRelativeTime(p.lastSeenAt)}` : ""}
+                            </div>
                           </div>
-                          <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
-                            {p.address}:{p.port}
-                            {p.lastSeenAt ? ` · 上次通信 ${formatRelativeTime(p.lastSeenAt)}` : ""}
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              onClick={() => void handlePingPeer(p.id)}
+                            >
+                              测试连接
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              onClick={() => {
+                                void discoverRemoteOffers([p]).then(() => {
+                                  setTab("folders");
+                                  toast("已刷新对端可绑定目录", "info");
+                                });
+                              }}
+                            >
+                              发现目录
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => void handleRemovePeer(p)}
+                              title="解绑设备"
+                            >
+                              <Unlink className="h-3.5 w-3.5 text-rose-500" />
+                            </Button>
                           </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            onClick={() => void handlePingPeer(p.id)}
-                          >
-                            测试连接
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            onClick={() => {
-                              void discoverRemoteOffers([p]).then(() => {
-                                setTab("folders");
-                                toast("已刷新对端可绑定目录", "info");
-                              });
-                            }}
-                          >
-                            发现目录
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            onClick={() => void handleRemovePeer(p)}
-                            title="解绑设备"
-                          >
-                            <Unlink className="h-3.5 w-3.5 text-rose-500" />
-                          </Button>
-                        </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </SectionCard>
@@ -1628,114 +1685,126 @@ export default function FileSyncTool() {
             {/* Discovered Tailscale Devices */}
             <SectionCard title="Tailscale 网络设备（自动发现）">
               {!tsStatus?.peers.length ? (
-                <div className="py-5 text-center text-[12px] text-[var(--text-muted)]">
-                  {tsStatus?.error || "当前 Tailnet 下未发现其他设备"}
-                </div>
+                <EmptyState
+                  compact
+                  icon={<Wifi className="h-5 w-5" />}
+                  title="未发现其他 Tailscale 设备"
+                  description={tsStatus?.error || "当前 Tailnet 下未发现其他设备"}
+                />
               ) : (
-                <div className="divide-y divide-[var(--border-subtle)]">
-                  {tsStatus.peers.map((cand: TailscalePeerCandidate) => {
-                    const ip = cand.ips.find((x) => x.includes(".")) ?? cand.ips[0];
-                    const isSelected = pairTarget?.address === ip;
-                    return (
-                      <div key={cand.nodeId || ip} className="py-2.5 first:pt-0 last:pb-0">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span
-                                className={`h-2 w-2 rounded-full ${
-                                  cand.online ? "bg-emerald-500" : "bg-zinc-400"
-                                }`}
-                              />
-                              <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                                {cand.hostName}
-                              </span>
-                              <Badge tone="neutral">{cand.os}</Badge>
-                              {cand.online && (
-                                <Badge tone={cand.direct ? "green" : "amber"}>
-                                  {cand.direct
-                                    ? "直连 P2P"
-                                    : `DERP 中继${cand.relay ? ` (${cand.relay})` : ""}`}
-                                </Badge>
-                              )}
-                              {cand.alreadyPaired && <Badge tone="blue">已配对</Badge>}
+                <div className="overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
+                  <div className="flex items-center justify-between border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/80 px-3.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                    <span>Tailnet 设备</span>
+                    <span>操作</span>
+                  </div>
+                  <div className="divide-y divide-[var(--border-subtle)]">
+                    {tsStatus.peers.map((cand: TailscalePeerCandidate) => {
+                      const ip = cand.ips.find((x) => x.includes(".")) ?? cand.ips[0];
+                      const isSelected = pairTarget?.address === ip;
+                      return (
+                        <div
+                          key={cand.nodeId || ip}
+                          className="px-3.5 py-2.5 transition-colors hover:bg-[var(--bg-hover-soft)]"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`h-2 w-2 rounded-full ${
+                                    cand.online ? "bg-emerald-500" : "bg-[var(--text-muted)]/50"
+                                  }`}
+                                />
+                                <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                                  {cand.hostName}
+                                </span>
+                                <Badge tone="neutral">{cand.os}</Badge>
+                                {cand.online && (
+                                  <Badge tone={cand.direct ? "green" : "amber"}>
+                                    {cand.direct
+                                      ? "直连 P2P"
+                                      : `DERP 中继${cand.relay ? ` (${cand.relay})` : ""}`}
+                                  </Badge>
+                                )}
+                                {cand.alreadyPaired && <Badge tone="blue">已配对</Badge>}
+                              </div>
+                              <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+                                {ip}
+                                {cand.dnsName ? ` · ${cand.dnsName}` : ""}
+                              </div>
                             </div>
-                            <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
-                              {ip}
-                              {cand.dnsName ? ` · ${cand.dnsName}` : ""}
-                            </div>
+                            <Button
+                              size="xs"
+                              variant={cand.alreadyPaired ? "ghost" : "secondary"}
+                              onClick={() => {
+                                if (isSelected) {
+                                  setPairTarget(null);
+                                } else {
+                                  setPairTarget({
+                                    name: cand.hostName,
+                                    address: ip,
+                                    port: settings.sync.listenPort,
+                                    nodeId: cand.nodeId || null,
+                                  });
+                                  setPairCodeInput("");
+                                }
+                              }}
+                            >
+                              {cand.alreadyPaired ? "重新配对" : "配对"}
+                            </Button>
                           </div>
-                          <Button
-                            size="xs"
-                            variant={cand.alreadyPaired ? "ghost" : "secondary"}
-                            onClick={() => {
-                              if (isSelected) {
-                                setPairTarget(null);
-                              } else {
-                                setPairTarget({
-                                  name: cand.hostName,
-                                  address: ip,
-                                  port: settings.sync.listenPort,
-                                  nodeId: cand.nodeId || null,
-                                });
-                                setPairCodeInput("");
-                              }
-                            }}
-                          >
-                            {cand.alreadyPaired ? "重新配对" : "配对"}
-                          </Button>
-                        </div>
 
-                        {isSelected && pairTarget && (
-                          <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-2.5">
-                            <input
-                              type="text"
-                              maxLength={6}
-                              value={pairCodeInput}
-                              onChange={(e) =>
-                                setPairCodeInput(e.target.value.replace(/\D/g, "").slice(0, 6))
-                              }
-                              placeholder="输入对端 6 位配对码"
-                              className="w-44 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-[13px] tracking-widest text-[var(--text-primary)]"
-                            />
-                            <input
-                              type="number"
-                              value={pairTarget.port}
-                              onChange={(e) =>
-                                setPairTarget({
-                                  ...pairTarget,
-                                  port: Number(e.target.value) || 39421,
-                                })
-                              }
-                              className="w-24 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-primary)]"
-                              title="对端端口"
-                            />
-                            <Button
-                              size="xs"
-                              variant="primary"
-                              disabled={pairingBusy || pairCodeInput.length !== 6}
-                              onClick={() =>
-                                void submitPair(
-                                  pairTarget.address,
-                                  pairTarget.port,
-                                  pairCodeInput,
-                                  pairTarget.nodeId,
-                                )
-                              }
-                            >
-                              {pairingBusy ? "配对中…" : "确认配对"}
-                            </Button>
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              onClick={() => setPairTarget(null)}
-                            >
-                              取消
-                            </Button>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                          {isSelected && pairTarget && (
+                            <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2.5">
+                              <input
+                                type="text"
+                                maxLength={6}
+                                value={pairCodeInput}
+                                onChange={(e) =>
+                                  setPairCodeInput(e.target.value.replace(/\D/g, "").slice(0, 6))
+                                }
+                                placeholder="输入对端 6 位配对码"
+                                className="h-8 w-44 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 font-mono text-[13px] tracking-widest text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)]"
+                              />
+                              <input
+                                type="number"
+                                value={pairTarget.port}
+                                onChange={(e) =>
+                                  setPairTarget({
+                                    ...pairTarget,
+                                    port: Number(e.target.value) || 39421,
+                                  })
+                                }
+                                className="h-8 w-24 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)]"
+                                title="对端端口"
+                              />
+                              <Button
+                                size="xs"
+                                variant="primary"
+                                disabled={pairingBusy || pairCodeInput.length !== 6}
+                                onClick={() =>
+                                  void submitPair(
+                                    pairTarget.address,
+                                    pairTarget.port,
+                                    pairCodeInput,
+                                    pairTarget.nodeId,
+                                  )
+                                }
+                              >
+                                {pairingBusy ? "配对中…" : "确认配对"}
+                              </Button>
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                onClick={() => setPairTarget(null)}
+                              >
+                                取消
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </SectionCard>
@@ -1748,14 +1817,14 @@ export default function FileSyncTool() {
                   value={manualAddr}
                   onChange={(e) => setManualAddr(e.target.value)}
                   placeholder="100.x.y.z 或 macbook.tailnet.ts.net"
-                  className="min-w-[220px] flex-1 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12px] text-[var(--text-primary)]"
+                  className="h-8 min-w-[220px] flex-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                 />
                 <input
                   type="number"
                   value={manualPort}
                   onChange={(e) => setManualPort(e.target.value)}
                   placeholder="39421"
-                  className="w-24 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-primary)]"
+                  className="h-8 w-24 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                 />
                 <input
                   type="text"
@@ -1763,7 +1832,7 @@ export default function FileSyncTool() {
                   value={manualCode}
                   onChange={(e) => setManualCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
                   placeholder="6 位配对码"
-                  className="w-32 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12.5px] tracking-widest text-[var(--text-primary)]"
+                  className="h-8 w-32 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 font-mono text-[12.5px] tracking-widest text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                 />
                 <Button
                   size="sm"
@@ -1785,7 +1854,7 @@ export default function FileSyncTool() {
           <SectionCard title="同步冲突处理">
             {conflicts.length === 0 ? (
               <EmptyState
-                icon={<CheckCircle2 className="h-8 w-8 text-emerald-500" />}
+                icon={<CheckCircle2 className="h-5 w-5 text-emerald-500" />}
                 title="没有待处理的同步冲突"
                 description="双端同时修改同一文件时，默认会保留双份副本并在此提供文本 Diff 对比与一键裁决。"
               />
@@ -1794,7 +1863,7 @@ export default function FileSyncTool() {
                 {conflicts.map((c) => (
                   <div
                     key={c.id}
-                    className="rounded-2xl border border-amber-500/30 bg-[var(--bg-subtle)] p-3.5"
+                    className="rounded-xl border border-amber-500/30 bg-[var(--bg-subtle)]/70 p-3.5"
                   >
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="min-w-0">
@@ -1857,7 +1926,7 @@ export default function FileSyncTool() {
                           </div>
                         ) : diffPayload ? (
                           <>
-                            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-[10.5px] text-[var(--text-muted)]">
+                            <div className="flex items-center justify-between border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/80 px-3 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
                               <span>
                                 红色 (-) = 冲突副本 · 绿色 (+) = 当前主文件
                               </span>
@@ -1913,51 +1982,57 @@ export default function FileSyncTool() {
           >
             {trashItems.length === 0 ? (
               <EmptyState
-                icon={<Trash2 className="h-8 w-8" />}
+                icon={<Trash2 className="h-5 w-5" />}
                 title="回收站为空"
                 description={`同步触发的删除与覆盖旧版都会自动备份到这里，默认保留 ${settings.sync.trashRetentionDays} 天（上限 ${settings.sync.trashMaxMb} MB）。`}
               />
             ) : (
-              <div className="divide-y divide-[var(--border-subtle)]">
-                {trashItems.map((item) => (
-                  <div
-                    key={item.id}
-                    className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0 last:pb-0"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge tone="neutral">{item.folderName}</Badge>
-                        <Badge tone={item.reason === "delete" ? "red" : "amber"}>
-                          {TRASH_REASON[item.reason] ?? item.reason}
-                        </Badge>
-                        <span className="truncate font-mono text-[12px] text-[var(--text-primary)]">
-                          {item.relPath}
-                        </span>
+              <div className="overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
+                <div className="flex items-center justify-between border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/80 px-3.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                  <span>备份文件</span>
+                  <span>操作</span>
+                </div>
+                <div className="divide-y divide-[var(--border-subtle)]">
+                  {trashItems.map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 transition-colors hover:bg-[var(--bg-hover-soft)]"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge tone="neutral">{item.folderName}</Badge>
+                          <Badge tone={item.reason === "delete" ? "red" : "amber"}>
+                            {TRASH_REASON[item.reason] ?? item.reason}
+                          </Badge>
+                          <span className="truncate font-mono text-[12px] text-[var(--text-primary)]">
+                            {item.relPath}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 text-[10.5px] text-[var(--text-muted)]">
+                          {formatBytes(item.size)} · {formatClock(item.deletedAt)}
+                        </div>
                       </div>
-                      <div className="mt-0.5 text-[10.5px] text-[var(--text-muted)]">
-                        {formatBytes(item.size)} · {formatClock(item.deletedAt)}
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => void revealInFileManager(item.trashPath)}
+                          title="在访达中显示备份文件"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          onClick={() => void handleRestoreTrash(item)}
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          还原
+                        </Button>
                       </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => void revealInFileManager(item.trashPath)}
-                        title="在访达中显示备份文件"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        onClick={() => void handleRestoreTrash(item)}
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        还原
-                      </Button>
-                    </div>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
             )}
           </SectionCard>
@@ -1971,7 +2046,7 @@ export default function FileSyncTool() {
               <select
                 value={logFolderFilter}
                 onChange={(e) => setLogFolderFilter(e.target.value)}
-                className="rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] text-[var(--text-primary)]"
+                className="h-7 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-2.5 pr-7 text-[11.5px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
               >
                 <option value="all">全部目录</option>
                 {folders.map((f) => (
@@ -1983,44 +2058,53 @@ export default function FileSyncTool() {
             }
           >
             {filteredLogs.length === 0 ? (
-              <div className="py-8 text-center text-[12px] text-[var(--text-muted)]">
-                暂无同步日志
-              </div>
+              <EmptyState
+                compact
+                icon={<FolderSync className="h-5 w-5" />}
+                title="暂无同步日志"
+                description="执行一次目录同步后，文件传输与变更记录将显示在这里。"
+              />
             ) : (
-              <div className="max-h-[420px] divide-y divide-[var(--border-subtle)] overflow-y-auto">
-                {filteredLogs.map((l) => {
-                  const meta = ACTION_BADGE[l.action] ?? {
-                    label: l.action,
-                    tone: "neutral" as const,
-                  };
-                  return (
-                    <div
-                      key={l.id}
-                      className="flex flex-wrap items-center justify-between gap-2 py-2 text-[11.5px]"
-                    >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <Badge tone={l.level === "error" ? "red" : meta.tone}>
-                          {meta.label}
-                        </Badge>
-                        <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
-                          [{folderNameMap[l.folderId] ?? l.folderId}]
-                        </span>
-                        <span className="truncate font-mono text-[var(--text-primary)]">
-                          {l.relPath || l.detail || "—"}
-                        </span>
-                        {l.relPath && l.detail && (
-                          <span className="truncate text-[10.5px] text-[var(--text-muted)]">
-                            · {l.detail}
+              <div className="overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
+                <div className="flex items-center justify-between border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/80 px-3 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                  <span>操作与路径</span>
+                  <span>大小与时间</span>
+                </div>
+                <div className="max-h-[calc(100vh-300px)] min-h-[260px] divide-y divide-[var(--border-subtle)] overflow-y-auto">
+                  {filteredLogs.map((l) => {
+                    const meta = ACTION_BADGE[l.action] ?? {
+                      label: l.action,
+                      tone: "neutral" as const,
+                    };
+                    return (
+                      <div
+                        key={l.id}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[11.5px] transition-colors hover:bg-[var(--bg-hover-soft)]"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Badge tone={l.level === "error" ? "red" : meta.tone}>
+                            {meta.label}
+                          </Badge>
+                          <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                            [{folderNameMap[l.folderId] ?? l.folderId}]
                           </span>
-                        )}
+                          <span className="truncate font-mono text-[var(--text-primary)]">
+                            {l.relPath || l.detail || "—"}
+                          </span>
+                          {l.relPath && l.detail && (
+                            <span className="truncate text-[10.5px] text-[var(--text-muted)]">
+                              · {l.detail}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] text-[var(--text-muted)]">
+                          {l.bytes > 0 && <span>{formatBytes(l.bytes)}</span>}
+                          <span>{formatRelativeTime(l.createdAt)}</span>
+                        </div>
                       </div>
-                      <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] text-[var(--text-muted)]">
-                        {l.bytes > 0 && <span>{formatBytes(l.bytes)}</span>}
-                        <span>{formatRelativeTime(l.createdAt)}</span>
-                      </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
             )}
           </SectionCard>
@@ -2049,7 +2133,7 @@ export default function FileSyncTool() {
                   type="text"
                   value={deviceNameDraft}
                   onChange={(e) => setDeviceNameDraft(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[12.5px] text-[var(--text-primary)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                 />
               </div>
               <div>
@@ -2062,7 +2146,7 @@ export default function FileSyncTool() {
                   max={65535}
                   value={portDraft}
                   onChange={(e) => setPortDraft(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--text-primary)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                 />
               </div>
               <div>
@@ -2075,7 +2159,7 @@ export default function FileSyncTool() {
                   max={365}
                   value={retentionDraft}
                   onChange={(e) => setRetentionDraft(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--text-primary)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                 />
               </div>
               <div>
@@ -2088,7 +2172,7 @@ export default function FileSyncTool() {
                   max={51200}
                   value={maxMbDraft}
                   onChange={(e) => setMaxMbDraft(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--text-primary)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                 />
               </div>
               <div>
@@ -2101,7 +2185,7 @@ export default function FileSyncTool() {
                   max={100000}
                   value={guardCountDraft}
                   onChange={(e) => setGuardCountDraft(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--text-primary)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                 />
               </div>
               <div>
@@ -2114,7 +2198,7 @@ export default function FileSyncTool() {
                   max={100}
                   value={guardRatioDraft}
                   onChange={(e) => setGuardRatioDraft(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--text-primary)]"
+                  className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                 />
               </div>
             </div>
@@ -2124,6 +2208,8 @@ export default function FileSyncTool() {
             </p>
           </SectionCard>
         )}
+          </div>
+        </div>
       </div>
     </ToolShell>
   );

@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { CommandPaletteContent } from "@/components/CommandPaletteModal";
 import { Badge, Button, SectionCard, ToolShell } from "@/components/ui";
+import { detectIsMac, formatShortcutDisplay } from "@/lib/shortcut";
 import { api, isTauri } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 
@@ -53,9 +54,9 @@ export default function CommandPaletteTool() {
   const setPaletteOpen = useAppStore((s) => s.setPaletteOpen);
   const toast = useAppStore((s) => s.toast);
 
-  const globalShortcut = (settings.shortcuts.palette || "未绑定").replaceAll(
-    "CmdOrCtrl",
-    "cmd/ctrl",
+  const globalShortcut = formatShortcutDisplay(
+    settings.shortcuts.palette ?? "",
+    detectIsMac(),
   );
 
   const handleLaunchFloating = async () => {
@@ -74,12 +75,15 @@ export default function CommandPaletteTool() {
     <ToolShell
       title="全局命令面板"
       description="Spotlight / Raycast 风格全局启动器 · 一站式搜索工具、剪贴板、片段与表达式计算"
+      maxWidth="lg"
+      badge={
+        <Badge tone="blue" className="gap-1 font-mono text-[10.5px]">
+          <Command className="h-3 w-3" />
+          {globalShortcut}
+        </Badge>
+      }
       actions={
         <>
-          <Badge tone="blue" className="gap-1.5 font-mono text-[11px]">
-            <Command className="h-3 w-3" />
-            {globalShortcut}
-          </Badge>
           <Button size="sm" variant="secondary" onClick={() => setActiveTool("settings")}>
             <Settings className="h-3.5 w-3.5" />
             修改快捷键
@@ -91,29 +95,37 @@ export default function CommandPaletteTool() {
         </>
       }
     >
-      <div className="mx-auto max-w-4xl space-y-5">
-        {/* Live embedded palette showcase */}
+      <div className="space-y-4">
+        {/* Top: Full-width spacious live embedded palette showcase */}
         <CommandPaletteContent
           mode="embedded"
           autoFocus={false}
-          className="shadow-md"
+          className="h-[440px] !rounded-xl [box-shadow:var(--card-shadow)] [&>div:nth-child(2)]:max-h-none"
         />
 
-        {/* Usage cheatsheet */}
-        <SectionCard title="使用技巧速查">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {/* Bottom: 3-column shortcuts & usage cheatsheet */}
+        <SectionCard
+          title="快捷键与使用技巧"
+          description="主窗口随时按 ⌘K 呼出，桌面端支持全局快捷键在任意应用中快速唤起"
+          extra={
+            <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--accent-text)]">
+              {globalShortcut}
+            </kbd>
+          }
+        >
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
             {CHEATSHEET.map((item) => {
               const Icon = item.icon;
               return (
                 <div
                   key={item.title}
-                  className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/45 p-3"
+                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/75 p-3"
                 >
                   <div className="mb-1.5 flex items-center gap-2 text-[12.5px] font-medium text-[var(--text-primary)]">
-                    <Icon className="h-4 w-4 text-[var(--accent)]" />
+                    <Icon className="h-4 w-4 shrink-0 text-[var(--accent)]" />
                     <span>{item.title}</span>
                   </div>
-                  <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                  <p className="m-0 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
                     {item.desc}
                   </p>
                 </div>

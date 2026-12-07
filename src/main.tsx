@@ -12,7 +12,6 @@ const TRANSPARENT_WINDOWS = new Set([
   "ai-popup",
   "capture",
   "pin",
-  "screen-translate",
   "note",
 ]);
 

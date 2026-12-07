@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, AlertTriangle, BookOpen, ChevronDown, ChevronRight, Trash2 } from "lucide-react";
-import { Badge, Button, CopyButton, SectionCard, ToolShell } from "@/components/ui";
+import { BookOpen, Trash2 } from "lucide-react";
+import { AlertBanner, Badge, Button, CopyButton, SegmentedControl, SideDrawer, ToolShell } from "@/components/ui";
 
 type FlagChar = "g" | "i" | "m" | "s" | "u";
 
@@ -251,6 +251,7 @@ export default function RegexTesterTool() {
   const [flags, setFlags] = useState<FlagChar[]>(REGEX_PRESETS[0].flags);
   const [testText, setTestText] = useState(REGEX_PRESETS[0].sample);
   const [replaceExpr, setReplaceExpr] = useState("$<user> [at] $<domain>");
+  const [rightTab, setRightTab] = useState<"matches" | "replace">("matches");
   const [showCheat, setShowCheat] = useState(false);
 
   const [runState, setRunState] = useState<WorkerRunResult>(() => ({
@@ -478,11 +479,20 @@ export default function RegexTesterTool() {
     <ToolShell
       title="正则测试器"
       description="实时高亮匹配与捕获组解析、替换预览及常用正则表达式模板"
+      fullHeight
       actions={
         <>
-          <CopyButton text={literalText} label="复制字面量" size="xs" disabled={!pattern} />
           <Button
-            size="xs"
+            size="sm"
+            variant={showCheat ? "primary" : "secondary"}
+            onClick={() => setShowCheat((s) => !s)}
+          >
+            <BookOpen className="h-3.5 w-3.5" />
+            语法速查
+          </Button>
+          <CopyButton text={literalText} label="复制字面量" size="sm" disabled={!pattern} />
+          <Button
+            size="sm"
             variant="ghost"
             onClick={() => {
               setPattern("");
@@ -496,11 +506,11 @@ export default function RegexTesterTool() {
         </>
       }
     >
-      <div className="space-y-4">
-        {/* Pattern input + flags */}
-        <SectionCard>
+      <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden">
+        {/* Compact Pattern input + flags + presets */}
+        <div className="shrink-0 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2.5 [box-shadow:var(--card-shadow)]">
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex min-w-[260px] flex-1 items-center rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3.5 py-2 focus-within:border-[var(--accent)]">
+            <div className="flex h-9 min-w-[240px] flex-1 items-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 transition-[border-color,box-shadow,background-color] duration-150 hover:border-[var(--border-strong)] focus-within:border-[var(--accent)] focus-within:bg-[var(--bg-surface)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
               <span className="select-none font-mono text-[14px] text-[var(--text-muted)]">/</span>
               <input
                 type="text"
@@ -508,7 +518,7 @@ export default function RegexTesterTool() {
                 onChange={(e) => setPattern(e.target.value)}
                 spellCheck={false}
                 placeholder="输入正则表达式..."
-                className="mx-1.5 w-full bg-transparent font-mono text-[13px] text-[var(--text-primary)] outline-none"
+                className="mx-1.5 w-full bg-transparent font-mono text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
               />
               <span className="select-none font-mono text-[14px] text-[var(--text-muted)]">
                 /{flagStr}
@@ -524,10 +534,10 @@ export default function RegexTesterTool() {
                     type="button"
                     title={title}
                     onClick={() => toggleFlag(flag)}
-                    className={`h-9 w-8 rounded-lg border font-mono text-[12.5px] font-semibold transition ${
+                    className={`h-9 w-8 cursor-pointer rounded-lg border font-mono text-[12.5px] font-semibold transition ${
                       active
-                        ? "border-[var(--accent)] bg-[var(--accent)] text-white"
-                        : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                        ? "border-transparent bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)]"
+                        : "border-[var(--border-color)] bg-[var(--btn-secondary-bg)] text-[var(--text-secondary)] [box-shadow:var(--btn-secondary-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] hover:text-[var(--text-primary)]"
                     }`}
                   >
                     {flag}
@@ -538,22 +548,20 @@ export default function RegexTesterTool() {
           </div>
 
           {displayError && (
-            <div className="mt-2.5 flex items-center gap-2 rounded-lg border border-rose-500/25 bg-rose-500/8 px-3 py-2 text-[12px] text-rose-600 dark:text-rose-300">
-              <AlertCircle className="h-4 w-4 shrink-0" />
+            <AlertBanner tone="error" className="mt-2">
               <span className="font-mono">{displayError}</span>
-            </div>
+            </AlertBanner>
           )}
 
           {timedOut && !displayError && (
-            <div className="mt-2.5 flex items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[12px] font-medium text-amber-700 dark:text-amber-300">
-              <AlertTriangle className="h-4 w-4 shrink-0" />
-              <span>匹配超时（&gt;200ms），当前正则可能存在灾难性回溯 (ReDoS)</span>
-            </div>
+            <AlertBanner tone="warning" className="mt-2">
+              匹配超时（&gt;200ms），当前正则可能存在灾难性回溯 (ReDoS)
+            </AlertBanner>
           )}
 
           {/* Presets */}
-          <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            <span className="mr-1 text-[11px] text-[var(--text-muted)]">常用模板:</span>
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <span className="mr-0.5 text-[11px] text-[var(--text-muted)]">常用模板:</span>
             {REGEX_PRESETS.map((preset) => (
               <button
                 key={preset.label}
@@ -563,183 +571,205 @@ export default function RegexTesterTool() {
                   setFlags(preset.flags);
                   setTestText(preset.sample);
                 }}
-                className="rounded-md border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
               >
                 {preset.label}
               </button>
             ))}
           </div>
-        </SectionCard>
-
-        {/* Test text + live highlight */}
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <SectionCard title="测试文本" extra={<Badge tone="neutral">{testText.length} 字符</Badge>}>
-            <textarea
-              value={testText}
-              onChange={(e) => setTestText(e.target.value)}
-              rows={7}
-              spellCheck={false}
-              placeholder="在此输入测试字符串..."
-              className="w-full resize-y rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
-            />
-          </SectionCard>
-
-          <SectionCard
-            title="高亮预览"
-            extra={
-              <div className="flex items-center gap-1.5">
-                <Badge tone={timedOut ? "amber" : isRunning ? "blue" : matches.length > 0 ? "green" : "neutral"}>
-                  {timedOut
-                    ? "匹配超时"
-                    : isRunning
-                      ? "匹配中..."
-                      : `${matches.length} 处匹配${truncated ? "（已截断）" : ""}`}
-                </Badge>
-                <CopyButton
-                  text={matches.map((m) => m.full).join("\n")}
-                  label="复制全部匹配"
-                  size="xs"
-                  disabled={matches.length === 0}
-                />
-              </div>
-            }
-          >
-            <div className="min-h-[168px] max-h-[260px] overflow-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap break-all text-[var(--text-primary)]">
-              {testText ? (
-                highlightedNodes
-              ) : (
-                <span className="text-[var(--text-muted)]">等待输入测试文本...</span>
-              )}
-            </div>
-          </SectionCard>
         </div>
 
-        {/* Replace preview */}
-        <SectionCard
-          title="实时替换预览（支持 $&、$1..$9、$<name>）"
-          extra={<CopyButton text={replacedText} size="xs" />}
-        >
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-            <div>
-              <label className="mb-1 block text-[11px] text-[var(--text-muted)]">替换表达式</label>
+        {/* Full-height Left-Right workspace */}
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 md:grid-cols-2">
+          {/* Left: Test text (main height) + compact replace expression input */}
+          <div className="flex h-full min-h-0 flex-col gap-3">
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+                <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">测试文本</span>
+                <Badge tone="neutral">{testText.length} 字符</Badge>
+              </div>
+              <textarea
+                value={testText}
+                onChange={(e) => setTestText(e.target.value)}
+                spellCheck={false}
+                placeholder="在此输入测试字符串..."
+                className="min-h-0 flex-1 resize-none bg-transparent p-3.5 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+              />
+            </div>
+
+            <div className="shrink-0 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2.5 [box-shadow:var(--card-shadow)]">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                  替换表达式（支持 <code className="font-mono">$&amp;</code>、<code className="font-mono">$1..$9</code>、<code className="font-mono">$&lt;name&gt;</code>）
+                </label>
+                {rightTab !== "replace" && (
+                  <button
+                    type="button"
+                    onClick={() => setRightTab("replace")}
+                    className="cursor-pointer text-[11px] font-medium text-[var(--accent)] hover:underline"
+                  >
+                    查看替换结果
+                  </button>
+                )}
+              </div>
               <input
                 type="text"
                 value={replaceExpr}
                 onChange={(e) => setReplaceExpr(e.target.value)}
                 spellCheck={false}
                 placeholder="例如 [$1] 或 $<name>"
-                className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                className="h-9 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
               />
             </div>
-            <div className="lg:col-span-2">
-              <label className="mb-1 block text-[11px] text-[var(--text-muted)]">替换结果</label>
-              <pre className="max-h-[120px] min-h-[38px] overflow-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[12px] whitespace-pre-wrap break-all text-[var(--text-primary)]">
-                {replacedText}
-              </pre>
+          </div>
+
+          {/* Right: Live highlight preview + Matches / Replace inspector */}
+          <div className="flex h-full min-h-0 flex-col gap-3">
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+                <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">高亮预览</span>
+                <div className="flex items-center gap-1.5">
+                  <Badge tone={timedOut ? "amber" : isRunning ? "blue" : matches.length > 0 ? "green" : "neutral"}>
+                    {timedOut
+                      ? "匹配超时"
+                      : isRunning
+                        ? "匹配中..."
+                        : `${matches.length} 处匹配${truncated ? "（已截断）" : ""}`}
+                  </Badge>
+                  <CopyButton
+                    text={matches.map((m) => m.full).join("\n")}
+                    label="复制全部匹配"
+                    size="xs"
+                    disabled={matches.length === 0}
+                  />
+                </div>
+              </div>
+              <div className="min-h-0 flex-1 overflow-auto p-3.5 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap break-all text-[var(--text-primary)]">
+                {testText ? (
+                  highlightedNodes
+                ) : (
+                  <span className="text-[var(--text-muted)]">等待输入测试文本...</span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-3.5 py-2">
+                <SegmentedControl<"matches" | "replace">
+                  size="xs"
+                  value={rightTab}
+                  onChange={setRightTab}
+                  ariaLabel="右侧检查视图"
+                  options={[
+                    { value: "matches", label: `捕获组明细 (${matches.length})` },
+                    { value: "replace", label: "替换结果预览" },
+                  ]}
+                />
+                {rightTab === "replace" && <CopyButton text={replacedText} size="xs" />}
+              </div>
+
+              {rightTab === "matches" ? (
+                <div className="min-h-0 flex-1 overflow-auto p-3.5">
+                  {matches.length === 0 ? (
+                    <p className="text-[12px] text-[var(--text-muted)]">暂无匹配结果</p>
+                  ) : (
+                    <table className="w-full text-left text-[12px]">
+                      <thead>
+                        <tr className="border-b border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
+                          <th className="py-1.5 pr-2.5 font-medium">#</th>
+                          <th className="py-1.5 pr-2.5 font-medium">位置</th>
+                          <th className="py-1.5 pr-2.5 font-medium">匹配 ($&amp;)</th>
+                          <th className="py-1.5 pr-2.5 font-medium">编号组</th>
+                          <th className="py-1.5 font-medium">命名组</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--border-subtle)] font-mono">
+                        {matches.map((m) => {
+                          const namedEntries = Object.entries(m.named);
+                          return (
+                            <tr key={m.index} className="transition-colors hover:bg-[var(--bg-hover-soft)]">
+                              <td className="py-1.5 pr-2.5 text-[var(--text-muted)]">{m.index}</td>
+                              <td className="py-1.5 pr-2.5 text-[11px] whitespace-nowrap text-[var(--text-secondary)]">
+                                [{m.start}, {m.end})
+                              </td>
+                              <td className="py-1.5 pr-2.5 break-all text-[var(--text-primary)]">
+                                {m.full === "" ? (
+                                  <span className="italic text-[var(--text-muted)]">(空串)</span>
+                                ) : (
+                                  m.full
+                                )}
+                              </td>
+                              <td className="py-1.5 pr-2.5">
+                                {m.groups.length === 0 ? (
+                                  <span className="text-[var(--text-muted)]">—</span>
+                                ) : (
+                                  <div className="flex flex-wrap gap-1">
+                                    {m.groups.map((g, gi) => (
+                                      <Badge key={gi} tone="blue">
+                                        ${gi + 1}: {g ?? "undefined"}
+                                      </Badge>
+                                    ))}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-1.5">
+                                {namedEntries.length === 0 ? (
+                                  <span className="text-[var(--text-muted)]">—</span>
+                                ) : (
+                                  <div className="flex flex-wrap gap-1">
+                                    {namedEntries.map(([k, v]) => (
+                                      <Badge key={k} tone="green">
+                                        {k}={v ?? "undefined"}
+                                      </Badge>
+                                    ))}
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              ) : (
+                <pre className="min-h-0 flex-1 overflow-auto p-3.5 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap break-all text-[var(--text-primary)]">
+                  {replacedText}
+                </pre>
+              )}
             </div>
           </div>
-        </SectionCard>
-
-        {/* Match inspector table */}
-        <SectionCard title={`匹配与捕获组明细 (${matches.length})`}>
-          {matches.length === 0 ? (
-            <p className="text-[12px] text-[var(--text-muted)]">暂无匹配结果</p>
-          ) : (
-            <div className="max-h-[260px] overflow-auto">
-              <table className="w-full text-left text-[12px]">
-                <thead>
-                  <tr className="border-b border-[var(--border-color)] text-[11px] text-[var(--text-muted)]">
-                    <th className="py-1.5 pr-3 font-medium">#</th>
-                    <th className="py-1.5 pr-3 font-medium">位置</th>
-                    <th className="py-1.5 pr-3 font-medium">完整匹配 ($&amp;)</th>
-                    <th className="py-1.5 pr-3 font-medium">编号捕获组</th>
-                    <th className="py-1.5 font-medium">命名捕获组</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--border-color)] font-mono">
-                  {matches.map((m) => {
-                    const namedEntries = Object.entries(m.named);
-                    return (
-                      <tr key={m.index} className="hover:bg-[var(--bg-subtle)]/50">
-                        <td className="py-1.5 pr-3 text-[var(--text-muted)]">{m.index}</td>
-                        <td className="py-1.5 pr-3 text-[11px] text-[var(--text-secondary)]">
-                          [{m.start}, {m.end})
-                        </td>
-                        <td className="py-1.5 pr-3 break-all text-[var(--text-primary)]">
-                          {m.full === "" ? (
-                            <span className="italic text-[var(--text-muted)]">(空串)</span>
-                          ) : (
-                            m.full
-                          )}
-                        </td>
-                        <td className="py-1.5 pr-3">
-                          {m.groups.length === 0 ? (
-                            <span className="text-[var(--text-muted)]">—</span>
-                          ) : (
-                            <div className="flex flex-wrap gap-1">
-                              {m.groups.map((g, gi) => (
-                                <Badge key={gi} tone="blue">
-                                  ${gi + 1}: {g ?? "undefined"}
-                                </Badge>
-                              ))}
-                            </div>
-                          )}
-                        </td>
-                        <td className="py-1.5">
-                          {namedEntries.length === 0 ? (
-                            <span className="text-[var(--text-muted)]">—</span>
-                          ) : (
-                            <div className="flex flex-wrap gap-1">
-                              {namedEntries.map(([k, v]) => (
-                                <Badge key={k} tone="green">
-                                  {k}={v ?? "undefined"}
-                                </Badge>
-                              ))}
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </SectionCard>
-
-        {/* Compact cheat sheet */}
-        <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
-          <button
-            type="button"
-            onClick={() => setShowCheat((s) => !s)}
-            className="flex w-full items-center justify-between px-4 py-2.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]/60"
-          >
-            <span className="inline-flex items-center gap-2">
-              <BookOpen className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              正则语法速查表
-            </span>
-            {showCheat ? (
-              <ChevronDown className="h-4 w-4 text-[var(--text-muted)]" />
-            ) : (
-              <ChevronRight className="h-4 w-4 text-[var(--text-muted)]" />
-            )}
-          </button>
-          {showCheat && (
-            <div className="grid grid-cols-1 gap-2 border-t border-[var(--border-color)] p-4 sm:grid-cols-2 lg:grid-cols-3">
-              {CHEAT_SHEET.map((item) => (
-                <div
-                  key={item.token}
-                  className="flex items-baseline justify-between gap-2 rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[11.5px]"
-                >
-                  <code className="shrink-0 font-mono font-semibold text-[var(--accent)]">
-                    {item.token}
-                  </code>
-                  <span className="truncate text-[var(--text-secondary)]">{item.desc}</span>
-                </div>
-              ))}
-            </div>
-          )}
         </div>
+
+        {/* Non-blocking cheat sheet side drawer */}
+        <SideDrawer
+          open={showCheat}
+          onClose={() => setShowCheat(false)}
+          title="正则语法速查表"
+          description="可边查语法边在左侧编辑表达式，点击项可快速追加"
+          icon={<BookOpen className="h-4 w-4" />}
+          width="sm"
+          backdrop="none"
+        >
+          <div className="space-y-1.5">
+            {CHEAT_SHEET.map((item) => (
+              <button
+                key={item.token}
+                type="button"
+                onClick={() => setPattern((prev) => `${prev}${item.token}`)}
+                title={`点击追加 ${item.token}`}
+                className="flex w-full cursor-pointer items-baseline justify-between gap-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-left text-[12px] transition hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)]"
+              >
+                <code className="shrink-0 font-mono font-semibold text-[var(--accent)]">
+                  {item.token}
+                </code>
+                <span className="text-right text-[11.5px] text-[var(--text-secondary)]">
+                  {item.desc}
+                </span>
+              </button>
+            ))}
+          </div>
+        </SideDrawer>
       </div>
     </ToolShell>
   );

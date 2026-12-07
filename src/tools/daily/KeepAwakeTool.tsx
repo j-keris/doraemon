@@ -213,6 +213,7 @@ export default function KeepAwakeTool() {
     <ToolShell
       title="防休眠 (Keep Awake)"
       description="防止系统或屏幕自动休眠，适用于演示、下载、构建与长耗时任务"
+      maxWidth="md"
       actions={
         <>
           <Badge tone={status.active ? "green" : "neutral"}>
@@ -227,14 +228,18 @@ export default function KeepAwakeTool() {
         </>
       }
     >
-      <div className="mx-auto flex max-w-3xl flex-col gap-5">
-        <NativeOnlyNotice message="当前运行在浏览器预览模式，防休眠（macOS caffeinate / 系统电源抑制）需通过 pnpm tauri dev 在桌面端使用。" />
+      <div className="flex flex-col gap-4">
+        {!isTauri() && (
+          <div className="[&>div]:mb-0">
+            <NativeOnlyNotice message="当前运行在浏览器预览模式，防休眠（macOS caffeinate / 系统电源抑制）需通过 pnpm tauri dev 在桌面端使用。" />
+          </div>
+        )}
 
-        {/* Main Status Ring Card */}
+        {/* Top: Wide Centered Hero Status & Toggle Card */}
         <div
-          className={`flex flex-col items-center justify-between gap-6 rounded-2xl border p-8 transition sm:flex-row ${
+          className={`flex flex-col items-center justify-between gap-6 rounded-xl border p-6 [box-shadow:var(--card-shadow)] transition sm:flex-row sm:p-7 ${
             status.active
-              ? "border-emerald-500/35 bg-gradient-to-br from-emerald-500/8 via-[var(--bg-surface)] to-[var(--bg-surface)]"
+              ? "border-emerald-500/35 bg-gradient-to-br from-emerald-500/[0.07] via-[var(--bg-surface)] to-[var(--bg-surface)]"
               : "border-[var(--border-color)] bg-[var(--bg-surface)]"
           }`}
         >
@@ -271,7 +276,7 @@ export default function KeepAwakeTool() {
                 {status.active ? "保持唤醒中" : "未开启"}
               </span>
               {remainingMs !== null ? (
-                <span className="mt-0.5 font-mono text-[14px] font-medium text-emerald-600 tabular-nums dark:text-emerald-400">
+                <span className="mt-0.5 font-mono text-[14px] font-semibold text-emerald-600 tabular-nums dark:text-emerald-400">
                   {formatDurationMs(remainingMs)}
                 </span>
               ) : status.active ? (
@@ -297,14 +302,14 @@ export default function KeepAwakeTool() {
             <h2 className="mt-3 text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
               {status.active ? "系统正在保持清醒" : "一键开启系统防休眠"}
             </h2>
-            <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">
+            <p className="mt-1 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
               {status.active
                 ? remainingMs !== null
                   ? `将于 ${new Date(status.expiresAt!).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })} 自动恢复正常休眠。`
                   : elapsedMs !== null
                     ? `已持续保持 ${formatDurationMs(elapsedMs)}，关闭应用时会自动释放。`
                     : "已持续抑制系统休眠，关闭应用时会自动释放。"
-                : "选择唤醒模式与持续时长后点击右侧开关即可生效，退出 Doraemon 时会自动清理进程。"}
+                : "选择下方唤醒模式与持续时长后点击开关即可生效，退出 Doraemon 时会自动清理进程。"}
             </p>
 
             <div className="mt-5 flex items-center gap-3">
@@ -314,10 +319,10 @@ export default function KeepAwakeTool() {
                 aria-checked={status.active}
                 disabled={busy}
                 onClick={handleToggle}
-                className={`inline-flex items-center gap-2.5 rounded-full px-6 py-2.5 text-[13.5px] font-semibold text-white shadow-sm transition disabled:opacity-50 ${
+                className={`inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-transparent px-5 text-[13px] font-medium text-white transition-[background-color,transform,box-shadow] duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 disabled:active:scale-100 ${
                   status.active
-                    ? "bg-emerald-600 hover:bg-emerald-700"
-                    : "bg-[var(--accent)] hover:bg-[var(--accent-hover)]"
+                    ? "bg-emerald-600 [box-shadow:inset_0_1px_0_rgba(255,255,255,0.18),0_1px_2px_rgba(16,185,129,0.28)] hover:bg-emerald-700"
+                    : "bg-[var(--cta-bg)] [box-shadow:var(--cta-shadow)] hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)]"
                 }`}
               >
                 <Power className="h-4 w-4" />
@@ -333,14 +338,14 @@ export default function KeepAwakeTool() {
 
         {/* Sleep prevention mode */}
         <SectionCard title="唤醒模式">
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <button
               type="button"
               onClick={() => handleDisplayMode(true)}
-              className={`flex items-start gap-3 rounded-xl border p-4 text-left transition ${
+              className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3.5 text-left transition ${
                 preventDisplay
-                  ? "border-[var(--accent)] bg-[var(--accent)]/8"
-                  : "border-[var(--border-color)] hover:bg-[var(--bg-subtle)]"
+                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+                  : "border-[var(--border-color)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
               }`}
             >
               <Monitor
@@ -352,8 +357,12 @@ export default function KeepAwakeTool() {
                 <div className="text-[13px] font-semibold text-[var(--text-primary)]">
                   阻止显示器休眠
                 </div>
-                <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                  同时保持屏幕常亮与系统唤醒（macOS <code className="font-mono">caffeinate -d -i</code>），适合会议演示、监控看板。
+                <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                  同时保持屏幕常亮与系统唤醒（macOS{" "}
+                  <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                    caffeinate -d -i
+                  </code>
+                  ），适合会议演示、监控看板。
                 </p>
               </div>
             </button>
@@ -361,10 +370,10 @@ export default function KeepAwakeTool() {
             <button
               type="button"
               onClick={() => handleDisplayMode(false)}
-              className={`flex items-start gap-3 rounded-xl border p-4 text-left transition ${
+              className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3.5 text-left transition ${
                 !preventDisplay
-                  ? "border-[var(--accent)] bg-[var(--accent)]/8"
-                  : "border-[var(--border-color)] hover:bg-[var(--bg-subtle)]"
+                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+                  : "border-[var(--border-color)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
               }`}
             >
               <Cpu
@@ -376,8 +385,12 @@ export default function KeepAwakeTool() {
                 <div className="text-[13px] font-semibold text-[var(--text-primary)]">
                   仅阻止系统休眠
                 </div>
-                <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                  允许屏幕按系统设置熄灭，但 CPU 与网络保持运行（macOS <code className="font-mono">caffeinate -i</code>），适合下载、编译。
+                <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                  允许屏幕按系统设置熄灭，但 CPU 与网络保持运行（macOS{" "}
+                  <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                    caffeinate -i
+                  </code>
+                  ），适合下载、编译。
                 </p>
               </div>
             </button>
@@ -402,10 +415,10 @@ export default function KeepAwakeTool() {
                   key={preset.label}
                   type="button"
                   onClick={() => handleSelectPreset(preset.minutes)}
-                  className={`rounded-xl border px-3 py-2.5 text-[12.5px] font-medium transition ${
+                  className={`cursor-pointer rounded-lg border px-3 py-2.5 text-[12.5px] font-medium transition ${
                     active
-                      ? "border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)]"
-                      : "border-[var(--border-color)] bg-[var(--bg-subtle)]/40 text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                      ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                      : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
                   }`}
                 >
                   {preset.label}
@@ -414,7 +427,7 @@ export default function KeepAwakeTool() {
             })}
           </div>
 
-          <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/40 p-3">
+          <div className="mt-3 flex flex-wrap items-center gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
             <span className="text-[12px] font-medium text-[var(--text-secondary)]">
               自定义分钟：
             </span>
@@ -428,17 +441,35 @@ export default function KeepAwakeTool() {
                 setCustomMinutes(e.target.value);
                 setUseCustom(true);
               }}
-              className="w-24 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1 text-center font-mono text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              className="h-8 w-24 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 text-center font-mono text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:shadow-[0_0_0_3px_var(--accent-soft)] focus:outline-none"
             />
             <span className="text-[12px] text-[var(--text-muted)]">分钟（1 ~ 1440）</span>
             <Button
-              size="xs"
+              size="sm"
               variant={useCustom ? "primary" : "secondary"}
               onClick={handleApplyCustom}
               className="ml-auto"
             >
               {status.active ? "应用自定义时长" : "选中自定义"}
             </Button>
+          </div>
+        </SectionCard>
+
+        {/* Principle & Notes Card */}
+        <SectionCard title="工作原理与说明">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+              <div className="font-semibold text-[var(--text-primary)]">原生系统电源抑制</div>
+              <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">
+                macOS 下调用系统内置 <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[10.5px]">caffeinate</code> 进程，Windows 下通过 <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[10.5px]">SetThreadExecutionState</code> 维持唤醒，零常驻能耗开销。
+              </p>
+            </div>
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+              <div className="font-semibold text-[var(--text-primary)]">自动释放机制</div>
+              <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">
+                不会修改系统电池与显示器偏好设置；定时到期、手动停止或退出 Doraemon 时会自动释放抑制并恢复正常休眠。
+              </p>
+            </div>
           </div>
         </SectionCard>
       </div>

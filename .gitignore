@@ -10,3 +10,4 @@ src-tauri/gen/
 *.p12
 *.pfx
 *.key
+extensions/doraemon-translate/bridge-config.json

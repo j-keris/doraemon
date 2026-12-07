@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeftRight, Pin, Settings } from "lucide-react";
 import { api, isTauri } from "@/lib/tauri";
-import { useAppStore } from "@/store/useAppStore";
 import type { IBarStatusItem, IBarWindowPayload } from "@/types/tools";
 
 const PREVIEW_PAYLOAD: IBarWindowPayload = {
@@ -53,7 +52,6 @@ function initialsFor(name: string): string {
 
 export default function IBarWindow() {
   const native = isTauri();
-  const isDark = useAppStore((s) => s.resolvedTheme === "dark");
 
   const [payload, setPayload] = useState<IBarWindowPayload | null>(() =>
     native ? null : PREVIEW_PAYLOAD,
@@ -238,12 +236,8 @@ export default function IBarWindow() {
         key={`ibar-${animKey}`}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
-        className={`clip-dock-animate relative flex h-[40px] w-full flex-col overflow-hidden border backdrop-blur-[32px] backdrop-saturate-[180%] ${
-          isPill ? "rounded-full" : "rounded-[14px]"
-        } ${
-          isDark
-            ? "border-white/14 bg-[rgba(28,28,28,0.92)] text-white/92 shadow-[inset_0_1px_0_rgba(255,255,255,0.10),0_14px_34px_-8px_rgba(0,0,0,0.62)]"
-            : "border-black/10 bg-[rgba(253,253,248,0.94)] text-black/88 shadow-[inset_0_1px_0_rgba(255,255,255,0.75),0_12px_30px_-8px_rgba(0,0,0,0.20),0_2px_8px_rgba(0,0,0,0.06)]"
+        className={`clip-dock-animate relative flex h-[40px] w-full flex-col overflow-hidden border border-[var(--border-color)] bg-[var(--bg-glass)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-[32px] backdrop-saturate-[180%] ${
+          isPill ? "rounded-full" : "rounded-xl"
         }`}
       >
         <div className="flex min-h-0 flex-1 items-center gap-1 px-2">
@@ -267,11 +261,7 @@ export default function IBarWindow() {
                 )}
               </span>
             ) : !data || data.items.length === 0 ? (
-              <span
-                className={`truncate px-1.5 text-[11px] ${
-                  isDark ? "text-white/55" : "text-black/52"
-                }`}
-              >
+              <span className="truncate px-1.5 text-[11px] text-[var(--text-muted)]">
                 暂无折叠图标 · 点右侧展开后按 ⌘ 拖到「|」左侧
               </span>
             ) : (
@@ -293,12 +283,8 @@ export default function IBarWindow() {
                       void handleItemClick(item, true);
                     }}
                     title={`${label}${data.accessibility ? "（左/右键转发点击）" : "（需辅助功能权限转发点击）"}`}
-                    className={`inline-flex h-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${
+                    className={`inline-flex h-7 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-hover)] active:bg-[var(--bg-chip)] ${
                       compact ? "min-w-[28px] px-1" : "min-w-[32px] px-1.5"
-                    } ${
-                      isDark
-                        ? "hover:bg-white/[0.12] active:bg-white/[0.18]"
-                        : "hover:bg-black/[0.075] active:bg-black/[0.12]"
                     }`}
                   >
                     {item.iconDataUrl ? (
@@ -308,16 +294,12 @@ export default function IBarWindow() {
                         draggable={false}
                         className={
                           item.isNativeIcon
-                            ? "h-[20px] max-w-[44px] object-contain"
+                            ? "h-[20px] max-w-[44px] object-contain [filter:drop-shadow(0_0.5px_1.25px_rgba(0,0,0,0.45))] dark:[filter:none]"
                             : "h-[18px] w-[18px] rounded-[4px] object-contain"
                         }
                       />
                     ) : (
-                      <span
-                        className={`inline-flex h-5 w-5 items-center justify-center rounded-full text-[10px] font-semibold ${
-                          isDark ? "bg-white/12 text-white/85" : "bg-black/8 text-black/80"
-                        }`}
-                      >
+                      <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-[var(--bg-chip)] text-[10px] font-semibold text-[var(--text-secondary)]">
                         {initialsFor(item.ownerName)}
                       </span>
                     )}
@@ -327,9 +309,7 @@ export default function IBarWindow() {
             )}
           </div>
 
-          <span
-            className={`mx-0.5 h-3.5 w-px shrink-0 ${isDark ? "bg-white/14" : "bg-black/10"}`}
-          />
+          <span className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--border-color)]" />
 
           {/* Compact utility controls */}
           <button
@@ -338,12 +318,10 @@ export default function IBarWindow() {
             title={pinned ? "已固定（取消后恢复自动收起）" : "固定副栏不自动收起"}
             aria-label="固定副栏"
             aria-pressed={pinned}
-            className={`inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${
+            className={`inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors ${
               pinned
-                ? "bg-[#417CDD] text-white"
-                : isDark
-                  ? "text-white/58 hover:bg-white/[0.10] hover:text-white"
-                  : "text-black/55 hover:bg-black/[0.07] hover:text-black"
+                ? "bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)]"
+                : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             }`}
           >
             <Pin className={`h-3.5 w-3.5 ${pinned ? "fill-current" : ""}`} />
@@ -354,11 +332,7 @@ export default function IBarWindow() {
             onClick={() => void handleExpandReorder()}
             title="临时原位展开顶栏 20 秒（可按住 ⌘ 拖拽调整图标分组）"
             aria-label="临时原位展开排序"
-            className={`inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${
-              isDark
-                ? "text-white/58 hover:bg-white/[0.10] hover:text-white"
-                : "text-black/55 hover:bg-black/[0.07] hover:text-black"
-            }`}
+            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <ArrowLeftRight className="h-3.5 w-3.5" />
           </button>
@@ -368,11 +342,7 @@ export default function IBarWindow() {
             onClick={() => void handleOpenSettings()}
             title="菜单栏收纳设置与图标看板"
             aria-label="iBar 设置"
-            className={`inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${
-              isDark
-                ? "text-white/58 hover:bg-white/[0.10] hover:text-white"
-                : "text-black/55 hover:bg-black/[0.07] hover:text-black"
-            }`}
+            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <Settings className="h-3.5 w-3.5" />
           </button>
@@ -380,9 +350,9 @@ export default function IBarWindow() {
 
         {/* Auto-collapse hairline indicator */}
         {showCountdown && (
-          <div className={`h-[2px] w-full shrink-0 ${isDark ? "bg-white/[0.06]" : "bg-black/[0.05]"}`}>
+          <div className="h-[2px] w-full shrink-0 bg-[var(--border-subtle)]">
             <div
-              className="h-full bg-[#417CDD] transition-[width] duration-75 ease-linear"
+              className="h-full bg-[var(--accent)] transition-[width] duration-75 ease-linear"
               style={{ width: `${(progress * 100).toFixed(1)}%` }}
             />
           </div>

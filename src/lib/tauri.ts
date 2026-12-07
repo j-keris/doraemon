@@ -35,7 +35,7 @@ import type {
   RemoteFolderOffer,
   RenamePair,
   ScreenRegion,
-  ScreenTranslateItem,
+  SelectableAppInfo,
   SnippetInput,
   SnippetItem,
   StartRecordingRequest,
@@ -56,6 +56,7 @@ import type {
   TailscaleStatus,
   TranslateRequest,
   TranslateResult,
+  TranslateBridgeStatus,
   TranslationHistoryItem,
   TranslatorApiKeyStatus,
   VpnConnection,
@@ -129,6 +130,7 @@ export async function pickFiles(options?: {
   multiple?: boolean;
   directory?: boolean;
   title?: string;
+  defaultPath?: string;
   filters?: { name: string; extensions: string[] }[];
 }): Promise<string[] | null> {
   if (!isTauri()) return null;
@@ -137,6 +139,7 @@ export async function pickFiles(options?: {
     multiple: options?.multiple ?? false,
     directory: options?.directory ?? false,
     title: options?.title,
+    defaultPath: options?.defaultPath,
     filters: options?.filters,
   });
   if (!result) return null;
@@ -195,7 +198,7 @@ export const api = {
   toggleMenubarWindow: () => invoke<void>("toggle_menubar_window"),
   toggleMenubarHiddenIcons: () => invoke<boolean>("toggle_menubar_hidden_icons"),
   getMenubarStatus: () => invoke<MenubarStatusSnapshot>("get_menubar_status"),
-  openCaptureWindow: (mode: "screenshot" | "color" | "ocr" | "translate" | "qr") =>
+  openCaptureWindow: (mode: "screenshot" | "color" | "ocr" | "qr") =>
     invoke<CaptureSnapshot>("open_capture_window", { mode }),
   revealCaptureWindow: (label: string) => invoke<void>("reveal_capture_window", { label }),
   getLastCapture: () => invoke<CaptureSnapshot | null>("get_last_capture"),
@@ -292,25 +295,6 @@ export const api = {
   closePinWindow: (id: string) => invoke<void>("close_pin_window", { id }),
   setPinClickThrough: (id: string, enabled: boolean) =>
     invoke<void>("set_pin_click_through", { id, enabled }),
-  createScreenTranslateWindow: (params: {
-    imageDataUrl: string;
-    x?: number;
-    y?: number;
-    width?: number;
-    height?: number;
-  }) =>
-    invoke<string>("create_screen_translate_window", {
-      imageDataUrl: params.imageDataUrl,
-      x: params.x ?? null,
-      y: params.y ?? null,
-      width: params.width ?? null,
-      height: params.height ?? null,
-    }),
-  quickScreenTranslate: () => invoke<string>("quick_screen_translate"),
-  getScreenTranslateItem: (id: string) =>
-    invoke<ScreenTranslateItem | null>("get_screen_translate_item", { id }),
-  closeScreenTranslateWindow: (id: string) =>
-    invoke<void>("close_screen_translate_window", { id }),
   listColorHistory: () => invoke<ColorHistoryItem[]>("list_color_history"),
   addColorHistory: (hex: string, label?: string | null) =>
     invoke<ColorHistoryItem>("add_color_history", { hex, label: label ?? null }),
@@ -321,13 +305,11 @@ export const api = {
   runOcr: (params: {
     imageDataUrl?: string;
     imagePath?: string;
-    screenTranslateId?: string;
     languages?: string[];
   }) =>
     invoke<OcrResult>("run_ocr", {
       imageDataUrl: params.imageDataUrl ?? null,
       imagePath: params.imagePath ?? null,
-      screenTranslateId: params.screenTranslateId ?? null,
       languages: params.languages ?? null,
     }),
 
@@ -384,6 +366,20 @@ export const api = {
   listTranslationHistory: (limit = 50) =>
     invoke<TranslationHistoryItem[]>("list_translation_history", { limit }),
   clearTranslationHistory: () => invoke<void>("clear_translation_history"),
+  getTranslateBridgeStatus: () =>
+    invoke<TranslateBridgeStatus>("get_translate_bridge_status"),
+  exportChromeExtension: (
+    options?: { targetDir?: string | null; reveal?: boolean } | boolean,
+  ) => {
+    const reveal = typeof options === "boolean" ? options : (options?.reveal ?? true);
+    const targetDir = typeof options === "boolean" ? null : (options?.targetDir ?? null);
+    return invoke<string>("export_chrome_extension", { targetDir, reveal });
+  },
+  lookupTranslationCache: (targetLang: string, sources: string[]) =>
+    invoke<Record<string, string>>("lookup_translation_cache", { targetLang, sources }),
+  saveTranslationCache: (targetLang: string, entries: Array<[string, string]>) =>
+    invoke<void>("save_translation_cache", { targetLang, entries }),
+  clearTranslationCache: () => invoke<void>("clear_translation_cache"),
   getKeepAwakeStatus: () => invoke<KeepAwakeStatus>("get_keep_awake_status"),
   setKeepAwake: (enabled: boolean, durationMinutes?: number | null, preventDisplay = true) =>
     invoke<KeepAwakeStatus>("set_keep_awake", {
@@ -507,6 +503,7 @@ export const api = {
   setAiPopupPinned: (pinned: boolean) => invoke<boolean>("set_ai_popup_pinned", { pinned }),
   pasteAiResult: (text: string) => invoke<boolean>("paste_ai_result", { text }),
   triggerAiSelectionShortcut: () => invoke<void>("trigger_ai_selection_shortcut"),
+  listSelectableApps: () => invoke<SelectableAppInfo[]>("list_selectable_apps"),
   openAiSettings: () => invoke<void>("open_ai_settings"),
 
   // iBar menu bar icon organizer (macOS)

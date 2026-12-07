@@ -6,16 +6,16 @@ import {
   FileCode2,
   Plus,
   Save,
-  Search,
   Sparkles,
   Trash2,
   Upload,
-  X,
 } from "lucide-react";
 import {
   Badge,
   Button,
   EmptyState,
+  SearchInput,
+  SegmentedControl,
   ToolShell,
 } from "@/components/ui";
 import { api, copyText, isTauri, pickSavePath } from "@/lib/tauri";
@@ -482,64 +482,36 @@ export default function SnippetsTool() {
       }
     >
       <div className="flex h-full min-h-0 flex-col gap-3">
-        {/* Search & category chips */}
+        {/* Search & category switcher */}
         <div className="flex shrink-0 flex-wrap items-center gap-2.5">
-          <div className="relative min-w-[200px] flex-1">
-            <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索标题、触发词或内容…"
-              className="w-full rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] py-1.5 pr-8 pl-9 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-            />
-            {query && (
-              <button
-                type="button"
-                onClick={() => setQuery("")}
-                className="absolute top-1/2 right-2.5 -translate-y-1/2 cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
+          <SearchInput
+            value={query}
+            onChange={setQuery}
+            placeholder="搜索标题、触发词或内容…"
+            size="sm"
+            className="min-w-[200px] flex-1"
+          />
 
-          <div className="flex flex-wrap items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-[var(--cindy-surface-chip)] p-1">
-            <button
-              type="button"
-              onClick={() => setCategoryFilter("all")}
-              className={`cursor-pointer rounded-full px-3 py-1 text-[11.5px] font-medium transition-colors ${
-                categoryFilter === "all"
-                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:var(--card-shadow)]"
-                  : "text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover-soft)]"
-              }`}
-            >
-              全部 ({snippets.length})
-            </button>
-            {categories.map((cat) => (
-              <button
-                key={cat}
-                type="button"
-                onClick={() => setCategoryFilter(cat)}
-                className={`cursor-pointer rounded-full px-3 py-1 text-[11.5px] font-medium transition-colors ${
-                  categoryFilter === cat
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:var(--card-shadow)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--cindy-surface-hover-soft)]"
-                }`}
-              >
-                {cat}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl
+            size="sm"
+            ariaLabel="按分类筛选片段"
+            value={categoryFilter}
+            onChange={setCategoryFilter}
+            options={[
+              { value: "all", label: `全部 (${snippets.length})` },
+              ...categories.map((cat) => ({ value: cat, label: cat })),
+            ]}
+          />
         </div>
 
         {/* Split pane: list + editor */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 lg:grid-cols-12">
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 md:grid-cols-12">
           {/* Left: Snippets list */}
-          <div className="flex min-h-0 flex-col gap-1.5 overflow-y-auto pr-1 lg:col-span-5">
+          <div className="flex min-h-0 flex-col gap-1.5 overflow-y-auto pr-1 md:col-span-5">
             {filtered.length === 0 ? (
               <EmptyState
-                icon={<FileCode2 className="h-9 w-9 opacity-55" />}
+                compact
+                icon={<FileCode2 className="h-5 w-5" />}
                 title={query ? "没有匹配的片段" : "还没有文本片段"}
                 description="点击右上角「新建片段」创建你的第一个模板"
                 action={
@@ -561,10 +533,10 @@ export default function SnippetsTool() {
                     onKeyDown={(e) => {
                       if (e.key === "Enter") selectSnippet(item);
                     }}
-                    className={`group flex cursor-pointer items-start justify-between gap-2.5 rounded-2xl border px-3 py-2.5 transition-all select-none ${
+                    className={`group flex cursor-pointer items-start justify-between gap-2.5 rounded-lg border px-3 py-2.5 transition-colors select-none ${
                       active
-                        ? "border-[var(--cindy-border-strong)] bg-[var(--cindy-surface-selected)]"
-                        : "border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] hover:border-[var(--cindy-border-strong)] hover:bg-[var(--cindy-surface-hover-soft)]"
+                        ? "border-[var(--accent-border)] bg-[var(--bg-selected)]"
+                        : "border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover-soft)]"
                     }`}
                   >
                     <div className="min-w-0 flex-1">
@@ -573,7 +545,7 @@ export default function SnippetsTool() {
                           {item.title}
                         </span>
                         {item.keyword && (
-                          <code className="shrink-0 rounded bg-[var(--accent)]/10 px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent)]">
+                          <code className="shrink-0 rounded-[6px] bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-text)]">
                             /{item.keyword}
                           </code>
                         )}
@@ -592,11 +564,12 @@ export default function SnippetsTool() {
                     <button
                       type="button"
                       title="渲染并复制"
+                      aria-label="渲染并复制"
                       onClick={(e) => {
                         e.stopPropagation();
                         void handleRenderAndCopy(item);
                       }}
-                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] transition hover:border-[var(--accent)]/50 hover:text-[var(--accent)]"
+                      className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-border)] hover:text-[var(--accent)]"
                     >
                       {copiedId === item.id ? (
                         <Check className="h-3.5 w-3.5 text-emerald-500" />
@@ -611,10 +584,10 @@ export default function SnippetsTool() {
           </div>
 
           {/* Right: Editor & live preview */}
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] lg:col-span-7">
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-color)] px-4 py-2.5">
+          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] md:col-span-7">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-4 py-2.5">
               <div className="flex items-center gap-2">
-                <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                <span className="text-[13px] font-semibold text-[var(--text-primary)]">
                   {draft.id ? "编辑片段" : "新建片段"}
                 </span>
                 {dirty && <Badge tone="amber">未保存</Badge>}
@@ -644,7 +617,9 @@ export default function SnippetsTool() {
                   <Button
                     size="xs"
                     variant="ghost"
-                    className="text-rose-500 hover:bg-rose-500/10"
+                    aria-label="删除片段"
+                    title="删除片段"
+                    className="text-rose-500 hover:bg-rose-500/10 hover:text-rose-600"
                     onClick={() => draft.id && void handleDelete(draft.id)}
                   >
                     <Trash2 className="h-3 w-3" />
@@ -668,7 +643,7 @@ export default function SnippetsTool() {
                       setDirty(true);
                     }}
                     placeholder="例如：日报模板"
-                    className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]/60 px-2.5 py-1.5 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                   />
                 </div>
                 <div>
@@ -683,7 +658,7 @@ export default function SnippetsTool() {
                       setDirty(true);
                     }}
                     placeholder="例如：daily"
-                    className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]/60 px-2.5 py-1.5 font-mono text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                   />
                 </div>
                 <div>
@@ -699,7 +674,7 @@ export default function SnippetsTool() {
                       setDirty(true);
                     }}
                     placeholder="常用"
-                    className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]/60 px-2.5 py-1.5 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                   />
                   <datalist id="doraemon-snippet-cats">
                     {Array.from(new Set([...DEFAULT_CATEGORIES, ...categories])).map((c) => (
@@ -718,7 +693,7 @@ export default function SnippetsTool() {
                     type="button"
                     title={v.desc}
                     onClick={() => insertVariable(v.token)}
-                    className="rounded-md border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--accent)] transition hover:border-[var(--accent)]/50 hover:bg-[var(--accent)]/10"
+                    className="cursor-pointer rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--accent-text)] transition-colors hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)]"
                   >
                     {v.token}
                   </button>
@@ -740,11 +715,11 @@ export default function SnippetsTool() {
                   }
                 }}
                 placeholder="输入片段正文，支持插入动态变量（⌘S 保存）…"
-                className="min-h-[160px] flex-1 resize-none rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/40 p-3 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                className="min-h-[160px] flex-1 resize-none rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
               />
 
               {/* Live preview */}
-              <div className="shrink-0 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/60 p-3">
+              <div className="shrink-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
                 <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-[var(--text-muted)]">
                   <span>实时渲染预览</span>
                   <span>复制时自动替换为真实 UUID 与剪贴板内容</span>

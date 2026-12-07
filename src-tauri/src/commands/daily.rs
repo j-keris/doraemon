@@ -590,6 +590,10 @@ pub fn get_translator_api_key_status(
     let mut settings = state.db.load_settings();
     crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
     let low = provider.trim().to_ascii_lowercase();
+    if low == "ai" {
+        let ai_key = crate::commands::ai::read_stored_api_key(&state);
+        return Ok(build_translator_key_status(&state, "ai", &ai_key, None));
+    }
     if low.is_empty() || low == "mymemory" {
         return Ok(build_translator_key_status(&state, "mymemory", "", None));
     }
@@ -656,7 +660,9 @@ pub async fn translate_text(
 
     let mut stored_settings = state.db.load_settings();
     crate::db::migrate_legacy_translator_api_key(&state.db, &mut stored_settings);
+    let saved_translator_provider = stored_settings.translator.provider.trim().to_ascii_lowercase();
     let saved_translator_url = stored_settings.translator.api_url.clone();
+    let saved_ai_config = stored_settings.ai.clone();
     let has_config_override = req.config.is_some();
 
     let (config, inline_key_owned) = match req.config {
@@ -673,14 +679,81 @@ pub async fn translate_text(
     };
     let inline_key = inline_key_owned.as_deref();
     let provider = config.provider.trim().to_ascii_lowercase();
+    // Only trust `saved_translator_url` as the saved origin for a provider when that provider
+    // actually owns the saved URL (prevents cross-provider stored-key exfiltration).
+    let effective_saved_url = if saved_translator_provider == provider {
+        saved_translator_url.as_str()
+    } else {
+        ""
+    };
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
 
     let start = Instant::now();
     let (translated_text, detected_lang): (String, Option<String>) = match provider.as_str() {
+        "ai" => {
+            let base = crate::commands::ai::normalize_openai_base_url(&saved_ai_config.base_url)?;
+            let api_url = format!("{base}/chat/completions");
+            let model = saved_ai_config.model.trim();
+            if model.is_empty() {
+                return Err("请先在「偏好设置 → AI 模型」中填写模型名称".into());
+            }
+            let effective_key = crate::commands::ai::read_stored_api_key(&state);
+            if effective_key.is_empty() && !crate::commands::ai::is_localhost_url(&base) {
+                return Err("请先在「偏好设置 → AI 模型」中填写并保存 API Key".into());
+            }
+            let src_hint = if source_lang.eq_ignore_ascii_case("auto") {
+                "the detected source language".to_string()
+            } else {
+                source_lang.clone()
+            };
+            let system_prompt = format!(
+                "You are a professional translator. Translate the user's text from {src_hint} into {target_lang}. Preserve line breaks, code blocks, and formatting. Output ONLY the translated text without explanations or surrounding quotes."
+            );
+            let mut body = serde_json::Map::new();
+            body.insert("model".into(), serde_json::json!(model));
+            if openai_model_supports_temperature(model) {
+                body.insert("temperature".into(), serde_json::json!(0.2));
+            }
+            body.insert(
+                "messages".into(),
+                serde_json::json!([
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": req.text }
+                ]),
+            );
+            let payload = serde_json::Value::Object(body);
+            let mut builder = client.post(&api_url).json(&payload);
+            if !effective_key.is_empty() {
+                builder = builder.bearer_auth(&effective_key);
+            }
+            let resp = builder
+                .send()
+                .await
+                .map_err(|e| format!("全局 AI 翻译请求失败: {e}"))?;
+            let status = resp.status();
+            let raw = resp
+                .text()
+                .await
+                .map_err(|e| format!("读取响应失败: {e}"))?;
+            if !status.is_success() {
+                let snippet: String = raw.chars().take(300).collect();
+                return Err(format!("全局 AI 接口错误 ({status}): {snippet}"));
+            }
+            let json: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| format!("解析 JSON 响应失败: {e}"))?;
+            let text = json
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "响应中缺少 choices[0].message.content".to_string())?
+                .trim()
+                .to_string();
+            (text, None)
+        }
         "mymemory" | "" => {
             let dst = normalize_mymemory_lang(&target_lang);
             let (src, detected) = if source_lang.eq_ignore_ascii_case("auto") {
@@ -766,7 +839,7 @@ pub async fn translate_text(
                 &provider,
                 inline_key,
                 has_config_override,
-                &saved_translator_url,
+                effective_saved_url,
                 &api_url,
             )?;
             let mut builder = client.post(&api_url).json(&payload);
@@ -809,7 +882,7 @@ pub async fn translate_text(
                 if !target_uses_default {
                     parse_http_url(raw_target).map_err(|e| format!("DeepL {e}"))?;
                     if has_config_override {
-                        let precheck_ok = if is_deepl_default_url_hint(&saved_translator_url) {
+                        let precheck_ok = if is_deepl_default_url_hint(effective_saved_url) {
                             let target_origin = normalized_url_origin(raw_target);
                             target_origin.is_some()
                                 && (target_origin
@@ -818,7 +891,7 @@ pub async fn translate_text(
                                         == normalized_url_origin("https://api.deepl.com/v2/translate"))
                         } else {
                             match (
-                                normalized_url_origin(&saved_translator_url),
+                                normalized_url_origin(effective_saved_url),
                                 normalized_url_origin(raw_target),
                             ) {
                                 (Some(a), Some(b)) => a == b,
@@ -837,7 +910,7 @@ pub async fn translate_text(
                 let ep = resolve_deepl_endpoint(&config.api_url, &stored_key);
                 parse_http_url(&ep).map_err(|e| format!("DeepL {e}"))?;
                 if has_config_override
-                    && !translator_origin_matches_saved("deepl", &saved_translator_url, &ep, &stored_key)
+                    && !translator_origin_matches_saved("deepl", effective_saved_url, &ep, &stored_key)
                 {
                     return Err(TRANSLATOR_ORIGIN_MISMATCH_ERR.into());
                 }
@@ -916,7 +989,7 @@ pub async fn translate_text(
                 "libretranslate",
                 inline_key,
                 has_config_override,
-                &saved_translator_url,
+                effective_saved_url,
                 api_url,
             )?;
             if !effective_key.is_empty() {

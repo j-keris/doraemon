@@ -15,6 +15,7 @@ import {
   Button,
   EmptyState,
   NativeOnlyNotice,
+  SectionCard,
   ToolShell,
   formatRelativeTime,
 } from "@/components/ui";
@@ -244,6 +245,7 @@ export default function PinTool() {
     <ToolShell
       title="屏幕贴图"
       description="将截图或图片置顶悬浮在所有窗口之前 · 支持滚轮缩放、不透明度调节与鼠标穿透"
+      fullHeight
       actions={
         <>
           <Button variant="primary" size="sm" onClick={() => void pinClipboard()}>
@@ -255,12 +257,19 @@ export default function PinTool() {
             选择图片
           </Button>
           {isTauri() && (
-            <Button variant="secondary" size="sm" onClick={() => void loadPins()}>
+            <Button
+              variant="secondary"
+              size="sm"
+              title="刷新贴图列表"
+              aria-label="刷新贴图列表"
+              className="w-8 px-0"
+              onClick={() => void loadPins()}
+            >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             </Button>
           )}
           {pins.length > 1 && (
-            <Button variant="ghost" size="sm" className="text-rose-500" onClick={() => void closeAll()}>
+            <Button variant="danger" size="sm" onClick={() => void closeAll()}>
               <Trash2 className="h-3.5 w-3.5" />
               全部关闭
             </Button>
@@ -290,174 +299,211 @@ export default function PinTool() {
           setDragOver(false);
           void handleFiles(e.dataTransfer.files);
         }}
-        className="space-y-4"
+        className="flex h-full min-h-0 flex-col gap-3"
       >
-        <NativeOnlyNotice message="浏览器预览模式使用页面内模拟贴图卡片展示；在桌面端会弹出真正的无边框置顶悬浮窗口（支持滚轮缩放 25%–400%、双击/Esc 关闭、⌘+滚轮调透明度）。" />
-
-        {/* Dropzone banner */}
-        <div
-          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed px-4 py-3 text-[12.5px] transition-colors ${
-            dragOver
-              ? "border-[var(--accent)] bg-[var(--accent)]/8 text-[var(--accent)]"
-              : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
-          }`}
-        >
-          <div className="flex items-center gap-2.5">
-            <Pin className="h-4 w-4 shrink-0 text-[var(--accent)]" />
-            <span>
-              拖放图片到此处，或直接按{" "}
-              <kbd className="rounded border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px]">
-                ⌘V
-              </kbd>{" "}
-              粘贴图片即可立即贴图。开启鼠标穿透后，可在此页面随时恢复交互。
-            </span>
-          </div>
-          <Badge tone="neutral">{pins.length} 个活动贴图</Badge>
-        </div>
-
-        {/* Active Pins Grid */}
-        {pins.length === 0 ? (
-          <EmptyState
-            icon={<Pin className="h-10 w-10 opacity-55" />}
-            title="暂无活动贴图"
-            description="点击「贴图剪贴板」、选择本地图片，或在截图工具中一键贴图"
-            action={
-              <div className="flex items-center gap-2">
-                <Button variant="primary" onClick={() => void pinClipboard()}>
-                  <ClipboardPaste className="h-3.5 w-3.5" />
-                  贴图当前剪贴板
-                </Button>
-                <Button variant="secondary" onClick={() => fileInputRef.current?.click()}>
-                  <ImagePlus className="h-3.5 w-3.5" />
-                  选择本地图片
-                </Button>
-              </div>
-            }
-          />
-        ) : (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
-            {pins.map((pin) => {
-              const op = simOpacities[pin.id] ?? 1;
-              return (
-                <div
-                  key={pin.id}
-                  className="flex flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] shadow-xs"
-                >
-                  <div
-                    onClick={() => !isTauri() && setPreviewPin(pin)}
-                    className={`bg-checkerboard relative flex h-44 items-center justify-center overflow-hidden border-b border-[var(--border-color)] p-3 ${
-                      !isTauri() ? "cursor-zoom-in" : ""
-                    }`}
-                  >
-                    <img
-                      src={pin.dataUrl}
-                      alt={pin.title}
-                      style={{ opacity: op }}
-                      className="max-h-full max-w-full rounded object-contain shadow-sm"
-                    />
-                    {pin.clickThrough && (
-                      <Badge tone="amber" className="absolute top-2 left-2 shadow-xs">
-                        鼠标穿透中
-                      </Badge>
-                    )}
-                    {!isTauri() && (
-                      <Badge tone="blue" className="absolute top-2 right-2">
-                        模拟预览
-                      </Badge>
-                    )}
-                  </div>
-
-                  <div className="flex flex-col gap-2.5 p-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
-                          {pin.title || "屏幕贴图"}
-                        </div>
-                        <div className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                          {pin.width} × {pin.height} · {formatRelativeTime(pin.createdAt)}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void closePin(pin.id)}
-                        title="关闭贴图"
-                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-rose-500"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-
-                    {!isTauri() && (
-                      <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
-                        <span>透明度</span>
-                        <input
-                          type="range"
-                          min={0.25}
-                          max={1}
-                          step={0.05}
-                          value={op}
-                          onChange={(e) =>
-                            setSimOpacities((prev) => ({
-                              ...prev,
-                              [pin.id]: Number(e.target.value),
-                            }))
-                          }
-                          className="h-1 flex-1 accent-[var(--accent)]"
-                        />
-                        <span className="w-8 text-right font-mono tabular-nums">
-                          {Math.round(op * 100)}%
-                        </span>
-                      </div>
-                    )}
-
-                    <div className="flex items-center gap-1.5">
-                      <Button
-                        size="xs"
-                        variant={pin.clickThrough ? "primary" : "secondary"}
-                        className="flex-1"
-                        onClick={() => void toggleClickThrough(pin)}
-                      >
-                        <MousePointerClick className="h-3 w-3" />
-                        {pin.clickThrough ? "恢复交互" : "鼠标穿透"}
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        title="复制图片"
-                        onClick={() =>
-                          void copyImageDataUrl(pin.dataUrl)
-                            .then(() => toast("已复制图片", "success"))
-                            .catch((e) => toast(`复制失败: ${String(e)}`, "error"))
-                        }
-                      >
-                        <Copy className="h-3 w-3" />
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        title="保存 PNG"
-                        onClick={() => void savePinPng(pin)}
-                      >
-                        <Download className="h-3 w-3" />
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
+        {!isTauri() && (
+          <div className="shrink-0 [&>div]:mb-0">
+            <NativeOnlyNotice message="浏览器预览模式使用页面内模拟贴图卡片展示；在桌面端会弹出真正的无边框置顶悬浮窗口（支持滚轮缩放 25%–400%、双击/Esc 关闭、⌘+滚轮调透明度）。" />
           </div>
         )}
+
+        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-[300px_minmax(0,1fr)]">
+          {/* Left: Create pin / dropzone / tips */}
+          <SectionCard
+            title="新建贴图"
+            extra={<Badge tone="neutral">{pins.length} 个活动</Badge>}
+            className="flex h-full min-h-0 flex-col"
+            bodyClassName="flex flex-1 min-h-0 flex-col gap-3.5 overflow-y-auto"
+          >
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className={`flex min-h-[160px] flex-1 cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed p-5 text-center transition-colors ${
+                dragOver
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                  : "border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--accent)]"
+              }`}
+            >
+              <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--accent)]">
+                <Pin className="h-5 w-5" />
+              </div>
+              <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                拖放或点击选择图片
+              </span>
+              <span className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                或直接按{" "}
+                <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px]">
+                  ⌘V
+                </kbd>{" "}
+                粘贴剪贴板图片立即贴图
+              </span>
+            </button>
+
+            <div className="grid shrink-0 grid-cols-1 gap-2">
+              <Button size="sm" variant="primary" className="w-full" onClick={() => void pinClipboard()}>
+                <ClipboardPaste className="h-3.5 w-3.5" />
+                贴图当前剪贴板
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                className="w-full"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <ImagePlus className="h-3.5 w-3.5" />
+                选择本地图片
+              </Button>
+            </div>
+
+            <div className="shrink-0 space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+              <div className="font-medium text-[var(--text-primary)]">悬浮贴图快捷键</div>
+              <div>· 滚轮缩放贴图大小（25%–400%）</div>
+              <div>· 按住 ⌘ + 滚轮调节窗口不透明度</div>
+              <div>· 双击窗口或按 Esc 快速关闭</div>
+              <div>· 开启鼠标穿透后，可在右侧列表随时恢复交互</div>
+            </div>
+          </SectionCard>
+
+          {/* Right: Full-height scrollable active pins grid */}
+          <SectionCard
+            title={`活动贴图 (${pins.length})`}
+            className="flex h-full min-h-0 flex-col"
+            bodyClassName="flex flex-1 min-h-0 flex-col overflow-y-auto"
+          >
+            {pins.length === 0 ? (
+              <EmptyState
+                icon={<Pin className="h-5 w-5" />}
+                title="暂无活动贴图"
+                description="在左侧点击「贴图当前剪贴板」、拖放本地图片，或在截图工具中一键贴图"
+                className="flex-1 justify-center"
+              />
+            ) : (
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                {pins.map((pin) => {
+                  const op = simOpacities[pin.id] ?? 1;
+                  return (
+                    <div
+                      key={pin.id}
+                      className="flex flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] transition-colors hover:border-[var(--border-strong)]"
+                    >
+                      <div
+                        onClick={() => !isTauri() && setPreviewPin(pin)}
+                        className={`bg-checkerboard relative flex h-44 items-center justify-center overflow-hidden border-b border-[var(--border-subtle)] p-3 ${
+                          !isTauri() ? "cursor-zoom-in" : ""
+                        }`}
+                      >
+                        <img
+                          src={pin.dataUrl}
+                          alt={pin.title}
+                          style={{ opacity: op }}
+                          className="max-h-full max-w-full rounded-lg object-contain shadow-sm"
+                        />
+                        {pin.clickThrough && (
+                          <Badge tone="amber" className="absolute top-2 left-2 shadow-xs">
+                            鼠标穿透中
+                          </Badge>
+                        )}
+                        {!isTauri() && (
+                          <Badge tone="blue" className="absolute top-2 right-2">
+                            模拟预览
+                          </Badge>
+                        )}
+                      </div>
+
+                      <div className="flex flex-col gap-2.5 p-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                              {pin.title || "屏幕贴图"}
+                            </div>
+                            <div className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                              {pin.width} × {pin.height} · {formatRelativeTime(pin.createdAt)}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void closePin(pin.id)}
+                            title="关闭贴图"
+                            aria-label="关闭贴图"
+                            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-rose-500/10 hover:text-rose-500"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        {!isTauri() && (
+                          <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                            <span>透明度</span>
+                            <input
+                              type="range"
+                              min={0.25}
+                              max={1}
+                              step={0.05}
+                              value={op}
+                              onChange={(e) =>
+                                setSimOpacities((prev) => ({
+                                  ...prev,
+                                  [pin.id]: Number(e.target.value),
+                                }))
+                              }
+                              className="h-1 flex-1 accent-[var(--accent)]"
+                            />
+                            <span className="w-8 text-right font-mono tabular-nums">
+                              {Math.round(op * 100)}%
+                            </span>
+                          </div>
+                        )}
+
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            size="xs"
+                            variant={pin.clickThrough ? "primary" : "secondary"}
+                            className="flex-1"
+                            onClick={() => void toggleClickThrough(pin)}
+                          >
+                            <MousePointerClick className="h-3 w-3" />
+                            {pin.clickThrough ? "恢复交互" : "鼠标穿透"}
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            title="复制图片"
+                            onClick={() =>
+                              void copyImageDataUrl(pin.dataUrl)
+                                .then(() => toast("已复制图片", "success"))
+                                .catch((e) => toast(`复制失败: ${String(e)}`, "error"))
+                            }
+                          >
+                            <Copy className="h-3 w-3" />
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            title="保存 PNG"
+                            onClick={() => void savePinPng(pin)}
+                          >
+                            <Download className="h-3 w-3" />
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </SectionCard>
+        </div>
       </div>
 
       {/* Inline simulated floating pin preview modal for browser mode */}
       {previewPin && (
         <div
           onClick={() => setPreviewPin(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-6 backdrop-blur-xs"
+          className="overlay-fade-animate fixed inset-0 z-50 flex items-center justify-center bg-slate-950/48 p-6 backdrop-blur-[4px] dark:bg-black/68"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="relative max-h-[85vh] max-w-[85vw] overflow-hidden rounded-xl border border-white/25 bg-zinc-900 shadow-2xl"
+            className="quick-runner-animate relative max-h-[85vh] max-w-[85vw] overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[#12141a] [box-shadow:var(--panel-shadow)]"
           >
             <img
               src={previewPin.dataUrl}
@@ -467,8 +513,9 @@ export default function PinTool() {
             />
             <button
               type="button"
+              aria-label="关闭预览"
               onClick={() => setPreviewPin(null)}
-              className="absolute top-2 right-2 inline-flex h-7 w-7 items-center justify-center rounded-full bg-black/70 text-white hover:bg-black"
+              className="absolute top-2.5 right-2.5 inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg bg-black/65 text-white transition-colors hover:bg-black/85"
             >
               <X className="h-4 w-4" />
             </button>

@@ -218,49 +218,6 @@ fn elevate_mac_capture_window(win: &tauri::WebviewWindow) {
 #[cfg(not(target_os = "macos"))]
 fn elevate_mac_capture_window(_win: &tauri::WebviewWindow) {}
 
-/// Keep full-screen transparent translation windows aligned at y=0 over the menu bar and fullscreen Spaces.
-#[cfg(target_os = "macos")]
-pub(crate) fn elevate_mac_translate_window(win: &tauri::WebviewWindow, x: f64, y: f64, w: f64, h: f64, has_pos: bool) {
-    use std::ffi::c_void;
-    const NS_STATUS_WINDOW_LEVEL: isize = 25;
-    // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | FullScreenAuxiliary (1<<8)
-    const COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 8);
-
-    let win_main = win.clone();
-    let _ = win.run_on_main_thread(move || {
-        if let Ok(ns_win) = win_main.ns_window() {
-            if !ns_win.is_null() {
-                unsafe {
-                    let pool = objc_autoreleasePoolPush();
-                    let sel_level = sel_registerName(c"setLevel:".as_ptr());
-                    let send_level: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    send_level(ns_win, sel_level, NS_STATUS_WINDOW_LEVEL);
-
-                    let sel_behavior = sel_registerName(c"setCollectionBehavior:".as_ptr());
-                    let send_behavior: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    send_behavior(ns_win, sel_behavior, COLLECTION_BEHAVIOR);
-
-                    let sel_shadow = sel_registerName(c"setHasShadow:".as_ptr());
-                    let send_shadow: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    send_shadow(ns_win, sel_shadow, 0);
-                    objc_autoreleasePoolPop(pool);
-                }
-            }
-        }
-        // Re-apply frame after raising level so AppKit does not clamp y=0 below the menu bar.
-        if has_pos {
-            let _ = win_main.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
-        }
-        let _ = win_main.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
-    });
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn elevate_mac_translate_window(_win: &tauri::WebviewWindow, _x: f64, _y: f64, _w: f64, _h: f64, _has_pos: bool) {}
-
 /// Keep the macOS menu bar popover floating above normal and fullscreen Spaces without switching desktops.
 #[cfg(target_os = "macos")]
 fn configure_mac_menubar_window(win: &tauri::WebviewWindow) {
@@ -477,9 +434,19 @@ fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
     }
     settings.ai.model = settings.ai.model.trim().to_string();
     settings.ai.selection_min_chars = settings.ai.selection_min_chars.clamp(1, 50);
+    if !matches!(settings.ai.selection_app_mode.as_str(), "blacklist" | "whitelist") {
+        settings.ai.selection_app_mode = "blacklist".to_string();
+    }
     settings.ai.selection_ignored_apps = settings
         .ai
         .selection_ignored_apps
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    settings.ai.selection_allowed_apps = settings
+        .ai
+        .selection_allowed_apps
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -1267,13 +1234,32 @@ fn apply_post_settings_save(app: &AppHandle, prev: &AppSettings, next: &AppSetti
 
 #[tauri::command]
 pub fn save_settings(
+    window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     let mut prev = state.db.load_settings();
     crate::db::migrate_legacy_translator_api_key(&state.db, &mut prev);
-    let mut cleaned = sanitize_settings(settings);
+
+    // Restrict auxiliary windows to only the single toggle they own, preventing both
+    // stale cross-window settings clobbering (e.g. losing translator/AI config) and origin bypass.
+    let effective_input = match window.label() {
+        "main" => settings,
+        "palette" => {
+            let mut merged = prev.clone();
+            merged.theme = settings.theme;
+            merged
+        }
+        "menubar" => {
+            let mut merged = prev.clone();
+            merged.ai.selection_enabled = settings.ai.selection_enabled;
+            merged
+        }
+        _ => return Err("仅允许在主窗口中修改应用配置".to_string()),
+    };
+
+    let mut cleaned = sanitize_settings(effective_input);
     // Keep immutable/auto-generated device identity if omitted by frontend.
     if cleaned.sync.device_id.trim().is_empty() {
         cleaned.sync.device_id = if prev.sync.device_id.trim().is_empty() {
@@ -1546,7 +1532,6 @@ pub async fn open_capture_window(
         "screenshot" => "screenshot",
         "color" => "color",
         "ocr" => "ocr",
-        "translate" => "translate",
         "qr" => "qr",
         other => return Err(format!("不支持的遮罩采集模式: {other}")),
     };
@@ -2860,8 +2845,8 @@ mod tests {
         }
 
         assert!(
-            builder_sites >= 9,
-            "expected at least 9 WebviewWindowBuilder call sites, found {builder_sites}"
+            builder_sites >= 8,
+            "expected at least 8 WebviewWindowBuilder call sites, found {builder_sites}"
         );
         for (site, label) in &discovered {
             assert!(

@@ -61,7 +61,7 @@ export interface ToolMeta {
 }
 
 export interface TranslatorConfig {
-  provider: "mymemory" | "openai" | "deepl" | "libretranslate" | string;
+  provider: "ai" | "mymemory" | "openai" | "ollama" | "deepl" | "libretranslate" | string;
   apiUrl: string;
   apiKey: string;
   model: string;
@@ -75,6 +75,20 @@ export interface TranslatorApiKeyStatus {
   configuredProviders: string[];
 }
 
+export interface TranslateBridgeStatus {
+  running: boolean;
+  port: number;
+  token: string;
+  connectedClients: number;
+  lastBrowser: string;
+  extensionDir: string;
+  extensionExported: boolean;
+  defaultDownloadDir: string;
+  cacheEntries: number;
+  aiConfigured: boolean;
+  model: string;
+}
+
 export interface MenubarConfig {
   enabled: boolean;
   iconStyle: "template" | "color" | string;
@@ -83,9 +97,11 @@ export interface MenubarConfig {
   showDockWhenMainOpen: boolean;
   titleMode: "compact" | "icon_only" | string;
   titleShowPomodoro: boolean;
+  titleShowPomodoroText: boolean;
   titleShowKeepAwake: boolean;
   titleShowSync: boolean;
   titleShowRecorder: boolean;
+  statusShowMultiDot: boolean;
   hiddenBarEnabled: boolean;
   hiddenBarCollapsed: boolean;
   hiddenBarMode: "subbar" | "inline" | string;
@@ -151,7 +167,15 @@ export interface AiConfig {
   selectionEnabled: boolean;
   selectionUseCmdCFallback: boolean;
   selectionMinChars: number;
+  selectionAppMode: "blacklist" | "whitelist" | string;
   selectionIgnoredApps: string[];
+  selectionAllowedApps: string[];
+}
+
+export interface SelectableAppInfo {
+  name: string;
+  bundleId: string;
+  running: boolean;
 }
 
 export interface AiKeyStatus {
@@ -314,17 +338,6 @@ export interface PinItem {
   width: number;
   height: number;
   clickThrough: boolean;
-  createdAt: number;
-}
-
-export interface ScreenTranslateItem {
-  id: string;
-  windowLabel: string;
-  dataUrl: string;
-  width: number;
-  height: number;
-  x: number;
-  y: number;
   createdAt: number;
 }
 
@@ -928,9 +941,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
     showDockWhenMainOpen: true,
     titleMode: "compact",
     titleShowPomodoro: true,
+    titleShowPomodoroText: false,
     titleShowKeepAwake: true,
     titleShowSync: true,
     titleShowRecorder: true,
+    statusShowMultiDot: true,
     hiddenBarEnabled: false,
     hiddenBarCollapsed: false,
     hiddenBarMode: "subbar",
@@ -957,6 +972,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     selectionEnabled: true,
     selectionUseCmdCFallback: true,
     selectionMinChars: 2,
+    selectionAppMode: "blacklist",
     selectionIgnoredApps: [
       "1Password",
       "Bitwarden",
@@ -964,5 +980,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
       "Keychain Access",
       "Passwords",
     ],
+    selectionAllowedApps: [],
   },
 };

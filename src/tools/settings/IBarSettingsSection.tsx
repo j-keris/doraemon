@@ -1,9 +1,12 @@
 import React from "react";
-import { Badge, SectionCard, Toggle } from "@/components/ui";
+import { Badge, SectionCard, SegmentedControl, Toggle } from "@/components/ui";
+import { detectIsMac, formatShortcutDisplay } from "@/lib/shortcut";
 import { useAppStore } from "@/store/useAppStore";
 
+type TriggerStyleValue = "chevron" | "dots" | "slash" | "caret";
+
 const TRIGGER_STYLES: ReadonlyArray<{
-  value: "chevron" | "dots" | "slash" | "caret";
+  value: TriggerStyleValue;
   label: string;
   glyph: string;
 }> = [
@@ -30,14 +33,24 @@ export function IBarSettingsSection() {
     void updateSettings({ menubar: { ...mb, ...partial } });
 
   const isSubbar = mb.hiddenBarMode !== "inline";
-  const shortcutLabel = settings.shortcuts.hidden_bar || "CmdOrCtrl+Alt+H";
+  const hiddenBarMode: "subbar" | "inline" = mb.hiddenBarMode === "inline" ? "inline" : "subbar";
+  const subbarShape: "pill" | "card" = mb.hiddenBarSubbarShape === "card" ? "card" : "pill";
+  const triggerStyle: TriggerStyleValue = TRIGGER_STYLES.some(
+    (st) => st.value === mb.hiddenBarTriggerStyle,
+  )
+    ? (mb.hiddenBarTriggerStyle as TriggerStyleValue)
+    : "chevron";
+  const shortcutLabel = formatShortcutDisplay(
+    settings.shortcuts.hidden_bar || "CmdOrCtrl+Alt+H",
+    detectIsMac(),
+  );
 
   return (
     <SectionCard title="图标收纳规则（iBar）">
-      <div className="space-y-4">
+      <div className="divide-y divide-[var(--border-subtle)]">
         {/* Master switch */}
-        <div className="flex items-center justify-between gap-4">
-          <div>
+        <div className="flex items-center justify-between gap-4 py-3.5 first:pt-0 last:pb-0">
+          <div className="min-w-0">
             <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-primary)]">
               <span>启用 iBar 菜单栏图标收纳</span>
               {mb.hiddenBarEnabled && (
@@ -46,9 +59,16 @@ export function IBarSettingsSection() {
                 </Badge>
               )}
             </div>
-            <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-              按住 <kbd className="font-mono">⌘</kbd> 将任意菜单栏图标拖到顶部「|」左侧即可收纳；支持刘海屏第二行悬浮副栏、悬停展开、自动收起与快捷键{" "}
-              <code className="font-mono text-[var(--text-secondary)]">{shortcutLabel}</code>。
+            <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+              按住{" "}
+              <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                ⌘
+              </kbd>{" "}
+              将任意菜单栏图标拖到顶部「|」左侧即可收纳；支持刘海屏第二行悬浮副栏、悬停展开、自动收起与快捷键{" "}
+              <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                {shortcutLabel}
+              </kbd>
+              。
             </div>
           </div>
           <Toggle
@@ -66,136 +86,96 @@ export function IBarSettingsSection() {
         {mb.hiddenBarEnabled && (
           <>
             {/* Display mode */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3.5">
-              <div>
-                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                  展开方式
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)]">
+            <div className="flex flex-wrap items-center justify-between gap-3 py-3.5 first:pt-0 last:pb-0">
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium text-[var(--text-primary)]">展开方式</div>
+                <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
                   「第二行悬浮副栏」可彻底避开 MacBook 刘海；「原位展开」零额外系统权限
                 </div>
               </div>
-              <div className="inline-flex items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-sidebar)] p-0.5 dark:bg-white/[0.05]">
-                {(
-                  [
-                    { value: "subbar", label: "第二行副栏" },
-                    { value: "inline", label: "原位展开" },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() =>
-                      patchMenubar({
-                        hiddenBarMode: opt.value,
-                        hiddenBarCollapsed: opt.value === "subbar" ? true : mb.hiddenBarCollapsed,
-                      })
-                    }
-                    className={`cursor-pointer rounded-full px-3 py-1 text-[11.5px] font-medium transition ${
-                      mb.hiddenBarMode === opt.value
-                        ? "bg-[var(--nav-active-bg)] text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
-                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl
+                size="sm"
+                ariaLabel="iBar 展开方式"
+                value={hiddenBarMode}
+                onChange={(next) =>
+                  patchMenubar({
+                    hiddenBarMode: next,
+                    hiddenBarCollapsed: next === "subbar" ? true : mb.hiddenBarCollapsed,
+                  })
+                }
+                options={[
+                  { value: "subbar", label: "第二行副栏" },
+                  { value: "inline", label: "原位展开" },
+                ]}
+              />
             </div>
 
             {/* Subbar shape & spacing (only in subbar mode) */}
             {isSubbar && (
-              <div className="grid gap-3 border-t border-[var(--border-subtle)] pt-3.5 sm:grid-cols-2">
-                <div className="flex items-center justify-between gap-2">
+              <div className="grid grid-cols-[repeat(auto-fit,minmax(230px,1fr))] gap-4 py-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
                     副栏外观
                   </span>
-                  <div className="inline-flex items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-sidebar)] p-0.5 dark:bg-white/[0.05]">
-                    {(
-                      [
-                        { value: "pill", label: "全圆角胶囊" },
-                        { value: "card", label: "微圆角横条" },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => patchMenubar({ hiddenBarSubbarShape: opt.value })}
-                        className={`cursor-pointer rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
-                          mb.hiddenBarSubbarShape === opt.value
-                            ? "bg-[var(--nav-active-bg)] text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
-                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
+                  <SegmentedControl
+                    size="xs"
+                    ariaLabel="副栏外观"
+                    value={subbarShape}
+                    onChange={(next) => patchMenubar({ hiddenBarSubbarShape: next })}
+                    options={[
+                      { value: "pill", label: "全圆角胶囊" },
+                      { value: "card", label: "微圆角横条" },
+                    ]}
+                  />
                 </div>
 
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
                     副栏图标间距
                   </span>
-                  <div className="inline-flex items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-sidebar)] p-0.5 dark:bg-white/[0.05]">
-                    {[
-                      { value: false, label: "标准" },
-                      { value: true, label: "紧凑" },
-                    ].map((opt) => (
-                      <button
-                        key={String(opt.value)}
-                        type="button"
-                        onClick={() => patchMenubar({ hiddenBarCompactSpacing: opt.value })}
-                        className={`cursor-pointer rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
-                          mb.hiddenBarCompactSpacing === opt.value
-                            ? "bg-[var(--nav-active-bg)] text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
-                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
+                  <SegmentedControl
+                    size="xs"
+                    ariaLabel="副栏图标间距"
+                    value={mb.hiddenBarCompactSpacing ? "compact" : "standard"}
+                    onChange={(next) =>
+                      patchMenubar({ hiddenBarCompactSpacing: next === "compact" })
+                    }
+                    options={[
+                      { value: "standard", label: "标准" },
+                      { value: "compact", label: "紧凑" },
+                    ]}
+                  />
                 </div>
               </div>
             )}
 
             {/* Trigger icon style */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3.5">
-              <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+            <div className="flex flex-wrap items-center justify-between gap-3 py-3.5 first:pt-0 last:pb-0">
+              <span className="text-[13px] font-medium text-[var(--text-primary)]">
                 触发器图标样式
               </span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {TRIGGER_STYLES.map((st) => {
-                  const active = mb.hiddenBarTriggerStyle === st.value;
-                  return (
-                    <button
-                      key={st.value}
-                      type="button"
-                      onClick={() => patchMenubar({ hiddenBarTriggerStyle: st.value })}
-                      title={st.label}
-                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] font-medium transition ${
-                        active
-                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                          : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                      }`}
-                    >
-                      <span className="font-mono">{st.glyph}</span>
-                      <span>{st.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
+              <SegmentedControl
+                size="xs"
+                ariaLabel="触发器图标样式"
+                value={triggerStyle}
+                onChange={(next) => patchMenubar({ hiddenBarTriggerStyle: next })}
+                options={TRIGGER_STYLES.map((st) => ({
+                  value: st.value,
+                  label: st.label,
+                  icon: <span className="font-mono text-[11px]">{st.glyph}</span>,
+                  title: st.label,
+                }))}
+              />
             </div>
 
             {/* Behavior toggles */}
-            <div className="grid gap-3 border-t border-[var(--border-subtle)] pt-3.5 sm:grid-cols-2">
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(240px,1fr))] gap-4 py-3.5">
               <div className="flex items-center justify-between gap-3">
-                <div>
-                  <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                <div className="min-w-0">
+                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
                     悬停自动展开
                   </div>
-                  <div className="text-[11px] text-[var(--text-muted)]">
+                  <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
                     鼠标停留在触发图标 0.18s 自动弹出
                   </div>
                 </div>
@@ -207,11 +187,11 @@ export function IBarSettingsSection() {
               </div>
 
               <div className="flex items-center justify-between gap-3">
-                <div>
-                  <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                <div className="min-w-0">
+                  <div className="text-[13px] font-medium text-[var(--text-primary)]">
                     展开后自动收起
                   </div>
-                  <div className="text-[11px] text-[var(--text-muted)]">
+                  <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
                     鼠标移开后自动隐藏（可置顶暂停）
                   </div>
                 </div>
@@ -220,7 +200,7 @@ export function IBarSettingsSection() {
                   onChange={(e) =>
                     patchMenubar({ hiddenBarAutoCollapseSecs: Number(e.target.value) })
                   }
-                  className="rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] text-[var(--text-primary)]"
+                  className="h-8 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 text-[12px] text-[var(--text-primary)]"
                 >
                   {AUTO_COLLAPSE_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>
@@ -232,14 +212,17 @@ export function IBarSettingsSection() {
             </div>
 
             {/* 3rd zone: always hidden */}
-            <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] pt-3.5">
-              <div>
-                <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+            <div className="flex items-center justify-between gap-4 py-3.5 first:pt-0 last:pb-0">
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium text-[var(--text-primary)]">
                   启用第三段「永久隐藏」分隔符（||）
                 </div>
-                <div className="text-[11px] text-[var(--text-muted)]">
+                <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
                   拖到「||」左侧的图标平时不会出现在副栏或常规展开中；按住{" "}
-                  <kbd className="font-mono">⌥ Option</kbd> 点击触发器可临时查看全部
+                  <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                    ⌥ Option
+                  </kbd>{" "}
+                  点击触发器可临时查看全部
                 </div>
               </div>
               <Toggle

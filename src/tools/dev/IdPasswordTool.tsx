@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, RefreshCw, ShieldCheck } from "lucide-react";
-import { Badge, Button, CopyButton, SectionCard, ToolShell } from "@/components/ui";
+import { Badge, Button, CopyButton, SectionCard, SegmentedControl, ToolShell } from "@/components/ui";
 import {
   DEFAULT_NANOID_ALPHABET,
   calcPasswordEntropyBits,
@@ -81,7 +81,7 @@ function SensitiveCopyButton({
       type="button"
       onClick={() => void handleCopy()}
       disabled={disabled || !text}
-      className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-color)] bg-black/[0.03] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--cindy-border-strong)] hover:bg-black/[0.06] hover:text-[var(--text-primary)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-38 dark:bg-white/[0.04] dark:hover:bg-white/[0.08]"
+      className="inline-flex h-7 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] [box-shadow:var(--btn-secondary-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] hover:text-[var(--text-primary)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100"
     >
       {copied ? (
         <Check className="h-3.5 w-3.5 text-emerald-500" />
@@ -230,9 +230,10 @@ export default function IdPasswordTool() {
     <ToolShell
       title="UUID / 密码生成"
       description="基于 Web Crypto 安全随机数批量生成 UUID v4/v7、ULID、NanoID 与高熵密码 / API 密钥"
+      fullHeight
       actions={
         <Button
-          size="xs"
+          size="sm"
           variant="primary"
           onClick={() => {
             if (tab === "id") setIdSeed((s) => s + 1);
@@ -247,164 +248,324 @@ export default function IdPasswordTool() {
         </Button>
       }
     >
-      <div className="mb-4 inline-flex rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-1">
-        {(
-          [
-            ["id", "ID 生成（UUID / ULID / NanoID）"],
-            ["password", "密码 / API 密钥生成"],
-          ] as const
-        ).map(([t, label]) => (
-          <button
-            key={t}
-            type="button"
-            onClick={() => setTab(t)}
-            className={`rounded-lg px-4 py-1.5 text-[12.5px] font-medium transition ${
-              tab === t
-                ? "bg-[var(--accent)] text-white shadow-xs"
-                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
+      <div className="grid h-full min-h-0 grid-cols-1 gap-4 md:grid-cols-[340px_minmax(0,1fr)]">
+        {/* Left: Mode switch + full-height scrollable config */}
+        <div className="flex h-full min-h-0 flex-col gap-3">
+          <div className="shrink-0">
+            <SegmentedControl<MainTab>
+              size="sm"
+              fullWidth
+              value={tab}
+              onChange={setTab}
+              ariaLabel="生成模式"
+              options={[
+                { value: "id", label: "ID 生成" },
+                { value: "password", label: "密码 / API 密钥" },
+              ]}
+            />
+          </div>
 
-      {tab === "id" && (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-          <SectionCard title="生成配置" className="lg:col-span-1">
-            <div className="space-y-4">
-              <div>
-                <label className="mb-1.5 block text-[11.5px] font-medium text-[var(--text-secondary)]">
-                  ID 类型
-                </label>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {(
-                    [
-                      ["uuidv4", "UUID v4", "随机 122-bit"],
-                      ["uuidv7", "UUID v7", "RFC 9562 时序"],
-                      ["ulid", "ULID", "26 位可排序"],
-                      ["nanoid", "NanoID", "短小自定义"],
-                    ] as const
-                  ).map(([kind, title, sub]) => (
-                    <button
-                      key={kind}
-                      type="button"
-                      onClick={() => setIdKind(kind)}
-                      className={`rounded-lg border px-3 py-2 text-left transition ${
-                        idKind === kind
-                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]"
-                          : "border-[var(--border-color)] bg-[var(--bg-subtle)]/50 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
-                      }`}
-                    >
-                      <div className="text-[12.5px] font-semibold">{title}</div>
-                      <div className="text-[10.5px] text-[var(--text-muted)]">{sub}</div>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <div className="mb-1 flex justify-between text-[11.5px]">
-                  <span className="text-[var(--text-secondary)]">批量数量</span>
-                  <span className="font-mono font-semibold text-[var(--text-primary)]">
-                    {idCount}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={1}
-                  max={100}
-                  value={idCount}
-                  onChange={(e) => setIdCount(Number(e.target.value))}
-                  className="w-full"
-                />
-                <div className="mt-1.5 flex gap-1">
-                  {[1, 5, 10, 25, 50, 100].map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      onClick={() => setIdCount(n)}
-                      className={`flex-1 rounded-md border py-0.5 font-mono text-[11px] ${
-                        idCount === n
-                          ? "border-[var(--accent)] bg-[var(--accent)] text-white"
-                          : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
-                      }`}
-                    >
-                      {n}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {(idKind === "uuidv4" || idKind === "uuidv7") && (
-                <div className="space-y-2 border-t border-[var(--border-color)] pt-3">
-                  <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-secondary)]">
-                    <input
-                      type="checkbox"
-                      checked={uppercase}
-                      onChange={(e) => setUppercase(e.target.checked)}
-                    />
-                    全部大写 (UPPERCASE)
+          {tab === "id" ? (
+            <SectionCard
+              title="生成配置"
+              className="flex min-h-0 flex-1 flex-col"
+              bodyClassName="min-h-0 flex-1 overflow-y-auto"
+            >
+              <div className="space-y-4">
+                <div>
+                  <label className="mb-1.5 block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    ID 类型
                   </label>
-                  <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-secondary)]">
-                    <input
-                      type="checkbox"
-                      checked={stripHyphens}
-                      onChange={(e) => setStripHyphens(e.target.checked)}
-                    />
-                    去除连字符 (32 位紧凑格式)
-                  </label>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(
+                      [
+                        ["uuidv4", "UUID v4", "随机 122-bit"],
+                        ["uuidv7", "UUID v7", "RFC 9562 时序"],
+                        ["ulid", "ULID", "26 位可排序"],
+                        ["nanoid", "NanoID", "短小自定义"],
+                      ] as const
+                    ).map(([kind, title, sub]) => (
+                      <button
+                        key={kind}
+                        type="button"
+                        onClick={() => setIdKind(kind)}
+                        className={`cursor-pointer rounded-lg border px-3 py-2 text-left transition ${
+                          idKind === kind
+                            ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-color)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <div className="text-[12.5px] font-semibold">{title}</div>
+                        <div className="text-[10.5px] text-[var(--text-muted)]">{sub}</div>
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              )}
 
-              {idKind === "nanoid" && (
-                <div className="space-y-3 border-t border-[var(--border-color)] pt-3">
-                  <div>
-                    <div className="mb-1 flex justify-between text-[11.5px]">
-                      <span className="text-[var(--text-secondary)]">长度</span>
-                      <span className="font-mono font-semibold">{nanoSize}</span>
+                <div>
+                  <div className="mb-1 flex justify-between text-[11.5px]">
+                    <span className="text-[var(--text-secondary)]">批量数量</span>
+                    <span className="font-mono font-semibold text-[var(--text-primary)]">
+                      {idCount}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={100}
+                    value={idCount}
+                    onChange={(e) => setIdCount(Number(e.target.value))}
+                    className="w-full"
+                  />
+                  <div className="mt-1.5 flex gap-1">
+                    {[1, 5, 10, 25, 50, 100].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => setIdCount(n)}
+                        className={`flex-1 cursor-pointer rounded-lg border py-1 font-mono text-[11px] font-medium transition ${
+                          idCount === n
+                            ? "border-transparent bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)]"
+                            : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {(idKind === "uuidv4" || idKind === "uuidv7") && (
+                  <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
+                    <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                      <input
+                        type="checkbox"
+                        checked={uppercase}
+                        onChange={(e) => setUppercase(e.target.checked)}
+                      />
+                      全部大写 (UPPERCASE)
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                      <input
+                        type="checkbox"
+                        checked={stripHyphens}
+                        onChange={(e) => setStripHyphens(e.target.checked)}
+                      />
+                      去除连字符 (32 位紧凑格式)
+                    </label>
+                  </div>
+                )}
+
+                {idKind === "nanoid" && (
+                  <div className="space-y-3 border-t border-[var(--border-subtle)] pt-3">
+                    <div>
+                      <div className="mb-1 flex justify-between text-[11.5px]">
+                        <span className="text-[var(--text-secondary)]">长度</span>
+                        <span className="font-mono font-semibold">{nanoSize}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={4}
+                        max={64}
+                        value={nanoSize}
+                        onChange={(e) => setNanoSize(Number(e.target.value))}
+                        className="w-full"
+                      />
                     </div>
+                    <div>
+                      <label className="mb-1 block text-[11.5px] text-[var(--text-secondary)]">
+                        自定义字符集
+                      </label>
+                      <input
+                        type="text"
+                        value={nanoAlphabet}
+                        onChange={(e) => setNanoAlphabet(e.target.value)}
+                        spellCheck={false}
+                        className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
+                      />
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {NANO_ALPHABETS.map((p) => (
+                          <button
+                            key={p.label}
+                            type="button"
+                            onClick={() => setNanoAlphabet(p.value)}
+                            className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                          >
+                            {p.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </SectionCard>
+          ) : (
+            <SectionCard
+              title="密码 / 密钥选项"
+              className="flex min-h-0 flex-1 flex-col"
+              bodyClassName="min-h-0 flex-1 overflow-y-auto"
+            >
+              <div className="space-y-4">
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-[11.5px]">
+                    <span className="text-[var(--text-secondary)]">密码长度 (6–128)</span>
                     <input
-                      type="range"
-                      min={4}
-                      max={64}
-                      value={nanoSize}
-                      onChange={(e) => setNanoSize(Number(e.target.value))}
-                      className="w-full"
+                      type="number"
+                      min={6}
+                      max={128}
+                      value={pwdLength}
+                      onChange={(e) => {
+                        setSecretPresetOutput(null);
+                        setPwdLength(Math.max(6, Math.min(128, Number(e.target.value) || 6)));
+                      }}
+                      className="h-8 w-16 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 text-right font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                     />
                   </div>
-                  <div>
-                    <label className="mb-1 block text-[11.5px] text-[var(--text-secondary)]">
-                      自定义字符集
-                    </label>
+                  <input
+                    type="range"
+                    min={6}
+                    max={128}
+                    value={pwdLength}
+                    onChange={(e) => {
+                      setSecretPresetOutput(null);
+                      setPwdLength(Number(e.target.value));
+                    }}
+                    className="w-full"
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <label className="flex cursor-pointer items-center justify-between text-[12px] text-[var(--text-secondary)]">
+                    <span className="inline-flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={useUpper}
+                        onChange={(e) => {
+                          setSecretPresetOutput(null);
+                          setUseUpper(e.target.checked);
+                        }}
+                      />
+                      大写字母 (A–Z)
+                    </span>
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between text-[12px] text-[var(--text-secondary)]">
+                    <span className="inline-flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={useLower}
+                        onChange={(e) => {
+                          setSecretPresetOutput(null);
+                          setUseLower(e.target.checked);
+                        }}
+                      />
+                      小写字母 (a–z)
+                    </span>
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between text-[12px] text-[var(--text-secondary)]">
+                    <span className="inline-flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={useDigits}
+                        onChange={(e) => {
+                          setSecretPresetOutput(null);
+                          setUseDigits(e.target.checked);
+                        }}
+                      />
+                      数字 (0–9)
+                    </span>
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between text-[12px] text-[var(--text-secondary)]">
+                    <span className="inline-flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={useSymbols}
+                        onChange={(e) => {
+                          setSecretPresetOutput(null);
+                          setUseSymbols(e.target.checked);
+                        }}
+                      />
+                      特殊符号
+                    </span>
+                  </label>
+                  {useSymbols && (
                     <input
                       type="text"
-                      value={nanoAlphabet}
-                      onChange={(e) => setNanoAlphabet(e.target.value)}
+                      value={customSymbols}
+                      onChange={(e) => {
+                        setSecretPresetOutput(null);
+                        setCustomSymbols(e.target.value);
+                      }}
                       spellCheck={false}
-                      className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                      className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                     />
-                    <div className="mt-1.5 flex flex-wrap gap-1">
-                      {NANO_ALPHABETS.map((p) => (
-                        <button
-                          key={p.label}
-                          type="button"
-                          onClick={() => setNanoAlphabet(p.value)}
-                          className="rounded border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:border-[var(--accent)]"
-                        >
-                          {p.label}
-                        </button>
-                      ))}
-                    </div>
+                  )}
+                  <label className="flex cursor-pointer items-center gap-2 border-t border-[var(--border-subtle)] pt-2 text-[12px] text-[var(--text-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={excludeAmbiguous}
+                      onChange={(e) => {
+                        setSecretPresetOutput(null);
+                        setExcludeAmbiguous(e.target.checked);
+                      }}
+                    />
+                    排除易混淆字符 (<code className="font-mono">0O1lI</code>)
+                  </label>
+                </div>
+
+                <div>
+                  <div className="mb-1 flex justify-between text-[11.5px]">
+                    <span className="text-[var(--text-secondary)]">生成数量</span>
+                    <span className="font-mono font-semibold">{pwdCount}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={30}
+                    value={pwdCount}
+                    onChange={(e) => setPwdCount(Number(e.target.value))}
+                    className="w-full"
+                  />
+                </div>
+
+                {/* API Key quick presets */}
+                <div className="border-t border-[var(--border-subtle)] pt-3">
+                  <p className="mb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                    快速生成 API 密钥
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {[
+                      { label: "Hex 128-bit", gen: () => generateRandomHexKey(16) },
+                      { label: "Hex 256-bit", gen: () => generateRandomHexKey(32) },
+                      { label: "Base64URL 256", gen: () => generateRandomBase64Key(32, true) },
+                      { label: "Base64 512-bit", gen: () => generateRandomBase64Key(64, false) },
+                    ].map((p) => (
+                      <Button
+                        key={p.label}
+                        size="xs"
+                        onClick={() =>
+                          setSecretPresetOutput({
+                            label: p.label,
+                            values: Array.from({ length: Math.min(10, pwdCount) }, () => p.gen()),
+                          })
+                        }
+                      >
+                        {p.label}
+                      </Button>
+                    ))}
                   </div>
                 </div>
-              )}
-            </div>
-          </SectionCard>
+              </div>
+            </SectionCard>
+          )}
+        </div>
 
+        {/* Right: Full-height scrollable results */}
+        {tab === "id" ? (
           <SectionCard
             title={`生成结果 (${generatedIds.items.length})`}
-            className="lg:col-span-2"
+            className="flex h-full min-h-0 flex-col"
+            bodyClassName="min-h-0 flex-1 overflow-y-auto"
             extra={
               <>
                 <Button size="xs" variant="ghost" onClick={() => setIdSeed((s) => s + 1)}>
@@ -423,13 +584,13 @@ export default function IdPasswordTool() {
             {generatedIds.error ? (
               <p className="text-[12px] text-rose-500">{generatedIds.error}</p>
             ) : (
-              <div className="max-h-[460px] space-y-1.5 overflow-y-auto pr-1">
+              <div className="space-y-1.5">
                 {generatedIds.items.map((id, idx) => (
                   <div
                     key={`${idx}-${id}`}
                     onClick={() => void quickCopy(id)}
                     title="点击复制"
-                    className="group flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]/70 px-3 py-1.5 transition hover:border-[var(--accent)]"
+                    className="group flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 transition hover:border-[var(--accent)]"
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
                       <span className="w-6 shrink-0 font-mono text-[11px] text-[var(--text-muted)]">
@@ -447,193 +608,15 @@ export default function IdPasswordTool() {
               </div>
             )}
           </SectionCard>
-        </div>
-      )}
-
-      {tab === "password" && (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-          <SectionCard title="密码 / 密钥选项" className="lg:col-span-1">
-            <div className="space-y-4">
-              <div>
-                <div className="mb-1 flex items-center justify-between text-[11.5px]">
-                  <span className="text-[var(--text-secondary)]">密码长度 (6–128)</span>
-                  <input
-                    type="number"
-                    min={6}
-                    max={128}
-                    value={pwdLength}
-                    onChange={(e) => {
-                      setSecretPresetOutput(null);
-                      setPwdLength(Math.max(6, Math.min(128, Number(e.target.value) || 6)));
-                    }}
-                    className="w-16 rounded-md border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 text-right font-mono text-[12px]"
-                  />
-                </div>
-                <input
-                  type="range"
-                  min={6}
-                  max={128}
-                  value={pwdLength}
-                  onChange={(e) => {
-                    setSecretPresetOutput(null);
-                    setPwdLength(Number(e.target.value));
-                  }}
-                  className="w-full"
-                />
-              </div>
-
-              <div className="space-y-2">
-                <label className="flex cursor-pointer items-center justify-between text-[12px] text-[var(--text-secondary)]">
-                  <span className="inline-flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={useUpper}
-                      onChange={(e) => {
-                        setSecretPresetOutput(null);
-                        setUseUpper(e.target.checked);
-                      }}
-                    />
-                    大写字母 (A–Z)
-                  </span>
-                </label>
-                <label className="flex cursor-pointer items-center justify-between text-[12px] text-[var(--text-secondary)]">
-                  <span className="inline-flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={useLower}
-                      onChange={(e) => {
-                        setSecretPresetOutput(null);
-                        setUseLower(e.target.checked);
-                      }}
-                    />
-                    小写字母 (a–z)
-                  </span>
-                </label>
-                <label className="flex cursor-pointer items-center justify-between text-[12px] text-[var(--text-secondary)]">
-                  <span className="inline-flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={useDigits}
-                      onChange={(e) => {
-                        setSecretPresetOutput(null);
-                        setUseDigits(e.target.checked);
-                      }}
-                    />
-                    数字 (0–9)
-                  </span>
-                </label>
-                <label className="flex cursor-pointer items-center justify-between text-[12px] text-[var(--text-secondary)]">
-                  <span className="inline-flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={useSymbols}
-                      onChange={(e) => {
-                        setSecretPresetOutput(null);
-                        setUseSymbols(e.target.checked);
-                      }}
-                    />
-                    特殊符号
-                  </span>
-                </label>
-                {useSymbols && (
-                  <input
-                    type="text"
-                    value={customSymbols}
-                    onChange={(e) => {
-                      setSecretPresetOutput(null);
-                      setCustomSymbols(e.target.value);
-                    }}
-                    spellCheck={false}
-                    className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--text-primary)] outline-none"
-                  />
-                )}
-                <label className="flex cursor-pointer items-center gap-2 border-t border-[var(--border-color)] pt-2 text-[12px] text-[var(--text-secondary)]">
-                  <input
-                    type="checkbox"
-                    checked={excludeAmbiguous}
-                    onChange={(e) => {
-                      setSecretPresetOutput(null);
-                      setExcludeAmbiguous(e.target.checked);
-                    }}
-                  />
-                  排除易混淆字符 (<code className="font-mono">0O1lI</code>)
-                </label>
-              </div>
-
-              <div>
-                <div className="mb-1 flex justify-between text-[11.5px]">
-                  <span className="text-[var(--text-secondary)]">生成数量</span>
-                  <span className="font-mono font-semibold">{pwdCount}</span>
-                </div>
-                <input
-                  type="range"
-                  min={1}
-                  max={30}
-                  value={pwdCount}
-                  onChange={(e) => setPwdCount(Number(e.target.value))}
-                  className="w-full"
-                />
-              </div>
-
-              {/* Entropy bar */}
-              <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3">
-                <div className="flex items-center justify-between text-[12px]">
-                  <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
-                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
-                    信息熵强度
-                  </span>
-                  <Badge tone={strength.tone}>
-                    {strength.label} · {entropyBits.toFixed(1)} bits
-                  </Badge>
-                </div>
-                <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[var(--border-color)]">
-                  <div
-                    className={`h-full rounded-full transition-all ${strength.color}`}
-                    style={{ width: `${strength.pct}%` }}
-                  />
-                </div>
-                <p className="mt-1.5 text-[10.5px] text-[var(--text-muted)]">
-                  字符池大小：{pwdPool.pool.length} 个字符
-                </p>
-              </div>
-
-              {/* API Key quick presets */}
-              <div className="border-t border-[var(--border-color)] pt-3">
-                <p className="mb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                  快速生成 API 密钥
-                </p>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {[
-                    { label: "Hex 128-bit", gen: () => generateRandomHexKey(16) },
-                    { label: "Hex 256-bit", gen: () => generateRandomHexKey(32) },
-                    { label: "Base64URL 256", gen: () => generateRandomBase64Key(32, true) },
-                    { label: "Base64 512-bit", gen: () => generateRandomBase64Key(64, false) },
-                  ].map((p) => (
-                    <Button
-                      key={p.label}
-                      size="xs"
-                      onClick={() =>
-                        setSecretPresetOutput({
-                          label: p.label,
-                          values: Array.from({ length: Math.min(10, pwdCount) }, () => p.gen()),
-                        })
-                      }
-                    >
-                      {p.label}
-                    </Button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </SectionCard>
-
+        ) : (
           <SectionCard
             title={
               secretPresetOutput
                 ? `API 密钥 · ${secretPresetOutput.label}`
                 : `随机密码结果 (${activePasswordList.length})`
             }
-            className="lg:col-span-2"
+            className="flex h-full min-h-0 flex-col"
+            bodyClassName="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden"
             extra={
               <>
                 {secretPresetOutput && (
@@ -660,29 +643,55 @@ export default function IdPasswordTool() {
               </>
             }
           >
-            {activePasswordList.length === 0 ? (
-              <p className="text-[12px] text-rose-500">请至少勾选一种字符类型</p>
-            ) : (
-              <div className="space-y-2">
-                {activePasswordList.map((pwd, idx) => (
+            {/* Strength analysis header inside right card */}
+            {!secretPresetOutput && (
+              <div className="shrink-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
+                    信息熵强度
+                    <span className="text-[11px] font-normal text-[var(--text-muted)]">
+                      · 字符池 {pwdPool.pool.length} 个字符
+                    </span>
+                  </span>
+                  <Badge tone={strength.tone}>
+                    {strength.label} · {entropyBits.toFixed(1)} bits
+                  </Badge>
+                </div>
+                <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[var(--border-color)]">
                   <div
-                    key={`${idx}-${pwd}`}
-                    className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)]/70 px-3.5 py-2.5"
-                  >
-                    <code
-                      onCopy={(e) => handleInterceptSecretCopy(e, pwd)}
-                      className="min-w-0 flex-1 break-all font-mono text-[13.5px] tracking-wide text-[var(--text-primary)]"
-                    >
-                      {pwd}
-                    </code>
-                    <SensitiveCopyButton text={pwd} />
-                  </div>
-                ))}
+                    className={`h-full rounded-full transition-all ${strength.color}`}
+                    style={{ width: `${strength.pct}%` }}
+                  />
+                </div>
               </div>
             )}
+
+            <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
+              {activePasswordList.length === 0 ? (
+                <p className="text-[12px] text-rose-500">请至少勾选一种字符类型</p>
+              ) : (
+                <div className="space-y-2">
+                  {activePasswordList.map((pwd, idx) => (
+                    <div
+                      key={`${idx}-${pwd}`}
+                      className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2"
+                    >
+                      <code
+                        onCopy={(e) => handleInterceptSecretCopy(e, pwd)}
+                        className="min-w-0 flex-1 break-all font-mono text-[13.5px] tracking-wide text-[var(--text-primary)]"
+                      >
+                        {pwd}
+                      </code>
+                      <SensitiveCopyButton text={pwd} />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </SectionCard>
-        </div>
-      )}
+        )}
+      </div>
     </ToolShell>
   );
 }

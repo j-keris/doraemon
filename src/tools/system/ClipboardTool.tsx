@@ -16,16 +16,23 @@ import {
   RefreshCw,
   Save,
   ScanText,
-  Search,
   Star,
   StickyNote,
   Trash2,
-  X,
   Zap,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { Badge, Button, NativeOnlyNotice, PermissionNotice, ToolShell } from "@/components/ui";
+import {
+  Badge,
+  Button,
+  EmptyState,
+  NativeOnlyNotice,
+  PermissionNotice,
+  SearchInput,
+  SegmentedControl,
+  ToolShell,
+} from "@/components/ui";
 import {
   DEVELOPER_TRANSFORMS,
   KIND_BADGE_STYLES,
@@ -45,60 +52,16 @@ import type { ClipboardItem } from "@/types/tools";
 type FilterTab = "all" | "text" | "image" | "file" | "pinned";
 type InspectorTab = "preview" | "transform" | "edit";
 
-interface FilterTabConfig {
-  id: FilterTab;
-  label: string;
-  badgeBgLight: string;
-  badgeTextLight: string;
-  badgeBgDark: string;
-  badgeTextDark: string;
-}
-
-const FILTER_TABS: readonly FilterTabConfig[] = [
-  {
-    id: "all",
-    label: "全部",
-    badgeBgLight: "#417CDD",
-    badgeTextLight: "#FFFFFF",
-    badgeBgDark: "#417CDD",
-    badgeTextDark: "#FFFFFF",
-  },
-  {
-    id: "text",
-    label: "文本",
-    badgeBgLight: "rgba(16, 185, 129, 0.14)",
-    badgeTextLight: "#047857",
-    badgeBgDark: "rgba(16, 185, 129, 0.22)",
-    badgeTextDark: "#6EE7B7",
-  },
-  {
-    id: "image",
-    label: "图片",
-    badgeBgLight: "rgba(245, 158, 11, 0.16)",
-    badgeTextLight: "#B45309",
-    badgeBgDark: "rgba(245, 158, 11, 0.22)",
-    badgeTextDark: "#FCD34D",
-  },
-  {
-    id: "file",
-    label: "文件",
-    badgeBgLight: "rgba(65, 124, 221, 0.14)",
-    badgeTextLight: "#2B59A8",
-    badgeBgDark: "rgba(65, 124, 221, 0.24)",
-    badgeTextDark: "#7CA8F0",
-  },
-  {
-    id: "pinned",
-    label: "收藏",
-    badgeBgLight: "rgba(217, 119, 6, 0.14)",
-    badgeTextLight: "#92400E",
-    badgeBgDark: "rgba(245, 158, 11, 0.20)",
-    badgeTextDark: "#FBBF24",
-  },
+const FILTER_TABS: readonly { id: FilterTab; label: string }[] = [
+  { id: "all", label: "全部" },
+  { id: "text", label: "文本" },
+  { id: "image", label: "图片" },
+  { id: "file", label: "文件" },
+  { id: "pinned", label: "收藏" },
 ];
 
 function makeDemoImageSvgDataUrl(): string {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#417CDD"/><stop offset="100%" stop-color="#4DAAA0"/></linearGradient></defs><rect width="640" height="360" rx="16" fill="url(#g)"/><text x="48" y="164" fill="white" font-family="-apple-system,sans-serif" font-size="30" font-weight="600">Doraemon Preview Capture</text><text x="48" y="210" fill="rgba(255,255,255,0.8)" font-family="monospace" font-size="18">640 × 360 · 浏览器预览示例图片</text></svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#2563EB"/><stop offset="100%" stop-color="#0EA5E9"/></linearGradient></defs><rect width="640" height="360" rx="16" fill="url(#g)"/><text x="48" y="164" fill="white" font-family="-apple-system,sans-serif" font-size="30" font-weight="600">Doraemon Preview Capture</text><text x="48" y="210" fill="rgba(255,255,255,0.8)" font-family="monospace" font-size="18">640 × 360 · 浏览器预览示例图片</text></svg>`;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
@@ -166,8 +129,8 @@ function createDemoItems(): ClipboardItem[] {
     {
       id: "demo-5",
       kind: "text",
-      content: "#417CDD",
-      preview: "#417CDD",
+      content: "#2563EB",
+      preview: "#2563EB",
       sourceApp: "Figma",
       hash: "d5",
       pinned: false,
@@ -650,43 +613,22 @@ export default function ClipboardTool() {
           className="mx-4 mt-3 shrink-0"
         />
 
-        {/* Compact single-row filter strip: tinted kind pills + capsule search */}
-        <div
-          className={`flex h-[40px] shrink-0 items-center justify-between gap-3 border-b px-4 select-none ${
-            isDark ? "border-white/[0.08]" : "border-black/[0.08]"
-          }`}
-        >
-          <div className="no-scrollbar flex min-w-0 items-center gap-1.5 overflow-x-auto">
+        {/* Compact single-row filter strip: soft rounded-lg filters + SearchInput */}
+        <div className="flex min-h-[46px] shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border-color)] bg-[var(--bg-surface)]/70 px-4 py-1.5 select-none">
+          <div className="no-scrollbar flex min-w-0 items-center gap-1 overflow-x-auto">
             {FILTER_TABS.map((t) => {
               const active = filter === t.id;
               return (
                 <button
                   key={t.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setFilter(t.id)}
-                  className={`inline-flex h-[22px] shrink-0 cursor-pointer items-center justify-center rounded-full border-none px-2.5 text-[11px] font-semibold whitespace-nowrap transition-all ${
+                  className={`inline-flex h-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors ${
                     active
-                      ? isDark
-                        ? "shadow-xs ring-1 ring-white/15"
-                        : "shadow-xs ring-1 ring-black/10"
-                      : "opacity-85 hover:opacity-100"
+                      ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                      : "border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   }`}
-                  style={{
-                    backgroundColor: active
-                      ? isDark
-                        ? t.badgeBgDark
-                        : t.badgeBgLight
-                      : isDark
-                        ? "rgba(255, 255, 255, 0.06)"
-                        : "rgba(0, 0, 0, 0.045)",
-                    color: active
-                      ? isDark
-                        ? t.badgeTextDark
-                        : t.badgeTextLight
-                      : isDark
-                        ? "rgba(255, 255, 255, 0.66)"
-                        : "rgba(0, 0, 0, 0.64)",
-                  }}
                 >
                   {t.label}
                 </button>
@@ -694,812 +636,600 @@ export default function ClipboardTool() {
             })}
           </div>
 
-          <div
-            className={`relative flex h-[26px] w-56 max-w-[260px] shrink-0 items-center rounded-full border px-2.5 transition-colors ${
-              isDark
-                ? "border-white/[0.10] bg-white/[0.05] focus-within:border-[#417CDD] focus-within:bg-white/[0.09]"
-                : "border-black/[0.09] bg-black/[0.04] focus-within:border-[#417CDD] focus-within:bg-[#FDFDF8]"
-            }`}
-          >
-            <Search
-              className={`mr-1.5 h-3 w-3 shrink-0 ${
-                isDark ? "text-white/45" : "text-black/44"
-              }`}
-            />
-            <input
-              ref={searchRef}
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索内容或来源应用 (⌘F)…"
-              className={`w-full border-none bg-transparent text-[11.5px] outline-none ${
-                isDark
-                  ? "text-white/92 placeholder:text-white/38"
-                  : "text-black/88 placeholder:text-black/42"
-              }`}
-            />
-            {query && (
-              <button
-                type="button"
-                aria-label="清空搜索"
-                onClick={() => {
-                  setQuery("");
-                  searchRef.current?.focus();
-                }}
-                className={`flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded-full border-none ${
-                  isDark
-                    ? "bg-white/15 text-white/70 hover:bg-white/25"
-                    : "bg-black/12 text-black/62 hover:bg-black/20"
-                }`}
-              >
-                <X className="h-2.5 w-2.5" />
-              </button>
-            )}
-          </div>
+          <SearchInput
+            inputRef={searchRef}
+            value={query}
+            onChange={setQuery}
+            placeholder="搜索内容或来源应用…"
+            shortcutHint="⌘F"
+            size="sm"
+            className="w-60 max-w-[260px] shrink-0"
+          />
         </div>
 
-        {/* Full-bleed Devoo master-detail split: left fixed-height ClipCard list, right PreviewPane */}
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
-          {/* Left column: borderless vertical fixed-height ClipCard list */}
-          <div
-            className={`flex min-h-0 flex-col border-b lg:w-[392px] lg:shrink-0 lg:border-r lg:border-b-0 xl:w-[428px] ${
-              isDark ? "border-white/[0.08]" : "border-black/[0.08]"
-            }`}
-          >
+        {/* Master-detail split: left fixed-height ClipCard list, right PreviewPane */}
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+          {/* Left column: vertical fixed-height ClipCard list */}
+          <div className="flex min-h-0 flex-col border-b border-[var(--border-color)] bg-[var(--bg-app)] md:w-[320px] md:shrink-0 md:border-r md:border-b-0 lg:w-[380px] xl:w-[420px]">
             <div
               ref={listRef}
               className="clip-list-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-2.5"
             >
-            {visibleItems.length === 0 ? (
-              <div className="flex h-full min-h-[240px] flex-col items-center justify-center gap-2 text-center">
-                <Inbox
-                  className={`h-8 w-8 ${isDark ? "text-white/20" : "text-black/22"}`}
-                  strokeWidth={1.5}
+              {visibleItems.length === 0 ? (
+                <EmptyState
+                  compact
+                  icon={<Inbox className="h-5 w-5" />}
+                  title={
+                    query || filter !== "all"
+                      ? "没有匹配的剪贴板记录"
+                      : "暂无剪贴板历史"
+                  }
+                  description={
+                    query || filter !== "all"
+                      ? "尝试调整筛选标签或搜索关键字"
+                      : "复制任意内容即可自动归档到这里"
+                  }
+                  className="my-auto border-none bg-transparent"
                 />
-                <span className={`text-[12.5px] ${isDark ? "text-white/45" : "text-black/52"}`}>
-                  {query || filter !== "all"
-                    ? "没有匹配的剪贴板记录"
-                    : "暂无剪贴板历史，复制任意内容即可自动归档"}
-                </span>
-              </div>
-            ) : (
-              visibleItems.map((item, idx) => {
-                const selected = item.id === selectedId;
-                const displayKind = inferDisplayKind(item);
-                const thumbUrl = displayKind === "image" ? imageCache[item.id] : undefined;
-                const itemColor =
-                  displayKind === "color" ? parseColorString(item.content || item.preview) : null;
-                const iconUrl = item.sourceBundle ? iconCache[item.sourceBundle] : undefined;
-                const metricLabel = formatItemMetric(item, displayKind);
-                const timeLabel = formatCardTimestamp(item.updatedAt || item.createdAt);
+              ) : (
+                visibleItems.map((item, idx) => {
+                  const selected = item.id === selectedId;
+                  const displayKind = inferDisplayKind(item);
+                  const thumbUrl = displayKind === "image" ? imageCache[item.id] : undefined;
+                  const itemColor =
+                    displayKind === "color" ? parseColorString(item.content || item.preview) : null;
+                  const iconUrl = item.sourceBundle ? iconCache[item.sourceBundle] : undefined;
+                  const metricLabel = formatItemMetric(item, displayKind);
+                  const timeLabel = formatCardTimestamp(item.updatedAt || item.createdAt);
 
-                return (
-                  <div
-                    key={item.id}
-                    data-clip-row={item.id}
-                    role="button"
-                    tabIndex={0}
-                    aria-pressed={selected}
-                    onClick={() => setSelectedId(item.id)}
-                    onDoubleClick={() => void handleCopyItem(item)}
-                    onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        void handleCopyItem(item, e.shiftKey);
-                      }
-                    }}
-                    className={`group flex h-[82px] min-h-[82px] max-h-[82px] shrink-0 cursor-pointer items-start gap-2 overflow-hidden rounded-[14px] border px-2.5 py-2 transition-all duration-120 select-none ${
-                      isDark
-                        ? selected
-                          ? "bg-[#272727] border-white/[0.18] text-white/92 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]"
-                          : "bg-[#1F1F1F] border-white/[0.08] hover:border-white/[0.16] hover:bg-[#252525] text-white/88"
-                        : selected
-                          ? "bg-[#FFFFFF] border-black/[0.16] text-black/90 shadow-[0_2px_8px_-3px_rgba(0,0,0,0.08)]"
-                          : "bg-[#FDFDF8] border-black/[0.075] hover:border-black/[0.14] hover:bg-[#FAFAF5] text-black/88 shadow-[0_1px_2px_rgba(0,0,0,0.025)]"
-                    }`}
-                  >
-                    <div className="flex h-[18px] w-5.5 shrink-0 items-center justify-center">
-                      {idx < 9 ? (
-                        <span
-                          className={`font-mono text-[12.5px] leading-none font-bold tracking-tight tabular-nums ${
-                            isDark ? "text-[#56B3A8]" : "text-[#4DAAA0]"
-                          }`}
-                        >
-                          {idx + 1}
-                        </span>
-                      ) : (
-                        <span
-                          className={`h-1.5 w-1.5 rounded-full ${
-                            isDark ? "bg-white/22" : "bg-black/20"
-                          }`}
-                        />
-                      )}
-                    </div>
-
-                    <div className="flex h-full min-w-0 flex-1 flex-col gap-1 overflow-hidden">
-                      <div className="flex h-[18px] shrink-0 items-center justify-between gap-1.5">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          {iconUrl ? (
-                            <img
-                              src={iconUrl}
-                              alt=""
-                              draggable={false}
-                              className="h-3.5 w-3.5 shrink-0 rounded-[3px] object-contain"
-                            />
-                          ) : (
-                            <span
-                              className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[3px] text-[8.5px] font-bold ${
-                                isDark
-                                  ? "bg-white/10 text-white/70"
-                                  : "bg-black/[0.07] text-black/72"
-                              }`}
-                            >
-                              {(item.sourceApp || "App").slice(0, 1).toUpperCase()}
-                            </span>
-                          )}
-                          <span
-                            className="inline-flex h-[16px] shrink-0 items-center rounded-full px-1.5 text-[10px] leading-none font-semibold"
-                            style={{
-                              backgroundColor: isDark
-                                ? KIND_BADGE_STYLES[displayKind].bgDark
-                                : KIND_BADGE_STYLES[displayKind].bgLight,
-                              color: isDark
-                                ? KIND_BADGE_STYLES[displayKind].textDark
-                                : KIND_BADGE_STYLES[displayKind].textLight,
-                            }}
-                          >
-                            {KIND_BADGE_STYLES[displayKind].label}
+                  return (
+                    <div
+                      key={item.id}
+                      data-clip-row={item.id}
+                      role="button"
+                      tabIndex={0}
+                      aria-pressed={selected}
+                      onClick={() => setSelectedId(item.id)}
+                      onDoubleClick={() => void handleCopyItem(item)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          void handleCopyItem(item, e.shiftKey);
+                        }
+                      }}
+                      className={`group flex h-[82px] min-h-[82px] max-h-[82px] shrink-0 cursor-pointer items-start gap-2 overflow-hidden rounded-lg border px-2.5 py-2 transition-colors duration-120 select-none ${
+                        selected
+                          ? "border-[var(--accent-border)] bg-[var(--bg-selected)] text-[var(--text-primary)]"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:var(--card-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover-soft)]"
+                      }`}
+                    >
+                      <div className="flex h-[18px] w-5.5 shrink-0 items-center justify-center">
+                        {idx < 9 ? (
+                          <span className="font-mono text-[12px] leading-none font-semibold tracking-tight text-[var(--accent-text)] tabular-nums">
+                            {idx + 1}
                           </span>
-                          <span
-                            className={`truncate text-[10.5px] leading-none tabular-nums ${
-                              isDark ? "text-white/44" : "text-black/46"
-                            }`}
-                          >
-                            {metricLabel} · {timeLabel}
-                          </span>
-                          {item.pinned && (
-                            <Star className="h-2.5 w-2.5 shrink-0 fill-amber-400 text-amber-400" />
-                          )}
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-0.5">
-                          <button
-                            type="button"
-                            title="复制"
-                            aria-label="复制"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleCopyItem(item);
-                            }}
-                            className={`inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-[5px] border-none bg-transparent transition-colors ${
-                              copiedId === item.id
-                                ? "cindy-status-neutral"
-                                : isDark
-                                  ? "text-white/45 hover:bg-white/10 hover:text-white"
-                                  : "text-black/44 hover:bg-black/[0.06] hover:text-black/88"
-                            }`}
-                          >
-                            {copiedId === item.id ? (
-                              <Check className="h-2.5 w-2.5" strokeWidth={2.5} />
-                            ) : (
-                              <Copy className="h-[10.5px] w-[10.5px]" />
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            title={item.pinned ? "取消收藏 (⌘D)" : "收藏 (⌘D)"}
-                            aria-label={item.pinned ? "取消收藏" : "收藏"}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleTogglePin(item);
-                            }}
-                            className={`hidden h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-[5px] border-none bg-transparent transition-colors group-hover:inline-flex group-focus-within:inline-flex ${
-                              item.pinned
-                                ? isDark
-                                  ? "text-amber-400 hover:bg-white/10"
-                                  : "text-amber-500 hover:bg-black/[0.06]"
-                                : isDark
-                                  ? "text-white/45 hover:bg-white/10 hover:text-amber-400"
-                                  : "text-black/44 hover:bg-black/[0.06] hover:text-amber-600"
-                            }`}
-                          >
-                            <Star
-                              className={`h-[10.5px] w-[10.5px] ${item.pinned ? "fill-amber-400" : ""}`}
-                            />
-                          </button>
-                          <button
-                            type="button"
-                            title="删除 (⌘⌫)"
-                            aria-label="删除"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleDelete(item);
-                            }}
-                            className={`hidden h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-[5px] border-none bg-transparent transition-colors group-hover:inline-flex group-focus-within:inline-flex ${
-                              isDark
-                                ? "text-white/45 hover:bg-white/10 hover:text-white"
-                                : "text-black/44 hover:bg-black/[0.06] hover:text-black/88"
-                            }`}
-                          >
-                            <Trash2 className="h-[10.5px] w-[10.5px]" />
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="min-h-0 flex-1 overflow-hidden">
-                        {displayKind === "image" ? (
-                          <div
-                            className={`flex h-full items-center justify-center overflow-hidden rounded-md border ${
-                              isDark
-                                ? "border-white/[0.06] bg-black/25"
-                                : "border-black/[0.06] bg-black/[0.03]"
-                            }`}
-                          >
-                            {thumbUrl ? (
-                              <img
-                                src={thumbUrl}
-                                alt="剪贴板图片"
-                                className="max-h-full max-w-full object-contain"
-                              />
-                            ) : (
-                              <span
-                                className={`text-[10.5px] ${
-                                  isDark ? "text-white/40" : "text-black/44"
-                                }`}
-                              >
-                                图片缩略图加载中…
-                              </span>
-                            )}
-                          </div>
-                        ) : displayKind === "color" && itemColor ? (
-                          <div className="flex h-full items-center gap-2">
-                            <span
-                              className="h-5 w-5 shrink-0 rounded-[5px] border border-black/10 shadow-xs"
-                              style={{ backgroundColor: itemColor.colorCss }}
-                            />
-                            <span className="truncate font-mono text-[11.5px] font-semibold tabular-nums">
-                              {itemColor.colorHex}
-                            </span>
-                          </div>
-                        ) : displayKind === "file" ? (
-                          <div className="flex h-full items-center gap-1.5 truncate text-[11.5px]">
-                            <FolderOpen
-                              className={`h-3.5 w-3.5 shrink-0 ${
-                                isDark ? "text-[#C4B5FD]" : "text-[#6D28D9]"
-                              }`}
-                            />
-                            <span className="truncate font-medium">
-                              {item.preview || item.content}
-                            </span>
-                          </div>
-                        ) : displayKind === "code" ? (
-                          <div
-                            className={`flex h-full items-center overflow-hidden rounded-md border px-2 ${
-                              isDark
-                                ? "border-white/[0.06] bg-[#141414] text-emerald-200"
-                                : "border-black/[0.06] bg-[#F2F2ED] text-black/85"
-                            }`}
-                          >
-                            <pre className="m-0 w-full min-w-0 line-clamp-2 overflow-hidden font-mono text-[11px] leading-[1.38] break-words whitespace-pre-wrap">
-                              {item.content || item.preview}
-                            </pre>
-                          </div>
                         ) : (
-                          <div
-                            className={`line-clamp-2 text-[12px] leading-[1.42] break-words whitespace-pre-wrap ${
-                              isDark ? "text-white/85" : "text-black/84"
-                            }`}
-                          >
-                            {item.preview || item.content}
-                          </div>
+                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--border-strong)]" />
                         )}
                       </div>
+
+                      <div className="flex h-full min-w-0 flex-1 flex-col gap-1 overflow-hidden">
+                        <div className="flex h-[18px] shrink-0 items-center justify-between gap-1.5">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            {iconUrl ? (
+                              <img
+                                src={iconUrl}
+                                alt=""
+                                draggable={false}
+                                className="h-3.5 w-3.5 shrink-0 rounded-[4px] object-contain"
+                              />
+                            ) : (
+                              <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] bg-[var(--bg-chip)] text-[8.5px] font-bold text-[var(--text-secondary)]">
+                                {(item.sourceApp || "App").slice(0, 1).toUpperCase()}
+                              </span>
+                            )}
+                            <span
+                              className="inline-flex h-[16px] shrink-0 items-center rounded-full px-1.5 text-[10px] leading-none font-semibold"
+                              style={{
+                                backgroundColor: isDark
+                                  ? KIND_BADGE_STYLES[displayKind].bgDark
+                                  : KIND_BADGE_STYLES[displayKind].bgLight,
+                                color: isDark
+                                  ? KIND_BADGE_STYLES[displayKind].textDark
+                                  : KIND_BADGE_STYLES[displayKind].textLight,
+                              }}
+                            >
+                              {KIND_BADGE_STYLES[displayKind].label}
+                            </span>
+                            <span className="truncate text-[10.5px] leading-none text-[var(--text-muted)] tabular-nums">
+                              {metricLabel} · {timeLabel}
+                            </span>
+                            {item.pinned && (
+                              <Star className="h-2.5 w-2.5 shrink-0 fill-amber-400 text-amber-400" />
+                            )}
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            <button
+                              type="button"
+                              title="复制"
+                              aria-label="复制"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleCopyItem(item);
+                              }}
+                              className={`inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-[6px] border-none bg-transparent transition-colors ${
+                                copiedId === item.id
+                                  ? "text-emerald-500"
+                                  : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              {copiedId === item.id ? (
+                                <Check className="h-2.5 w-2.5" strokeWidth={2.5} />
+                              ) : (
+                                <Copy className="h-[10.5px] w-[10.5px]" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              title={item.pinned ? "取消收藏 (⌘D)" : "收藏 (⌘D)"}
+                              aria-label={item.pinned ? "取消收藏" : "收藏"}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleTogglePin(item);
+                              }}
+                              className={`hidden h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-[6px] border-none bg-transparent transition-colors group-hover:inline-flex group-focus-within:inline-flex ${
+                                item.pinned
+                                  ? "text-amber-500 hover:bg-[var(--bg-hover)] dark:text-amber-400"
+                                  : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-amber-500 dark:hover:text-amber-400"
+                              }`}
+                            >
+                              <Star
+                                className={`h-[10.5px] w-[10.5px] ${item.pinned ? "fill-amber-400" : ""}`}
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              title="删除 (⌘⌫)"
+                              aria-label="删除"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleDelete(item);
+                              }}
+                              className="hidden h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-[6px] border-none bg-transparent text-[var(--text-muted)] transition-colors group-hover:inline-flex group-focus-within:inline-flex hover:bg-rose-500/10 hover:text-rose-500"
+                            >
+                              <Trash2 className="h-[10.5px] w-[10.5px]" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="min-h-0 flex-1 overflow-hidden">
+                          {displayKind === "image" ? (
+                            <div className="flex h-full items-center justify-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]">
+                              {thumbUrl ? (
+                                <img
+                                  src={thumbUrl}
+                                  alt="剪贴板图片"
+                                  className="max-h-full max-w-full object-contain"
+                                />
+                              ) : (
+                                <span className="text-[10.5px] text-[var(--text-muted)]">
+                                  图片缩略图加载中…
+                                </span>
+                              )}
+                            </div>
+                          ) : displayKind === "color" && itemColor ? (
+                            <div className="flex h-full items-center gap-2">
+                              <span
+                                className="h-5 w-5 shrink-0 rounded-[5px] border border-[var(--border-color)] shadow-2xs"
+                                style={{ backgroundColor: itemColor.colorCss }}
+                              />
+                              <span className="truncate font-mono text-[11.5px] font-semibold text-[var(--text-primary)] tabular-nums">
+                                {itemColor.colorHex}
+                              </span>
+                            </div>
+                          ) : displayKind === "file" ? (
+                            <div className="flex h-full items-center gap-1.5 truncate text-[11.5px] text-[var(--text-primary)]">
+                              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-violet-600 dark:text-violet-400" />
+                              <span className="truncate font-medium">
+                                {item.preview || item.content}
+                              </span>
+                            </div>
+                          ) : displayKind === "code" ? (
+                            <div className="flex h-full items-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 text-[var(--text-primary)]">
+                              <pre className="m-0 w-full min-w-0 line-clamp-2 overflow-hidden font-mono text-[11px] leading-[1.38] break-words whitespace-pre-wrap">
+                                {item.content || item.preview}
+                              </pre>
+                            </div>
+                          ) : (
+                            <div className="line-clamp-2 text-[12px] leading-[1.42] break-words whitespace-pre-wrap text-[var(--text-secondary)]">
+                              {item.preview || item.content}
+                            </div>
+                          )}
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                );
-              })
-            )}
+                  );
+                })
+              )}
             </div>
           </div>
 
-          {/* Right: Devoo-style 3-tab Detail Inspector */}
+          {/* Right: 3-tab Detail Inspector */}
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-2.5">
-            <div
-              className={`flex min-h-0 flex-1 flex-col overflow-hidden rounded-[14px] border ${
-                isDark
-                  ? "border-white/[0.10] bg-[#1F1F1F]"
-                  : "border-black/[0.08] bg-[#FDFDF8] shadow-[0_1px_2px_rgba(0,0,0,0.025)]"
-              }`}
-            >
-            {!selectedItem ? (
-              <div
-                className={`flex h-full items-center justify-center p-8 text-[13px] ${
-                  isDark ? "text-white/45" : "text-black/48"
-                }`}
-              >
-                选择左侧任意一条剪贴板记录查看详情
-              </div>
-            ) : (
-              <>
-                {/* Inspector Header: compact single-row Devoo mode tabs + actions */}
-                <div
-                  className={`flex h-[36px] shrink-0 items-center justify-between gap-2 border-b px-3 ${
-                    isDark ? "border-white/[0.08]" : "border-black/[0.06]"
-                  }`}
-                >
-                  <div className="no-scrollbar flex min-w-0 items-center gap-1 overflow-x-auto">
-                    <button
-                      type="button"
-                      onClick={() => setInspectorTab("preview")}
-                      className={`inline-flex h-6.5 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
-                        inspectorTab === "preview"
-                          ? isDark
-                            ? "border-[#417CDD]/45 bg-[#417CDD]/18 text-[#7CA8F0]"
-                            : "border-[#417CDD]/32 bg-[#417CDD]/10 text-[#417CDD]"
-                          : isDark
-                            ? "border-transparent bg-transparent text-white/58 hover:text-white/88"
-                            : "border-transparent bg-transparent text-black/58 hover:text-black/88"
-                      }`}
-                    >
-                      <Eye className="h-3 w-3" />
-                      <span>完整预览</span>
-                    </button>
-                    {isTextCapable && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => setInspectorTab("transform")}
-                          className={`inline-flex h-6.5 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
-                            inspectorTab === "transform"
-                              ? isDark
-                                ? "border-emerald-500/45 bg-emerald-500/16 text-emerald-400"
-                                : "border-emerald-500/32 bg-emerald-500/10 text-emerald-700"
-                              : isDark
-                                ? "border-transparent bg-transparent text-white/58 hover:text-white/88"
-                                : "border-transparent bg-transparent text-black/58 hover:text-black/88"
-                          }`}
-                        >
-                          <Zap className="h-3 w-3" />
-                          <span>开发者转换</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setInspectorTab("edit")}
-                          className={`inline-flex h-6.5 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
-                            inspectorTab === "edit"
-                              ? isDark
-                                ? "border-amber-500/45 bg-amber-500/16 text-amber-400"
-                                : "border-amber-500/32 bg-amber-500/10 text-amber-700"
-                              : isDark
-                                ? "border-transparent bg-transparent text-white/58 hover:text-white/88"
-                                : "border-transparent bg-transparent text-black/58 hover:text-black/88"
-                          }`}
-                        >
-                          <Pencil className="h-3 w-3" />
-                          <span>就地编辑</span>
-                        </button>
-                      </>
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)]">
+              {!selectedItem ? (
+                <div className="flex h-full items-center justify-center p-8 text-[13px] text-[var(--text-muted)]">
+                  选择左侧任意一条剪贴板记录查看详情
+                </div>
+              ) : (
+                <>
+                  {/* Inspector Header: segmented mode tabs + actions */}
+                  <div className="flex min-h-[42px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-3 py-1.5">
+                    {isTextCapable ? (
+                      <SegmentedControl<InspectorTab>
+                        size="xs"
+                        ariaLabel="详情面板视图"
+                        value={inspectorTab}
+                        onChange={setInspectorTab}
+                        options={[
+                          { value: "preview", label: "完整预览", icon: <Eye className="h-3 w-3" /> },
+                          { value: "transform", label: "开发者转换", icon: <Zap className="h-3 w-3" /> },
+                          { value: "edit", label: "就地编辑", icon: <Pencil className="h-3 w-3" /> },
+                        ]}
+                      />
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)]">
+                        <Eye className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        <span>完整预览</span>
+                      </span>
                     )}
-                  </div>
 
-                  <div className="flex shrink-0 items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyItem(selectedItem, false)}
-                      className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-full border-none bg-[#417CDD] px-3 text-[11.5px] font-medium whitespace-nowrap text-white transition-colors hover:bg-[#5289E3]"
-                    >
-                      <Copy className="h-3 w-3" />
-                      <span>复制</span>
-                    </button>
-                    {selectedItem.kind !== "image" && (
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        onClick={() => void handleCopyItem(selectedItem, false)}
+                      >
+                        <Copy className="h-3 w-3" />
+                        <span>复制</span>
+                      </Button>
+                      {selectedItem.kind !== "image" && (
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          title="复制为纯文本 (⇧↵)"
+                          onClick={() => void handleCopyItem(selectedItem, true)}
+                        >
+                          纯文本
+                        </Button>
+                      )}
                       <button
                         type="button"
-                        title="复制为纯文本 (⇧↵)"
-                        onClick={() => void handleCopyItem(selectedItem, true)}
-                        className={`inline-flex h-6.5 cursor-pointer items-center rounded-full border px-2.5 text-[11px] whitespace-nowrap transition-colors ${
-                          isDark
-                            ? "border-white/10 bg-white/[0.04] text-white/78 hover:bg-white/[0.08] hover:text-white"
-                            : "border-black/10 bg-black/[0.03] text-black/75 hover:bg-black/[0.06] hover:text-black"
+                        title={selectedItem.pinned ? "取消收藏 (⌘D)" : "收藏 (⌘D)"}
+                        aria-label={selectedItem.pinned ? "取消收藏" : "收藏"}
+                        aria-pressed={selectedItem.pinned}
+                        onClick={() => void handleTogglePin(selectedItem)}
+                        className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition-colors ${
+                          selectedItem.pinned
+                            ? "text-amber-500 hover:bg-[var(--bg-hover)] dark:text-amber-400"
+                            : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-amber-500 dark:hover:text-amber-400"
                         }`}
                       >
-                        纯文本
+                        <Star
+                          className={`h-3.5 w-3.5 ${selectedItem.pinned ? "fill-amber-400 text-amber-400" : ""}`}
+                        />
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      title={selectedItem.pinned ? "取消收藏 (⌘D)" : "收藏 (⌘D)"}
-                      aria-label={selectedItem.pinned ? "取消收藏" : "收藏"}
-                      aria-pressed={selectedItem.pinned}
-                      onClick={() => void handleTogglePin(selectedItem)}
-                      className={`inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-full border-none bg-transparent transition-colors ${
-                        selectedItem.pinned
-                          ? isDark
-                            ? "text-amber-400 hover:bg-white/10"
-                            : "text-amber-500 hover:bg-black/[0.06]"
-                          : isDark
-                            ? "text-white/50 hover:bg-white/10 hover:text-amber-400"
-                            : "text-black/48 hover:bg-black/[0.06] hover:text-amber-600"
-                      }`}
-                    >
-                      <Star
-                        className={`h-3.5 w-3.5 ${selectedItem.pinned ? "fill-amber-400 text-amber-400" : ""}`}
-                      />
-                    </button>
-                    <button
-                      type="button"
-                      title="删除记录 (⌘⌫)"
-                      aria-label="删除记录"
-                      onClick={() => void handleDelete(selectedItem)}
-                      className={`inline-flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-full border-none bg-transparent transition-colors ${
-                        isDark
-                          ? "text-white/48 hover:bg-white/10 hover:text-white/92"
-                          : "text-black/46 hover:bg-black/[0.06] hover:text-black/88"
-                      }`}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                      <button
+                        type="button"
+                        title="删除记录 (⌘⌫)"
+                        aria-label="删除记录"
+                        onClick={() => void handleDelete(selectedItem)}
+                        className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-rose-500/10 hover:text-rose-500"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
-                </div>
 
-                {/* Inspector Body */}
-                {inspectorTab === "preview" && (
-                  <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3.5 select-text">
-                    {selectedItem.kind === "image" ? (
-                      <div className="flex h-full flex-col gap-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2 select-none">
-                          <div className="flex items-center gap-1.5">
-                            <Button
-                              size="xs"
-                              variant="secondary"
-                              onClick={() => setImgZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))}
-                            >
-                              <ZoomOut className="h-3 w-3" />
-                            </Button>
-                            <span className="w-11 text-center font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
-                              {Math.round(imgZoom * 100)}%
-                            </span>
-                            <Button
-                              size="xs"
-                              variant="secondary"
-                              onClick={() => setImgZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)))}
-                            >
-                              <ZoomIn className="h-3 w-3" />
-                            </Button>
-                          </div>
-                          {selectedImageUrl && (
-                            <div className="flex flex-wrap items-center gap-1.5">
+                  {/* Inspector Body */}
+                  {inspectorTab === "preview" && (
+                    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3.5 select-text">
+                      {selectedItem.kind === "image" ? (
+                        <div className="flex h-full flex-col gap-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2 select-none">
+                            <div className="flex items-center gap-1.5">
                               <Button
                                 size="xs"
                                 variant="secondary"
-                                onClick={() => void handlePinImage(selectedImageUrl)}
+                                onClick={() => setImgZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))}
                               >
-                                <Pin className="h-3 w-3" />
-                                贴图
+                                <ZoomOut className="h-3 w-3" />
                               </Button>
+                              <span className="w-11 text-center font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+                                {Math.round(imgZoom * 100)}%
+                              </span>
                               <Button
                                 size="xs"
                                 variant="secondary"
-                                onClick={() =>
-                                  sendHandoff({ target: "screenshot", imageDataUrl: selectedImageUrl })
-                                }
+                                onClick={() => setImgZoom((z) => Math.min(3, +(z + 0.25).toFixed(2)))}
                               >
-                                标注
-                              </Button>
-                              <Button
-                                size="xs"
-                                variant="secondary"
-                                onClick={() =>
-                                  sendHandoff({ target: "ocr", imageDataUrl: selectedImageUrl })
-                                }
-                              >
-                                <ScanText className="h-3 w-3" />
-                                OCR
-                              </Button>
-                              <Button
-                                size="xs"
-                                variant="secondary"
-                                onClick={() =>
-                                  sendHandoff({ target: "qrcode", imageDataUrl: selectedImageUrl })
-                                }
-                              >
-                                <QrCode className="h-3 w-3" />
-                                扫码
+                                <ZoomIn className="h-3 w-3" />
                               </Button>
                             </div>
-                          )}
-                        </div>
-                        <div
-                          className={`flex min-h-0 flex-1 items-center justify-center overflow-auto rounded-xl border p-4 ${
-                            isDark
-                              ? "clip-checkerboard-dark border-white/10"
-                              : "clip-checkerboard-light border-black/10"
-                          }`}
-                        >
-                          {selectedImageUrl ? (
-                            <img
-                              src={selectedImageUrl}
-                              alt="剪贴板图片详情"
-                              style={{ transform: `scale(${imgZoom})`, transformOrigin: "center" }}
-                              className="max-h-full max-w-full rounded shadow-sm transition-transform"
-                            />
-                          ) : (
-                            <span className="text-[12px] text-[var(--text-muted)]">加载原图中…</span>
-                          )}
-                        </div>
-                        <div
-                          className={`flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums ${
-                            isDark ? "text-white/50" : "text-black/52"
-                          }`}
-                        >
-                          <span>
-                            尺寸: {selectedItem.imageWidth ?? "?"} × {selectedItem.imageHeight ?? "?"} px
-                          </span>
-                          <span>大小: {formatByteMetric(estimateItemByteSize(selectedItem))}</span>
-                          <span>来源: {selectedItem.sourceApp || "未知应用"}</span>
-                        </div>
-                      </div>
-                    ) : selectedItem.kind === "file" ? (
-                      <div className="flex flex-col gap-1.5">
-                        {selectedFilePaths.map((p, i) => (
-                          <div
-                            key={`${p}-${i}`}
-                            className={`rounded-lg px-2.5 py-1.5 font-mono text-[11.5px] break-all ${
-                              isDark ? "bg-white/[0.04] text-white/85" : "bg-black/[0.03] text-black/82"
-                            }`}
-                          >
-                            {p}
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <>
-                        {detectedColor && (
-                          <div
-                            className={`flex items-center justify-between rounded-xl border p-3 select-none ${
-                              isDark
-                                ? "border-white/[0.08] bg-[#181818]"
-                                : "border-black/[0.08] bg-[#FAFAF5]"
-                            }`}
-                          >
-                            <div className="flex items-center gap-3">
-                              <span
-                                className="h-9 w-9 rounded-lg border border-black/15 shadow-xs"
-                                style={{ backgroundColor: detectedColor.colorCss }}
-                              />
-                              <div>
-                                <div className="font-mono text-[13.5px] font-semibold">
-                                  {detectedColor.colorHex}
-                                </div>
-                                <div
-                                  className={`text-[11px] ${
-                                    isDark ? "text-white/48" : "text-black/48"
-                                  }`}
+                            {selectedImageUrl && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <Button
+                                  size="xs"
+                                  variant="secondary"
+                                  onClick={() => void handlePinImage(selectedImageUrl)}
                                 >
-                                  {detectedColor.colorCss}
+                                  <Pin className="h-3 w-3" />
+                                  贴图
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="secondary"
+                                  onClick={() =>
+                                    sendHandoff({ target: "screenshot", imageDataUrl: selectedImageUrl })
+                                  }
+                                >
+                                  标注
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="secondary"
+                                  onClick={() =>
+                                    sendHandoff({ target: "ocr", imageDataUrl: selectedImageUrl })
+                                  }
+                                >
+                                  <ScanText className="h-3 w-3" />
+                                  OCR
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="secondary"
+                                  onClick={() =>
+                                    sendHandoff({ target: "qrcode", imageDataUrl: selectedImageUrl })
+                                  }
+                                >
+                                  <QrCode className="h-3 w-3" />
+                                  扫码
+                                </Button>
+                              </div>
+                            )}
+                          </div>
+                          <div className="bg-checkerboard flex min-h-0 flex-1 items-center justify-center overflow-auto rounded-xl border border-[var(--border-color)] p-4">
+                            {selectedImageUrl ? (
+                              <img
+                                src={selectedImageUrl}
+                                alt="剪贴板图片详情"
+                                style={{ transform: `scale(${imgZoom})`, transformOrigin: "center" }}
+                                className="max-h-full max-w-full rounded-lg shadow-sm transition-transform"
+                              />
+                            ) : (
+                              <span className="text-[12px] text-[var(--text-muted)]">加载原图中…</span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                            <span>
+                              尺寸: {selectedItem.imageWidth ?? "?"} × {selectedItem.imageHeight ?? "?"} px
+                            </span>
+                            <span>大小: {formatByteMetric(estimateItemByteSize(selectedItem))}</span>
+                            <span>来源: {selectedItem.sourceApp || "未知应用"}</span>
+                          </div>
+                        </div>
+                      ) : selectedItem.kind === "file" ? (
+                        <div className="flex flex-col gap-1.5">
+                          {selectedFilePaths.map((p, i) => (
+                            <div
+                              key={`${p}-${i}`}
+                              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[11.5px] break-all text-[var(--text-primary)]"
+                            >
+                              {p}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <>
+                          {detectedColor && (
+                            <div className="flex items-center justify-between rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 select-none">
+                              <div className="flex items-center gap-3">
+                                <span
+                                  className="h-9 w-9 rounded-lg border border-[var(--border-color)] shadow-xs"
+                                  style={{ backgroundColor: detectedColor.colorCss }}
+                                />
+                                <div>
+                                  <div className="font-mono text-[13.5px] font-semibold text-[var(--text-primary)]">
+                                    {detectedColor.colorHex}
+                                  </div>
+                                  <div className="text-[11px] text-[var(--text-muted)]">
+                                    {detectedColor.colorCss}
+                                  </div>
                                 </div>
                               </div>
+                              <Button
+                                size="xs"
+                                variant="secondary"
+                                onClick={() =>
+                                  sendHandoff({
+                                    target: "color-studio",
+                                    colorHex: detectedColor.colorHex,
+                                  })
+                                }
+                              >
+                                <Palette className="h-3 w-3" />
+                                发送到颜色工具
+                              </Button>
                             </div>
-                            <Button
-                              size="xs"
-                              variant="secondary"
-                              onClick={() =>
-                                sendHandoff({
-                                  target: "color-studio",
-                                  colorHex: detectedColor.colorHex,
-                                })
-                              }
-                            >
-                              <Palette className="h-3 w-3" />
-                              发送到颜色工具
-                            </Button>
-                          </div>
-                        )}
-                        <pre
-                          className={`m-0 flex-1 font-mono text-[12px] leading-[1.6] break-words whitespace-pre-wrap ${
-                            isDark ? "text-white/88" : "text-black/86"
-                          }`}
-                        >
-                          {selectedItem.content}
-                        </pre>
-                      </>
-                    )}
-                  </div>
-                )}
-
-                {inspectorTab === "transform" && isTextCapable && (
-                  <div className="flex min-h-0 flex-1 gap-3 p-3">
-                    <div className="flex w-44 shrink-0 flex-wrap content-start gap-1 overflow-y-auto pr-1">
-                      {DEVELOPER_TRANSFORMS.map((opt) => {
-                        const active = selectedTransform === opt.id;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() => setSelectedTransform(opt.id)}
-                            className={`cursor-pointer rounded-full border px-2.5 py-1 text-[11px] transition-colors ${
-                              active
-                                ? isDark
-                                  ? "border-[#417CDD] bg-[#417CDD]/20 font-medium text-[#7CA8F0]"
-                                  : "border-[#417CDD]/45 bg-[#417CDD]/12 font-medium text-[#417CDD]"
-                                : isDark
-                                  ? "border-white/10 bg-white/[0.03] text-white/65 hover:text-white/90"
-                                  : "border-black/8 bg-black/[0.025] text-black/68 hover:text-black/90"
-                            }`}
-                          >
-                            {opt.shortLabel}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <div className="flex min-w-0 flex-1 flex-col gap-2">
-                      <div
-                        className={`min-h-0 flex-1 overflow-auto rounded-xl border p-3 select-text ${
-                          isDark
-                            ? "border-white/[0.08] bg-[#181818]"
-                            : "border-black/[0.08] bg-[#FAFAF5]"
-                        }`}
-                      >
-                        {transformResult?.ok ? (
-                          <pre
-                            className={`m-0 font-mono text-[11.5px] leading-[1.5] break-words whitespace-pre-wrap ${
-                              isDark ? "text-emerald-200/95" : "text-emerald-950"
-                            }`}
-                          >
-                            {transformResult.output}
+                          )}
+                          <pre className="m-0 flex-1 font-mono text-[12px] leading-[1.6] break-words whitespace-pre-wrap text-[var(--text-primary)]">
+                            {selectedItem.content}
                           </pre>
-                        ) : (
-                          <div className={`text-[12px] ${isDark ? "text-rose-400" : "text-rose-600"}`}>
-                            {transformResult?.error || "无法转换"}
-                          </div>
-                        )}
-                      </div>
-                      <div className="flex shrink-0 items-center justify-end gap-2">
-                        <button
-                          type="button"
-                          disabled={!transformResult?.ok}
-                          onClick={() => {
-                            if (!transformResult?.ok) return;
-                            void copyText(transformResult.output)
-                              .then(() => toast("转换结果已复制到剪贴板", "success"))
-                              .catch((e) => toast(`复制失败: ${String(e)}`, "error"));
-                          }}
-                          className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border-none bg-[#417CDD] px-3.5 text-[11.5px] font-medium text-white transition-colors hover:bg-[#5289E3] disabled:cursor-default disabled:opacity-40"
-                        >
-                          <Copy className="h-3 w-3" />
-                          <span>复制转换结果</span>
-                        </button>
-                      </div>
+                        </>
+                      )}
                     </div>
-                  </div>
-                )}
+                  )}
 
-                {inspectorTab === "edit" && isTextCapable && (
-                  <div className="flex min-h-0 flex-1 flex-col gap-2.5 p-3">
-                    <textarea
-                      autoFocus
-                      value={draftText}
-                      onChange={(e) => setDraftText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                          e.preventDefault();
-                          void handleSaveEdit(true);
-                        }
-                      }}
-                      placeholder="输入文本内容"
-                      className={`w-full flex-1 resize-none rounded-xl border p-3 font-mono text-[12px] leading-[1.55] outline-none ${
-                        isDark
-                          ? "border-white/[0.10] bg-[#181818] text-white/92 focus:border-[#417CDD]"
-                          : "border-black/[0.10] bg-[#FAFAF5] text-black/88 focus:border-[#417CDD]"
-                      }`}
-                    />
-                    <div className="flex shrink-0 items-center justify-between gap-2">
-                      <span className={`text-[11px] ${isDark ? "text-white/40" : "text-black/45"}`}>
-                        按 ⌘ + Enter 保存并复制修改后的内容
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={savingEdit}
-                          onClick={() => void handleSaveEdit(false)}
-                          className={`inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border px-3 text-[11.5px] transition-colors disabled:opacity-40 ${
-                            isDark
-                              ? "border-white/12 bg-white/[0.05] text-white/85 hover:bg-white/10"
-                              : "border-black/10 bg-black/[0.04] text-black/82 hover:bg-black/8"
-                          }`}
-                        >
-                          <Save className="h-3 w-3" />
-                          <span>保存修改</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={savingEdit}
-                          onClick={() => void handleSaveEdit(true)}
-                          className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border-none bg-[#417CDD] px-3.5 text-[11.5px] font-medium text-white transition-colors hover:bg-[#5289E3] disabled:opacity-40"
-                        >
-                          <Copy className="h-3 w-3" />
-                          <span>保存并复制 (⌘↵)</span>
-                        </button>
+                  {inspectorTab === "transform" && isTextCapable && (
+                    <div className="flex min-h-0 flex-1 gap-3 p-3.5">
+                      <div className="flex w-36 shrink-0 flex-wrap content-start gap-1.5 overflow-y-auto pr-1 lg:w-44">
+                        {DEVELOPER_TRANSFORMS.map((opt) => {
+                          const active = selectedTransform === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => setSelectedTransform(opt.id)}
+                              className={`cursor-pointer rounded-lg border px-2.5 py-1 text-[11.5px] transition-colors ${
+                                active
+                                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
+                                  : "border-[var(--border-color)] bg-[var(--bg-subtle)]/70 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              {opt.shortLabel}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex min-w-0 flex-1 flex-col gap-2.5">
+                        <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 select-text">
+                          {transformResult?.ok ? (
+                            <pre className="m-0 font-mono text-[11.5px] leading-[1.55] break-words whitespace-pre-wrap text-emerald-700 dark:text-emerald-300">
+                              {transformResult.output}
+                            </pre>
+                          ) : (
+                            <div className="text-[12px] text-rose-600 dark:text-rose-400">
+                              {transformResult?.error || "无法转换"}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center justify-end gap-2">
+                          <Button
+                            size="xs"
+                            variant="primary"
+                            disabled={!transformResult?.ok}
+                            onClick={() => {
+                              if (!transformResult?.ok) return;
+                              void copyText(transformResult.output)
+                                .then(() => toast("转换结果已复制到剪贴板", "success"))
+                                .catch((e) => toast(`复制失败: ${String(e)}`, "error"));
+                            }}
+                          >
+                            <Copy className="h-3 w-3" />
+                            <span>复制转换结果</span>
+                          </Button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                )}
+                  )}
 
-                {/* Footer: metadata + cross-tool handoffs */}
-                {selectedItem.kind !== "image" && (
-                  <div
-                    className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-t px-3.5 py-2 ${
-                      isDark
-                        ? "border-white/[0.08] bg-white/[0.02]"
-                        : "border-black/[0.06] bg-black/[0.018]"
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center gap-1">
-                      <span
-                        className={`mr-1 text-[11px] ${
-                          isDark ? "text-white/42" : "text-black/45"
-                        }`}
-                      >
-                        发送到:
-                      </span>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        onClick={() =>
-                          sendHandoff({ target: "json-tool", text: selectedItem.content })
-                        }
-                      >
-                        <Braces className="h-3 w-3" />
-                        JSON 工具
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        onClick={() =>
-                          sendHandoff({ target: "text-diff", text: selectedItem.content })
-                        }
-                      >
-                        <GitCompareArrows className="h-3 w-3" />
-                        文本对比
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        onClick={() =>
-                          sendHandoff({ target: "translator", text: selectedItem.content })
-                        }
-                      >
-                        <Languages className="h-3 w-3" />
-                        翻译
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        onClick={() =>
-                          sendHandoff({ target: "sticky-notes", text: selectedItem.content })
-                        }
-                      >
-                        <StickyNote className="h-3 w-3" />
-                        便签
-                      </Button>
+                  {inspectorTab === "edit" && isTextCapable && (
+                    <div className="flex min-h-0 flex-1 flex-col gap-2.5 p-3.5">
+                      <textarea
+                        autoFocus
+                        value={draftText}
+                        onChange={(e) => setDraftText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                            e.preventDefault();
+                            void handleSaveEdit(true);
+                          }
+                        }}
+                        placeholder="输入文本内容"
+                        className="w-full flex-1 resize-none rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12px] leading-[1.55] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                      />
+                      <div className="flex shrink-0 items-center justify-between gap-2">
+                        <span className="text-[11px] text-[var(--text-muted)]">
+                          按 <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px]">⌘↵</kbd> 保存并复制修改后的内容
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            disabled={savingEdit}
+                            onClick={() => void handleSaveEdit(false)}
+                          >
+                            <Save className="h-3 w-3" />
+                            <span>保存修改</span>
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="primary"
+                            disabled={savingEdit}
+                            onClick={() => void handleSaveEdit(true)}
+                          >
+                            <Copy className="h-3 w-3" />
+                            <span>保存并复制 (⌘↵)</span>
+                          </Button>
+                        </div>
+                      </div>
                     </div>
-                    <span
-                      className={`font-mono text-[10.5px] tabular-nums ${
-                        isDark ? "text-white/42" : "text-black/45"
-                      }`}
-                    >
-                      {selectedItem.sourceApp || "系统剪贴板"} ·{" "}
-                      {formatByteMetric(estimateItemByteSize(selectedItem))} ·{" "}
-                      {selectedItem.charCount || selectedItem.content.length} 字符 · 已粘贴{" "}
-                      {selectedItem.useCount ?? 0} 次
-                    </span>
-                  </div>
-                )}
-              </>
-            )}
+                  )}
+
+                  {/* Footer: metadata + cross-tool handoffs */}
+                  {selectedItem.kind !== "image" && (
+                    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-3.5 py-2">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="mr-1 text-[11px] text-[var(--text-muted)]">
+                          发送到:
+                        </span>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() =>
+                            sendHandoff({ target: "json-tool", text: selectedItem.content })
+                          }
+                        >
+                          <Braces className="h-3 w-3" />
+                          JSON 工具
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() =>
+                            sendHandoff({ target: "text-diff", text: selectedItem.content })
+                          }
+                        >
+                          <GitCompareArrows className="h-3 w-3" />
+                          文本对比
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() =>
+                            sendHandoff({ target: "translator", text: selectedItem.content })
+                          }
+                        >
+                          <Languages className="h-3 w-3" />
+                          翻译
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() =>
+                            sendHandoff({ target: "sticky-notes", text: selectedItem.content })
+                          }
+                        >
+                          <StickyNote className="h-3 w-3" />
+                          便签
+                        </Button>
+                      </div>
+                      <span className="font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
+                        {selectedItem.sourceApp || "系统剪贴板"} ·{" "}
+                        {formatByteMetric(estimateItemByteSize(selectedItem))} ·{" "}
+                        {selectedItem.charCount || selectedItem.content.length} 字符 · 已粘贴{" "}
+                        {selectedItem.useCount ?? 0} 次
+                      </span>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           </div>
         </div>

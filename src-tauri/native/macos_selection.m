@@ -184,6 +184,99 @@ char *doraemon_sel_app_info_json(int32_t pid) {
     }
 }
 
+static void sel_scan_apps_dir(
+    NSString *dirPath,
+    int depth,
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *byKey
+) {
+    if (depth > 2 || !dirPath || dirPath.length == 0) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:dirPath isDirectory:&isDir] || !isDir) return;
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dirPath error:nil];
+    for (NSString *entry in entries) {
+        if ([entry hasPrefix:@"."]) continue;
+        NSString *full = [dirPath stringByAppendingPathComponent:entry];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+        NSString *fileType = attrs[NSFileType];
+        if ([fileType isEqualToString:NSFileTypeSymbolicLink]) continue;
+        if (![fileType isEqualToString:NSFileTypeDirectory]) continue;
+
+        if ([entry.lowercaseString hasSuffix:@".app"]) {
+            NSBundle *bundle = [NSBundle bundleWithPath:full];
+            NSString *bundleId = bundle.bundleIdentifier ?: @"";
+            if ([bundleId isEqualToString:@"com.doraemon.toolbox"]) continue;
+            NSDictionary *info = bundle.localizedInfoDictionary ?: bundle.infoDictionary;
+            NSString *name = info[@"CFBundleDisplayName"]
+                ?: info[@"CFBundleName"]
+                ?: [entry stringByDeletingPathExtension];
+            if (![name isKindOfClass:[NSString class]] || name.length == 0) {
+                name = [entry stringByDeletingPathExtension];
+            }
+            NSString *key = bundleId.length > 0
+                ? bundleId.lowercaseString
+                : [@"name:" stringByAppendingString:name.lowercaseString];
+            NSMutableDictionary *existing = byKey[key];
+            if (!existing) {
+                byKey[key] = [@{
+                    @"name" : name,
+                    @"bundleId" : bundleId,
+                    @"running" : @NO,
+                } mutableCopy];
+            }
+        } else if (depth < 2) {
+            sel_scan_apps_dir(full, depth + 1, byKey);
+        }
+    }
+}
+
+/// Returns JSON array: [{"name":"...","bundleId":"...","running":true}]
+char *doraemon_sel_list_apps_json(void) {
+    @autoreleasepool {
+        NSMutableDictionary<NSString *, NSMutableDictionary *> *byKey = [NSMutableDictionary dictionary];
+        pid_t selfPid = getpid();
+
+        // Collect running regular GUI apps on main thread for AppKit safety.
+        sel_run_on_main_sync(^{
+            NSArray<NSRunningApplication *> *running = [[NSWorkspace sharedWorkspace] runningApplications];
+            for (NSRunningApplication *app in running) {
+                if (app.terminated || app.processIdentifier == selfPid) continue;
+                if (app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+                NSString *bundleId = app.bundleIdentifier ?: @"";
+                if ([bundleId isEqualToString:@"com.doraemon.toolbox"]) continue;
+                NSString *name = app.localizedName ?: @"";
+                if (name.length == 0 && bundleId.length == 0) continue;
+                if (name.length == 0) name = bundleId;
+                NSString *key = bundleId.length > 0
+                    ? bundleId.lowercaseString
+                    : [@"name:" stringByAppendingString:name.lowercaseString];
+                byKey[key] = [@{
+                    @"name" : name,
+                    @"bundleId" : bundleId,
+                    @"running" : @YES,
+                } mutableCopy];
+            }
+        });
+
+        sel_scan_apps_dir(@"/Applications", 0, byKey);
+        sel_scan_apps_dir(@"/System/Applications", 0, byKey);
+        sel_scan_apps_dir([NSHomeDirectory() stringByAppendingPathComponent:@"Applications"], 0, byKey);
+
+        NSMutableArray<NSDictionary *> *list = [[byKey allValues] mutableCopy];
+        [list sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            BOOL ra = [a[@"running"] boolValue];
+            BOOL rb = [b[@"running"] boolValue];
+            if (ra != rb) return ra ? NSOrderedAscending : NSOrderedDescending;
+            return [(NSString *)a[@"name"] localizedCaseInsensitiveCompare:(NSString *)b[@"name"]];
+        }];
+
+        NSData *data = [NSJSONSerialization dataWithJSONObject:list options:0 error:nil];
+        if (!data) return NULL;
+        NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        return sel_dup_nsstring_utf8(json);
+    }
+}
+
 void doraemon_sel_order_front_inactive(void *ns_win_ptr) {
     if (!ns_win_ptr) return;
     @autoreleasepool {
@@ -272,21 +365,8 @@ static dispatch_queue_t sel_ax_queue(void) {
 }
 
 static AXUIElementRef sel_copy_focused_element(int32_t pid) {
-    AXUIElementRef sysWide = AXUIElementCreateSystemWide();
     AXUIElementRef focused = NULL;
-    if (sysWide) {
-        sel_apply_ax_timeout(sysWide);
-        CFTypeRef ref = NULL;
-        if (AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute, &ref) == kAXErrorSuccess && ref) {
-            if (CFGetTypeID(ref) == AXUIElementGetTypeID()) {
-                focused = (AXUIElementRef)ref;
-            } else {
-                CFRelease(ref);
-            }
-        }
-        CFRelease(sysWide);
-    }
-    if (!focused && pid > 0) {
+    if (pid > 0) {
         AXUIElementRef appEl = AXUIElementCreateApplication((pid_t)pid);
         if (appEl) {
             sel_apply_ax_timeout(appEl);
@@ -299,6 +379,27 @@ static AXUIElementRef sel_copy_focused_element(int32_t pid) {
                 }
             }
             CFRelease(appEl);
+        }
+    }
+    if (!focused) {
+        AXUIElementRef sysWide = AXUIElementCreateSystemWide();
+        if (sysWide) {
+            sel_apply_ax_timeout(sysWide);
+            CFTypeRef ref = NULL;
+            if (AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute, &ref) == kAXErrorSuccess && ref) {
+                if (CFGetTypeID(ref) == AXUIElementGetTypeID()) {
+                    AXUIElementRef cand = (AXUIElementRef)ref;
+                    pid_t focusedPid = 0;
+                    if (pid <= 0 || (AXUIElementGetPid(cand, &focusedPid) == kAXErrorSuccess && focusedPid == (pid_t)pid)) {
+                        focused = cand;
+                    } else {
+                        CFRelease(cand);
+                    }
+                } else {
+                    CFRelease(ref);
+                }
+            }
+            CFRelease(sysWide);
         }
     }
     if (focused) {
@@ -646,7 +747,7 @@ void doraemon_sel_start_mouse_monitor(DoraemonSelTriggerFn trigger_cb, DoraemonS
                 type == NSEventTypeKeyDown) {
                 g_downActive = false;
                 atomic_fetch_add(&g_latestDownSeq, 1);
-                if (g_popupVisible && g_dismissCb) {
+                if (g_dismissCb) {
                     g_dismissCb();
                 }
                 return;
@@ -655,7 +756,7 @@ void doraemon_sel_start_mouse_monitor(DoraemonSelTriggerFn trigger_cb, DoraemonS
             CGPoint pt = sel_event_top_left_point(event);
 
             if (type == NSEventTypeLeftMouseDown) {
-                if (g_popupVisible && !sel_point_in_popup(pt) && g_dismissCb) {
+                if (!sel_point_in_popup(pt) && g_dismissCb) {
                     g_dismissCb();
                 }
                 NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];

@@ -39,7 +39,7 @@ interface AppStore {
   syncResolvedTheme: () => void;
   syncSettingsFromEvent: (settings: AppSettings) => void;
   loadBootstrap: (options?: { skipPlatformInfo?: boolean }) => Promise<void>;
-  updateSettings: (partial: Partial<AppSettings>) => Promise<void>;
+  updateSettings: (partial: Partial<AppSettings>) => Promise<boolean>;
   setThemeWithTransition: (
     nextPref: AppSettings["theme"],
     coords?: ThemeClickCoords,
@@ -236,17 +236,23 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   updateSettings: async (partial) => {
     settingsRevision += 1;
+    const prev = get().settings;
     const next: AppSettings = stripSensitiveSettings({
-      ...get().settings,
+      ...prev,
       ...partial,
-      shortcuts: partial.shortcuts ?? get().settings.shortcuts,
-      translator: partial.translator ?? get().settings.translator,
+      shortcuts: partial.shortcuts ?? prev.shortcuts,
+      translator: partial.translator
+        ? { ...prev.translator, ...partial.translator }
+        : prev.translator,
       menubar: partial.menubar
-        ? { ...get().settings.menubar, ...partial.menubar }
-        : get().settings.menubar,
+        ? { ...prev.menubar, ...partial.menubar }
+        : prev.menubar,
       sync: partial.sync
-        ? { ...get().settings.sync, ...partial.sync }
-        : get().settings.sync,
+        ? { ...prev.sync, ...partial.sync }
+        : prev.sync,
+      ai: partial.ai
+        ? { ...prev.ai, ...partial.ai }
+        : prev.ai,
     });
     const resolvedTheme = applyThemeClass(next.theme);
     set({ settings: next, resolvedTheme });
@@ -260,10 +266,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
           set({ settings: saved, resolvedTheme: syncedTheme });
           persistLocalSettings(saved);
         }
+        return true;
       } catch (e) {
+        if (get().settings === next) {
+          const rollbackTheme = applyThemeClass(prev.theme);
+          set({ settings: prev, resolvedTheme: rollbackTheme });
+          persistLocalSettings(prev);
+        }
         get().toast(`保存设置失败: ${String(e)}`, "error");
+        return false;
       }
     }
+    return true;
   },
 
   setThemeWithTransition: async (nextPref, coords) => {
