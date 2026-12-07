@@ -85,7 +85,7 @@ export function Sidebar() {
             onClick={() => setPaletteOpen(true)}
             title={`快速搜索 (${modSymbol}K)`}
             aria-label="快速搜索"
-            className="mx-auto flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] [box-shadow:var(--card-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+            className="mx-auto flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)]/85 text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
           >
             <Search className="h-3.5 w-3.5" />
           </button>
@@ -93,13 +93,13 @@ export function Sidebar() {
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
-            className="flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)]/80 px-2.5 text-[12px] text-[var(--text-muted)] [box-shadow:var(--card-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-secondary)]"
+            className="flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)]/85 px-3 text-[12px] text-[var(--text-muted)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-secondary)]"
           >
             <span className="flex items-center gap-2 truncate">
               <Search className="h-3.5 w-3.5 shrink-0 opacity-75" />
               <span className="truncate">搜索工具、剪贴板</span>
             </span>
-            <kbd className="shrink-0 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] leading-none text-[var(--text-muted)]">
+            <kbd className="shrink-0 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] leading-none text-[var(--text-muted)]">
               {modSymbol}K
             </kbd>
           </button>
@@ -154,10 +154,10 @@ export function Sidebar() {
                               onClick={() => setActiveTool(tool.id)}
                               title={collapsed ? `${tool.name} — ${tool.description}` : tool.description}
                               aria-current={active ? "page" : undefined}
-                              className={`group flex w-full cursor-pointer items-center rounded-lg transition-[background-color,color,box-shadow] duration-150 ${
+                              className={`group flex w-full cursor-pointer items-center transition-[background-color,color] duration-150 ${
                                 collapsed
-                                  ? "mx-auto h-8 w-8 justify-center"
-                                  : "h-[31px] gap-2.5 px-2.5 text-left"
+                                  ? "mx-auto h-8 w-8 justify-center rounded-[11px]"
+                                  : "h-[31px] gap-2.5 rounded-[10px] px-2.5 text-left"
                               } ${
                                 active
                                   ? "bg-[var(--nav-active-bg)] font-medium text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
@@ -168,7 +168,7 @@ export function Sidebar() {
                                 name={tool.icon}
                                 className={`h-[15px] w-[15px] shrink-0 transition-colors ${
                                   active
-                                    ? "text-[var(--accent)]"
+                                    ? "text-[var(--text-primary)]"
                                     : "text-[var(--text-muted)] group-hover:text-[var(--text-primary)]"
                                 }`}
                               />
@@ -202,8 +202,10 @@ export function Sidebar() {
           title={`偏好设置 (${modSymbol},)`}
           aria-label="偏好设置"
           aria-current={activeTool === "settings" ? "page" : undefined}
-          className={`flex cursor-pointer items-center rounded-lg text-[12.5px] transition-[background-color,color,box-shadow] duration-150 ${
-            collapsed ? "h-8 w-8 justify-center" : "h-8 min-w-0 flex-1 gap-2 px-2.5"
+          className={`flex cursor-pointer items-center text-[12.5px] transition-[background-color,color] duration-150 ${
+            collapsed
+              ? "h-8 w-8 justify-center rounded-[11px]"
+              : "h-8 min-w-0 flex-1 gap-2 rounded-[10px] px-2.5"
           } ${
             activeTool === "settings"
               ? "bg-[var(--nav-active-bg)] font-medium text-[var(--text-primary)] [box-shadow:var(--nav-active-shadow)]"
@@ -212,7 +214,7 @@ export function Sidebar() {
         >
           <Settings
             className={`h-[15px] w-[15px] shrink-0 transition-colors ${
-              activeTool === "settings" ? "text-[var(--accent)]" : "text-[var(--text-muted)]"
+              activeTool === "settings" ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
             }`}
           />
           {!collapsed && <span className="truncate">偏好设置</span>}
@@ -228,7 +230,7 @@ export function Sidebar() {
           onClick={cycleTheme}
           title={`切换主题：当前「${THEME_LABELS[settings.theme]}」`}
           aria-label={`切换主题，当前${THEME_LABELS[settings.theme]}`}
-          className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           <ThemeIcon className="h-[15px] w-[15px]" />
         </button>
@@ -238,7 +240,7 @@ export function Sidebar() {
           onClick={toggleSidebar}
           title={collapsed ? "展开侧边栏" : "折叠侧边栏"}
           aria-label={collapsed ? "展开侧边栏" : "折叠侧边栏"}
-          className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           {collapsed ? (
             <PanelLeftOpen className="h-[15px] w-[15px]" />

@@ -785,16 +785,16 @@ export default function FileSyncTool() {
                   key={t.id}
                   type="button"
                   onClick={() => setTab(t.id)}
-                  className={`flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] transition-colors md:w-full ${
+                  className={`flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-[10px] px-2.5 py-2 text-left text-[12.5px] transition-colors md:w-full ${
                     active
-                      ? "bg-[var(--bg-selected)] font-medium text-[var(--accent-text)]"
+                      ? "bg-[var(--bg-selected)] font-medium text-[var(--text-primary)]"
                       : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   }`}
                 >
                   <span className="flex min-w-0 items-center gap-2">
                     <Icon
                       className={`h-4 w-4 shrink-0 ${
-                        active ? "text-[var(--accent)]" : "opacity-75"
+                        active ? "text-[var(--text-primary)]" : "opacity-75"
                       }`}
                     />
                     <span className="truncate">{t.label}</span>

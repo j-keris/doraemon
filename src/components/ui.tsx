@@ -63,13 +63,13 @@ export function ToolShell({
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-app)]">
       <header
         data-tauri-drag-region
-        className="flex min-h-[60px] shrink-0 items-center justify-between gap-4 border-b border-[var(--border-color)] bg-[var(--bg-header-glass)] px-6 py-3 backdrop-blur-md"
+        className="flex min-h-[60px] shrink-0 items-center justify-between gap-4 border-b border-[var(--border-color)] bg-[var(--bg-app)] px-6 py-3"
       >
         <div className="flex min-w-0 items-center gap-3 select-none" data-tauri-drag-region>
           {headerIcon && (
             <div
               data-tauri-drag-region
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--accent)] [box-shadow:var(--card-shadow)]"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--border-color)] bg-black/[0.04] text-[var(--text-primary)] dark:bg-white/[0.06]"
             >
               {headerIcon}
             </div>
@@ -205,13 +205,13 @@ export function CopyButton({
     }
   };
 
-  const pad = size === "xs" ? "h-7 px-2.5 text-[11.5px]" : "h-8 px-3 text-[12px]";
+  const pad = size === "xs" ? "h-7 px-3 text-[11.5px]" : "h-8 px-3.5 text-[12px]";
   return (
     <button
       type="button"
       onClick={handleCopy}
       disabled={disabled || !text}
-      className={`inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] font-medium text-[var(--text-secondary)] [box-shadow:var(--btn-secondary-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] hover:text-[var(--text-primary)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100 ${pad} ${className}`}
+      className={`inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] font-medium text-[var(--text-secondary)] [box-shadow:var(--btn-secondary-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] hover:text-[var(--text-primary)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100 ${pad} ${className}`}
     >
       {copied ? (
         <Check className="h-3.5 w-3.5 text-emerald-500" />
@@ -244,9 +244,9 @@ export function Button({
       "bg-transparent text-[var(--text-secondary)] border-transparent hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]",
   }[variant];
   const sizes = {
-    xs: "h-7 px-2.5 text-[11.5px] gap-1.5 rounded-lg",
-    sm: "h-8 px-3 text-[12px] gap-1.5 rounded-lg",
-    md: "h-9 px-4 text-[13px] gap-2 rounded-lg",
+    xs: "h-7 px-3 text-[11.5px] gap-1.5 rounded-full",
+    sm: "h-8 px-3.5 text-[12px] gap-1.5 rounded-full",
+    md: "h-9 px-5 text-[13px] gap-2 rounded-full",
   }[size];
 
   return (
@@ -291,12 +291,18 @@ export function SegmentedControl<T extends string>({
     sm: "h-7 px-3 text-[12px] gap-1.5",
     md: "h-8 px-3.5 text-[12.5px] gap-1.5",
   }[size];
+  // Match half the single-row height so one row is a true capsule without ballooning when wrapped.
+  const trackRadius = {
+    xs: "rounded-2xl",
+    sm: "rounded-[18px]",
+    md: "rounded-[20px]",
+  }[size];
 
   return (
     <div
       role="tablist"
       aria-label={ariaLabel}
-      className={`inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-[3px] ${
+      className={`inline-flex flex-wrap items-center gap-0.5 ${trackRadius} border border-[var(--border-subtle)] bg-black/[0.04] p-[3px] dark:bg-white/[0.05] ${
         fullWidth ? "flex w-full" : "w-fit max-w-full"
       } ${className}`}
     >
@@ -311,7 +317,7 @@ export function SegmentedControl<T extends string>({
             disabled={opt.disabled}
             title={opt.title}
             onClick={() => onChange(opt.value)}
-            className={`inline-flex cursor-pointer items-center justify-center rounded-[6px] font-medium whitespace-nowrap transition-[background-color,color,box-shadow] duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${itemPad} ${
+            className={`inline-flex cursor-pointer items-center justify-center rounded-full font-medium whitespace-nowrap transition-[background-color,color,box-shadow] duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${itemPad} ${
               fullWidth ? "flex-1" : ""
             } ${
               active
@@ -359,7 +365,7 @@ export function SearchInput({
   const height = size === "sm" ? "h-8 text-[12px]" : "h-9 text-[12.5px]";
   return (
     <div
-      className={`relative flex items-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 transition-[border-color,box-shadow,background-color] duration-150 hover:border-[var(--border-strong)] focus-within:border-[var(--accent)] focus-within:bg-[var(--bg-surface)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)] ${height} ${className}`}
+      className={`relative flex items-center rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 transition-[border-color,box-shadow,background-color] duration-150 hover:border-[var(--border-strong)] focus-within:border-[var(--accent)] focus-within:bg-[var(--bg-surface)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)] ${height} ${className}`}
     >
       <Search className="mr-2 h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
       <input
@@ -380,12 +386,12 @@ export function SearchInput({
             onClear?.();
             inputRef?.current?.focus();
           }}
-          className="ml-1.5 inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          className="ml-1.5 inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           <X className="h-3 w-3" />
         </button>
       ) : shortcutHint ? (
-        <kbd className="ml-1.5 shrink-0 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] leading-none text-[var(--text-muted)]">
+        <kbd className="ml-1.5 shrink-0 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[10px] leading-none text-[var(--text-muted)]">
           {shortcutHint}
         </kbd>
       ) : null}
@@ -446,7 +452,7 @@ export function AlertBanner({
               type="button"
               aria-label="关闭提示"
               onClick={onDismiss}
-              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md opacity-65 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10"
+              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full opacity-65 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -554,7 +560,7 @@ export function Toggle({
       className={`relative inline-flex shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-45 ${track} ${
         checked
           ? "bg-[var(--accent)]"
-          : "bg-slate-900/15 dark:bg-white/18"
+          : "bg-black/15 dark:bg-white/18"
       }`}
     >
       <span
@@ -700,7 +706,7 @@ export function SideDrawer({
       {!isNonBlocking && (
         <div
           aria-hidden="true"
-          className="overlay-fade-animate fixed inset-0 bg-slate-950/28 backdrop-blur-[3px] dark:bg-black/58"
+          className="overlay-fade-animate fixed inset-0 bg-black/28 backdrop-blur-[4px] dark:bg-black/56"
           onMouseDown={() => {
             if (closeOnBackdrop) onClose();
           }}
@@ -710,12 +716,12 @@ export function SideDrawer({
         role="dialog"
         aria-modal={!isNonBlocking}
         aria-label={title}
-        className={`drawer-slide-right-animate pointer-events-auto relative flex h-full w-full flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--panel-shadow)] ${widthClass}`}
+        className={`drawer-slide-right-animate pointer-events-auto relative flex h-full w-full flex-col overflow-hidden rounded-[20px] border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--panel-shadow)] ${widthClass}`}
       >
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-3.5">
           <div className="flex min-w-0 items-center gap-2.5">
             {icon && (
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--accent)]">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--border-color)] bg-black/[0.04] text-[var(--text-primary)] dark:bg-white/[0.06]">
                 {icon}
               </div>
             )}
@@ -737,7 +743,7 @@ export function SideDrawer({
               onClick={onClose}
               aria-label="关闭面板"
               title="关闭 (Esc)"
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <X className="h-4 w-4" />
             </button>
@@ -807,18 +813,18 @@ export function Modal({
       role="dialog"
       aria-modal="true"
       aria-label={title}
-      className="overlay-fade-animate fixed inset-0 z-40 flex items-center justify-center bg-slate-950/38 p-4 backdrop-blur-[4px] dark:bg-black/62"
+      className="overlay-fade-animate fixed inset-0 z-40 flex items-center justify-center bg-black/32 p-4 backdrop-blur-[4px] dark:bg-black/56"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && closeOnBackdrop) onClose();
       }}
     >
       <div
-        className={`quick-runner-animate flex max-h-[88vh] w-full flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--panel-shadow)] ${maxWClass}`}
+        className={`quick-runner-animate flex max-h-[88vh] w-full flex-col overflow-hidden rounded-[20px] border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--panel-shadow)] ${maxWClass}`}
       >
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-3.5">
           <div className="flex min-w-0 items-center gap-3">
             {icon && (
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--accent)]">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--border-color)] bg-black/[0.04] text-[var(--text-primary)] dark:bg-white/[0.06]">
                 {icon}
               </div>
             )}
@@ -840,7 +846,7 @@ export function Modal({
               onClick={onClose}
               aria-label="关闭弹窗"
               title="关闭 (Esc)"
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <X className="h-4 w-4" />
             </button>
@@ -975,7 +981,7 @@ export function Popover({
                     type="button"
                     onClick={() => onOpenChange(false)}
                     aria-label="关闭浮层"
-                    className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -1006,7 +1012,7 @@ export function ToastHost() {
         return (
           <div
             key={t.id}
-            className={`pointer-events-auto flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-[12px] font-medium shadow-[0_10px_28px_-8px_rgba(15,23,42,0.22)] backdrop-blur-md dark:shadow-[0_12px_32px_rgba(0,0,0,0.5)] ${ring}`}
+            className={`pointer-events-auto flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-[12px] font-medium shadow-[0_10px_28px_-8px_rgba(0,0,0,0.16)] backdrop-blur-md dark:shadow-[0_12px_32px_rgba(0,0,0,0.5)] ${ring}`}
           >
             <span>{t.message}</span>
             <button

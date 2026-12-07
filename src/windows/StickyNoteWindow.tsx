@@ -47,11 +47,11 @@ const PASTEL_THEMES: Record<
     text: "#3B0764",
   },
   gray: {
-    bg: "#F5F6F8",
-    header: "#ECEEF2",
-    border: "rgba(15, 23, 42, 0.14)",
-    dot: "#94A3B8",
-    text: "#111318",
+    bg: "#F2F2ED",
+    header: "#EAEAE4",
+    border: "rgba(0, 0, 0, 0.12)",
+    dot: "#9B9B93",
+    text: "#1F1F1E",
   },
 };
 
@@ -269,7 +269,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
         color: palette.text,
         opacity,
       }}
-      className="flex h-screen w-screen flex-col overflow-hidden rounded-2xl border shadow-[0_14px_34px_-10px_rgba(15,23,42,0.18)] transition-colors"
+      className="flex h-screen w-screen flex-col overflow-hidden rounded-2xl border shadow-[0_14px_34px_-10px_rgba(0,0,0,0.16)] transition-colors"
     >
       {/* Frameless drag header (single-click only so double-click never maximizes) */}
       <div

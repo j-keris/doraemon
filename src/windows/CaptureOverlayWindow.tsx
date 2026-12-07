@@ -380,31 +380,31 @@ function makeBrowserDemoSnapshot(displayLabel: string): CaptureSnapshot {
     height: Math.round(h * 0.2),
   };
 
-  ctx.fillStyle = "#f5f6f8";
+  ctx.fillStyle = "#f2f2ed";
   ctx.fillRect(win1.x, win1.y, win1.width, win1.height);
-  ctx.fillStyle = "#eceef2";
+  ctx.fillStyle = "#eaeae4";
   ctx.fillRect(win1.x, win1.y, win1.width, 40);
-  ctx.fillStyle = "#111318";
+  ctx.fillStyle = "#1f1f1e";
   ctx.font = "600 18px -apple-system, sans-serif";
   ctx.fillText("Doraemon 截图预览画布（吸附 / 滚轮切层级 / 放大镜）", win1.x + 24, win1.y + 92);
-  ctx.fillStyle = "#4b5262";
+  ctx.fillStyle = "#5c5c58";
   ctx.font = "14px -apple-system, sans-serif";
   ctx.fillText("Alt 临时取消吸附 · C 复制色值 · R 重复上次区域 · 方向键微调", win1.x + 24, win1.y + 124);
 
-  ctx.fillStyle = "#ffffff";
+  ctx.fillStyle = "#fdfdf8";
   ctx.fillRect(win3.x, win3.y, win3.width, win3.height);
-  const colors = ["#FF3B30", "#FFCC00", "#34C759", "#3B82F6", "#12141A", "#FFFFFF"];
+  const colors = ["#FF3B30", "#FFCC00", "#34C759", "#417CDD", "#181818", "#FDFDF8"];
   const sw = Math.floor((win3.width - 40) / colors.length) - 8;
   colors.forEach((hex, i) => {
     ctx.fillStyle = hex;
     ctx.fillRect(win3.x + 20 + i * (sw + 8), win3.y + 24, sw, Math.max(36, win3.height - 48));
   });
 
-  ctx.fillStyle = "#12141a";
+  ctx.fillStyle = "#181818";
   ctx.fillRect(win2.x, win2.y, win2.width, win2.height);
-  ctx.fillStyle = "#191c24";
+  ctx.fillStyle = "#1f1f1f";
   ctx.fillRect(win2.x, win2.y, win2.width, 32);
-  ctx.fillStyle = "#7db4ff";
+  ctx.fillStyle = "#7ca8f0";
   ctx.font = "13px monospace";
   ctx.fillText("$ pnpm tauri dev", win2.x + 18, win2.y + 66);
   ctx.fillStyle = "#e4e4e7";
@@ -469,7 +469,7 @@ function CssTooltip({
       {children}
       <span
         role="tooltip"
-        className={`pointer-events-none absolute left-1/2 z-40 -translate-x-1/2 whitespace-nowrap rounded-lg border border-white/12 bg-[#161921]/95 px-2 py-0.5 text-[11px] leading-[1.35] text-[#f1f3f7] shadow-[0_8px_24px_rgba(0,0,0,0.48)] backdrop-blur-md opacity-0 transition-opacity duration-150 delay-200 ${
+        className={`pointer-events-none absolute left-1/2 z-40 -translate-x-1/2 whitespace-nowrap rounded-lg border border-white/10 bg-[#181818]/95 px-2 py-0.5 text-[11px] leading-[1.35] text-white/90 shadow-[0_8px_24px_rgba(0,0,0,0.48)] backdrop-blur-md opacity-0 transition-opacity duration-150 delay-200 ${
           placeBelow ? "top-full mt-1.5" : "bottom-full mb-1.5"
         }`}
       >
@@ -503,14 +503,14 @@ function ToolbarIconButton({
         aria-disabled={disabled || undefined}
         onMouseDown={(e) => e.preventDefault()}
         onClick={disabled ? undefined : onClick}
-        className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#3B82F6] ${
+        className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#417CDD] ${
           active
-            ? "bg-[#3B82F6]/22 text-[#7DB4FF] ring-1 ring-inset ring-[#3B82F6]/40"
-            : "bg-transparent text-[#a0a8b8]"
+            ? "bg-[#417CDD]/24 text-[#7CA8F0] ring-1 ring-inset ring-[#417CDD]/42"
+            : "bg-transparent text-white/60"
         } ${
           disabled
             ? "cursor-default opacity-35"
-            : "cursor-pointer hover:bg-white/[0.08] hover:text-[#f1f3f7]"
+            : "cursor-pointer hover:bg-white/[0.08] hover:text-white/95"
         }`}
       >
         {children}
@@ -636,12 +636,12 @@ const MagnifierTracker = memo(
 
     return (
       <div
-        className="pointer-events-none fixed z-30 overflow-hidden rounded-xl border border-white/12 bg-[#161921]/95 text-[#f1f3f7] shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_16px_40px_-8px_rgba(0,0,0,0.68)] backdrop-blur-xl"
+        className="pointer-events-none fixed z-30 overflow-hidden rounded-xl border border-white/10 bg-[#181818]/95 text-white/90 shadow-[0_16px_40px_-8px_rgba(0,0,0,0.68)] backdrop-blur-xl"
         style={{ left, top, width }}
       >
         <canvas ref={canvasRef} style={{ width: MAG_VIEW, height: MAG_VIEW, display: "block" }} />
         <div className="flex flex-col gap-0.5 border-t border-white/10 px-2 py-1.5 font-mono text-[11px] leading-[1.35] tabular-nums">
-          <div className="text-[#a0a8b8]">
+          <div className="text-white/60">
             {Math.floor(effectivePoint.x * scaleFactor)}, {Math.floor(effectivePoint.y * scaleFactor)}
           </div>
           <div className="flex items-center gap-1.5">
@@ -649,19 +649,19 @@ const MagnifierTracker = memo(
               className="inline-block h-3 w-3 shrink-0 rounded-[4px] border border-white/20"
               style={{ background: sampled ? hex : "transparent" }}
             />
-            <span className="font-semibold text-[#f1f3f7]">{hex}</span>
+            <span className="font-semibold text-white/92">{hex}</span>
           </div>
           {colorMode && sampled ? (
             <>
-              <div className="truncate text-[9.5px] text-[#a0a8b8]">
+              <div className="truncate text-[9.5px] text-white/60">
                 rgb({sampled.color.r},{sampled.color.g},{sampled.color.b})
               </div>
-              <div className="truncate text-[9px] text-[#6e7789]">
+              <div className="truncate text-[9px] text-white/44">
                 {rgbToHsl(sampled.color)}
               </div>
             </>
           ) : (
-            <div className="font-sans text-[10px] text-[#6e7789]">
+            <div className="font-sans text-[10px] text-white/44">
               按 C 复制色值
             </div>
           )}
@@ -1997,9 +1997,9 @@ export default function CaptureOverlayWindow({
   const showStyleColors = styleTool !== null && styleTool !== "mosaic" && styleTool !== "blur";
 
   const surfaceClass =
-    "border-white/12 bg-[#161921]/94 text-[#f1f3f7] shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_18px_44px_-10px_rgba(0,0,0,0.68)] backdrop-blur-xl";
+    "border-white/10 bg-[#181818]/94 text-white/90 shadow-[0_18px_44px_-10px_rgba(0,0,0,0.68)] backdrop-blur-xl";
   const pillSurfaceClass =
-    "border-white/12 bg-[#161921]/92 text-[#f1f3f7] shadow-[0_10px_28px_-6px_rgba(0,0,0,0.58)] backdrop-blur-md";
+    "border-white/10 bg-[#181818]/92 text-white/90 shadow-[0_10px_28px_-6px_rgba(0,0,0,0.58)] backdrop-blur-md";
 
   const frameReady = Boolean(snapshot && (!snapshot.dataUrl || frameReadyUrl === snapshot.dataUrl));
 
@@ -2151,7 +2151,7 @@ export default function CaptureOverlayWindow({
       {snapshot && activeDisplay && (!selection || activeMode === "color") && !drag && (
         <div
           style={{ left: viewport.w / 2, top: 24 }}
-          className="pointer-events-none absolute -translate-x-1/2 rounded-xl border border-white/12 bg-[#161921]/90 px-3.5 py-1.5 text-[12px] whitespace-nowrap text-[#a0a8b8] shadow-[0_12px_30px_-6px_rgba(0,0,0,0.55)] backdrop-blur-xl"
+          className="pointer-events-none absolute -translate-x-1/2 rounded-full border border-white/10 bg-[#181818]/92 px-4 py-1.5 text-[12px] whitespace-nowrap text-white/65 shadow-[0_12px_30px_-6px_rgba(0,0,0,0.55)] backdrop-blur-xl"
         >
           {activeMode === "color"
             ? "移动放大镜取色 · 点击复制 HEX · Shift+点击复制 RGB · Esc 退出"
@@ -2172,7 +2172,7 @@ export default function CaptureOverlayWindow({
           aria-live="polite"
           className={`pointer-events-none absolute bottom-6 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] leading-[1.35] ${pillSurfaceClass}`}
         >
-          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#3B82F6]" />
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#417CDD]" />
           <span className="whitespace-nowrap">{statusText}</span>
         </div>
       )}
@@ -2207,7 +2207,7 @@ export default function CaptureOverlayWindow({
         />
       )}
 
-      {/* Floating Deep Graphite ScreenshotToolbar + right-aligned StyleBar */}
+      {/* Floating Cindy Charcoal ScreenshotToolbar + right-aligned StyleBar */}
       {toolbarPlacement && (
         <div
           className={`absolute z-20 flex flex-col items-end gap-2 ${
@@ -2219,7 +2219,7 @@ export default function CaptureOverlayWindow({
         >
           <div
             ref={toolbarRef}
-            className={`pointer-events-auto relative flex items-center gap-0.5 rounded-xl border p-1 ${surfaceClass}`}
+            className={`pointer-events-auto relative flex items-center gap-0.5 rounded-full border p-1 ${surfaceClass}`}
             onPointerDown={(e) => e.stopPropagation()}
             onContextMenu={(e) => e.stopPropagation()}
             onDoubleClick={(e) => e.stopPropagation()}
@@ -2320,7 +2320,7 @@ export default function CaptureOverlayWindow({
                 aria-label="复制到剪贴板"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => void runAction("copy")}
-                className="ml-1 inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border-none bg-[#3B82F6] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_1px_3px_rgba(37,99,235,0.45)] outline-none transition-colors hover:bg-[#5496FA] active:bg-[#2563EB] focus-visible:ring-2 focus-visible:ring-[#3B82F6]"
+                className="ml-1 inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border-none bg-[#417CDD] text-white outline-none transition-colors hover:bg-[#5289E3] active:bg-[#356CC7] focus-visible:ring-2 focus-visible:ring-[#417CDD]"
               >
                 <Check className="h-4 w-4" strokeWidth={2.2} />
               </button>
@@ -2329,7 +2329,7 @@ export default function CaptureOverlayWindow({
 
           {styleTool && activeStyle && (
             <div
-              className={`pointer-events-auto flex items-center gap-1 rounded-xl border p-1 ${surfaceClass}`}
+              className={`pointer-events-auto flex items-center gap-1 rounded-full border p-1 ${surfaceClass}`}
               onPointerDown={(e) => e.stopPropagation()}
               onContextMenu={(e) => e.stopPropagation()}
               onWheel={(e) => e.stopPropagation()}
@@ -2362,9 +2362,9 @@ export default function CaptureOverlayWindow({
                       aria-pressed={activeStyle.color === c.hex || undefined}
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => applyStyle({ color: c.hex })}
-                      className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#3B82F6] ${
+                      className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-none outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#417CDD] ${
                         activeStyle.color === c.hex
-                          ? "bg-[#3B82F6]/22 ring-1 ring-[#3B82F6]/60"
+                          ? "bg-[#417CDD]/24 ring-1 ring-[#417CDD]/60"
                           : "bg-transparent hover:bg-white/[0.08]"
                       }`}
                     >

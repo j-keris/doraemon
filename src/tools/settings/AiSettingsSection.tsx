@@ -475,7 +475,7 @@ export function AiSettingsSection({
                     setModelList([]);
                     setTestResult(null);
                   }}
-                  className={`inline-flex h-7 cursor-pointer items-center rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors ${
+                  className={`inline-flex h-7 cursor-pointer items-center rounded-full border px-3 text-[11.5px] font-medium transition-colors ${
                     active
                       ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                       : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"

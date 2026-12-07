@@ -202,9 +202,9 @@ const MODE_META: Record<
   },
   long_break: {
     label: "长休",
-    stroke: "#3b82f6",
+    stroke: "#417cdd",
     badgeTone: "blue",
-    accentText: "text-blue-500",
+    accentText: "text-[var(--accent)]",
   },
   custom: {
     label: "自定义",
@@ -646,7 +646,7 @@ export default function PomodoroTool() {
             <button
               type="button"
               onClick={() => updatePref("autoStartNext", !prefs.autoStartNext)}
-              className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium whitespace-nowrap transition ${
+              className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-[12px] font-medium whitespace-nowrap transition ${
                 prefs.autoStartNext
                   ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                   : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -662,7 +662,7 @@ export default function PomodoroTool() {
                 updatePref("soundEnabled", next);
                 if (next) playGentleChime("timer");
               }}
-              className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium whitespace-nowrap transition ${
+              className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-[12px] font-medium whitespace-nowrap transition ${
                 prefs.soundEnabled
                   ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                   : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -680,7 +680,7 @@ export default function PomodoroTool() {
               type="button"
               onClick={() => updatePref("syncTray", !prefs.syncTray)}
               title="运行时在菜单栏/系统托盘显示剩余倒计时"
-              className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium whitespace-nowrap transition ${
+              className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-[12px] font-medium whitespace-nowrap transition ${
                 prefs.syncTray
                   ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                   : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"

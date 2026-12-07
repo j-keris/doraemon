@@ -47,9 +47,9 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
 
     return (
       <div className="flex h-full min-h-[240px] w-full items-center justify-center bg-[var(--bg-app)] p-6 text-[var(--text-primary)]">
-        <div className="w-full max-w-md rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-6 [box-shadow:var(--panel-shadow)]">
+        <div className="w-full max-w-md rounded-[20px] border border-[var(--border-color)] bg-[var(--bg-surface)] p-6 [box-shadow:var(--panel-shadow)]">
           <div className="flex items-start gap-3">
-            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-rose-500/25 bg-rose-500/10 text-rose-500">
+            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-rose-500/25 bg-rose-500/10 text-rose-500">
               <AlertTriangle className="h-4.5 w-4.5" />
             </div>
             <div className="min-w-0 flex-1">
@@ -62,7 +62,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
             </div>
           </div>
 
-          <div className="mt-4 max-h-28 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[11.5px] break-words text-[var(--text-muted)]">
+          <div className="mt-4 max-h-28 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[11.5px] break-words text-[var(--text-muted)]">
             {message}
           </div>
 
@@ -70,7 +70,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
             <button
               type="button"
               onClick={this.handleGoHome}
-              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-3 text-[12px] font-medium text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)]"
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-3.5 text-[12px] font-medium text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)]"
             >
               <Home className="h-3.5 w-3.5" />
               {this.props.onGoHome ? "返回首页" : "重新加载"}
@@ -78,7 +78,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
             <button
               type="button"
               onClick={this.handleRetry}
-              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--cta-bg)] px-3 text-[12px] font-medium text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] transition hover:bg-[var(--cta-bg-hover)]"
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--cta-bg)] px-3.5 text-[12px] font-medium text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] transition hover:bg-[var(--cta-bg-hover)]"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               重试

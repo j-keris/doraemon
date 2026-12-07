@@ -941,7 +941,7 @@ export default function ImageConverterTool() {
                                 <a
                                   href={r.downloadUrl}
                                   download={r.outputName}
-                                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] [box-shadow:var(--btn-secondary-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] hover:text-[var(--text-primary)]"
+                                  className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-3 text-[11.5px] font-medium text-[var(--text-secondary)] [box-shadow:var(--btn-secondary-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] hover:text-[var(--text-primary)]"
                                 >
                                   <Download className="h-3 w-3" />
                                   下载

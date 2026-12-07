@@ -677,7 +677,7 @@ export default function ColorPickerTool() {
                             ? Math.max(4, hoverInfo.y - LOUPE_SIZE - 52)
                             : hoverInfo.y + 18,
                       }}
-                      className="pointer-events-none absolute z-20 flex flex-col items-center rounded-xl border border-white/15 bg-[#12141a]/95 p-1.5 shadow-2xl"
+                      className="pointer-events-none absolute z-20 flex flex-col items-center rounded-xl border border-white/15 bg-[#181818]/95 p-1.5 shadow-2xl"
                     >
                       <canvas
                         ref={loupeCanvasRef}

@@ -499,11 +499,11 @@ export default function PinTool() {
       {previewPin && (
         <div
           onClick={() => setPreviewPin(null)}
-          className="overlay-fade-animate fixed inset-0 z-50 flex items-center justify-center bg-slate-950/48 p-6 backdrop-blur-[4px] dark:bg-black/68"
+          className="overlay-fade-animate fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-6 backdrop-blur-[4px] dark:bg-black/68"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="quick-runner-animate relative max-h-[85vh] max-w-[85vw] overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[#12141a] [box-shadow:var(--panel-shadow)]"
+            className="quick-runner-animate relative max-h-[85vh] max-w-[85vw] overflow-hidden rounded-[20px] border border-[var(--border-color)] bg-[#181818] [box-shadow:var(--panel-shadow)]"
           >
             <img
               src={previewPin.dataUrl}

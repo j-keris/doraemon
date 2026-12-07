@@ -198,19 +198,19 @@ interface MiniWindowProps {
 }
 
 const LIGHT_THEME_MINI: MiniWindowProps = {
-  bg: "#F5F6F8",
-  sidebar: "#ECEEF2",
-  bar: "#CBD2DF",
-  card: "#FFFFFF",
-  dot: "#94A3B8",
+  bg: "#F2F2ED",
+  sidebar: "#EAEAE4",
+  bar: "#C9C9C2",
+  card: "#FDFDF8",
+  dot: "#B5B5AE",
 };
 
 const DARK_THEME_MINI: MiniWindowProps = {
-  bg: "#12141A",
-  sidebar: "#0D0F14",
-  bar: "#343B4A",
-  card: "#191C24",
-  dot: "#525B6E",
+  bg: "#181818",
+  sidebar: "#141414",
+  bar: "#3A3A3A",
+  card: "#242424",
+  dot: "#4F4F4F",
 };
 
 function MiniWindow({ bg, sidebar, bar, card, dot }: MiniWindowProps) {
@@ -239,7 +239,7 @@ function MiniWindow({ bg, sidebar, bar, card, dot }: MiniWindowProps) {
 function ModeThumbnail({ mode }: { mode: AppSettings["theme"] }) {
   if (mode === "light") {
     return (
-      <div className="h-[58px] w-[92px] overflow-hidden rounded-[9px] border border-slate-900/12">
+      <div className="h-[58px] w-[92px] overflow-hidden rounded-[9px] border border-black/10">
         <MiniWindow {...LIGHT_THEME_MINI} />
       </div>
     );
@@ -827,9 +827,9 @@ export default function SettingsTool() {
                   setTab(item.value);
                   setRecordingKey(null);
                 }}
-                className={`group flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] transition-colors md:w-full ${
+                className={`group flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-[10px] px-2.5 py-2 text-left text-[12.5px] transition-colors md:w-full ${
                   active
-                    ? "bg-[var(--bg-selected)] font-medium text-[var(--accent-text)]"
+                    ? "bg-[var(--bg-selected)] font-medium text-[var(--text-primary)]"
                     : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
@@ -837,7 +837,7 @@ export default function SettingsTool() {
                   <Icon
                     className={`h-4 w-4 shrink-0 transition-colors ${
                       active
-                        ? "text-[var(--accent)]"
+                        ? "text-[var(--text-primary)]"
                         : "text-[var(--text-muted)] group-hover:text-[var(--text-secondary)]"
                     }`}
                   />

@@ -228,16 +228,16 @@ export const VpnLogsModal = memo(function VpnLogsModal({
       role="dialog"
       aria-modal="true"
       aria-label={`隧道日志 · ${vpn?.name || "VPN"}`}
-      className="overlay-fade-animate fixed inset-0 z-50 flex items-center justify-center bg-slate-950/38 p-4 backdrop-blur-[4px] dark:bg-black/62"
+      className="overlay-fade-animate fixed inset-0 z-50 flex items-center justify-center bg-black/32 p-4 backdrop-blur-[4px] dark:bg-black/56"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="quick-runner-animate flex max-h-[88vh] w-full max-w-[940px] flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--panel-shadow)]">
+      <div className="quick-runner-animate flex max-h-[88vh] w-full max-w-[940px] flex-col overflow-hidden rounded-[20px] border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--panel-shadow)]">
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-3.5 select-none">
           <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--accent)]">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--border-color)] bg-black/[0.04] text-[var(--text-primary)] dark:bg-white/[0.06]">
               <Code2 className="h-4 w-4" />
             </div>
             <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -253,7 +253,7 @@ export const VpnLogsModal = memo(function VpnLogsModal({
             type="button"
             aria-label="关闭日志弹窗"
             onClick={onClose}
-            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
           </button>

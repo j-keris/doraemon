@@ -74,9 +74,9 @@ const KIND_TABS: readonly KindTabItem[] = [
   {
     key: "all",
     label: "全部",
-    badgeBgLight: "#2563EB",
+    badgeBgLight: "#417CDD",
     badgeTextLight: "#FFFFFF",
-    badgeBgDark: "#3B82F6",
+    badgeBgDark: "#417CDD",
     badgeTextDark: "#FFFFFF",
   },
   {
@@ -98,10 +98,10 @@ const KIND_TABS: readonly KindTabItem[] = [
   {
     key: "file",
     label: "文件",
-    badgeBgLight: "rgba(37, 99, 235, 0.12)",
-    badgeTextLight: "#1D4ED8",
-    badgeBgDark: "rgba(59, 130, 246, 0.22)",
-    badgeTextDark: "#7DB4FF",
+    badgeBgLight: "rgba(65, 124, 221, 0.12)",
+    badgeTextLight: "#2B59A8",
+    badgeBgDark: "rgba(65, 124, 221, 0.22)",
+    badgeTextDark: "#7CA8F0",
   },
   {
     key: "favorite",
@@ -438,8 +438,8 @@ const ClipCard = memo<ClipCardProps>(
           deferRendering ? "[content-visibility:auto] [contain-intrinsic-size:auto_none_auto_82px]" : ""
         } ${
           selected
-            ? "border-[var(--accent-border)] bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:0_0_0_2px_var(--accent-soft),var(--card-shadow)] dark:bg-[#202634]"
-            : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:var(--card-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)]"
+            ? "border-[var(--accent-border)] bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:0_0_0_2px_var(--accent-soft),var(--card-shadow)] dark:bg-[#262626]"
+            : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:var(--card-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]"
         }`}
       >
         {/* Left shortcut slot (⌘1-⌘9) or paste stack order */}
@@ -842,7 +842,7 @@ const PreviewPane: React.FC<PreviewPaneProps> = ({
                     if (!transformResult?.ok) return;
                     void onCopyTransformed(transformResult.output);
                   }}
-                  className="inline-flex items-center gap-1 h-7 px-3 rounded-lg text-[11.5px] font-medium cursor-pointer border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] disabled:opacity-40 disabled:cursor-default"
+                  className="inline-flex items-center gap-1 h-7 px-3 rounded-full text-[11.5px] font-medium cursor-pointer border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] disabled:opacity-40 disabled:cursor-default"
                 >
                   <Copy className="h-3 w-3" />
                   <span>仅复制结果</span>
@@ -854,7 +854,7 @@ const PreviewPane: React.FC<PreviewPaneProps> = ({
                     if (!transformResult?.ok) return;
                     void onPasteTransformed(transformResult.output);
                   }}
-                  className="inline-flex items-center gap-1 h-7 px-3.5 rounded-lg text-[11.5px] font-medium cursor-pointer border-none bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)] disabled:opacity-40 disabled:cursor-default transition-colors"
+                  className="inline-flex items-center gap-1 h-7 px-3.5 rounded-full text-[11.5px] font-medium cursor-pointer border-none bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)] disabled:opacity-40 disabled:cursor-default transition-colors"
                 >
                   <Send className="h-3 w-3" />
                   <span>转换并粘贴</span>
@@ -893,7 +893,7 @@ const PreviewPane: React.FC<PreviewPaneProps> = ({
                     setSaving(true);
                     void onSaveEdit(draftText).finally(() => setSaving(false));
                   }}
-                  className="inline-flex items-center gap-1 h-7 px-3 rounded-lg text-[11.5px] font-medium cursor-pointer border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] disabled:opacity-40"
+                  className="inline-flex items-center gap-1 h-7 px-3 rounded-full text-[11.5px] font-medium cursor-pointer border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] disabled:opacity-40"
                 >
                   <Save className="h-3 w-3" />
                   <span>保存修改</span>
@@ -905,7 +905,7 @@ const PreviewPane: React.FC<PreviewPaneProps> = ({
                     setSaving(true);
                     void onPasteEdited(draftText).finally(() => setSaving(false));
                   }}
-                  className="inline-flex items-center gap-1 h-7 px-3.5 rounded-lg text-[11.5px] font-medium cursor-pointer border-none bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)] disabled:opacity-40 transition-colors"
+                  className="inline-flex items-center gap-1 h-7 px-3.5 rounded-full text-[11.5px] font-medium cursor-pointer border-none bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)] disabled:opacity-40 transition-colors"
                 >
                   <Send className="h-3 w-3" />
                   <span>编辑后粘贴 (⌘↵)</span>
@@ -1681,7 +1681,7 @@ export default function ClipboardWindow() {
     <div className="clip-dock-shell box-border w-full h-dvh min-h-0 select-none px-3 pt-2.5 pb-3.5 flex flex-col bg-transparent overflow-hidden">
       <div
         ref={panelRef}
-        className="clip-dock-animate relative flex-1 min-h-0 w-full flex flex-col rounded-2xl overflow-hidden isolate border border-solid border-[var(--border-color)] bg-[rgba(245,246,248,0.96)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-[32px] backdrop-saturate-[160%] dark:bg-[rgba(18,20,26,0.96)]"
+        className="clip-dock-animate relative flex-1 min-h-0 w-full flex flex-col rounded-2xl overflow-hidden isolate border border-solid border-[var(--border-color)] bg-[rgba(242,242,237,0.96)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-[32px] backdrop-saturate-[160%] dark:bg-[rgba(24,24,24,0.96)]"
       >
         {/* Top FilterBar */}
         <div className="flex flex-col gap-1.5 px-3 pt-2 pb-2 border-b border-[var(--border-subtle)] bg-[var(--bg-header-glass)] shrink-0 select-none">
@@ -1727,7 +1727,7 @@ export default function ClipboardWindow() {
                 title={plainTextOnly ? "纯文本模式已开启 (所有粘贴均去除样式)" : "切换纯文本粘贴模式"}
                 aria-label="切换纯文本粘贴模式"
                 aria-pressed={plainTextOnly}
-                className={`w-6.5 h-6.5 rounded-lg inline-flex items-center justify-center text-[12px] font-bold cursor-pointer transition-colors border ${
+                className={`w-6.5 h-6.5 rounded-full inline-flex items-center justify-center text-[12px] font-bold cursor-pointer transition-colors border ${
                   plainTextOnly
                     ? "bg-[var(--cta-bg)] text-[var(--cta-fg)] border-[var(--cta-bg)] [box-shadow:var(--cta-shadow)]"
                     : "bg-transparent border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
@@ -1742,7 +1742,7 @@ export default function ClipboardWindow() {
                 title="连续粘贴队列 (⌘K)：按顺序点选多张卡片，依次粘贴"
                 aria-label="连续粘贴队列"
                 aria-pressed={pasteStackMode}
-                className={`relative w-6.5 h-6.5 rounded-lg inline-flex items-center justify-center cursor-pointer transition-colors border ${
+                className={`relative w-6.5 h-6.5 rounded-full inline-flex items-center justify-center cursor-pointer transition-colors border ${
                   pasteStackMode || pasteStackIds.length > 0
                     ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:border-emerald-500/45 dark:bg-emerald-500/18 dark:text-emerald-300"
                     : "bg-transparent border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
@@ -1761,7 +1761,7 @@ export default function ClipboardWindow() {
                 onClick={() => void handleOpenSettings()}
                 title="Doraemon 剪贴板设置"
                 aria-label="剪贴板设置"
-                className="w-6.5 h-6.5 rounded-lg inline-flex items-center justify-center cursor-pointer transition-colors border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                className="w-6.5 h-6.5 rounded-full inline-flex items-center justify-center cursor-pointer transition-colors border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               >
                 <Settings className="h-[13px] w-[13px]" />
               </button>
@@ -1772,7 +1772,7 @@ export default function ClipboardWindow() {
                 title={isPinned ? "已固定在屏幕上 (失焦不自动隐藏)" : "固定窗口 (失焦保持常驻)"}
                 aria-label="固定窗口"
                 aria-pressed={isPinned}
-                className={`w-6.5 h-6.5 rounded-lg inline-flex items-center justify-center cursor-pointer transition-colors border ${
+                className={`w-6.5 h-6.5 rounded-full inline-flex items-center justify-center cursor-pointer transition-colors border ${
                   isPinned
                     ? "bg-[var(--cta-bg)] text-[var(--cta-fg)] border-[var(--cta-bg)] [box-shadow:var(--cta-shadow)]"
                     : "bg-transparent border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
@@ -1793,9 +1793,9 @@ export default function ClipboardWindow() {
                     key={tab.key}
                     type="button"
                     onClick={() => setFilterKind(tab.key)}
-                    className={`inline-flex items-center justify-center h-[24px] px-2.5 rounded-lg text-[11px] font-medium whitespace-nowrap cursor-pointer transition-all border-none shrink-0 ${
+                    className={`inline-flex items-center justify-center h-[24px] px-2.5 rounded-full text-[11px] font-medium whitespace-nowrap cursor-pointer transition-all border-none shrink-0 ${
                       active
-                        ? "shadow-xs ring-1 ring-inset ring-black/8 dark:ring-white/14 font-semibold"
+                        ? "ring-1 ring-inset ring-black/8 dark:ring-white/14 font-semibold"
                         : "bg-[var(--bg-chip)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     }`}
                     style={
@@ -1813,7 +1813,7 @@ export default function ClipboardWindow() {
               })}
             </div>
 
-            <div className="relative flex items-center h-6.5 w-32 focus-within:w-38 shrink-0 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 transition-[width,border-color,background-color,box-shadow] duration-150 hover:border-[var(--border-strong)] focus-within:border-[var(--accent)] focus-within:bg-[var(--bg-surface)] focus-within:shadow-[0_0_0_2px_var(--accent-soft)]">
+            <div className="relative flex items-center h-6.5 w-32 focus-within:w-38 shrink-0 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 transition-[width,border-color,background-color,box-shadow] duration-150 hover:border-[var(--border-strong)] focus-within:border-[var(--accent)] focus-within:bg-[var(--bg-surface)] focus-within:shadow-[0_0_0_2px_var(--accent-soft)]">
               <Search className="h-[11px] w-[11px] mr-1.5 shrink-0 text-[var(--text-muted)]" />
               <input
                 ref={searchInputRef}
@@ -1831,7 +1831,7 @@ export default function ClipboardWindow() {
                     setKeyword("");
                     searchInputRef.current?.focus();
                   }}
-                  className="flex items-center justify-center w-4 h-4 rounded-[5px] cursor-pointer border-none shrink-0 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="flex items-center justify-center w-4 h-4 rounded-full cursor-pointer border-none shrink-0 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   <X className="h-2.5 w-2.5" strokeWidth={2.4} />
                 </button>

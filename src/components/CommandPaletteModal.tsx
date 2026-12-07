@@ -618,7 +618,7 @@ export function CommandPaletteContent({
               inputRef.current?.focus();
             }}
             aria-label="清空搜索"
-            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -626,7 +626,7 @@ export function CommandPaletteContent({
         {mode !== "embedded" && onClose && (
           <kbd
             onClick={onClose}
-            className="cursor-pointer rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+            className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
           >
             ESC
           </kbd>
@@ -666,7 +666,7 @@ export function CommandPaletteContent({
                 data-palette-idx={idx}
                 onMouseEnter={() => setSelectedIndex(idx)}
                 onClick={() => void entry.run()}
-                className={`flex w-full cursor-pointer items-center gap-3 rounded-lg px-2.5 text-left transition-colors ${
+                className={`flex w-full cursor-pointer items-center gap-3 rounded-xl px-2.5 text-left transition-colors ${
                   isCalc ? "py-2.5" : "py-2"
                 } ${
                   active
@@ -675,10 +675,12 @@ export function CommandPaletteContent({
                 }`}
               >
                 <span
-                  className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
-                    isCalc || active
+                  className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border ${
+                    isCalc
                       ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                      : "border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
+                      : active
+                        ? "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
                   }`}
                 >
                   {entry.icon}
@@ -705,7 +707,11 @@ export function CommandPaletteContent({
                   </span>
                 )}
                 {active && (
-                  <span className="inline-flex shrink-0 items-center text-[var(--accent)]">
+                  <span
+                    className={`inline-flex shrink-0 items-center ${
+                      isCalc ? "text-[var(--accent)]" : "text-[var(--text-secondary)]"
+                    }`}
+                  >
                     {isCalc ? (
                       <Copy className="h-3.5 w-3.5" />
                     ) : (
@@ -763,7 +769,7 @@ export function CommandPaletteModal() {
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setOpen(false);
       }}
-      className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/32 px-4 pt-[12vh] backdrop-blur-[8px] backdrop-saturate-[115%] dark:bg-black/58"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/32 px-4 pt-[12vh] backdrop-blur-[8px] backdrop-saturate-[115%] dark:bg-black/56"
     >
       <div className="w-full max-w-[640px]">
         <CommandPaletteContent

@@ -613,7 +613,7 @@ export default function ClipboardTool() {
           className="mx-4 mt-3 shrink-0"
         />
 
-        {/* Compact single-row filter strip: soft rounded-lg filters + SearchInput */}
+        {/* Compact single-row filter strip: Cindy capsule filters + SearchInput */}
         <div className="flex min-h-[46px] shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border-color)] bg-[var(--bg-surface)]/70 px-4 py-1.5 select-none">
           <div className="no-scrollbar flex min-w-0 items-center gap-1 overflow-x-auto">
             {FILTER_TABS.map((t) => {
@@ -624,7 +624,7 @@ export default function ClipboardTool() {
                   type="button"
                   aria-pressed={active}
                   onClick={() => setFilter(t.id)}
-                  className={`inline-flex h-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors ${
+                  className={`inline-flex h-7 shrink-0 cursor-pointer items-center justify-center rounded-full border px-3 text-[12px] font-medium whitespace-nowrap transition-colors ${
                     active
                       ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                       : "border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"

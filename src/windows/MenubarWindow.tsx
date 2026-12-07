@@ -398,7 +398,7 @@ export default function MenubarWindow() {
               onClick={() => void openMainTool("settings")}
               title="偏好设置"
               aria-label="偏好设置"
-              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <Settings className="h-3.5 w-3.5" />
             </button>
@@ -406,7 +406,7 @@ export default function MenubarWindow() {
               type="button"
               onClick={() => void openMainTool()}
               title="打开主窗口"
-              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-2.5 text-[11px] font-medium text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)]"
+              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-3 text-[11px] font-medium text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)]"
             >
               <span>主窗</span>
               <ArrowUpRight className="h-3 w-3 opacity-70" />
@@ -419,7 +419,7 @@ export default function MenubarWindow() {
           <div
             role="tablist"
             aria-label="菜单栏视图切换"
-            className="grid grid-cols-2 gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-[3px]"
+            className="grid grid-cols-2 gap-0.5 rounded-full border border-[var(--border-subtle)] bg-black/[0.04] p-[3px] dark:bg-white/[0.05]"
           >
             {(
               [
@@ -437,7 +437,7 @@ export default function MenubarWindow() {
                 role="tab"
                 aria-selected={tab === item.id}
                 onClick={() => setTab(item.id)}
-                className={`cursor-pointer rounded-[6px] py-1 text-[11.5px] font-medium transition-[background-color,color,box-shadow] duration-150 ${
+                className={`cursor-pointer rounded-full py-1 text-[11.5px] font-medium transition-[background-color,color,box-shadow] duration-150 ${
                   tab === item.id
                     ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] [box-shadow:var(--seg-shadow)]"
                     : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -462,7 +462,7 @@ export default function MenubarWindow() {
                   <button
                     type="button"
                     onClick={() => void handleStopRecording()}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[10.5px] font-medium text-white transition hover:bg-rose-700"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-rose-600 px-3 py-1 text-[10.5px] font-medium text-white transition hover:bg-rose-700"
                   >
                     <Square className="h-2.5 w-2.5 fill-current" />
                     停止
@@ -508,7 +508,7 @@ export default function MenubarWindow() {
                       },
                     })
                   }
-                  className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-2 text-left [box-shadow:var(--card-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)]"
+                  className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-2 text-left [box-shadow:var(--card-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]"
                   title="切换鼠标划词自动弹出迷你浮条"
                 >
                   <span className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
@@ -518,7 +518,7 @@ export default function MenubarWindow() {
                     className={`inline-flex h-[18px] w-[30px] shrink-0 items-center rounded-full p-0.5 transition-colors ${
                       settings.ai.selectionEnabled
                         ? "justify-end bg-[var(--accent)]"
-                        : "justify-start bg-slate-900/15 dark:bg-white/18"
+                        : "justify-start bg-black/15 dark:bg-white/18"
                     }`}
                   >
                     <span className="h-3.5 w-3.5 rounded-full bg-white shadow-[0_1px_2px_rgba(0,0,0,0.22)]" />
@@ -529,7 +529,7 @@ export default function MenubarWindow() {
                   <button
                     type="button"
                     onClick={() => void handleToggleHiddenBar()}
-                    className="flex cursor-pointer items-center justify-between gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-2 text-left [box-shadow:var(--card-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)]"
+                    className="flex cursor-pointer items-center justify-between gap-1.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-2 text-left [box-shadow:var(--card-shadow)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]"
                     title="展开 / 收起菜单栏隐藏图标 (iBar)"
                   >
                     <span className="truncate text-[11.5px] font-medium text-[var(--text-primary)]">
@@ -600,7 +600,7 @@ export default function MenubarWindow() {
                       type="button"
                       disabled={syncingAll || syncOv.activeSyncCount > 0}
                       onClick={() => void handleSyncAll()}
-                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] disabled:opacity-50"
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] disabled:opacity-50"
                     >
                       <RefreshCw
                         className={`h-3 w-3 ${
@@ -613,7 +613,7 @@ export default function MenubarWindow() {
                     <button
                       type="button"
                       onClick={() => void openMainTool("file-sync")}
-                      className="inline-flex shrink-0 cursor-pointer items-center rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)]"
+                      className="inline-flex shrink-0 cursor-pointer items-center rounded-full border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-3 py-1 text-[10.5px] font-medium text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)]"
                     >
                       配置
                     </button>
@@ -763,7 +763,7 @@ export default function MenubarWindow() {
                               type="button"
                               onClick={() => void handleTogglePause(f)}
                               title={f.paused ? "恢复同步" : "暂停同步"}
-                              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                             >
                               {f.paused ? (
                                 <Play className="h-3 w-3" />
@@ -776,7 +776,7 @@ export default function MenubarWindow() {
                               disabled={busy || f.paused}
                               onClick={() => void handleSyncOne(f.id)}
                               title="立即同步"
-                              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
                             >
                               <RefreshCw className={`h-3 w-3 ${busy ? "animate-spin" : ""}`} />
                             </button>
@@ -793,7 +793,7 @@ export default function MenubarWindow() {
                   <button
                     type="button"
                     onClick={() => void openMainTool("file-sync")}
-                    className="w-full cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] hover:text-[var(--text-primary)]"
+                    className="w-full cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] hover:text-[var(--text-primary)]"
                   >
                     管理目录 / 冲突 / 回收站 →
                   </button>
