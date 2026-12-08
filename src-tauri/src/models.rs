@@ -332,6 +332,17 @@ pub struct PlatformInfo {
     pub data_dir: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SigningCertStatus {
+    pub name: String,
+    pub sha1: String,
+    pub valid_from: String,
+    pub valid_until: String,
+    /// "trusted" | "installed_untrusted" | "not_installed" | "not_required" | "unknown"
+    pub status: String,
+}
+
 // ── Clipboard (#1) ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

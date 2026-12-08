@@ -35,11 +35,14 @@ static GLOBAL_APP_HANDLE: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
 static LAST_POPUP_PAYLOAD: OnceLock<Mutex<Option<AiPopupOpenedPayload>>> = OnceLock::new();
 static CMD_C_CAPTURE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static LAST_ANCHOR: OnceLock<Mutex<(f64, f64)>> = OnceLock::new();
+static POPUP_PENDING_BOUNDS: OnceLock<Mutex<(f64, f64, f64, f64)>> = OnceLock::new();
 
 static MOUSE_TRIGGER_SEQ: AtomicU64 = AtomicU64::new(0);
 static POPUP_OPEN_SEQ: AtomicU64 = AtomicU64::new(0);
+static POPUP_PENDING_REVEAL_SEQ: AtomicU64 = AtomicU64::new(0);
 static POPUP_TARGET_PID: AtomicI32 = AtomicI32::new(0);
 static POPUP_VISIBLE: AtomicBool = AtomicBool::new(false);
+static POPUP_WEBVIEW_READY: AtomicBool = AtomicBool::new(false);
 static POPUP_PINNED: AtomicBool = AtomicBool::new(false);
 static POPUP_IS_PANEL: AtomicBool = AtomicBool::new(false);
 static LAST_POPUP_SHOW_MS: AtomicI64 = AtomicI64::new(0);
@@ -50,8 +53,17 @@ extern "C" {
     fn doraemon_sel_free_str(ptr: *mut std::ffi::c_char);
     fn doraemon_sel_app_info_json(pid: i32) -> *mut std::ffi::c_char;
     fn doraemon_sel_list_apps_json() -> *mut std::ffi::c_char;
+    fn doraemon_sel_order_front_inactive(ns_win_ptr: *mut std::ffi::c_void);
     fn doraemon_sel_order_front_active(ns_win_ptr: *mut std::ffi::c_void);
-    fn doraemon_sel_inspect_ax_json(pid: i32) -> *mut std::ffi::c_char;
+    fn doraemon_sel_inspect_ax_json(
+        pid: i32,
+        down_x: f64,
+        down_y: f64,
+        up_x: f64,
+        up_y: f64,
+        has_points: bool,
+        wake_browser_ax: bool,
+    ) -> *mut std::ffi::c_char;
     fn doraemon_sel_capture_cmd_c(
         target_pid: i32,
         timeout_ms: i32,
@@ -59,7 +71,7 @@ extern "C" {
     ) -> *mut std::ffi::c_char;
     fn doraemon_sel_set_popup_frame(x: f64, y: f64, w: f64, h: f64, visible: bool);
     fn doraemon_sel_start_mouse_monitor(
-        trigger_cb: extern "C" fn(f64, f64, i32, i32),
+        trigger_cb: extern "C" fn(f64, f64, f64, f64, i32, i32),
         dismiss_cb: extern "C" fn(bool),
     );
     fn doraemon_sel_stop_mouse_monitor();
@@ -1131,7 +1143,7 @@ fn resolve_work_area(app: &AppHandle, anchor: (f64, f64)) -> (f64, f64, f64, f64
     }
 }
 
-fn show_popup_window_active(win: &tauri::WebviewWindow) {
+fn show_popup_window(win: &tauri::WebviewWindow, activate: bool) {
     #[cfg(target_os = "macos")]
     {
         let win_main = win.clone();
@@ -1139,7 +1151,11 @@ fn show_popup_window_active(win: &tauri::WebviewWindow) {
             if let Ok(ns_win) = win_main.ns_window() {
                 if !ns_win.is_null() {
                     unsafe {
-                        doraemon_sel_order_front_active(ns_win);
+                        if activate {
+                            doraemon_sel_order_front_active(ns_win);
+                        } else {
+                            doraemon_sel_order_front_inactive(ns_win);
+                        }
                     }
                 }
             }
@@ -1148,7 +1164,9 @@ fn show_popup_window_active(win: &tauri::WebviewWindow) {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = win.show();
-        let _ = win.set_focus();
+        if activate {
+            let _ = win.set_focus();
+        }
     }
 }
 
@@ -1168,17 +1186,80 @@ fn should_hide_popup_on_blur(
     true
 }
 
+fn save_pending_bounds(x: f64, y: f64, w: f64, h: f64) {
+    let slot = POPUP_PENDING_BOUNDS.get_or_init(|| Mutex::new((0.0, 0.0, BAR_WIDTH, BAR_HEIGHT)));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = (x, y, w, h);
+    }
+}
+
+fn load_pending_bounds() -> (f64, f64, f64, f64) {
+    POPUP_PENDING_BOUNDS
+        .get()
+        .and_then(|m| m.lock().ok().map(|g| *g))
+        .unwrap_or((0.0, 0.0, BAR_WIDTH, BAR_HEIGHT))
+}
+
+fn claim_pending_popup_reveal(
+    pending_seq: &AtomicU64,
+    open_seq: &AtomicU64,
+    expected_seq: u64,
+) -> bool {
+    if expected_seq == 0 || open_seq.load(Ordering::SeqCst) != expected_seq {
+        return false;
+    }
+    pending_seq
+        .compare_exchange(expected_seq, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+fn reveal_ai_popup_internal(app: &AppHandle, expected_seq: u64) -> bool {
+    if !claim_pending_popup_reveal(&POPUP_PENDING_REVEAL_SEQ, &POPUP_OPEN_SEQ, expected_seq) {
+        return false;
+    }
+    POPUP_WEBVIEW_READY.store(true, Ordering::SeqCst);
+    let app_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if POPUP_OPEN_SEQ.load(Ordering::SeqCst) != expected_seq {
+            return;
+        }
+        let Some(win) = app_main.get_webview_window("ai-popup") else {
+            POPUP_WEBVIEW_READY.store(false, Ordering::SeqCst);
+            return;
+        };
+        let (x, y, w, h) = load_pending_bounds();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        LAST_POPUP_SHOW_MS.store(now_ms, Ordering::SeqCst);
+        suppress_blur(360);
+        show_popup_window(&win, POPUP_IS_PANEL.load(Ordering::Acquire));
+        POPUP_VISIBLE.store(true, Ordering::SeqCst);
+        set_native_popup_frame(x, y, w, h, true);
+    });
+    true
+}
+
+fn schedule_pending_popup_reveal_fallback(app: &AppHandle, seq: u64) {
+    let app_fallback = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = reveal_ai_popup_internal(&app_fallback, seq);
+    });
+}
+
 pub fn hide_ai_popup_internal(app: &AppHandle, restore_focus: bool) {
-    if !POPUP_VISIBLE.swap(false, Ordering::SeqCst) {
+    let had_pending = POPUP_PENDING_REVEAL_SEQ.swap(0, Ordering::SeqCst) != 0;
+    let was_visible = POPUP_VISIBLE.swap(false, Ordering::SeqCst);
+    if !was_visible && !had_pending {
         return;
     }
+    POPUP_OPEN_SEQ.fetch_add(1, Ordering::SeqCst);
     POPUP_IS_PANEL.store(false, Ordering::SeqCst);
     set_native_popup_frame(0.0, 0.0, 0.0, 0.0, false);
     if let Some(win) = app.get_webview_window("ai-popup") {
         let _ = win.hide();
     }
     crate::commands::system::schedule_auxiliary_window_idle_destroy(app, "ai-popup", 180);
-    if restore_focus {
+    if restore_focus && was_visible {
         let pid = POPUP_TARGET_PID.load(Ordering::SeqCst);
         if pid > 0 {
             let _ = crate::commands::clipboard::macos_activate_pid(pid);
@@ -1263,11 +1344,22 @@ fn show_ai_popup_internal(
         let _ = win.set_position(LogicalPosition::new(x, y));
         let _ = win.set_visible_on_all_workspaces(true);
         let _ = app.emit_to("ai-popup", "doraemon://ai-popup-opened", payload);
-        show_popup_window_active(&win);
-        POPUP_VISIBLE.store(true, Ordering::SeqCst);
-        set_native_popup_frame(x, y, w, h, true);
+        if POPUP_WEBVIEW_READY.load(Ordering::Acquire) {
+            POPUP_PENDING_REVEAL_SEQ.store(0, Ordering::SeqCst);
+            show_popup_window(&win, is_panel);
+            POPUP_VISIBLE.store(true, Ordering::SeqCst);
+            set_native_popup_frame(x, y, w, h, true);
+        } else {
+            save_pending_bounds(x, y, w, h);
+            POPUP_PENDING_REVEAL_SEQ.store(seq, Ordering::SeqCst);
+            schedule_pending_popup_reveal_fallback(app, seq);
+        }
         return Ok(());
     }
+
+    POPUP_WEBVIEW_READY.store(false, Ordering::SeqCst);
+    save_pending_bounds(x, y, w, h);
+    POPUP_PENDING_REVEAL_SEQ.store(seq, Ordering::SeqCst);
 
     let win = WebviewWindowBuilder::new(
         app,
@@ -1283,17 +1375,27 @@ fn show_ai_popup_internal(
     .skip_taskbar(true)
     .resizable(false)
     .shadow(false)
-    .focused(true)
+    .focused(false)
     .accept_first_mouse(true)
     .visible(false)
     .build()
-    .map_err(|e| format!("创建 AI 划词浮窗失败: {e}"))?;
+    .map_err(|e| {
+        POPUP_PENDING_REVEAL_SEQ.store(0, Ordering::SeqCst);
+        format!("创建 AI 划词浮窗失败: {e}")
+    })?;
 
     let _ = win.set_visible_on_all_workspaces(true);
 
-    let app_for_blur = app.clone();
-    win.on_window_event(move |event| {
-        if let WindowEvent::Focused(false) = event {
+    let app_for_events = app.clone();
+    win.on_window_event(move |event| match event {
+        WindowEvent::Destroyed => {
+            POPUP_WEBVIEW_READY.store(false, Ordering::SeqCst);
+            POPUP_PENDING_REVEAL_SEQ.store(0, Ordering::SeqCst);
+            POPUP_VISIBLE.store(false, Ordering::SeqCst);
+            POPUP_IS_PANEL.store(false, Ordering::SeqCst);
+            set_native_popup_frame(0.0, 0.0, 0.0, 0.0, false);
+        }
+        WindowEvent::Focused(false) => {
             let now = chrono::Utc::now().timestamp_millis();
             if !should_hide_popup_on_blur(
                 POPUP_IS_PANEL.load(Ordering::SeqCst),
@@ -1304,15 +1406,19 @@ fn show_ai_popup_internal(
             ) {
                 return;
             }
-            hide_ai_popup_internal(&app_for_blur, false);
+            hide_ai_popup_internal(&app_for_events, false);
         }
+        _ => {}
     });
 
-    show_popup_window_active(&win);
-    POPUP_VISIBLE.store(true, Ordering::SeqCst);
-    set_native_popup_frame(x, y, w, h, true);
-    let _ = app.emit_to("ai-popup", "doraemon://ai-popup-opened", payload);
+    // Defer ordering front until AiPopupWindow paints its first transparent frame to avoid a cold-start black bar flash.
+    schedule_pending_popup_reveal_fallback(app, seq);
     Ok(())
+}
+
+#[tauri::command]
+pub fn reveal_ai_popup(app: AppHandle, seq: u64) -> bool {
+    reveal_ai_popup_internal(&app, seq)
 }
 
 #[tauri::command]
@@ -1389,10 +1495,12 @@ pub fn set_ai_popup_mode(app: AppHandle, mode: String) -> Result<bool, String> {
     let (x, y, w, h) = compute_ai_popup_bounds(wx, wy, ww, wh, anchor.0, anchor.1, is_panel);
 
     suppress_blur(380);
+    POPUP_WEBVIEW_READY.store(true, Ordering::SeqCst);
+    POPUP_PENDING_REVEAL_SEQ.store(0, Ordering::SeqCst);
     POPUP_IS_PANEL.store(is_panel, Ordering::SeqCst);
     let _ = win.set_size(LogicalSize::new(w, h));
     let _ = win.set_position(LogicalPosition::new(x, y));
-    show_popup_window_active(&win);
+    show_popup_window(&win, is_panel);
     POPUP_VISIBLE.store(true, Ordering::SeqCst);
     set_native_popup_frame(x, y, w, h, true);
     Ok(is_panel)
@@ -1497,6 +1605,131 @@ pub fn open_ai_settings(app: AppHandle) -> Result<(), String> {
 // Native text-selection capture & passive mouse monitor
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AxElementFacts {
+    valid: bool,
+    is_secure: bool,
+    in_web_area: bool,
+    in_chrome: bool,
+    in_form: bool,
+    is_editable: bool,
+    is_non_text_chrome: bool,
+}
+
+#[derive(Debug, Default, Clone, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AxInspection {
+    trusted: bool,
+    text: String,
+    focused: AxElementFacts,
+    down_hit: AxElementFacts,
+    up_hit: AxElementFacts,
+    web_area_contains_down: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AxSelectionDecision {
+    Allow { skip_cmd_c: bool },
+    Block,
+}
+
+fn is_lazy_ax_browser_bundle_id(bundle_id: &str) -> bool {
+    if crate::translate_bridge::is_chromium_bundle_id(bundle_id) {
+        return true;
+    }
+    let lower = bundle_id.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "com.microsoft.edgemac.canary"
+            | "com.brave.browser.nightly"
+            | "com.operasoftware.operagx"
+            | "com.operasoftware.operaair"
+            | "ai.perplexity.comet"
+            | "com.openai.atlas"
+            | "org.mozilla.firefox"
+            | "org.mozilla.firefoxdeveloperedition"
+            | "org.mozilla.nightly"
+            | "app.zen-browser.zen"
+            | "io.github.zen_browser.zen"
+            | "org.mozilla.librewolf"
+            | "net.waterfox.waterfox"
+            | "one.ablaze.floorp"
+    )
+}
+
+fn is_browser_bundle_id(bundle_id: &str) -> bool {
+    if is_lazy_ax_browser_bundle_id(bundle_id) {
+        return true;
+    }
+    let lower = bundle_id.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "com.apple.safari"
+            | "com.apple.safaritechnologypreview"
+            | "com.kagi.kagimacos"
+            | "com.duckduckgo.macos.browser"
+            | "com.sigmaos.sigmaos.macos"
+    )
+}
+
+fn evaluate_ax_selection(
+    ax: &AxInspection,
+    is_browser: bool,
+    is_auto_mini_bar: bool,
+) -> AxSelectionDecision {
+    if ax.focused.is_secure || ax.down_hit.is_secure || ax.up_hit.is_secure {
+        return AxSelectionDecision::Block;
+    }
+
+    let skip_cmd_c =
+        ax.text.trim().is_empty() && ax.focused.valid && ax.focused.is_non_text_chrome;
+
+    if !is_auto_mini_bar {
+        return AxSelectionDecision::Allow { skip_cmd_c };
+    }
+
+    if !ax.trusted {
+        return AxSelectionDecision::Allow { skip_cmd_c: true };
+    }
+
+    let is_form = |f: &AxElementFacts| f.valid && (f.in_form || f.is_editable);
+    if is_form(&ax.focused)
+        || is_form(&ax.down_hit)
+        || (!ax.down_hit.valid && is_form(&ax.up_hit))
+    {
+        return AxSelectionDecision::Block;
+    }
+
+    let is_chrome = |f: &AxElementFacts| f.valid && f.in_chrome;
+    if is_chrome(&ax.focused)
+        || is_chrome(&ax.down_hit)
+        || (!ax.down_hit.valid && is_chrome(&ax.up_hit))
+    {
+        return AxSelectionDecision::Block;
+    }
+
+    if is_browser {
+        if ax.focused.valid && !ax.focused.in_web_area {
+            return AxSelectionDecision::Block;
+        }
+        let pointer_hit = if ax.down_hit.valid {
+            ax.down_hit
+        } else {
+            ax.up_hit
+        };
+        let pointer_in_page = (pointer_hit.valid && pointer_hit.in_web_area)
+            || (ax.focused.valid
+                && ax.focused.in_web_area
+                && ax.web_area_contains_down == Some(true));
+        if !pointer_in_page {
+            return AxSelectionDecision::Block;
+        }
+    }
+
+    AxSelectionDecision::Allow { skip_cmd_c }
+}
+
 #[cfg(target_os = "macos")]
 struct AppMeta {
     name: String,
@@ -1531,27 +1764,41 @@ fn query_app_meta(pid: i32) -> AppMeta {
 fn capture_selected_text_macos(
     app: &AppHandle,
     pid: i32,
+    bundle_id: &str,
+    points: Option<(f64, f64, f64, f64)>,
+    is_auto_mini_bar: bool,
     allow_cmd_c_fallback: bool,
     timeout_ms: i32,
     expected_seq: Option<u64>,
 ) -> Option<String> {
-    let ax_raw = unsafe { take_c_string(doraemon_sel_inspect_ax_json(pid)) }.unwrap_or_default();
-    let ax = serde_json::from_str::<Value>(&ax_raw).unwrap_or(Value::Null);
-    let blocked = ax.get("blocked").and_then(|v| v.as_bool()).unwrap_or(false);
-    if blocked {
-        return None;
+    let is_browser = is_browser_bundle_id(bundle_id);
+    let wake_browser_ax = is_auto_mini_bar && is_lazy_ax_browser_bundle_id(bundle_id);
+    let (down_x, down_y, up_x, up_y, has_points) = match points {
+        Some((dx, dy, ux, uy)) => (dx, dy, ux, uy, true),
+        None => (0.0, 0.0, 0.0, 0.0, false),
+    };
+    let ax_raw = unsafe {
+        take_c_string(doraemon_sel_inspect_ax_json(
+            pid,
+            down_x,
+            down_y,
+            up_x,
+            up_y,
+            has_points,
+            wake_browser_ax,
+        ))
+    }
+    .unwrap_or_default();
+    let ax = serde_json::from_str::<AxInspection>(&ax_raw).unwrap_or_default();
+    let skip_cmd_c = match evaluate_ax_selection(&ax, is_browser, is_auto_mini_bar) {
+        AxSelectionDecision::Block => return None,
+        AxSelectionDecision::Allow { skip_cmd_c } => skip_cmd_c,
+    };
+
+    if !ax.text.trim().is_empty() {
+        return Some(ax.text);
     }
 
-    let ax_text = ax
-        .get("text")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if !ax_text.trim().is_empty() {
-        return Some(ax_text);
-    }
-
-    let skip_cmd_c = ax.get("skipCmdC").and_then(|v| v.as_bool()).unwrap_or(false);
     if !allow_cmd_c_fallback || skip_cmd_c {
         return None;
     }
@@ -1603,7 +1850,17 @@ pub fn trigger_ai_selection_shortcut_internal(app: &AppHandle) -> Result<(), Str
         let text = if is_external {
             // Brief settle pause so global hotkey modifiers finish releasing before Cmd+C fallback.
             std::thread::sleep(Duration::from_millis(35));
-            capture_selected_text_macos(app, meta.pid, true, 220, None).unwrap_or_default()
+            capture_selected_text_macos(
+                app,
+                meta.pid,
+                &meta.bundle_id,
+                None,
+                false,
+                true,
+                220,
+                None,
+            )
+            .unwrap_or_default()
         } else {
             String::new()
         };
@@ -1655,6 +1912,8 @@ pub fn cancel_pending_mouse_selection() {
 #[cfg(target_os = "macos")]
 struct PendingMouseTrigger {
     seq: u64,
+    down_x: f64,
+    down_y: f64,
     x: f64,
     y: f64,
     pid: i32,
@@ -1717,6 +1976,8 @@ fn run_mouse_selection_worker(pair: Arc<(Mutex<Option<PendingMouseTrigger>>, Con
 fn handle_debounced_mouse_selection(trigger: PendingMouseTrigger) {
     let PendingMouseTrigger {
         seq,
+        down_x,
+        down_y,
         x,
         y,
         pid,
@@ -1767,6 +2028,9 @@ fn handle_debounced_mouse_selection(trigger: PendingMouseTrigger) {
     let Some(selected) = capture_selected_text_macos(
         &app,
         effective_pid,
+        &meta.bundle_id,
+        Some((down_x, down_y, x, y)),
+        true,
         settings.ai.selection_use_cmd_c_fallback,
         130,
         Some(seq),
@@ -1802,7 +2066,14 @@ fn handle_debounced_mouse_selection(trigger: PendingMouseTrigger) {
 }
 
 #[cfg(target_os = "macos")]
-extern "C" fn on_native_mouse_selection(x: f64, y: f64, pid: i32, click_count: i32) {
+extern "C" fn on_native_mouse_selection(
+    down_x: f64,
+    down_y: f64,
+    x: f64,
+    y: f64,
+    pid: i32,
+    click_count: i32,
+) {
     let seq = MOUSE_TRIGGER_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     // Give triple-click a window to supersede double-click and let apps commit the selection range.
     let wait_ms = if click_count == 2 { 160 } else { 90 };
@@ -1810,6 +2081,8 @@ extern "C" fn on_native_mouse_selection(x: f64, y: f64, pid: i32, click_count: i
     if let Ok(mut pending) = pair.0.lock() {
         *pending = Some(PendingMouseTrigger {
             seq,
+            down_x,
+            down_y,
             x,
             y,
             pid,
@@ -2072,5 +2345,244 @@ mod tests {
         // After debounce: unpinned panel hides, pinned panel stays open.
         assert!(should_hide_popup_on_blur(true, false, 1_500, 1_000, 1_360));
         assert!(!should_hide_popup_on_blur(true, true, 1_500, 1_000, 1_360));
+    }
+
+    #[test]
+    fn identifies_browser_and_lazy_ax_bundle_ids() {
+        assert!(is_browser_bundle_id("com.google.Chrome"));
+        assert!(is_lazy_ax_browser_bundle_id("com.google.Chrome"));
+        assert!(is_browser_bundle_id("company.thebrowser.Browser"));
+        assert!(is_browser_bundle_id("org.mozilla.firefox"));
+        assert!(is_lazy_ax_browser_bundle_id("org.mozilla.firefox"));
+        assert!(is_browser_bundle_id("com.apple.Safari"));
+        assert!(!is_lazy_ax_browser_bundle_id("com.apple.Safari"));
+        assert!(!is_browser_bundle_id("com.microsoft.VSCode"));
+        assert!(!is_browser_bundle_id("com.apple.Preview"));
+    }
+
+    #[test]
+    fn auto_selection_restricts_browsers_to_web_page_and_blocks_forms() {
+        let page_prose = AxElementFacts {
+            valid: true,
+            in_web_area: true,
+            ..Default::default()
+        };
+        let address_bar = AxElementFacts {
+            valid: true,
+            in_chrome: true,
+            in_form: true,
+            is_editable: true,
+            ..Default::default()
+        };
+        let web_input = AxElementFacts {
+            valid: true,
+            in_web_area: true,
+            in_form: true,
+            is_editable: true,
+            ..Default::default()
+        };
+        let browser_tab = AxElementFacts {
+            valid: true,
+            in_chrome: true,
+            is_non_text_chrome: true,
+            ..Default::default()
+        };
+        let scrollbar = AxElementFacts {
+            valid: true,
+            in_chrome: true,
+            is_non_text_chrome: true,
+            ..Default::default()
+        };
+
+        // Normal webpage text selection -> allowed.
+        let ok_page = AxInspection {
+            trusted: true,
+            text: "Hello world".to_string(),
+            focused: page_prose,
+            down_hit: page_prose,
+            up_hit: page_prose,
+            web_area_contains_down: Some(true),
+        };
+        assert_eq!(
+            evaluate_ax_selection(&ok_page, true, true),
+            AxSelectionDecision::Allow { skip_cmd_c: false }
+        );
+
+        // Drag starting inside webpage and overshooting slightly onto scrollbar -> still allowed.
+        let overshoot_page = AxInspection {
+            trusted: true,
+            text: "Hello world".to_string(),
+            focused: page_prose,
+            down_hit: page_prose,
+            up_hit: scrollbar,
+            web_area_contains_down: Some(true),
+        };
+        assert_eq!(
+            evaluate_ax_selection(&overshoot_page, true, true),
+            AxSelectionDecision::Allow { skip_cmd_c: false }
+        );
+
+        // Browser address bar -> blocked even if AX returns selected URL text.
+        let in_address_bar = AxInspection {
+            trusted: true,
+            text: "https://example.com".to_string(),
+            focused: address_bar,
+            down_hit: address_bar,
+            up_hit: address_bar,
+            web_area_contains_down: Some(false),
+        };
+        assert_eq!(
+            evaluate_ax_selection(&in_address_bar, true, true),
+            AxSelectionDecision::Block
+        );
+
+        // Dragging a tab / toolbar while webpage still holds focus -> blocked.
+        let tab_drag_stale_focus = AxInspection {
+            trusted: true,
+            text: "Stale selection".to_string(),
+            focused: page_prose,
+            down_hit: browser_tab,
+            up_hit: browser_tab,
+            web_area_contains_down: Some(false),
+        };
+        assert_eq!(
+            evaluate_ax_selection(&tab_drag_stale_focus, true, true),
+            AxSelectionDecision::Block
+        );
+
+        // Browser chrome outside AXWebArea (even without chrome role) -> blocked.
+        let unknown_browser_chrome = AxInspection {
+            trusted: true,
+            text: "Sidebar item".to_string(),
+            focused: AxElementFacts {
+                valid: true,
+                ..Default::default()
+            },
+            down_hit: AxElementFacts {
+                valid: true,
+                ..Default::default()
+            },
+            up_hit: AxElementFacts {
+                valid: true,
+                ..Default::default()
+            },
+            web_area_contains_down: Some(false),
+        };
+        assert_eq!(
+            evaluate_ax_selection(&unknown_browser_chrome, true, true),
+            AxSelectionDecision::Block
+        );
+
+        // Webpage form input / textarea / contenteditable -> blocked for auto mini bar,
+        // but still allowed for manual shortcut panel invocation.
+        let in_web_form = AxInspection {
+            trusted: true,
+            text: "draft input".to_string(),
+            focused: web_input,
+            down_hit: web_input,
+            up_hit: web_input,
+            web_area_contains_down: Some(true),
+        };
+        assert_eq!(
+            evaluate_ax_selection(&in_web_form, true, true),
+            AxSelectionDecision::Block
+        );
+        assert_eq!(
+            evaluate_ax_selection(&in_web_form, true, false),
+            AxSelectionDecision::Allow { skip_cmd_c: false }
+        );
+
+        // Non-browser read-only text (e.g. Preview / Terminal) -> allowed;
+        // non-browser editable form input -> blocked for auto mini bar.
+        let native_readonly = AxInspection {
+            trusted: true,
+            text: "PDF paragraph".to_string(),
+            focused: AxElementFacts {
+                valid: true,
+                ..Default::default()
+            },
+            down_hit: AxElementFacts {
+                valid: true,
+                ..Default::default()
+            },
+            up_hit: AxElementFacts {
+                valid: true,
+                ..Default::default()
+            },
+            web_area_contains_down: None,
+        };
+        assert_eq!(
+            evaluate_ax_selection(&native_readonly, false, true),
+            AxSelectionDecision::Allow { skip_cmd_c: false }
+        );
+
+        let native_form = AxInspection {
+            trusted: true,
+            text: "search query".to_string(),
+            focused: AxElementFacts {
+                valid: true,
+                in_form: true,
+                is_editable: true,
+                ..Default::default()
+            },
+            down_hit: AxElementFacts {
+                valid: true,
+                in_form: true,
+                is_editable: true,
+                ..Default::default()
+            },
+            up_hit: AxElementFacts {
+                valid: true,
+                in_form: true,
+                is_editable: true,
+                ..Default::default()
+            },
+            web_area_contains_down: None,
+        };
+        assert_eq!(
+            evaluate_ax_selection(&native_form, false, true),
+            AxSelectionDecision::Block
+        );
+
+        // Password fields stay blocked for BOTH auto mini bar and manual shortcut.
+        let password_field = AxInspection {
+            trusted: true,
+            text: "".to_string(),
+            focused: AxElementFacts {
+                valid: true,
+                is_secure: true,
+                in_form: true,
+                is_editable: true,
+                ..Default::default()
+            },
+            down_hit: AxElementFacts::default(),
+            up_hit: AxElementFacts::default(),
+            web_area_contains_down: None,
+        };
+        assert_eq!(
+            evaluate_ax_selection(&password_field, true, true),
+            AxSelectionDecision::Block
+        );
+        assert_eq!(
+            evaluate_ax_selection(&password_field, true, false),
+            AxSelectionDecision::Block
+        );
+    }
+
+    #[test]
+    fn pending_popup_reveal_claims_once_and_rejects_stale_or_cancelled_seq() {
+        let pending = AtomicU64::new(4);
+        let open = AtomicU64::new(4);
+
+        assert!(!claim_pending_popup_reveal(&pending, &open, 0));
+        assert!(!claim_pending_popup_reveal(&pending, &open, 3));
+        assert!(claim_pending_popup_reveal(&pending, &open, 4));
+        // Second claim for the same seq (e.g. fallback timer after JS reveal) is a no-op.
+        assert!(!claim_pending_popup_reveal(&pending, &open, 4));
+
+        // Superseded open_seq rejects stale pending reveal.
+        pending.store(5, Ordering::SeqCst);
+        open.store(6, Ordering::SeqCst);
+        assert!(!claim_pending_popup_reveal(&pending, &open, 5));
     }
 }

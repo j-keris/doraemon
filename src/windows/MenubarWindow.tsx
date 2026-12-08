@@ -46,7 +46,7 @@ function syncBadgeMeta(ov: SyncOverviewStatus): {
   tone: "neutral" | "blue" | "green" | "amber" | "red";
 } {
   if (!ov.enabled) {
-    return { label: "同步未开启", dot: "bg-slate-400 dark:bg-slate-500", tone: "neutral" };
+    return { label: "同步未开启", dot: "bg-[var(--text-muted)]/60", tone: "neutral" };
   }
   switch (ov.badge) {
     case "syncing":
@@ -56,7 +56,7 @@ function syncBadgeMeta(ov: SyncOverviewStatus): {
     case "error":
       return { label: `${ov.errorCount} 异常`, dot: "bg-rose-500", tone: "red" };
     case "offline":
-      return { label: "Tailscale 离线", dot: "bg-slate-400 dark:bg-slate-500", tone: "neutral" };
+      return { label: "Tailscale 离线", dot: "bg-[var(--text-muted)]/60", tone: "neutral" };
     default:
       if (ov.folderCount === 0) {
         return { label: "待添加目录", dot: "bg-emerald-500/70", tone: "neutral" };
@@ -406,8 +406,8 @@ export default function MenubarWindow() {
       : "副栏";
 
   return (
-    <div className="flex h-screen w-screen flex-col p-1.5 select-none">
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-glass)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-xl">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-transparent px-2.5 pt-2 pb-3 select-none">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[20px] border border-[var(--border-color)] bg-[var(--bg-glass)] text-[var(--text-primary)] [box-shadow:var(--floating-panel-shadow)] backdrop-blur-xl">
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-header-glass)] px-3.5 py-2.5">
           <div className="flex min-w-0 items-center gap-2">

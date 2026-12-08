@@ -105,7 +105,7 @@ export default function CommandPaletteTool() {
           title="快捷键与使用技巧"
           description="主窗口随时按 ⌘K 呼出，桌面端支持全局快捷键在任意应用中快速唤起"
           extra={
-            <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--accent-text)]">
+            <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-0.5 font-mono text-[11px] font-medium text-[var(--accent-text)]">
               {globalShortcut}
             </kbd>
           }
@@ -116,7 +116,7 @@ export default function CommandPaletteTool() {
               return (
                 <div
                   key={item.title}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/75 p-3"
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/75 p-3"
                 >
                   <div className="mb-1.5 flex items-center gap-2 text-[12.5px] font-medium text-[var(--text-primary)]">
                     <Icon className="h-4 w-4 shrink-0 text-[var(--accent)]" />

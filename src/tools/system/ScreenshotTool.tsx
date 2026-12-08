@@ -43,7 +43,7 @@ function makeSampleCanvasDataUrl(): string {
   ctx.shadowBlur = 24;
   ctx.fillRect(100, 72, 760, 396);
   ctx.shadowBlur = 0;
-  ctx.fillStyle = "#2563eb";
+  ctx.fillStyle = "#417cdd";
   ctx.fillRect(100, 72, 760, 54);
   ctx.fillStyle = "#ffffff";
   ctx.font = "600 20px -apple-system, sans-serif";
@@ -423,7 +423,7 @@ export default function ScreenshotTool() {
                 : "border-[var(--border-color)] bg-[var(--bg-surface)]/70"
             }`}
           >
-            <div className="mb-4 inline-flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--accent)]">
+            <div className="mb-4 inline-flex h-12 w-12 items-center justify-center rounded-xl border border-[var(--border-color)] bg-[var(--bg-chip)] text-[var(--text-primary)]">
               <Scissors className="h-6 w-6" />
             </div>
             <h2 className="m-0 text-[15px] font-semibold text-[var(--text-primary)]">
@@ -431,7 +431,7 @@ export default function ScreenshotTool() {
             </h2>
             <p className="mt-1.5 max-w-md text-[12.5px] leading-relaxed text-[var(--text-muted)]">
               支持拖放 PNG/JPG/WebP 图片、按{" "}
-              <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px]">
+              <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[10.5px]">
                 ⌘V
               </kbd>{" "}
               直接粘贴剪贴板图片，或调用原生截屏。

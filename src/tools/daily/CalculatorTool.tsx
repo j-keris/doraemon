@@ -435,7 +435,7 @@ export default function CalculatorTool() {
           {/* Single Quick-Input Bar */}
           <div className="flex flex-col gap-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] p-3 [box-shadow:var(--card-shadow)] transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)] sm:flex-row sm:items-center">
             <div className="flex min-w-0 flex-1 items-center gap-2.5">
-              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-chip)] text-[var(--text-primary)]">
                 <CalcIcon className="h-4 w-4" />
               </div>
               <input

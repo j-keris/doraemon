@@ -5,12 +5,20 @@
 #import <math.h>
 #import <stdbool.h>
 #import <stdint.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-typedef void (*DoraemonSelTriggerFn)(double x, double y, int32_t pid, int32_t click_count);
+typedef void (*DoraemonSelTriggerFn)(
+    double down_x,
+    double down_y,
+    double up_x,
+    double up_y,
+    int32_t pid,
+    int32_t click_count
+);
 typedef void (*DoraemonSelDismissFn)(bool restore_focus);
 
 static char *sel_dup_nsstring_utf8(NSString *str) {
@@ -379,12 +387,16 @@ void doraemon_sel_order_front_inactive(void *ns_win_ptr) {
     if (!ns_win_ptr) return;
     @autoreleasepool {
         NSWindow *win = (__bridge NSWindow *)ns_win_ptr;
+        [win setOpaque:NO];
+        [win setBackgroundColor:[NSColor clearColor]];
         [win setLevel:101]; // NSPopUpMenuWindowLevel
         [win setCollectionBehavior:
             (NSWindowCollectionBehaviorCanJoinAllSpaces |
              NSWindowCollectionBehaviorStationary |
              NSWindowCollectionBehaviorFullScreenAuxiliary)];
         [win setHasShadow:NO];
+        [win setAcceptsMouseMovedEvents:YES];
+        [win setAllowsToolTipsWhenApplicationIsInactive:YES];
         [win orderFrontRegardless];
     }
 }
@@ -393,6 +405,8 @@ void doraemon_sel_order_front_active(void *ns_win_ptr) {
     if (!ns_win_ptr) return;
     @autoreleasepool {
         NSWindow *win = (__bridge NSWindow *)ns_win_ptr;
+        [win setOpaque:NO];
+        [win setBackgroundColor:[NSColor clearColor]];
         [win setLevel:101]; // NSPopUpMenuWindowLevel
         [win setCollectionBehavior:
             (NSWindowCollectionBehaviorCanJoinAllSpaces |
@@ -418,15 +432,15 @@ void doraemon_sel_order_front_active(void *ns_win_ptr) {
 }
 
 // ---------------------------------------------------------------------------
-// Accessibility (AX) selected text inspection + secure field & chrome guard
+// Accessibility (AX) selected text inspection + page / form / chrome guards
 // ---------------------------------------------------------------------------
 
-static bool sel_is_non_text_chrome_role(NSString *role) {
+static bool sel_is_chrome_ancestor_role(NSString *role) {
     if (!role || role.length == 0) return false;
-    static NSSet<NSString *> *blocked = nil;
+    static NSSet<NSString *> *roles = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        blocked = [NSSet setWithArray:@[
+        roles = [NSSet setWithArray:@[
             @"AXButton",
             @"AXCheckBox",
             @"AXRadioButton",
@@ -434,13 +448,13 @@ static bool sel_is_non_text_chrome_role(NSString *role) {
             @"AXMenuButton",
             @"AXMenuItem",
             @"AXMenuBarItem",
+            @"AXMenuBar",
             @"AXMenu",
             @"AXToolbar",
             @"AXScrollBar",
             @"AXSlider",
             @"AXSplitter",
-            @"AXSplitGroup",
-            @"AXTabGroup",
+            @"AXTab",
             @"AXDisclosureTriangle",
             @"AXIncrementor",
             @"AXColorWell",
@@ -448,9 +462,54 @@ static bool sel_is_non_text_chrome_role(NSString *role) {
             @"AXBusyIndicator",
             @"AXProgressIndicator",
             @"AXTitleBar",
+            @"AXRuler",
+            @"AXRulerMarker",
         ]];
     });
-    return [blocked containsObject:role];
+    return [roles containsObject:role];
+}
+
+// Container roles that wrap content panes (e.g. Safari/Terminal AXTabGroup, Mail AXSplitGroup)
+// are only non-text chrome when directly targeted, never when merely an ancestor.
+static bool sel_is_chrome_self_only_role(NSString *role) {
+    if (!role || role.length == 0) return false;
+    static NSSet<NSString *> *roles = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        roles = [NSSet setWithArray:@[
+            @"AXTabGroup",
+            @"AXSplitGroup",
+            @"AXHandle",
+            @"AXMatte",
+        ]];
+    });
+    return [roles containsObject:role];
+}
+
+static bool sel_is_non_text_chrome_role(NSString *role) {
+    return sel_is_chrome_ancestor_role(role) || sel_is_chrome_self_only_role(role);
+}
+
+static bool sel_is_form_control_role(NSString *role) {
+    if (!role || role.length == 0) return false;
+    static NSSet<NSString *> *roles = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        roles = [NSSet setWithArray:@[
+            @"AXTextField",
+            @"AXSecureTextField",
+            @"AXSearchField",
+            @"AXComboBox",
+            @"AXDateField",
+            @"AXPopUpButton",
+            @"AXCheckBox",
+            @"AXRadioButton",
+            @"AXSlider",
+            @"AXIncrementor",
+            @"AXColorWell",
+        ]];
+    });
+    return [roles containsObject:role];
 }
 
 static bool sel_copy_ax_string(AXUIElementRef el, CFStringRef attr, NSString **out) {
@@ -476,6 +535,237 @@ static void sel_apply_ax_timeout(AXUIElementRef el) {
     }
 }
 
+static bool sel_ax_copy_frame(AXUIElementRef el, CGRect *outRect) {
+    if (!el || !outRect) return false;
+    CFTypeRef posRef = NULL;
+    CFTypeRef sizeRef = NULL;
+    CGPoint pos = CGPointZero;
+    CGSize size = CGSizeZero;
+    bool gotPos = AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &posRef) == kAXErrorSuccess
+        && posRef && CFGetTypeID(posRef) == AXValueGetTypeID()
+        && AXValueGetValue((AXValueRef)posRef, kAXValueTypeCGPoint, &pos);
+    bool gotSize = AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &sizeRef) == kAXErrorSuccess
+        && sizeRef && CFGetTypeID(sizeRef) == AXValueGetTypeID()
+        && AXValueGetValue((AXValueRef)sizeRef, kAXValueTypeCGSize, &size);
+    if (posRef) CFRelease(posRef);
+    if (sizeRef) CFRelease(sizeRef);
+    if (gotPos && gotSize && size.width > 0.0 && size.height > 0.0) {
+        *outRect = CGRectMake(pos.x, pos.y, size.width, size.height);
+        return true;
+    }
+    return false;
+}
+
+static bool sel_ax_has_editable_ancestor(AXUIElementRef el) {
+    if (!el) return false;
+    CFStringRef attrs[2] = { CFSTR("AXEditableAncestor"), CFSTR("AXHighestEditableAncestor") };
+    for (int i = 0; i < 2; i++) {
+        CFTypeRef ref = NULL;
+        if (AXUIElementCopyAttributeValue(el, attrs[i], &ref) == kAXErrorSuccess && ref) {
+            bool isEl = (CFGetTypeID(ref) == AXUIElementGetTypeID());
+            CFRelease(ref);
+            if (isEl) return true;
+        }
+    }
+    return false;
+}
+
+static bool sel_ax_value_is_settable(AXUIElementRef el) {
+    if (!el) return false;
+    Boolean settable = false;
+    return AXUIElementIsAttributeSettable(el, kAXValueAttribute, &settable) == kAXErrorSuccess && settable;
+}
+
+typedef struct {
+    bool valid;
+    bool isSecure;
+    bool inWebArea;
+    bool inChrome;
+    bool inForm;
+    bool isEditable;
+    bool isNonTextChrome;
+} SelElementTraits;
+
+static NSDictionary *sel_traits_to_dict(SelElementTraits t) {
+    return @{
+        @"valid" : @(t.valid),
+        @"isSecure" : @(t.isSecure),
+        @"inWebArea" : @(t.inWebArea),
+        @"inChrome" : @(t.inChrome),
+        @"inForm" : @(t.inForm),
+        @"isEditable" : @(t.isEditable),
+        @"isNonTextChrome" : @(t.isNonTextChrome),
+    };
+}
+
+static SelElementTraits sel_analyze_ax_element(
+    AXUIElementRef el,
+    AXUIElementRef *outWebArea,
+    NSString **outRole
+) {
+    SelElementTraits t = {0};
+    if (outWebArea) *outWebArea = NULL;
+    if (outRole) *outRole = @"";
+    if (!el) return t;
+
+    t.valid = true;
+    if (sel_ax_has_editable_ancestor(el)) {
+        t.isEditable = true;
+        t.inForm = true;
+    }
+
+    bool sawTextArea = false;
+    AXUIElementRef cur = (AXUIElementRef)CFRetain(el);
+    for (int depth = 0; depth < 128 && cur != NULL; depth++) {
+        sel_apply_ax_timeout(cur);
+        NSString *curRole = @"";
+        NSString *curSubrole = @"";
+        NSString *tmp = nil;
+        if (sel_copy_ax_string(cur, kAXRoleAttribute, &tmp) && tmp) curRole = tmp;
+
+        if (depth == 0 && outRole) {
+            *outRole = curRole;
+        }
+
+        if ([curRole isEqualToString:@"AXApplication"] || [curRole isEqualToString:@"AXWindow"]) {
+            if (depth == 0) {
+                t.valid = false;
+            }
+            CFRelease(cur);
+            cur = NULL;
+            break;
+        }
+
+        if (depth == 0) {
+            t.isNonTextChrome = sel_is_non_text_chrome_role(curRole);
+            if (sel_is_chrome_self_only_role(curRole)) {
+                t.inChrome = true;
+            }
+        }
+
+        if ([curRole isEqualToString:@"AXWebArea"]) {
+            t.inWebArea = true;
+            if (outWebArea && !*outWebArea) {
+                *outWebArea = (AXUIElementRef)CFRetain(cur);
+            }
+            // Catch designMode="on" web areas when directly targeted, then stop walking so
+            // browser outer tab/split containers never mark webpage content as chrome.
+            if (depth == 0 && !t.isEditable && sel_ax_value_is_settable(cur)) {
+                t.isEditable = true;
+                t.inForm = true;
+            }
+            CFRelease(cur);
+            cur = NULL;
+            break;
+        }
+
+        // Only query AXSubrole on roles that carry secure/search/form-landmark subroles.
+        if (depth == 0 ||
+            [curRole isEqualToString:@"AXTextField"] ||
+            [curRole isEqualToString:@"AXGroup"] ||
+            [curRole isEqualToString:@"AXGenericElement"] ||
+            [curRole isEqualToString:@"AXComboBox"]) {
+            tmp = nil;
+            if (sel_copy_ax_string(cur, kAXSubroleAttribute, &tmp) && tmp) curSubrole = tmp;
+        }
+
+        if ([curRole isEqualToString:@"AXSecureTextField"] ||
+            [curSubrole isEqualToString:@"AXSecureTextField"]) {
+            t.isSecure = true;
+            t.inForm = true;
+            t.isEditable = true;
+        }
+        if (sel_is_form_control_role(curRole) || [curSubrole isEqualToString:@"AXSearchField"]) {
+            t.inForm = true;
+        }
+        if ([curSubrole isEqualToString:@"AXLandmarkForm"] ||
+            [curSubrole isEqualToString:@"AXLandmarkSearch"]) {
+            t.inForm = true;
+        }
+        if (sel_is_chrome_ancestor_role(curRole)) {
+            t.inChrome = true;
+        }
+
+        if ([curRole isEqualToString:@"AXTextArea"]) {
+            sawTextArea = true;
+            if (!t.isEditable &&
+                (sel_ax_value_is_settable(cur) || (depth > 0 && sel_ax_has_editable_ancestor(cur)))) {
+                t.isEditable = true;
+                t.inForm = true;
+            }
+        } else if (!t.isEditable &&
+                   depth <= 2 &&
+                   ![curRole isEqualToString:@"AXScrollArea"] &&
+                   !sel_is_non_text_chrome_role(curRole)) {
+            if (sel_ax_value_is_settable(cur)) {
+                t.isEditable = true;
+                t.inForm = true;
+            }
+        }
+
+        CFTypeRef parentRef = NULL;
+        if (AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parentRef) == kAXErrorSuccess &&
+            parentRef && CFGetTypeID(parentRef) == AXUIElementGetTypeID()) {
+            AXUIElementRef next = (AXUIElementRef)parentRef;
+            CFRelease(cur);
+            cur = next;
+        } else {
+            if (parentRef) CFRelease(parentRef);
+            CFRelease(cur);
+            cur = NULL;
+            break;
+        }
+    }
+    if (cur) CFRelease(cur);
+
+    // Inside a web page, AXTextArea always represents <textarea> or contenteditable.
+    if (sawTextArea && t.inWebArea) {
+        t.inForm = true;
+    }
+
+    return t;
+}
+
+static bool sel_wake_browser_ax_once(AXUIElementRef appEl, int32_t pid) {
+    if (!appEl || pid <= 0) return false;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static int32_t seen[64] = {0};
+    static size_t cursor = 0;
+
+    pthread_mutex_lock(&mu);
+    for (size_t i = 0; i < 64; i++) {
+        if (seen[i] == pid) {
+            pthread_mutex_unlock(&mu);
+            return false;
+        }
+    }
+    seen[cursor] = pid;
+    cursor = (cursor + 1) % 64;
+    pthread_mutex_unlock(&mu);
+
+    // Wake lazy browser AX trees once per PID (never toggled repeatedly):
+    // set AXManualAccessibility where supported and AXEnhancedUserInterface if not already on.
+    bool woke = false;
+    if (AXUIElementSetAttributeValue(appEl, CFSTR("AXManualAccessibility"), kCFBooleanTrue) == kAXErrorSuccess) {
+        woke = true;
+    }
+
+    CFTypeRef curVal = NULL;
+    bool alreadyEnhanced = false;
+    if (AXUIElementCopyAttributeValue(appEl, CFSTR("AXEnhancedUserInterface"), &curVal) == kAXErrorSuccess && curVal) {
+        if (CFGetTypeID(curVal) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)curVal)) {
+            alreadyEnhanced = true;
+        }
+        CFRelease(curVal);
+    }
+    if (!alreadyEnhanced &&
+        AXUIElementSetAttributeValue(appEl, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue) == kAXErrorSuccess) {
+        woke = true;
+    }
+
+    return woke;
+}
+
 static dispatch_queue_t sel_ax_queue(void) {
     static dispatch_queue_t queue = nil;
     static dispatch_once_t onceToken;
@@ -490,21 +780,16 @@ static dispatch_queue_t sel_ax_queue(void) {
     return queue;
 }
 
-static AXUIElementRef sel_copy_focused_element(int32_t pid) {
+static AXUIElementRef sel_copy_focused_element_for_app(AXUIElementRef appEl, int32_t pid) {
     AXUIElementRef focused = NULL;
-    if (pid > 0) {
-        AXUIElementRef appEl = AXUIElementCreateApplication((pid_t)pid);
-        if (appEl) {
-            sel_apply_ax_timeout(appEl);
-            CFTypeRef ref = NULL;
-            if (AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute, &ref) == kAXErrorSuccess && ref) {
-                if (CFGetTypeID(ref) == AXUIElementGetTypeID()) {
-                    focused = (AXUIElementRef)ref;
-                } else {
-                    CFRelease(ref);
-                }
+    if (appEl) {
+        CFTypeRef ref = NULL;
+        if (AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute, &ref) == kAXErrorSuccess && ref) {
+            if (CFGetTypeID(ref) == AXUIElementGetTypeID()) {
+                focused = (AXUIElementRef)ref;
+            } else {
+                CFRelease(ref);
             }
-            CFRelease(appEl);
         }
     }
     if (!focused) {
@@ -534,50 +819,163 @@ static AXUIElementRef sel_copy_focused_element(int32_t pid) {
     return focused;
 }
 
-/// Returns JSON: {"text":"...","blocked":false,"skipCmdC":false,"role":"..."}
-char *doraemon_sel_inspect_ax_json(int32_t pid) {
+static AXUIElementRef sel_copy_hit_element(AXUIElementRef appEl, double x, double y) {
+    if (!appEl) return NULL;
+    AXUIElementRef hit = NULL;
+    AXError err = AXUIElementCopyElementAtPosition(appEl, (float)x, (float)y, &hit);
+    if (err != kAXErrorSuccess || !hit) {
+        if (hit) CFRelease(hit);
+        return NULL;
+    }
+    sel_apply_ax_timeout(hit);
+    return hit;
+}
+
+static bool sel_traits_are_decisive_for_browser(SelElementTraits focused, SelElementTraits downHit) {
+    return focused.inWebArea || downHit.inWebArea ||
+           focused.inForm || focused.inChrome || focused.isSecure ||
+           downHit.inForm || downHit.inChrome || downHit.isSecure;
+}
+
+typedef struct {
+    AXUIElementRef focused;
+    AXUIElementRef webArea;
+    SelElementTraits focusedTraits;
+    SelElementTraits downTraits;
+    SelElementTraits upTraits;
+} SelAxSnapshot;
+
+static void sel_release_ax_snapshot(SelAxSnapshot *snap) {
+    if (!snap) return;
+    if (snap->webArea) {
+        CFRelease(snap->webArea);
+        snap->webArea = NULL;
+    }
+    if (snap->focused) {
+        CFRelease(snap->focused);
+        snap->focused = NULL;
+    }
+}
+
+static void sel_capture_ax_snapshot(
+    AXUIElementRef appEl,
+    int32_t pid,
+    double down_x,
+    double down_y,
+    double up_x,
+    double up_y,
+    bool has_points,
+    bool same_point,
+    SelAxSnapshot *outSnap,
+    NSString **outRole
+) {
+    sel_release_ax_snapshot(outSnap);
+    *outSnap = (SelAxSnapshot){0};
+    if (outRole) *outRole = @"";
+
+    outSnap->focused = sel_copy_focused_element_for_app(appEl, pid);
+    if (outSnap->focused) {
+        outSnap->focusedTraits = sel_analyze_ax_element(outSnap->focused, &outSnap->webArea, outRole);
+    }
+    if (has_points && appEl) {
+        AXUIElementRef downHit = sel_copy_hit_element(appEl, down_x, down_y);
+        if (downHit) {
+            outSnap->downTraits = sel_analyze_ax_element(
+                downHit,
+                outSnap->webArea ? NULL : &outSnap->webArea,
+                NULL
+            );
+            CFRelease(downHit);
+        }
+        if (same_point) {
+            outSnap->upTraits = outSnap->downTraits;
+        } else {
+            AXUIElementRef upHit = sel_copy_hit_element(appEl, up_x, up_y);
+            if (upHit) {
+                outSnap->upTraits = sel_analyze_ax_element(upHit, NULL, NULL);
+                CFRelease(upHit);
+            }
+        }
+    }
+}
+
+/// Returns JSON with AX text, role, focused/downHit/upHit traits, and optional webAreaContainsDown.
+char *doraemon_sel_inspect_ax_json(
+    int32_t pid,
+    double down_x,
+    double down_y,
+    double up_x,
+    double up_y,
+    bool has_points,
+    bool wake_browser_ax
+) {
     @autoreleasepool {
         if (!AXIsProcessTrusted()) {
-            return sel_dup_nsstring_utf8(@"{\"text\":\"\",\"blocked\":false,\"skipCmdC\":false,\"trusted\":false}");
+            return sel_dup_nsstring_utf8(@"{\"text\":\"\",\"role\":\"\",\"trusted\":false}");
         }
 
-        AXUIElementRef focused = sel_copy_focused_element(pid);
+        AXUIElementRef appEl = pid > 0 ? AXUIElementCreateApplication((pid_t)pid) : NULL;
+        if (appEl) {
+            sel_apply_ax_timeout(appEl);
+        }
+
+        SelAxSnapshot snap = {0};
         NSString *role = @"";
-        NSString *subrole = @"";
-        NSString *selectedText = @"";
-        bool blocked = false;
-        bool skipCmdC = false;
+        bool samePoint = !has_points || (hypot(up_x - down_x, up_y - down_y) < 3.0);
 
-        if (focused) {
-            NSString *tmp = nil;
-            if (sel_copy_ax_string(focused, kAXRoleAttribute, &tmp) && tmp) role = tmp;
-            tmp = nil;
-            if (sel_copy_ax_string(focused, kAXSubroleAttribute, &tmp) && tmp) subrole = tmp;
+        sel_capture_ax_snapshot(
+            appEl, pid, down_x, down_y, up_x, up_y, has_points, samePoint, &snap, &role
+        );
 
-            if ([subrole isEqualToString:@"AXSecureTextField"] ||
-                [role isEqualToString:@"AXSecureTextField"]) {
-                blocked = true;
-                skipCmdC = true;
-            } else {
-                tmp = nil;
-                if (sel_copy_ax_string(focused, kAXSelectedTextAttribute, &tmp) && tmp) {
-                    selectedText = tmp;
-                }
-                if (selectedText.length == 0 && sel_is_non_text_chrome_role(role)) {
-                    skipCmdC = true;
+        if (wake_browser_ax && appEl &&
+            !sel_traits_are_decisive_for_browser(snap.focusedTraits, snap.downTraits)) {
+            if (sel_wake_browser_ax_once(appEl, pid)) {
+                for (int attempt = 0; attempt < 5; attempt++) {
+                    usleep(25000);
+                    sel_capture_ax_snapshot(
+                        appEl, pid, down_x, down_y, up_x, up_y, has_points, samePoint, &snap, &role
+                    );
+                    if (sel_traits_are_decisive_for_browser(snap.focusedTraits, snap.downTraits)) {
+                        break;
+                    }
                 }
             }
-            CFRelease(focused);
         }
 
-        // Also guard against password fields via IsSecureEventInputEnabled isn't reliable across browsers,
-        // but we avoid reading when AX explicitly reports secure subrole.
+        NSString *selectedText = @"";
+        bool anySecure = snap.focusedTraits.isSecure || snap.downTraits.isSecure || snap.upTraits.isSecure;
+        if (!anySecure) {
+            NSString *tmp = nil;
+            if (snap.focused && sel_copy_ax_string(snap.focused, kAXSelectedTextAttribute, &tmp) && tmp.length > 0) {
+                selectedText = tmp;
+            } else if (snap.webArea) {
+                tmp = nil;
+                if (sel_copy_ax_string(snap.webArea, kAXSelectedTextAttribute, &tmp) && tmp.length > 0) {
+                    selectedText = tmp;
+                }
+            }
+        }
+
+        id webAreaContainsDownVal = [NSNull null];
+        if (has_points && snap.webArea) {
+            CGRect webFrame = CGRectZero;
+            if (sel_ax_copy_frame(snap.webArea, &webFrame)) {
+                bool inside = CGRectContainsPoint(webFrame, CGPointMake(down_x, down_y));
+                webAreaContainsDownVal = @(inside);
+            }
+        }
+
+        sel_release_ax_snapshot(&snap);
+        if (appEl) CFRelease(appEl);
+
         NSDictionary *dict = @{
             @"text" : selectedText ?: @"",
             @"role" : role ?: @"",
-            @"blocked" : @(blocked),
-            @"skipCmdC" : @(skipCmdC),
             @"trusted" : @YES,
+            @"focused" : sel_traits_to_dict(snap.focusedTraits),
+            @"downHit" : sel_traits_to_dict(snap.downTraits),
+            @"upHit" : sel_traits_to_dict(snap.upTraits),
+            @"webAreaContainsDown" : webAreaContainsDownVal,
         };
         NSData *data = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
         if (!data) return NULL;
@@ -1075,22 +1473,7 @@ static bool sel_try_get_focused_window_frame(int32_t pid, CGRect *outRect) {
         if (CFGetTypeID(winRef) == AXUIElementGetTypeID()) {
             AXUIElementRef winEl = (AXUIElementRef)winRef;
             sel_apply_ax_timeout(winEl);
-            CFTypeRef posRef = NULL;
-            CFTypeRef sizeRef = NULL;
-            CGPoint pos = CGPointZero;
-            CGSize size = CGSizeZero;
-            bool gotPos = AXUIElementCopyAttributeValue(winEl, kAXPositionAttribute, &posRef) == kAXErrorSuccess
-                && posRef && CFGetTypeID(posRef) == AXValueGetTypeID()
-                && AXValueGetValue((AXValueRef)posRef, kAXValueTypeCGPoint, &pos);
-            bool gotSize = AXUIElementCopyAttributeValue(winEl, kAXSizeAttribute, &sizeRef) == kAXErrorSuccess
-                && sizeRef && CFGetTypeID(sizeRef) == AXValueGetTypeID()
-                && AXValueGetValue((AXValueRef)sizeRef, kAXValueTypeCGSize, &size);
-            if (posRef) CFRelease(posRef);
-            if (sizeRef) CFRelease(sizeRef);
-            if (gotPos && gotSize) {
-                *outRect = CGRectMake(pos.x, pos.y, size.width, size.height);
-                ok = true;
-            }
+            ok = sel_ax_copy_frame(winEl, outRect);
         }
         CFRelease(winRef);
     }
@@ -1273,16 +1656,19 @@ void doraemon_sel_start_mouse_monitor(DoraemonSelTriggerFn trigger_cb, DoraemonS
                 DoraemonSelTriggerFn cb = g_triggerCb;
                 if (!cb) return;
 
+                double downX = g_downX;
+                double downY = g_downY;
+                double upX = pt.x;
+                double upY = pt.y;
+                int32_t upPid = (int32_t)frontPid;
+                int32_t clicks = (int32_t)clickCount;
+
                 if (!isDragSelect || !AXIsProcessTrusted()) {
-                    cb(pt.x, pt.y, (int32_t)frontPid, (int32_t)clickCount);
+                    cb(downX, downY, upX, upY, upPid, clicks);
                     return;
                 }
 
                 // Ignore window move / resize drags off the main thread so slow AX apps never freeze the UI.
-                int32_t upPid = (int32_t)frontPid;
-                double upX = pt.x;
-                double upY = pt.y;
-                int32_t clicks = (int32_t)clickCount;
                 dispatch_async(sel_ax_queue(), ^{
                     if (atomic_load(&g_latestDownSeq) != seq) return;
                     if (g_axDownSeq == seq && g_axDownHasWinFrame) {
@@ -1297,7 +1683,7 @@ void doraemon_sel_start_mouse_monitor(DoraemonSelTriggerFn trigger_cb, DoraemonS
                         }
                     }
                     if (atomic_load(&g_latestDownSeq) == seq) {
-                        cb(upX, upY, upPid, clicks);
+                        cb(downX, downY, upX, upY, upPid, clicks);
                     }
                 });
             }

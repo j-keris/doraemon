@@ -39,7 +39,7 @@ export default function PaletteWindow() {
       <CommandPaletteContent
         mode="window"
         onClose={() => void hideWindow()}
-        className="w-full !bg-[var(--bg-glass)] backdrop-blur-xl"
+        className="max-h-full w-full !bg-[var(--bg-glass)] backdrop-blur-xl"
       />
       <ToastHost />
     </div>

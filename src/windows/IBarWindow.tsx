@@ -203,7 +203,7 @@ export default function IBarWindow() {
       <div
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
-        className={`clip-dock-animate relative flex h-[40px] w-full flex-col overflow-hidden border border-[var(--border-color)] bg-[var(--bg-glass)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-xl ${
+        className={`clip-dock-animate relative flex h-[40px] w-full flex-col overflow-hidden border border-[var(--border-color)] bg-[var(--bg-glass)] text-[var(--text-primary)] [box-shadow:var(--floating-panel-shadow)] backdrop-blur-xl ${
           isPill ? "rounded-full" : "rounded-xl"
         }`}
       >

@@ -253,6 +253,14 @@ export interface PlatformInfo {
   dataDir: string;
 }
 
+export interface SigningCertStatus {
+  name: string;
+  sha1: string;
+  validFrom: string;
+  validUntil: string;
+  status: "trusted" | "installed_untrusted" | "not_installed" | "not_required" | "unknown" | string;
+}
+
 export interface ClipboardItem {
   id: string;
   kind: "text" | "code" | "image" | "file" | string;

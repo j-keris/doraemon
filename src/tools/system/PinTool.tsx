@@ -359,7 +359,7 @@ export default function PinTool() {
                   : "border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--accent)]"
               }`}
             >
-              <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--accent)]">
+              <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--border-color)] bg-[var(--bg-chip)] text-[var(--text-primary)]">
                 <Pin className="h-5 w-5" />
               </div>
               <span className="text-[13px] font-semibold text-[var(--text-primary)]">
@@ -367,7 +367,7 @@ export default function PinTool() {
               </span>
               <span className="mt-1 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
                 或直接按{" "}
-                <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px]">
+                <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px]">
                   ⌘V
                 </kbd>{" "}
                 粘贴剪贴板图片立即贴图

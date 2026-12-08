@@ -34,6 +34,7 @@ import {
   Modal,
   NativeOnlyNotice,
   SectionCard,
+  SegmentedControl,
   Toggle,
   ToolShell,
   formatBytes,
@@ -637,7 +638,7 @@ const VirtualizedSyncLogs = memo(function VirtualizedSyncLogs({
     <div
       ref={scrollRef}
       onScroll={handleScroll}
-      className="max-h-[calc(100vh-300px)] min-h-[260px] overflow-y-auto"
+      className="min-h-0 flex-1 overflow-y-auto"
     >
       {virtualize ? (
         <div style={{ height: logs.length * LOG_ROW_HEIGHT, position: "relative" }}>
@@ -749,14 +750,14 @@ const VirtualizedTrashList = memo(function VirtualizedTrashList({
   );
 
   if (!virtualize) {
-    return <div>{visibleItems.map(renderRow)}</div>;
+    return <div className="min-h-0 flex-1 overflow-y-auto">{visibleItems.map(renderRow)}</div>;
   }
 
   return (
     <div
       ref={scrollRef}
       onScroll={handleScroll}
-      className="max-h-[calc(100vh-300px)] min-h-[260px] overflow-y-auto"
+      className="min-h-0 flex-1 overflow-y-auto"
     >
       <div style={{ height: items.length * TRASH_ROW_HEIGHT, position: "relative" }}>
         <div
@@ -1468,7 +1469,6 @@ export default function FileSyncTool() {
       title="Tailscale 文件同步"
       description="双 Mac 通过 Tailscale 加密内网点对点双向同步文件夹，支持三方 Diff、重命名零流量复用、冲突对比与安全回收站"
       fullHeight
-      flush
       actions={
         <>
           <Button
@@ -1492,162 +1492,116 @@ export default function FileSyncTool() {
         </>
       }
     >
-      <div className="flex h-full min-h-0 flex-col md:flex-row">
-        {/* Left macOS Vertical Navigation Sidebar */}
-        <aside className="flex w-full shrink-0 flex-col border-b border-[var(--border-color)] bg-[var(--bg-surface)]/60 p-3 md:h-full md:w-[176px] md:overflow-y-auto md:border-r md:border-b-0">
-          <nav
-            aria-label="文件同步功能分区"
-            className="flex gap-1 overflow-x-auto md:flex-col md:overflow-visible"
-          >
-            {TABS.map((t) => {
-              const Icon = t.icon;
-              const active = tab === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setTab(t.id)}
-                  className={`flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-[10px] px-2.5 py-2 text-left text-[12.5px] transition-colors md:w-full ${
-                    active
-                      ? "bg-[var(--bg-selected)] font-medium text-[var(--text-primary)]"
-                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <Icon
-                      className={`h-4 w-4 shrink-0 ${
-                        active ? "text-[var(--text-primary)]" : "opacity-75"
-                      }`}
-                    />
-                    <span className="truncate">{t.label}</span>
-                  </span>
-                  <span className="flex shrink-0 items-center gap-1.5">
-                    {t.warn && (
-                      <span
-                        className="h-1.5 w-1.5 rounded-full bg-amber-500"
-                        title="存在待处理同步冲突"
-                      />
-                    )}
-                    {typeof t.count === "number" && (
-                      <span
-                        className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none ${
-                          active
-                            ? "bg-[var(--accent)]/15 text-[var(--accent-text)]"
-                            : "bg-[var(--bg-chip)] text-[var(--text-muted)]"
-                        }`}
-                      >
-                        {t.count}
-                      </span>
-                    )}
-                  </span>
-                </button>
-              );
-            })}
-          </nav>
-
-          <div className="mt-auto hidden border-t border-[var(--border-subtle)] pt-3 md:block">
-            <div className="flex items-center gap-2 px-1 text-[11px] text-[var(--text-muted)]">
-              <span
-                className={`h-2 w-2 shrink-0 rounded-full ${
+      <div className="flex h-full min-h-0 flex-col gap-3">
+        {/* Compact Service Status Strip */}
+        <div className="shrink-0 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-4 py-2.5 [box-shadow:var(--card-shadow)]">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+              <div
+                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border ${
                   tsStatus?.serverListening
-                    ? "bg-emerald-500"
-                    : tsStatus?.running
-                      ? "bg-amber-500"
-                      : "bg-[var(--text-muted)]/50"
+                    ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                    : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)]"
                 }`}
-              />
-              <span className="truncate">
-                {tsStatus?.serverListening
-                  ? "服务监听中"
-                  : tsStatus?.running
-                    ? "Tailscale 在线"
-                    : "Tailscale 未连接"}
-              </span>
+              >
+                {tsStatus?.running ? (
+                  <Wifi className="h-4 w-4" />
+                ) : (
+                  <WifiOff className="h-4 w-4" />
+                )}
+              </div>
+              <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                  {syncSettings.deviceName || tsStatus?.selfHostName || "本机 Mac"}
+                </span>
+                {tsStatus?.running ? (
+                  <Badge tone="green">Tailscale 在线</Badge>
+                ) : tsStatus?.installed === false ? (
+                  <Badge tone="red">未安装 Tailscale</Badge>
+                ) : (
+                  <Badge tone="amber">Tailscale 未连接</Badge>
+                )}
+                {tsStatus?.serverListening ? (
+                  <Badge tone="blue">监听 {tsStatus.serverBindAddr}</Badge>
+                ) : syncSettings.enabled ? (
+                  <Badge tone="amber">等待监听</Badge>
+                ) : (
+                  <Badge tone="neutral">服务已关闭</Badge>
+                )}
+                <span className="text-[11.5px] text-[var(--text-muted)]">
+                  {preferredIp ? (
+                    <>
+                      IP{" "}
+                      <code className="font-mono text-[var(--text-secondary)]">{preferredIp}</code>
+                      {tsStatus?.selfDnsName ? ` (${tsStatus.selfDnsName})` : ""}
+                    </>
+                  ) : (
+                    tsStatus?.error || "仅绑定 Tailscale 网卡 IP，不会暴露到局域网或公网"
+                  )}
+                </span>
+                {preferredIp && <CopyButton text={preferredIp} label="复制 IP" size="xs" />}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2.5">
+              {syncSettings.enabled && !tsStatus?.serverListening && (
+                <Button size="xs" variant="secondary" onClick={() => void handleRestartServer()}>
+                  重试绑定
+                </Button>
+              )}
+              <div className="flex items-center gap-2">
+                <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                  同步服务
+                </span>
+                <Toggle
+                  size="sm"
+                  label="启用 Tailscale 同步服务"
+                  checked={syncSettings.enabled}
+                  onChange={(v) => void handleToggleService(v)}
+                />
+              </div>
             </div>
           </div>
-        </aside>
 
-        {/* Right Full-Height Independently Scrollable Workspace */}
-        <div className="min-w-0 flex-1 overflow-y-auto px-5 py-4">
-          <div className="space-y-4">
-            {/* Service Status Banner */}
-            <SectionCard>
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div className="flex min-w-0 items-center gap-3">
-                  <div
-                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
-                      tsStatus?.serverListening
-                        ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
-                        : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-muted)]"
-                    }`}
-                  >
-                    {tsStatus?.running ? (
-                      <Wifi className="h-5 w-5" />
-                    ) : (
-                      <WifiOff className="h-5 w-5" />
-                    )}
-                  </div>
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                        {syncSettings.deviceName || tsStatus?.selfHostName || "本机 Mac"}
-                      </span>
-                      {tsStatus?.running ? (
-                        <Badge tone="green">Tailscale 在线</Badge>
-                      ) : tsStatus?.installed === false ? (
-                        <Badge tone="red">未安装 Tailscale</Badge>
-                      ) : (
-                        <Badge tone="amber">Tailscale 未连接</Badge>
-                      )}
-                      {tsStatus?.serverListening ? (
-                        <Badge tone="blue">监听 {tsStatus.serverBindAddr}</Badge>
-                      ) : syncSettings.enabled ? (
-                        <Badge tone="amber">等待监听</Badge>
-                      ) : (
-                        <Badge tone="neutral">服务已关闭</Badge>
-                      )}
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
-                      <span>
-                        {preferredIp ? (
-                          <>
-                            本机 IP：<code className="font-mono text-[var(--text-secondary)]">{preferredIp}</code>
-                            {tsStatus?.selfDnsName ? ` (${tsStatus.selfDnsName})` : ""}
-                          </>
-                        ) : (
-                          tsStatus?.error || "仅绑定 Tailscale 网卡 IP，不会暴露到局域网或公网"
-                        )}
-                      </span>
-                      {preferredIp && <CopyButton text={preferredIp} label="复制 IP" size="xs" />}
-                    </div>
-                  </div>
-                </div>
+          {tsStatus?.serverError && syncSettings.enabled && (
+            <AlertBanner tone="warning" className="mt-2.5">
+              {tsStatus.serverError}
+            </AlertBanner>
+          )}
+        </div>
 
-                <div className="flex shrink-0 items-center gap-3">
-                  {syncSettings.enabled && !tsStatus?.serverListening && (
-                    <Button size="xs" variant="secondary" onClick={() => void handleRestartServer()}>
-                      重试绑定
-                    </Button>
-                  )}
-                  <div className="flex items-center gap-2">
-                    <span className="text-[12px] font-medium text-[var(--text-secondary)]">
-                      同步服务
+        {/* Horizontal Tab Navigation */}
+        <div className="flex shrink-0 items-center justify-between gap-3">
+          <SegmentedControl<SyncTab>
+            size="sm"
+            ariaLabel="文件同步功能分区"
+            value={tab}
+            onChange={setTab}
+            options={TABS.map((t) => {
+              const Icon = t.icon;
+              const active = tab === t.id;
+              return {
+                value: t.id,
+                label: t.label,
+                icon: <Icon className="h-3.5 w-3.5" />,
+                warn: t.warn,
+                warnTitle: t.warn ? "存在待处理同步冲突" : undefined,
+                badge:
+                  typeof t.count === "number" ? (
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none ${
+                        active
+                          ? "bg-[var(--accent)]/15 text-[var(--accent-text)]"
+                          : "bg-[var(--bg-chip)] text-[var(--text-muted)]"
+                      }`}
+                    >
+                      {t.count}
                     </span>
-                    <Toggle
-                      label="启用 Tailscale 同步服务"
-                      checked={syncSettings.enabled}
-                      onChange={(v) => void handleToggleService(v)}
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {tsStatus?.serverError && syncSettings.enabled && (
-                <AlertBanner tone="warning" className="mt-3">
-                  {tsStatus.serverError}
-                </AlertBanner>
-              )}
-            </SectionCard>
+                  ) : undefined,
+              };
+            })}
+          />
+        </div>
 
         {/* Dry-Run Preview Modal */}
         <Modal
@@ -1726,7 +1680,7 @@ export default function FileSyncTool() {
                         e.target.value as "keep_both" | "prefer_local" | "prefer_remote",
                       )
                     }
-                    className="h-8 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] pl-2.5 pr-7 text-[11.5px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)]"
+                    className="h-8 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] pl-3 pr-8 text-[11.5px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)]"
                   >
                     <option value="keep_both">保留双份（冲突副本，推荐）</option>
                     <option value="prefer_local">以本机为准（覆盖对端，旧版入回收站）</option>
@@ -1783,9 +1737,11 @@ export default function FileSyncTool() {
           )}
         </Modal>
 
-        {/* TAB 1: Folders */}
-        {tab === "folders" && (
-          <div className="space-y-4">
+        {/* Full-Height Tab Workspace */}
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {/* TAB 1: Folders */}
+          {tab === "folders" && (
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-0.5">
             {/* Auto-discovered unbound folders from paired Macs */}
             {remoteOffers.length > 0 && (
               <SectionCard title="发现来自对端的待绑定目录">
@@ -1856,7 +1812,7 @@ export default function FileSyncTool() {
                     <select
                       value={formPeerId}
                       onChange={(e) => setFormPeerId(e.target.value)}
-                      className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-2.5 pr-7 text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
+                      className="h-8 w-full rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-3 pr-8 text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                     >
                       {peers.map((p) => (
                         <option key={p.id} value={p.id}>
@@ -1919,7 +1875,7 @@ export default function FileSyncTool() {
                     <select
                       value={formMode}
                       onChange={(e) => setFormMode(e.target.value)}
-                      className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-2.5 pr-7 text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
+                      className="h-8 w-full rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-3 pr-8 text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                     >
                       {MODE_OPTIONS.map((o) => (
                         <option key={o.value} value={o.value}>
@@ -1936,7 +1892,7 @@ export default function FileSyncTool() {
                     <select
                       value={formConflict}
                       onChange={(e) => setFormConflict(e.target.value)}
-                      className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-2.5 pr-7 text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
+                      className="h-8 w-full rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-3 pr-8 text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                     >
                       {CONFLICT_OPTIONS.map((o) => (
                         <option key={o.value} value={o.value}>
@@ -1953,7 +1909,7 @@ export default function FileSyncTool() {
                     <select
                       value={formInterval}
                       onChange={(e) => setFormInterval(Number(e.target.value))}
-                      className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-2.5 pr-7 text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
+                      className="h-8 w-full rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-3 pr-8 text-[12px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                     >
                       {INTERVAL_OPTIONS.map((o) => (
                         <option key={o.value} value={o.value}>
@@ -2255,7 +2211,7 @@ export default function FileSyncTool() {
                           <button
                             type="button"
                             onClick={() => setTab("conflicts")}
-                            className="mt-2.5 flex w-full cursor-pointer items-center justify-between rounded-full border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-[11.5px] font-medium text-amber-800 transition-colors hover:bg-amber-500/16 dark:text-amber-200"
+                            className="mt-2.5 flex w-full cursor-pointer items-center justify-between rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-[11.5px] font-medium text-amber-800 transition-colors hover:bg-amber-500/16 dark:text-amber-200"
                           >
                             <span>存在 {f.conflictCount} 个冲突副本等待确认</span>
                             <span>前往对比解决 →</span>
@@ -2272,7 +2228,7 @@ export default function FileSyncTool() {
 
         {/* TAB 2: Peers & Pairing */}
         {tab === "peers" && (
-          <div className="space-y-4">
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-0.5">
             {/* Pairing Code Generator */}
             <SectionCard
               title="方式一：在本机生成一次性配对码（供另一台 Mac 输入）"
@@ -2556,9 +2512,14 @@ export default function FileSyncTool() {
 
         {/* TAB 3: Conflicts */}
         {tab === "conflicts" && (
-          <SectionCard title="同步冲突处理">
+          <SectionCard
+            title="同步冲突处理"
+            className="flex min-h-0 flex-1 flex-col"
+            bodyClassName="flex min-h-0 flex-1 flex-col overflow-y-auto"
+          >
             {conflicts.length === 0 ? (
               <EmptyState
+                className="flex-1"
                 icon={<CheckCircle2 className="h-5 w-5 text-emerald-500" />}
                 title="没有待处理的同步冲突"
                 description="双端同时修改同一文件时，默认会保留双份副本并在此提供文本 Diff 对比与一键裁决。"
@@ -2645,6 +2606,8 @@ export default function FileSyncTool() {
         {tab === "trash" && (
           <SectionCard
             title="安全回收站（存放于应用数据目录，不污染同步文件夹）"
+            className="flex min-h-0 flex-1 flex-col"
+            bodyClassName="flex min-h-0 flex-1 flex-col overflow-hidden"
             extra={
               trashItems.length > 0 ? (
                 <Button size="xs" variant="danger" onClick={() => void handlePurgeTrash()}>
@@ -2656,13 +2619,14 @@ export default function FileSyncTool() {
           >
             {trashItems.length === 0 ? (
               <EmptyState
+                className="flex-1"
                 icon={<Trash2 className="h-5 w-5" />}
                 title="回收站为空"
                 description={`同步触发的删除与覆盖旧版都会自动备份到这里，默认保留 ${syncSettings.trashRetentionDays} 天（上限 ${syncSettings.trashMaxMb} MB）。`}
               />
             ) : (
-              <div className="overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
-                <div className="flex items-center justify-between border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/80 px-3.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
+                <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/80 px-3.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
                   <span>备份文件</span>
                   <span>操作</span>
                 </div>
@@ -2676,11 +2640,13 @@ export default function FileSyncTool() {
         {tab === "logs" && (
           <SectionCard
             title="最近同步活动日志"
+            className="flex min-h-0 flex-1 flex-col"
+            bodyClassName="flex min-h-0 flex-1 flex-col overflow-hidden"
             extra={
               <select
                 value={logFolderFilter}
                 onChange={(e) => setLogFolderFilter(e.target.value)}
-                className="h-7 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-2.5 pr-7 text-[11.5px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
+                className="h-7 rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] pl-3 pr-8 text-[11.5px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
               >
                 <option value="all">全部目录</option>
                 {folders.map((f) => (
@@ -2694,13 +2660,14 @@ export default function FileSyncTool() {
             {filteredLogs.length === 0 ? (
               <EmptyState
                 compact
+                className="flex-1"
                 icon={<FolderSync className="h-5 w-5" />}
                 title="暂无同步日志"
                 description="执行一次目录同步后，文件传输与变更记录将显示在这里。"
               />
             ) : (
-              <div className="overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
-                <div className="flex items-center justify-between border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/80 px-3 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
+                <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/80 px-3 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
                   <span>操作与路径</span>
                   <span>大小与时间</span>
                 </div>
@@ -2712,8 +2679,9 @@ export default function FileSyncTool() {
 
         {/* TAB 6: Guard & Global Settings */}
         {tab === "settings" && (
-          <SectionCard
-            title="服务与数据保护参数"
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-0.5">
+            <SectionCard
+              title="服务与数据保护参数"
             extra={
               <Button
                 size="xs"
@@ -2806,9 +2774,9 @@ export default function FileSyncTool() {
               设备 ID：<code className="font-mono">{syncSettings.deviceId || "自动生成"}</code> ·
               当单次同步拟删除文件数和占比同时超过阈值时，自动暂停并要求手动放行，防止外置盘掉盘或误清空拖垮对端。
             </p>
-          </SectionCard>
-        )}
+            </SectionCard>
           </div>
+        )}
         </div>
       </div>
     </ToolShell>

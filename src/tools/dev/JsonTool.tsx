@@ -534,7 +534,7 @@ export default function JsonTool() {
     >
       <div className="flex h-full flex-col gap-3 overflow-hidden">
         {/* JSONPath bar + validation status */}
-        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2 [box-shadow:var(--card-shadow)] transition-[border-color,box-shadow] duration-150 hover:border-[var(--border-strong)] focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
+        <div className="flex flex-wrap items-center gap-2 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-4 py-2 [box-shadow:var(--card-shadow)] transition-[border-color,box-shadow] duration-150 hover:border-[var(--border-strong)] focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
           <div className="flex min-w-[240px] flex-1 items-center gap-2">
             <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
             <input

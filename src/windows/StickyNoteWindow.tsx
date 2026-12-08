@@ -275,15 +275,16 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
   };
 
   return (
-    <div
-      style={{
-        backgroundColor: palette.bg,
-        borderColor: palette.border,
-        color: palette.text,
-        opacity,
-      }}
-      className="flex h-screen w-screen flex-col overflow-hidden rounded-2xl border shadow-[0_14px_34px_-10px_rgba(0,0,0,0.16)] transition-colors"
-    >
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-transparent px-2.5 pt-2 pb-3">
+      <div
+        style={{
+          backgroundColor: palette.bg,
+          borderColor: palette.border,
+          color: palette.text,
+          opacity,
+        }}
+        className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[20px] border [box-shadow:var(--floating-panel-shadow)] transition-colors"
+      >
       {/* Frameless drag header (single-click only so double-click never maximizes) */}
       <div
         onMouseDown={handleHeaderMouseDown}
@@ -386,6 +387,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
         <span className={saveError ? "font-medium text-rose-700" : "opacity-55"}>
           {saving ? "保存中…" : saveError ? "保存失败" : `${Math.round(opacity * 100)}% · 已保存`}
         </span>
+      </div>
       </div>
     </div>
   );

@@ -878,7 +878,7 @@ export default function TranslatorTool() {
             <div className="space-y-4 text-[12px]">
               <p className="leading-relaxed text-[var(--text-secondary)]">
                 在 Chrome / Arc / Edge / Brave 中安装配套扩展后，按全局{" "}
-                <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+                <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
                   {screenTranslateShortcut || "⌘⌥T"}
                 </kbd>{" "}
                 将直接对当前网页做 <strong className="text-[var(--text-primary)]">DOM 原位双语 / 替换翻译</strong>
@@ -954,7 +954,7 @@ export default function TranslatorTool() {
                   <div className="font-medium text-[var(--text-primary)]">3. 右键 / 快捷键翻译</div>
                   <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
                     网页右键点「翻译为中文」或按{" "}
-                    <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-primary)]">
+                    <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-primary)]">
                       ⌘⌥T
                     </kbd>{" "}
                     即刻翻译；日后升级软件会自动同步该目录
@@ -1341,7 +1341,7 @@ export default function TranslatorTool() {
                 <Languages className="h-3.5 w-3.5" />
               )}
               翻译
-              <kbd className="ml-0.5 rounded-[5px] bg-white/18 px-1.5 py-0.5 font-mono text-[10px] leading-none">
+              <kbd className="ml-0.5 rounded-full bg-white/18 px-1.5 py-0.5 font-mono text-[10px] leading-none">
                 ⌘↵
               </kbd>
             </Button>

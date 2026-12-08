@@ -771,11 +771,11 @@ const OtpAccountCard = React.memo(function OtpAccountCard({
                     className="h-40 w-40 object-contain"
                   />
                 ) : (
-                  <div className="flex h-40 w-40 items-center justify-center text-[11px] text-slate-400">
+                  <div className="flex h-40 w-40 items-center justify-center text-[11px] text-neutral-400">
                     生成中...
                   </div>
                 )}
-                <span className="mt-1.5 text-[10.5px] text-slate-500">可供其他验证器扫码导入</span>
+                <span className="mt-1.5 text-[10.5px] text-neutral-500">可供其他验证器扫码导入</span>
               </div>
             )}
           </div>

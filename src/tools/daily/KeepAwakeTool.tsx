@@ -416,7 +416,7 @@ export default function KeepAwakeTool() {
             <button
               type="button"
               onClick={() => handleDisplayMode(true)}
-              className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3.5 text-left transition ${
+              className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 text-left transition ${
                 preventDisplay
                   ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
                   : "border-[var(--border-color)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
@@ -444,7 +444,7 @@ export default function KeepAwakeTool() {
             <button
               type="button"
               onClick={() => handleDisplayMode(false)}
-              className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3.5 text-left transition ${
+              className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 text-left transition ${
                 !preventDisplay
                   ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
                   : "border-[var(--border-color)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"

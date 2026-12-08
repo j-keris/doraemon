@@ -36,6 +36,7 @@ import type {
   RenamePair,
   ScreenRegion,
   SelectableAppInfo,
+  SigningCertStatus,
   SnippetInput,
   SnippetItem,
   StartRecordingRequest,
@@ -188,6 +189,10 @@ export const api = {
   openPermissionsPage: (
     kind?: "screen_recording" | "accessibility" | "input_monitoring" | "notifications",
   ) => invoke<void>("open_permissions_page", { kind: kind ?? null }),
+  getSigningCertStatus: () => invoke<SigningCertStatus>("get_signing_cert_status"),
+  exportSigningCert: (path: string) => invoke<string>("export_signing_cert", { path }),
+  openSigningCertInKeychain: (openCert = true) =>
+    invoke<string>("open_signing_cert_in_keychain", { openCert }),
   applyWindowPreset: (preset: string) => invoke<string>("apply_window_preset", { preset }),
   showMainWindow: (toolId?: string | null) => invoke<void>("show_main_window", { toolId: toolId ?? null }),
   togglePaletteWindow: () => invoke<void>("toggle_palette_window"),
@@ -494,6 +499,7 @@ export const api = {
     }),
   cancelAiStream: (requestId: string) => invoke<boolean>("cancel_ai_stream", { requestId }),
   getAiPopupState: () => invoke<AiPopupOpenedPayload | null>("get_ai_popup_state"),
+  revealAiPopup: (seq: number) => invoke<boolean>("reveal_ai_popup", { seq }),
   openAiPopupWithText: (params: {
     text: string;
     action?: string | null;

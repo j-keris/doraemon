@@ -559,7 +559,7 @@ export default function RegexTesterTool() {
         {/* Compact Pattern input + flags + presets */}
         <div className="shrink-0 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2.5 [box-shadow:var(--card-shadow)]">
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex h-9 min-w-[240px] flex-1 items-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 transition-[border-color,box-shadow,background-color] duration-150 hover:border-[var(--border-strong)] focus-within:border-[var(--accent)] focus-within:bg-[var(--bg-surface)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
+            <div className="flex h-9 min-w-[240px] flex-1 items-center rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3.5 transition-[border-color,box-shadow,background-color] duration-150 hover:border-[var(--border-strong)] focus-within:border-[var(--accent)] focus-within:bg-[var(--bg-surface)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)]">
               <span className="select-none font-mono text-[14px] text-[var(--text-muted)]">/</span>
               <input
                 type="text"

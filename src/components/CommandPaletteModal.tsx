@@ -594,7 +594,9 @@ export function CommandPaletteContent({
   return (
     <div
       onKeyDown={handleKeyDown}
-      className={`quick-runner-animate flex flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] ${className}`}
+      className={`quick-runner-animate flex flex-col overflow-hidden rounded-[20px] border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] ${
+        isWindow ? "[box-shadow:var(--floating-panel-shadow)]" : "[box-shadow:var(--panel-shadow)]"
+      } ${className}`}
     >
       {/* Search bar */}
       <div
@@ -729,20 +731,20 @@ export function CommandPaletteContent({
       <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-4 py-2 text-[11px] text-[var(--text-muted)]">
         <div className="flex items-center gap-3">
           <span>
-            <kbd className="rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px]">
+            <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px]">
               ↑↓
             </kbd>{" "}
             选择
           </span>
           <span>
-            <kbd className="rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px]">
+            <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px]">
               ↵
             </kbd>{" "}
             执行 / 复制
           </span>
           {isTauri() && (
             <span>
-              <kbd className="rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px]">
+              <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px]">
                 ⇧↵
               </kbd>{" "}
               纯文本复制

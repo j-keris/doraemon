@@ -1662,7 +1662,7 @@ pub async fn create_pin_window(
             .always_on_top(true)
             .skip_taskbar(true)
             .resizable(true)
-            .shadow(true)
+            .shadow(false)
             .build()
             .map_err(|e| format!("创建贴图窗口失败: {e}"))?;
 

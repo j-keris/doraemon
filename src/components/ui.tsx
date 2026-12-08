@@ -1018,7 +1018,7 @@ export function Popover({
               left: coords ? `${coords.left}px` : "-9999px",
               visibility: coords ? "visible" : "hidden",
             }}
-            className={`popover-animate fixed z-[45] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--panel-shadow)] ${widthClass}`}
+            className={`popover-animate fixed z-[45] max-w-[calc(100vw-24px)] overflow-hidden rounded-[20px] border border-[var(--border-color)] bg-[var(--bg-surface)] [box-shadow:var(--panel-shadow)] ${widthClass}`}
           >
             {(title || headerExtra) && (
               <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-2.5">

@@ -377,6 +377,7 @@ pub async fn open_sticky_note_window(
             .decorations(false)
             .transparent(true)
             .always_on_top(true)
+            .shadow(false)
             .build()
             .map(|_| ())
             .map_err(|e| format!("创建便签窗口失败: {e}"))

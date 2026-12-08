@@ -5,7 +5,8 @@ use crate::commands::capture::{
 use crate::db::{command_exists, AppState};
 use crate::models::{
     AppSettings, CaptureRect, CaptureSnapshot, ColorHistoryItem, HostsProfile,
-    MenubarStatusSnapshot, PermissionStatus, PlatformInfo, SnippetItem, StickyNote,
+    MenubarStatusSnapshot, PermissionStatus, PlatformInfo, SigningCertStatus, SnippetItem,
+    StickyNote,
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -82,6 +83,13 @@ const ALLOWED_TEXT_EXPORT_EXTENSIONS: &[&str] = &[
     "json", "svg", "txt", "md", "patch", "csv", "yaml", "yml", "toml", "ts", "css", "html", "xml",
     "ovpn", "log",
 ];
+const SIGNING_CERT_NAME: &str = "DevDeck Code Signing";
+const SIGNING_CERT_SHA1: &str = "C94602CFC24D7184971E86F563F701F9145435DF";
+const SIGNING_CERT_VALID_FROM: &str = "2026-12-03";
+const SIGNING_CERT_VALID_UNTIL: &str = "2036-11-30";
+const SIGNING_CERT_FILENAME: &str = "DevDeck-Code-Signing.cer";
+const SIGNING_CERT_BYTES: &[u8] = include_bytes!("../../../docs/DevDeck-Code-Signing.cer");
+const ALLOWED_CERT_EXPORT_EXTENSIONS: &[&str] = &["cer", "crt", "der"];
 
 #[cfg(target_os = "macos")]
 fn record_external_frontmost_pid(slot: &AtomicI32) {
@@ -518,6 +526,11 @@ fn configure_mac_menubar_window(win: &tauri::WebviewWindow) {
             let send_behavior: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) =
                 std::mem::transmute(objc_msgSend as *const ());
             send_behavior(ns_win, sel_behavior, COLLECTION_BEHAVIOR);
+
+            let sel_shadow = sel_registerName(c"setHasShadow:".as_ptr());
+            let send_shadow: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
+                std::mem::transmute(objc_msgSend as *const ());
+            send_shadow(ns_win, sel_shadow, 0);
             objc_autoreleasePoolPop(pool);
         }
     });
@@ -842,7 +855,7 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
     .always_on_top(true)
     .skip_taskbar(true)
     .resizable(false)
-    .shadow(true)
+    .shadow(false)
     .focused(true)
     .build()
     .map_err(|e| format!("创建命令面板窗口失败: {e}"))?;
@@ -1713,6 +1726,208 @@ pub fn open_permission_settings(kind: String) -> Result<(), String> {
     {
         let _ = kind;
         Err("仅 macOS 支持跳转到系统隐私权限设置".to_string())
+    }
+}
+
+fn write_signing_cert_atomic(target: &std::path::Path) -> Result<String, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err("拒绝覆盖符号链接目标文件".to_string());
+        }
+        if meta.is_dir() {
+            return Err("保存路径不能是目录".to_string());
+        }
+    }
+
+    if target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .is_none()
+    {
+        return Err("保存路径缺少有效文件名".to_string());
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "保存路径缺少有效父目录".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+
+    let tmp_path = parent.join(format!(".doraemon.cert.tmp.{}", uuid::Uuid::new_v4()));
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("创建临时证书文件失败: {e}"))?;
+        if let Err(e) = file
+            .write_all(SIGNING_CERT_BYTES)
+            .and_then(|_| file.sync_all())
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("写入公钥证书失败: {e}"));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("保存公钥证书失败: {e}"));
+    }
+
+    Ok(target.to_string_lossy().to_string())
+}
+
+fn export_signing_cert_sync(path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("保存路径不能为空".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("保存路径包含非法 NUL 字节".to_string());
+    }
+
+    let target = std::path::PathBuf::from(trimmed);
+    if target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("保存路径不允许包含 `..` 上级目录跳转".to_string());
+    }
+
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .ok_or_else(|| "保存路径缺少允许的证书扩展名".to_string())?;
+    if !ALLOWED_CERT_EXPORT_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(format!(
+            "不支持的证书文件扩展名 `.{ext}`（仅允许: {}）",
+            ALLOWED_CERT_EXPORT_EXTENSIONS.join(", ")
+        ));
+    }
+
+    write_signing_cert_atomic(&target)
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_signing_cert_status() -> String {
+    let tmp_path = std::env::temp_dir().join(format!(
+        "doraemon-cert-probe-{}.cer",
+        uuid::Uuid::new_v4()
+    ));
+    let trusted = if write_signing_cert_atomic(&tmp_path).is_ok() {
+        let ok = Command::new("/usr/bin/security")
+            .args(["verify-cert", "-c"])
+            .arg(&tmp_path)
+            .args(["-p", "codeSign", "-L", "-l"])
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        let _ = std::fs::remove_file(&tmp_path);
+        ok
+    } else {
+        false
+    };
+
+    if trusted {
+        return "trusted".to_string();
+    }
+
+    let installed = Command::new("/usr/bin/security")
+        .args(["find-certificate", "-a", "-Z", "-c", SIGNING_CERT_NAME])
+        .output()
+        .map(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .to_ascii_uppercase()
+                    .contains(SIGNING_CERT_SHA1)
+        })
+        .unwrap_or(false);
+
+    if installed {
+        "installed_untrusted".to_string()
+    } else {
+        "not_installed".to_string()
+    }
+}
+
+#[tauri::command]
+pub async fn get_signing_cert_status() -> Result<SigningCertStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        let status = probe_macos_signing_cert_status();
+
+        #[cfg(not(target_os = "macos"))]
+        let status = "not_required".to_string();
+
+        SigningCertStatus {
+            name: SIGNING_CERT_NAME.to_string(),
+            sha1: SIGNING_CERT_SHA1.to_string(),
+            valid_from: SIGNING_CERT_VALID_FROM.to_string(),
+            valid_until: SIGNING_CERT_VALID_UNTIL.to_string(),
+            status,
+        }
+    })
+    .await
+    .map_err(|e| format!("检测签名证书状态失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn export_signing_cert(window: WebviewWindow, path: String) -> Result<String, String> {
+    ensure_main_window(&window)?;
+    tokio::task::spawn_blocking(move || export_signing_cert_sync(&path))
+        .await
+        .map_err(|e| format!("导出公钥证书任务异常中断: {e}"))?
+}
+
+#[tauri::command]
+pub async fn open_signing_cert_in_keychain(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    open_cert: Option<bool>,
+) -> Result<String, String> {
+    ensure_main_window(&window)?;
+    #[cfg(target_os = "macos")]
+    {
+        let data_dir = state.db.data_dir.clone();
+        let should_open_cert = open_cert.unwrap_or(true);
+        tokio::task::spawn_blocking(move || {
+            if !should_open_cert {
+                Command::new("/usr/bin/open")
+                    .args(["-b", "com.apple.keychainaccess"])
+                    .spawn()
+                    .map_err(|e| format!("打开钥匙串访问失败: {e}"))?;
+                return Ok(String::new());
+            }
+
+            let cert_path = data_dir.join(SIGNING_CERT_FILENAME);
+            let saved = write_signing_cert_atomic(&cert_path)?;
+            let launched = Command::new("/usr/bin/open")
+                .args(["-b", "com.apple.keychainaccess"])
+                .arg(&cert_path)
+                .spawn();
+            if launched.is_err() {
+                Command::new("/usr/bin/open")
+                    .arg(&cert_path)
+                    .spawn()
+                    .map_err(|e| format!("打开公钥证书失败: {e}"))?;
+            }
+            Ok(saved)
+        })
+        .await
+        .map_err(|e| format!("打开钥匙串任务异常中断: {e}"))?
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (state, open_cert);
+        Err("仅 macOS 支持通过钥匙串访问导入证书".to_string())
     }
 }
 
@@ -3495,5 +3710,86 @@ mod tests {
                 "window label `{label}` created at {site} is NOT covered by capabilities/default.json windows={patterns:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_export_signing_cert_sync_valid_and_guardrails() {
+        let dir = std::env::temp_dir().join(format!(
+            "doraemon-cert-export-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let ok_path = dir.join("DevDeck-Code-Signing.cer");
+        let saved = export_signing_cert_sync(ok_path.to_str().unwrap())
+            .expect("export valid .cer should succeed");
+        assert_eq!(saved, ok_path.to_string_lossy());
+        let written = std::fs::read(&ok_path).expect("read exported cert");
+        assert_eq!(written, SIGNING_CERT_BYTES);
+        assert!(written.len() > 100);
+
+        // Reject parent traversal
+        let traversal = dir.join("..").join("evil.cer");
+        assert!(export_signing_cert_sync(traversal.to_str().unwrap()).is_err());
+
+        // Reject non-cert extension
+        let bad_ext = dir.join("cert.sh");
+        assert!(export_signing_cert_sync(bad_ext.to_str().unwrap()).is_err());
+
+        // Reject symlink overwrite
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("link.cer");
+            std::os::unix::fs::symlink(&ok_path, &link_path).expect("create symlink");
+            assert!(export_signing_cert_sync(link_path.to_str().unwrap()).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_transparent_windows_disable_native_shadow() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let needle = concat!("WebviewWindowBuilder::", "new(");
+        let mut transparent_sites = 0usize;
+
+        for entry in walkdir::WalkDir::new(manifest_dir.join("src"))
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if entry.path().extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(entry.path()).expect("read rs source");
+            let rel = entry
+                .path()
+                .strip_prefix(manifest_dir)
+                .unwrap_or(entry.path())
+                .display()
+                .to_string();
+            let mut offset = 0usize;
+            while let Some(pos) = src[offset..].find(needle) {
+                let call_idx = offset + pos;
+                let line_no = src[..call_idx].bytes().filter(|&b| b == b'\n').count() + 1;
+                let end = src[call_idx..]
+                    .find(".build()")
+                    .map(|i| call_idx + i + ".build()".len())
+                    .unwrap_or_else(|| (call_idx + 800).min(src.len()));
+                let chain = &src[call_idx..end];
+                if chain.contains(".transparent(true)") {
+                    transparent_sites += 1;
+                    assert!(
+                        chain.contains(".shadow(false)") && !chain.contains(".shadow(true)"),
+                        "transparent window builder at {rel}:{line_no} must set `.shadow(false)` to prevent macOS 1px black contour artifacts"
+                    );
+                }
+                offset = call_idx + needle.len();
+            }
+        }
+
+        assert!(
+            transparent_sites >= 7,
+            "expected at least 7 transparent WebviewWindowBuilder call sites, found {transparent_sites}"
+        );
     }
 }

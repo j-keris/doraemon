@@ -76,7 +76,7 @@ function needsFullContent(item: ClipboardItem): boolean {
 }
 
 function makeDemoImageSvgDataUrl(): string {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#2563EB"/><stop offset="100%" stop-color="#0EA5E9"/></linearGradient></defs><rect width="640" height="360" rx="16" fill="url(#g)"/><text x="48" y="164" fill="white" font-family="-apple-system,sans-serif" font-size="30" font-weight="600">Doraemon Preview Capture</text><text x="48" y="210" fill="rgba(255,255,255,0.8)" font-family="monospace" font-size="18">640 × 360 · 浏览器预览示例图片</text></svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#417CDD"/><stop offset="100%" stop-color="#0EA5E9"/></linearGradient></defs><rect width="640" height="360" rx="16" fill="url(#g)"/><text x="48" y="164" fill="white" font-family="-apple-system,sans-serif" font-size="30" font-weight="600">Doraemon Preview Capture</text><text x="48" y="210" fill="rgba(255,255,255,0.8)" font-family="monospace" font-size="18">640 × 360 · 浏览器预览示例图片</text></svg>`;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
@@ -144,8 +144,8 @@ function createDemoItems(): ClipboardItem[] {
     {
       id: "demo-5",
       kind: "text",
-      content: "#2563EB",
-      preview: "#2563EB",
+      content: "#417CDD",
+      preview: "#417CDD",
       sourceApp: "Figma",
       hash: "d5",
       pinned: false,
@@ -1451,7 +1451,7 @@ export default function ClipboardTool() {
                       />
                       <div className="flex shrink-0 items-center justify-between gap-2">
                         <span className="text-[11px] text-[var(--text-muted)]">
-                          按 <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px]">⌘↵</kbd> 保存并复制修改后的内容
+                          按 <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[10px]">⌘↵</kbd> 保存并复制修改后的内容
                         </span>
                         <div className="flex items-center gap-2">
                           <Button

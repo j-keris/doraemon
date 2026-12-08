@@ -309,7 +309,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
     return (
       <div
         onMouseDown={handleStartDrag}
-        className="flex h-screen w-screen items-center justify-center rounded-2xl border border-[var(--border-color)] bg-[var(--bg-glass)] text-[12px] text-[var(--text-secondary)] [box-shadow:var(--panel-shadow)] backdrop-blur-xl"
+        className="flex h-screen w-screen items-center justify-center rounded-[20px] border border-[var(--border-color)] bg-[var(--bg-glass)] text-[12px] text-[var(--text-secondary)] backdrop-blur-xl"
       >
         加载贴图中…
       </div>

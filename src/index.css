@@ -72,6 +72,7 @@
   --seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
   --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.025);
   --panel-shadow: 0 20px 40px -15px rgba(0, 0, 0, 0.14);
+  --floating-panel-shadow: 0 2px 7px -1px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
 
   /* Scrollbars & misc */
   --scrollbar-thumb: rgba(0, 0, 0, 0.12);
@@ -157,6 +158,7 @@
   --seg-shadow: none;
   --card-shadow: none;
   --panel-shadow: 0 25px 60px -15px rgba(0, 0, 0, 0.7), 0 0 1px 1px rgba(255, 255, 255, 0.06);
+  --floating-panel-shadow: 0 2px 7px -1px rgba(0, 0, 0, 0.46), 0 0 0 0.5px rgba(0, 0, 0, 0.22);
 
   /* Scrollbars & misc */
   --scrollbar-thumb: rgba(255, 255, 255, 0.13);

@@ -163,8 +163,8 @@ const DEMO_ITEMS: ClipboardItem[] = [
   {
     id: "demo-3",
     kind: "text",
-    content: "#2563EB",
-    preview: "#2563EB",
+    content: "#417CDD",
+    preview: "#417CDD",
     sourceApp: "Figma",
     sourceBundle: "com.figma.Desktop",
     hash: "demo-3",
@@ -1697,7 +1697,7 @@ export default function ClipboardWindow() {
     <div className="clip-dock-shell box-border w-full h-dvh min-h-0 select-none px-3 pt-2.5 pb-3.5 flex flex-col bg-transparent overflow-hidden">
       <div
         ref={panelRef}
-        className="clip-dock-animate relative flex-1 min-h-0 w-full flex flex-col rounded-2xl overflow-hidden isolate border border-solid border-[var(--border-color)] bg-[rgba(242,242,237,0.96)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-xl dark:bg-[rgba(24,24,24,0.96)]"
+        className="clip-dock-animate relative flex-1 min-h-0 w-full flex flex-col rounded-[20px] overflow-hidden isolate border border-solid border-[var(--border-color)] bg-[rgba(242,242,237,0.96)] text-[var(--text-primary)] [box-shadow:var(--floating-panel-shadow)] backdrop-blur-xl dark:bg-[rgba(24,24,24,0.96)]"
       >
         {/* Top FilterBar */}
         <div className="flex flex-col gap-1.5 px-3 pt-2 pb-2 border-b border-[var(--border-subtle)] bg-[var(--bg-header-glass)] shrink-0 select-none">

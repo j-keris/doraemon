@@ -62,11 +62,11 @@ export function IBarSettingsSection() {
             </div>
             <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
               按住{" "}
-              <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+              <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
                 ⌘
               </kbd>{" "}
               将任意菜单栏图标拖到顶部「|」左侧即可收纳；支持刘海屏第二行悬浮副栏、悬停展开、自动收起与快捷键{" "}
-              <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+              <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
                 {shortcutLabel}
               </kbd>
               。
@@ -220,7 +220,7 @@ export function IBarSettingsSection() {
                 </div>
                 <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
                   拖到「||」左侧的图标平时不会出现在副栏或常规展开中；按住{" "}
-                  <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                  <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
                     ⌥ Option
                   </kbd>{" "}
                   点击触发器可临时查看全部

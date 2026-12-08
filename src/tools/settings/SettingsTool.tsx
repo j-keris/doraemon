@@ -8,6 +8,7 @@ import {
   Download,
   ExternalLink,
   FolderOpen,
+  KeyRound,
   Keyboard,
   LayoutGrid,
   Palette,
@@ -28,6 +29,7 @@ import {
   AlertBanner,
   Badge,
   Button,
+  CopyButton,
   PermissionNotice,
   SectionCard,
   SegmentedControl,
@@ -48,8 +50,20 @@ import {
   DEFAULT_SETTINGS,
   type AppSettings,
   type PermissionKind,
+  type SigningCertStatus,
   type ToolCategory,
 } from "@/types/tools";
+import signingCertUrl from "../../../docs/DevDeck-Code-Signing.cer?url";
+
+const DEFAULT_SIGNING_CERT: SigningCertStatus = {
+  name: "DevDeck Code Signing",
+  sha1: "C94602CFC24D7184971E86F563F701F9145435DF",
+  validFrom: "2026-12-03",
+  validUntil: "2036-11-30",
+  status: "unknown",
+};
+
+const XATTR_CLEAR_CMD = "xattr -cr /Applications/Doraemon.app";
 
 type SettingsTab =
   | "general"
@@ -290,6 +304,36 @@ function permBadge(status: string) {
   }
 }
 
+function certStatusBadge(status: string) {
+  switch (status) {
+    case "trusted":
+      return (
+        <Badge tone="green" className="gap-1">
+          <CheckCircle2 className="h-3 w-3" />
+          本机已信任
+        </Badge>
+      );
+    case "installed_untrusted":
+      return (
+        <Badge tone="amber" className="gap-1">
+          <ShieldAlert className="h-3 w-3" />
+          已导入 · 待设信任
+        </Badge>
+      );
+    case "not_installed":
+      return (
+        <Badge tone="red" className="gap-1">
+          <ShieldAlert className="h-3 w-3" />
+          本机未导入
+        </Badge>
+      );
+    case "not_required":
+      return <Badge tone="neutral">无需证书</Badge>;
+    default:
+      return <Badge tone="neutral">待检测</Badge>;
+  }
+}
+
 export default function SettingsTool() {
   const theme = useAppStore((s) => s.settings.theme);
   const launchAtLogin = useAppStore((s) => s.settings.launchAtLogin);
@@ -493,6 +537,8 @@ export default function SettingsTool() {
   const [keepPinnedOnClear, setKeepPinnedOnClear] = useState(true);
   const [confirmClear, setConfirmClear] = useState(false);
   const [notifStatus, setNotifStatus] = useState<string>("unknown");
+  const [signingCert, setSigningCert] = useState<SigningCertStatus>(DEFAULT_SIGNING_CERT);
+  const [exportingCert, setExportingCert] = useState(false);
   const [refreshingPerms, setRefreshingPerms] = useState(false);
   const importInputRef = useRef<HTMLInputElement>(null);
   const contentScrollRef = useRef<HTMLDivElement>(null);
@@ -532,6 +578,22 @@ export default function SettingsTool() {
     }
   }, []);
 
+  const checkSigningCert = useCallback(async () => {
+    if (!isTauri()) {
+      setSigningCert({
+        ...DEFAULT_SIGNING_CERT,
+        status: isMac ? "unknown" : "not_required",
+      });
+      return;
+    }
+    try {
+      const res = await api.getSigningCertStatus();
+      setSigningCert(res);
+    } catch {
+      setSigningCert((prev) => ({ ...prev, status: "unknown" }));
+    }
+  }, [isMac]);
+
   useEffect(() => {
     void checkNotifPermission();
   }, [checkNotifPermission]);
@@ -539,12 +601,12 @@ export default function SettingsTool() {
   useEffect(() => {
     if (tab !== "permissions") return;
     const syncQuietly = () => {
-      void Promise.all([refreshPlatformInfo(), checkNotifPermission()]);
+      void Promise.all([refreshPlatformInfo(), checkNotifPermission(), checkSigningCert()]);
     };
     syncQuietly();
     window.addEventListener("focus", syncQuietly);
     return () => window.removeEventListener("focus", syncQuietly);
-  }, [tab, refreshPlatformInfo, checkNotifPermission]);
+  }, [tab, refreshPlatformInfo, checkNotifPermission, checkSigningCert]);
 
   const handleRequestNotifPermission = async () => {
     try {
@@ -564,9 +626,51 @@ export default function SettingsTool() {
 
   const handleRefreshPerms = async () => {
     setRefreshingPerms(true);
-    await Promise.all([refreshPlatformInfo(), checkNotifPermission()]);
+    await Promise.all([refreshPlatformInfo(), checkNotifPermission(), checkSigningCert()]);
     setRefreshingPerms(false);
-    toast("权限状态已刷新", "info");
+    toast("权限与证书状态已刷新", "info");
+  };
+
+  const handleDownloadSigningCert = async () => {
+    if (exportingCert) return;
+    setExportingCert(true);
+    try {
+      if (isTauri()) {
+        const targetPath = await pickSavePath({
+          title: "保存应用签名公钥证书",
+          defaultPath: "DevDeck-Code-Signing.cer",
+          filters: [{ name: "X.509 公钥证书", extensions: ["cer"] }],
+        });
+        if (!targetPath) return;
+        const savedPath = await api.exportSigningCert(targetPath);
+        toast("公钥证书已保存，可发送给其他 Mac 或双击导入钥匙串", "success");
+        void revealInFileManager(savedPath).catch(() => {});
+        return;
+      }
+      const a = document.createElement("a");
+      a.href = signingCertUrl;
+      a.download = "DevDeck-Code-Signing.cer";
+      a.click();
+      toast("已开始下载 DevDeck-Code-Signing.cer", "success");
+    } catch (e) {
+      toast(`导出公钥证书失败: ${String(e)}`, "error");
+    } finally {
+      setExportingCert(false);
+    }
+  };
+
+  const handleOpenCertInKeychain = async (openCert: boolean) => {
+    try {
+      await api.openSigningCertInKeychain(openCert);
+      toast(
+        openCert
+          ? "已在钥匙串访问中打开证书，导入后请将「代码签名」设为「始终信任」"
+          : "已打开钥匙串访问",
+        "info",
+      );
+    } catch (e) {
+      toast(`无法打开钥匙串访问: ${String(e)}`, "error");
+    }
   };
 
   const commitMaxItems = () => {
@@ -1554,15 +1658,15 @@ export default function SettingsTool() {
 
             <p className="mb-3.5 text-[12px] leading-relaxed text-[var(--text-muted)]">
               点击右侧快捷键框后按下组合键（需包含 ⌘ / Ctrl / Alt / Shift 之一）或双击单个修饰键（如{" "}
-              <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+              <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
                 {isMac ? "⌃ ⌃" : "Ctrl+Ctrl"}
               </kbd>
               ）即可录制；按{" "}
-              <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+              <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
                 Backspace
               </kbd>{" "}
               清空，按{" "}
-              <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+              <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
                 Esc
               </kbd>{" "}
               取消录制。
@@ -1657,7 +1761,7 @@ export default function SettingsTool() {
                             {tokens.map((tok, idx) => (
                               <kbd
                                 key={`${idx}-${tok}`}
-                                className="inline-flex h-[22px] min-w-[22px] items-center justify-center rounded-[5px] border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-1.5 font-mono text-[11.5px] font-medium leading-none text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)]"
+                                className="inline-flex h-[22px] min-w-[24px] items-center justify-center rounded-full border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-2 font-mono text-[11.5px] font-medium leading-none text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)]"
                               >
                                 {tok}
                               </kbd>
@@ -2011,6 +2115,150 @@ export default function SettingsTool() {
                     </div>
                   );
                 })}
+              </div>
+            </SectionCard>
+
+            <SectionCard
+              title="应用签名公钥证书（分发与更新保权）"
+              description="用于固定 macOS 应用签名身份，避免每次更新重装后丢失辅助功能、屏幕录制与输入监控权限"
+              extra={certStatusBadge(signingCert.status)}
+            >
+              <div className="space-y-3.5">
+                {/* Cert metadata & download actions */}
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
+                  <div className="flex min-w-0 items-start gap-3">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)]">
+                      <KeyRound className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                          {signingCert.name}
+                        </span>
+                        <Badge tone="neutral">仅公钥 · 不含私钥</Badge>
+                        <span className="text-[11px] text-[var(--text-muted)]">
+                          有效期 {signingCert.validFrom} ~ {signingCert.validUntil}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                        <span className="min-w-0 break-all font-mono text-[var(--text-secondary)]">
+                          SHA-1: {signingCert.sha1}
+                        </span>
+                        <CopyButton text={signingCert.sha1} label="复制指纹" size="xs" />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      disabled={exportingCert}
+                      onClick={() => void handleDownloadSigningCert()}
+                    >
+                      <Download className="h-3 w-3" />
+                      下载公钥证书 (.cer)
+                    </Button>
+                    {isMac && isTauri() && (
+                      <>
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          onClick={() => void handleOpenCertInKeychain(true)}
+                        >
+                          <KeyRound className="h-3 w-3" />
+                          一键导入钥匙串
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => void handleOpenCertInKeychain(false)}
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                          打开钥匙串访问
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* Step-by-step installation & trust instructions */}
+                <div className="space-y-2.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                  <div className="flex items-start gap-2.5">
+                    <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--bg-chip)] font-mono text-[10.5px] font-semibold text-[var(--text-primary)]">
+                      1
+                    </span>
+                    <div className="min-w-0">
+                      <span className="font-medium text-[var(--text-primary)]">下载并导入公钥证书：</span>
+                      分发给其他 Mac 时将下载的{" "}
+                      <code className="rounded-md bg-[var(--bg-chip)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+                        DevDeck-Code-Signing.cer
+                      </code>{" "}
+                      一并发送，接收方双击导入「钥匙串访问」（本机可直接点上方「一键导入钥匙串」）。
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-2.5">
+                    <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--bg-chip)] font-mono text-[10.5px] font-semibold text-[var(--text-primary)]">
+                      2
+                    </span>
+                    <div className="min-w-0">
+                      <span className="font-medium text-[var(--text-primary)]">仅信任「代码签名」：</span>
+                      在「钥匙串访问」中双击{" "}
+                      <code className="rounded-md bg-[var(--bg-chip)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+                        {signingCert.name}
+                      </code>{" "}
+                      → 展开 <strong className="text-[var(--text-primary)]">信任</strong> →{" "}
+                      <strong className="text-[var(--text-primary)]">仅将「代码签名」改为「始终信任」</strong>
+                      （不要修改 SSL 或其他用途），完成后切回本页即可自动识别为「本机已信任」。
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-2.5">
+                    <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--bg-chip)] font-mono text-[10.5px] font-semibold text-[var(--text-primary)]">
+                      3
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div>
+                        <span className="font-medium text-[var(--text-primary)]">首次打开解除隔离提示：</span>
+                        自签名包未经 Apple 公证，首次从网盘或聊天工具下载打开若提示「无法验证开发者 / 已损坏」，可在{" "}
+                        <strong className="text-[var(--text-primary)]">系统设置 → 隐私与安全性</strong>{" "}
+                        点击「仍要打开」，或在终端执行：
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                        <code className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-1 font-mono text-[11px] text-[var(--text-primary)]">
+                          {XATTR_CLEAR_CMD}
+                        </code>
+                        <CopyButton text={XATTR_CLEAR_CMD} label="复制命令" size="xs" />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-2.5">
+                    <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--bg-chip)] font-mono text-[10.5px] font-semibold text-[var(--text-primary)]">
+                      4
+                    </span>
+                    <div className="min-w-0">
+                      <span className="font-medium text-[var(--text-primary)]">首次授权与后续更新：</span>
+                      若此前装过未签名版，先在上方各项系统权限里选中旧的{" "}
+                      <code className="rounded-md bg-[var(--bg-chip)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+                        Doraemon
+                      </code>{" "}
+                      点 <code className="font-mono">-</code> 移除后重新勾选；后续使用同一证书签名的新版本直接覆盖{" "}
+                      <code className="rounded-md bg-[var(--bg-chip)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+                        /Applications/Doraemon.app
+                      </code>{" "}
+                      即可保留全部权限，无需重复导入证书。
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-3 text-[11.5px] text-[var(--text-muted)]">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                  <span>
+                    安全说明：此处导出的 <code className="font-mono">.cer</code> 仅包含公钥，可放心随安装包分发；签名私钥 <code className="font-mono">.p12</code> 仅留在打包机本地，切勿外传。
+                  </span>
+                </div>
               </div>
             </SectionCard>
 

@@ -457,7 +457,7 @@ export default function WindowManagerTool() {
                       <div className="mt-0.5 flex flex-wrap items-center justify-center gap-1.5">
                         <span className="text-[10.5px] text-[var(--text-muted)]">{preset.sub}</span>
                         {bound && (
-                          <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[9.5px] leading-none text-[var(--text-secondary)]">
+                          <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[9.5px] leading-none text-[var(--text-secondary)]">
                             {formatShortcutLabel(bound)}
                           </kbd>
                         )}
@@ -484,12 +484,12 @@ export default function WindowManagerTool() {
             {BOUND_SHORTCUTS.map((item) => (
               <div
                 key={item.key}
-                className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2"
+                className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2"
               >
                 <span className="text-[12px] font-medium text-[var(--text-primary)]">
                   {item.label}
                 </span>
-                <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] [box-shadow:var(--btn-secondary-shadow)]">
+                <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] [box-shadow:var(--btn-secondary-shadow)]">
                   {shortcuts[item.key] ? formatShortcutLabel(shortcuts[item.key]) : "未绑定"}
                 </kbd>
               </div>

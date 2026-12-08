@@ -773,7 +773,7 @@ export function AiSettingsSection({
                 </div>
                 <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
                   在其他应用中拖选文本或双击/三击选词后，在光标上方弹出不抢焦点的快捷浮条；点击空白/滚动/打字自动收起。全局快捷键当前为{" "}
-                  <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                  <kbd className="rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
                     {shortcutText}
                   </kbd>
                   （可在「全局快捷键」标签修改）。
@@ -794,7 +794,7 @@ export function AiSettingsSection({
                   AX 不可用时启用静默 ⌘C 取词回退
                 </div>
                 <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-                  兼容 Chrome / VS Code / Electron 等未暴露 Accessibility 选中文本的应用；自动快照并还原原剪贴板，且不会污染剪贴板历史，自动跳过密码框与窗口拖拽。
+                  兼容 Chrome / VS Code / Electron 等未暴露 Accessibility 选中文本的应用；自动快照并还原原剪贴板，且不会污染剪贴板历史，自动跳过密码框、浏览器地址栏/工具栏、表单输入框与窗口拖拽。
                 </div>
               </div>
               <Toggle

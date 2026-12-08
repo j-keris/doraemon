@@ -178,8 +178,10 @@ export default function AiPopupWindow() {
   const [openReasoningIds, setOpenReasoningIds] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [renderedSeq, setRenderedSeq] = useState<number>(0);
 
   const lastSeqRef = useRef<number>(0);
+  const revealedSeqRef = useRef<number>(0);
   const streamGenRef = useRef<number>(0);
   const modeRef = useRef<PopupMode>(mode);
   modeRef.current = mode;
@@ -540,6 +542,7 @@ export default function AiPopupWindow() {
       setActiveAction(null);
       setOpenReasoningIds({});
       lastMessagesRef.current = null;
+      setRenderedSeq(payload.seq);
 
       if (native) {
         const openedSeq = payload.seq;
@@ -565,11 +568,6 @@ export default function AiPopupWindow() {
           window.focus();
           inputRef.current?.focus();
         }, 60);
-      } else {
-        focusTimerRef.current = window.setTimeout(() => {
-          focusTimerRef.current = null;
-          window.focus();
-        }, 0);
       }
     },
     [clearStreamBuffer, native, runPresetAction, stopActiveStream],
@@ -800,15 +798,47 @@ export default function AiPopupWindow() {
     }
   }, []);
 
+  // Reveal the cold-booted native window only after the first transparent frame has committed.
+  // Race double-rAF with a 32ms timer because hidden macOS WKWebViews can pause rAF while occluded.
+  useEffect(() => {
+    if (!native || renderedSeq <= 0 || revealedSeqRef.current >= renderedSeq) return;
+    let done = false;
+    let raf2 = 0;
+    const reveal = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      revealedSeqRef.current = renderedSeq;
+      void api.revealAiPopup(renderedSeq).catch(() => {});
+    };
+    const timer = window.setTimeout(reveal, 32);
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(reveal);
+    });
+    return () => {
+      done = true;
+      window.clearTimeout(timer);
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+    };
+  }, [native, renderedSeq]);
+
   const missingKey = !hasApiKey && !isLocalEndpoint;
   const charCount = sourceText.trim().length;
+
+  // Avoid painting an uninitialized frame before the first backend payload settles.
+  if (native && renderedSeq === 0) {
+    return null;
+  }
 
   // Compact PopClip-style mini toolbar mode
   if (mode === "bar") {
     return (
       <div className="clip-dock-shell flex h-dvh w-full items-center justify-center overflow-hidden bg-transparent p-2 select-none">
         <div
-          className="clip-dock-animate flex h-[38px] items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-glass)] px-1.5 text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-xl"
+          className="clip-dock-animate flex h-[38px] items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-glass)] px-1.5 text-[var(--text-primary)] [box-shadow:var(--floating-panel-shadow)] backdrop-blur-xl"
         >
           <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--accent)]">
             <Sparkles className="h-3.5 w-3.5" />
@@ -868,9 +898,9 @@ export default function AiPopupWindow() {
 
   // Expanded AI analysis & multi-turn follow-up panel
   return (
-    <div className="clip-dock-shell box-border flex h-dvh min-h-0 w-full flex-col overflow-hidden bg-transparent p-2 select-none">
+    <div className="clip-dock-shell box-border flex h-dvh min-h-0 w-full flex-col overflow-hidden bg-transparent px-2.5 pt-2 pb-3 select-none">
       <div
-        className="clip-dock-animate relative isolate flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[rgba(242,242,237,0.96)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-xl dark:bg-[rgba(24,24,24,0.96)]"
+        className="clip-dock-animate relative isolate flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-[20px] border border-[var(--border-color)] bg-[rgba(242,242,237,0.96)] text-[var(--text-primary)] [box-shadow:var(--floating-panel-shadow)] backdrop-blur-xl dark:bg-[rgba(24,24,24,0.96)]"
       >
         {/* Top Header + Action buttons */}
         <div className="flex shrink-0 flex-col gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-header-glass)] px-3.5 pt-2.5 pb-2.5">
