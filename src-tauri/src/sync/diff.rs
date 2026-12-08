@@ -6,9 +6,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
+
+pub const MAX_PREVIEW_ACTIONS: usize = 1_000;
 
 pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
     ".DS_Store",
@@ -181,15 +184,58 @@ pub fn resolve_safe_path(root: &Path, rel_path: &str) -> Result<PathBuf, String>
     Ok(cur)
 }
 
+#[cfg(target_os = "macos")]
+fn exact_case_via_f_getpath(candidate: &Path, norm: &str) -> Option<bool> {
+    use std::ffi::CStr;
+    use std::os::unix::io::AsRawFd;
+    const F_GETPATH: i32 = 50;
+    extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    let file = File::open(candidate).ok()?;
+    let mut buf = [0u8; 4096];
+    let rc = unsafe { fcntl(file.as_raw_fd(), F_GETPATH, buf.as_mut_ptr()) };
+    if rc == -1 {
+        return None;
+    }
+    let cstr = CStr::from_bytes_until_nul(&buf).ok()?;
+    let actual_str = cstr.to_str().ok()?;
+    let segs: Vec<&str> = norm.split('/').collect();
+    let actual_segs: Vec<&str> = actual_str.split('/').filter(|s| !s.is_empty()).collect();
+    if actual_segs.len() < segs.len() {
+        return Some(false);
+    }
+    let tail = &actual_segs[actual_segs.len() - segs.len()..];
+    Some(
+        tail.iter()
+            .zip(segs.iter())
+            .all(|(a, b)| a.nfc().collect::<String>() == *b),
+    )
+}
+
 /// Returns true iff every component of `rel_path` exists under `root` with the exact NFC casing.
-/// Distinguishes true entries from case-folded aliases on APFS/NTFS.
+/// Distinguishes true entries from case-folded aliases on APFS/NTFS while avoiding O(N) `read_dir`
+/// scans when the entry does not exist or on macOS where `F_GETPATH` resolves exact casing in O(1).
 pub fn has_exact_case_entry(root: &Path, rel_path: &str) -> bool {
     let Ok(norm) = normalize_and_validate_rel_path(rel_path) else {
         return false;
     };
-    let Ok(mut cur) = fs::canonicalize(root) else {
+    let Ok(canon_root) = fs::canonicalize(root) else {
         return false;
     };
+    let candidate = canon_root.join(&norm);
+    let Ok(meta) = fs::symlink_metadata(&candidate) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    if !meta.file_type().is_symlink() {
+        if let Some(exact) = exact_case_via_f_getpath(&candidate, &norm) {
+            return exact;
+        }
+    }
+    let _ = meta;
+
+    let mut cur = canon_root;
     for seg in norm.split('/') {
         let Ok(entries) = fs::read_dir(&cur) else {
             return false;
@@ -460,6 +506,19 @@ pub fn scan_local_folder(
     ignore_patterns: &[String],
     cached_manifest: &HashMap<String, FileEntry>,
 ) -> Result<HashMap<String, FileEntry>, String> {
+    scan_local_folder_cancellable(root, ignore_patterns, cached_manifest, None)
+}
+
+/// Cancellable variant of `scan_local_folder` that checks `cancel` periodically and before hashing files.
+pub fn scan_local_folder_cancellable(
+    root: &Path,
+    ignore_patterns: &[String],
+    cached_manifest: &HashMap<String, FileEntry>,
+    cancel: Option<&AtomicBool>,
+) -> Result<HashMap<String, FileEntry>, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("CANCELLED".to_string());
+    }
     if !root.exists() {
         return Err(format!("同步目录不存在: {}", root.display()));
     }
@@ -473,9 +532,14 @@ pub fn scan_local_folder(
     let mut result: HashMap<String, FileEntry> = HashMap::new();
     let mut non_empty_dirs: HashSet<String> = HashSet::new();
     let mut all_dirs: Vec<String> = Vec::new();
+    let mut visited: usize = 0;
 
     let mut it = WalkDir::new(root).follow_links(false).into_iter();
     while let Some(next) = it.next() {
+        visited += 1;
+        if (visited & 63) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("CANCELLED".to_string());
+        }
         let entry = match next {
             Ok(e) => e,
             Err(_) => continue,
@@ -541,7 +605,12 @@ pub fn scan_local_folder(
             Some(c) if c.entry_type == "file" && c.size == size && c.mtime_ms == mtime_ms && !c.sha256.is_empty() => {
                 c.sha256.clone()
             }
-            _ => compute_file_sha256(entry.path())?,
+            _ => {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err("CANCELLED".to_string());
+                }
+                compute_file_sha256(entry.path())?
+            }
         };
 
         result.insert(
@@ -936,7 +1005,7 @@ pub fn compute_sync_plan(
     let mut conflicts = 0u32;
     let mut converged = 0u32;
     let mut transfer_bytes = 0u64;
-    let mut actions: Vec<SyncActionItem> = Vec::new();
+    let mut actions: Vec<SyncActionItem> = Vec::with_capacity(ops.len().min(MAX_PREVIEW_ACTIONS));
 
     for op in &ops {
         match op {
@@ -948,13 +1017,15 @@ pub fn compute_sync_plan(
             } => {
                 uploads += 1;
                 transfer_bytes = transfer_bytes.saturating_add(local.size);
-                actions.push(SyncActionItem {
-                    action: "upload".to_string(),
-                    rel_path: rel_path.clone(),
-                    from_path: None,
-                    bytes: local.size,
-                    reason: reason.clone(),
-                });
+                if actions.len() < MAX_PREVIEW_ACTIONS {
+                    actions.push(SyncActionItem {
+                        action: "upload".to_string(),
+                        rel_path: rel_path.clone(),
+                        from_path: None,
+                        bytes: local.size,
+                        reason: reason.clone(),
+                    });
+                }
             }
             SyncOp::Download {
                 rel_path,
@@ -964,37 +1035,43 @@ pub fn compute_sync_plan(
             } => {
                 downloads += 1;
                 transfer_bytes = transfer_bytes.saturating_add(remote.size);
-                actions.push(SyncActionItem {
-                    action: "download".to_string(),
-                    rel_path: rel_path.clone(),
-                    from_path: None,
-                    bytes: remote.size,
-                    reason: reason.clone(),
-                });
+                if actions.len() < MAX_PREVIEW_ACTIONS {
+                    actions.push(SyncActionItem {
+                        action: "download".to_string(),
+                        rel_path: rel_path.clone(),
+                        from_path: None,
+                        bytes: remote.size,
+                        reason: reason.clone(),
+                    });
+                }
             }
             SyncOp::DeleteRemote {
                 rel_path, reason, ..
             } => {
                 deletes_remote += 1;
-                actions.push(SyncActionItem {
-                    action: "delete_remote".to_string(),
-                    rel_path: rel_path.clone(),
-                    from_path: None,
-                    bytes: 0,
-                    reason: reason.clone(),
-                });
+                if actions.len() < MAX_PREVIEW_ACTIONS {
+                    actions.push(SyncActionItem {
+                        action: "delete_remote".to_string(),
+                        rel_path: rel_path.clone(),
+                        from_path: None,
+                        bytes: 0,
+                        reason: reason.clone(),
+                    });
+                }
             }
             SyncOp::DeleteLocal {
                 rel_path, reason, ..
             } => {
                 deletes_local += 1;
-                actions.push(SyncActionItem {
-                    action: "delete_local".to_string(),
-                    rel_path: rel_path.clone(),
-                    from_path: None,
-                    bytes: 0,
-                    reason: reason.clone(),
-                });
+                if actions.len() < MAX_PREVIEW_ACTIONS {
+                    actions.push(SyncActionItem {
+                        action: "delete_local".to_string(),
+                        rel_path: rel_path.clone(),
+                        from_path: None,
+                        bytes: 0,
+                        reason: reason.clone(),
+                    });
+                }
             }
             SyncOp::MoveRemote {
                 from_path,
@@ -1003,13 +1080,15 @@ pub fn compute_sync_plan(
                 ..
             } => {
                 moves += 1;
-                actions.push(SyncActionItem {
-                    action: "move_remote".to_string(),
-                    rel_path: to_path.clone(),
-                    from_path: Some(from_path.clone()),
-                    bytes: 0,
-                    reason: reason.clone(),
-                });
+                if actions.len() < MAX_PREVIEW_ACTIONS {
+                    actions.push(SyncActionItem {
+                        action: "move_remote".to_string(),
+                        rel_path: to_path.clone(),
+                        from_path: Some(from_path.clone()),
+                        bytes: 0,
+                        reason: reason.clone(),
+                    });
+                }
             }
             SyncOp::MoveLocal {
                 from_path,
@@ -1018,42 +1097,60 @@ pub fn compute_sync_plan(
                 ..
             } => {
                 moves += 1;
-                actions.push(SyncActionItem {
-                    action: "move_local".to_string(),
-                    rel_path: to_path.clone(),
-                    from_path: Some(from_path.clone()),
-                    bytes: 0,
-                    reason: reason.clone(),
-                });
+                if actions.len() < MAX_PREVIEW_ACTIONS {
+                    actions.push(SyncActionItem {
+                        action: "move_local".to_string(),
+                        rel_path: to_path.clone(),
+                        from_path: Some(from_path.clone()),
+                        bytes: 0,
+                        reason: reason.clone(),
+                    });
+                }
             }
-            SyncOp::MkdirRemote { rel_path } => actions.push(SyncActionItem {
-                action: "mkdir_remote".to_string(),
-                rel_path: rel_path.clone(),
-                from_path: None,
-                bytes: 0,
-                reason: "创建空目录".to_string(),
-            }),
-            SyncOp::MkdirLocal { rel_path } => actions.push(SyncActionItem {
-                action: "mkdir_local".to_string(),
-                rel_path: rel_path.clone(),
-                from_path: None,
-                bytes: 0,
-                reason: "创建空目录".to_string(),
-            }),
-            SyncOp::RmdirRemote { rel_path } => actions.push(SyncActionItem {
-                action: "rmdir_remote".to_string(),
-                rel_path: rel_path.clone(),
-                from_path: None,
-                bytes: 0,
-                reason: "移除空目录".to_string(),
-            }),
-            SyncOp::RmdirLocal { rel_path } => actions.push(SyncActionItem {
-                action: "rmdir_local".to_string(),
-                rel_path: rel_path.clone(),
-                from_path: None,
-                bytes: 0,
-                reason: "移除空目录".to_string(),
-            }),
+            SyncOp::MkdirRemote { rel_path } => {
+                if actions.len() < MAX_PREVIEW_ACTIONS {
+                    actions.push(SyncActionItem {
+                        action: "mkdir_remote".to_string(),
+                        rel_path: rel_path.clone(),
+                        from_path: None,
+                        bytes: 0,
+                        reason: "创建空目录".to_string(),
+                    });
+                }
+            }
+            SyncOp::MkdirLocal { rel_path } => {
+                if actions.len() < MAX_PREVIEW_ACTIONS {
+                    actions.push(SyncActionItem {
+                        action: "mkdir_local".to_string(),
+                        rel_path: rel_path.clone(),
+                        from_path: None,
+                        bytes: 0,
+                        reason: "创建空目录".to_string(),
+                    });
+                }
+            }
+            SyncOp::RmdirRemote { rel_path } => {
+                if actions.len() < MAX_PREVIEW_ACTIONS {
+                    actions.push(SyncActionItem {
+                        action: "rmdir_remote".to_string(),
+                        rel_path: rel_path.clone(),
+                        from_path: None,
+                        bytes: 0,
+                        reason: "移除空目录".to_string(),
+                    });
+                }
+            }
+            SyncOp::RmdirLocal { rel_path } => {
+                if actions.len() < MAX_PREVIEW_ACTIONS {
+                    actions.push(SyncActionItem {
+                        action: "rmdir_local".to_string(),
+                        rel_path: rel_path.clone(),
+                        from_path: None,
+                        bytes: 0,
+                        reason: "移除空目录".to_string(),
+                    });
+                }
+            }
             SyncOp::Conflict {
                 rel_path,
                 local,
@@ -1062,13 +1159,15 @@ pub fn compute_sync_plan(
             } => {
                 conflicts += 1;
                 transfer_bytes = transfer_bytes.saturating_add(local.size.max(remote.size));
-                actions.push(SyncActionItem {
-                    action: "conflict".to_string(),
-                    rel_path: rel_path.clone(),
-                    from_path: None,
-                    bytes: local.size.max(remote.size),
-                    reason: reason.clone(),
-                });
+                if actions.len() < MAX_PREVIEW_ACTIONS {
+                    actions.push(SyncActionItem {
+                        action: "conflict".to_string(),
+                        rel_path: rel_path.clone(),
+                        from_path: None,
+                        bytes: local.size.max(remote.size),
+                        reason: reason.clone(),
+                    });
+                }
             }
             SyncOp::Converge { .. } => {
                 converged += 1;

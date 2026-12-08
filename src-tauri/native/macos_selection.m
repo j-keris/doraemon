@@ -11,7 +11,7 @@
 #include <unistd.h>
 
 typedef void (*DoraemonSelTriggerFn)(double x, double y, int32_t pid, int32_t click_count);
-typedef void (*DoraemonSelDismissFn)(void);
+typedef void (*DoraemonSelDismissFn)(bool restore_focus);
 
 static char *sel_dup_nsstring_utf8(NSString *str) {
     if (!str) return NULL;
@@ -39,6 +39,75 @@ void doraemon_sel_free_str(char *ptr) {
 // ---------------------------------------------------------------------------
 // macOS Keychain secret storage (Security.framework)
 // ---------------------------------------------------------------------------
+
+bool doraemon_has_apple_team_id(void) {
+    static bool cached = false;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        @autoreleasepool {
+            SecCodeRef selfCode = NULL;
+            if (SecCodeCopySelf(kSecCSDefaultFlags, &selfCode) != errSecSuccess || !selfCode) {
+                return;
+            }
+
+            // Only Apple-anchored signatures with a non-empty TeamIdentifier receive a
+            // stable `teamid:` XARA partition in login.keychain-db across rebuilds.
+            // Self-signed and ad-hoc binaries fall back to per-build `cdhash:` partitions.
+            SecRequirementRef appleAnchorReq = NULL;
+            bool appleAnchored = false;
+            if (SecRequirementCreateWithString(
+                    CFSTR("anchor apple generic"),
+                    kSecCSDefaultFlags,
+                    &appleAnchorReq) == errSecSuccess && appleAnchorReq) {
+                appleAnchored =
+                    (SecCodeCheckValidity(selfCode, kSecCSDefaultFlags, appleAnchorReq) == errSecSuccess);
+                CFRelease(appleAnchorReq);
+            }
+
+            if (appleAnchored) {
+                SecStaticCodeRef staticCode = NULL;
+                if (SecCodeCopyStaticCode(selfCode, kSecCSDefaultFlags, &staticCode) == errSecSuccess && staticCode) {
+                    CFDictionaryRef info = NULL;
+                    if (SecCodeCopySigningInformation(staticCode, kSecCSSigningInformation, &info) == errSecSuccess && info) {
+                        NSDictionary *dict = (__bridge NSDictionary *)info;
+                        id teamId = dict[(__bridge id)kSecCodeInfoTeamIdentifier];
+                        if ([teamId isKindOfClass:[NSString class]] && [(NSString *)teamId length] > 0) {
+                            cached = true;
+                        }
+                        CFRelease(info);
+                    }
+                    CFRelease(staticCode);
+                }
+            }
+
+            CFRelease(selfCode);
+        }
+    });
+    return cached;
+}
+
+bool doraemon_keychain_exists(const char *service, const char *account) {
+    if (!service || !account) return false;
+    @autoreleasepool {
+        NSString *svc = [NSString stringWithUTF8String:service];
+        NSString *acct = [NSString stringWithUTF8String:account];
+        if (!svc || !acct) return false;
+
+        // Metadata-only lookup (kSecReturnAttributes without kSecReturnData) never decrypts
+        // the item payload and therefore never triggers a Keychain/XARA authorization prompt.
+        NSDictionary *query = @{
+            (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService : svc,
+            (__bridge id)kSecAttrAccount : acct,
+            (__bridge id)kSecReturnAttributes : @YES,
+            (__bridge id)kSecMatchLimit : (__bridge id)kSecMatchLimitOne,
+        };
+        CFTypeRef result = NULL;
+        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        if (result) CFRelease(result);
+        return status == errSecSuccess;
+    }
+}
 
 bool doraemon_keychain_set(const char *service, const char *account, const char *secret) {
     if (!service || !account || !secret) return false;
@@ -195,37 +264,53 @@ static void sel_scan_apps_dir(
     if (![fm fileExistsAtPath:dirPath isDirectory:&isDir] || !isDir) return;
     NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dirPath error:nil];
     for (NSString *entry in entries) {
-        if ([entry hasPrefix:@"."]) continue;
-        NSString *full = [dirPath stringByAppendingPathComponent:entry];
-        NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
-        NSString *fileType = attrs[NSFileType];
-        if ([fileType isEqualToString:NSFileTypeSymbolicLink]) continue;
-        if (![fileType isEqualToString:NSFileTypeDirectory]) continue;
+        @autoreleasepool {
+            if ([entry hasPrefix:@"."]) continue;
+            NSString *full = [dirPath stringByAppendingPathComponent:entry];
+            NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+            NSString *fileType = attrs[NSFileType];
+            if ([fileType isEqualToString:NSFileTypeSymbolicLink]) continue;
+            if (![fileType isEqualToString:NSFileTypeDirectory]) continue;
 
-        if ([entry.lowercaseString hasSuffix:@".app"]) {
-            NSBundle *bundle = [NSBundle bundleWithPath:full];
-            NSString *bundleId = bundle.bundleIdentifier ?: @"";
-            if ([bundleId isEqualToString:@"com.doraemon.toolbox"]) continue;
-            NSDictionary *info = bundle.localizedInfoDictionary ?: bundle.infoDictionary;
-            NSString *name = info[@"CFBundleDisplayName"]
-                ?: info[@"CFBundleName"]
-                ?: [entry stringByDeletingPathExtension];
-            if (![name isKindOfClass:[NSString class]] || name.length == 0) {
-                name = [entry stringByDeletingPathExtension];
+            if ([entry.lowercaseString hasSuffix:@".app"]) {
+                // Read Info.plist directly via CFBundleCopyInfoDictionaryForURL instead of
+                // [NSBundle bundleWithPath:], which permanently caches every scanned NSBundle
+                // in a process-wide table for the lifetime of the app.
+                NSURL *appUrl = [NSURL fileURLWithPath:full isDirectory:YES];
+                CFDictionaryRef rawInfo = appUrl
+                    ? CFBundleCopyInfoDictionaryForURL((__bridge CFURLRef)appUrl)
+                    : NULL;
+                NSDictionary *info = rawInfo ? (__bridge_transfer NSDictionary *)rawInfo : nil;
+
+                id rawBid = info[(__bridge NSString *)kCFBundleIdentifierKey];
+                NSString *bundleId = [rawBid isKindOfClass:[NSString class]] ? (NSString *)rawBid : @"";
+                if ([bundleId isEqualToString:@"com.doraemon.toolbox"]) continue;
+
+                id rawDisplay = info[@"CFBundleDisplayName"];
+                id rawName = info[@"CFBundleName"];
+                NSString *name = nil;
+                if ([rawDisplay isKindOfClass:[NSString class]] && [(NSString *)rawDisplay length] > 0) {
+                    name = (NSString *)rawDisplay;
+                } else if ([rawName isKindOfClass:[NSString class]] && [(NSString *)rawName length] > 0) {
+                    name = (NSString *)rawName;
+                } else {
+                    name = [entry stringByDeletingPathExtension];
+                }
+
+                NSString *key = bundleId.length > 0
+                    ? bundleId.lowercaseString
+                    : [@"name:" stringByAppendingString:name.lowercaseString];
+                NSMutableDictionary *existing = byKey[key];
+                if (!existing) {
+                    byKey[key] = [@{
+                        @"name" : name,
+                        @"bundleId" : bundleId,
+                        @"running" : @NO,
+                    } mutableCopy];
+                }
+            } else if (depth < 2) {
+                sel_scan_apps_dir(full, depth + 1, byKey);
             }
-            NSString *key = bundleId.length > 0
-                ? bundleId.lowercaseString
-                : [@"name:" stringByAppendingString:name.lowercaseString];
-            NSMutableDictionary *existing = byKey[key];
-            if (!existing) {
-                byKey[key] = [@{
-                    @"name" : name,
-                    @"bundleId" : bundleId,
-                    @"running" : @NO,
-                } mutableCopy];
-            }
-        } else if (depth < 2) {
-            sel_scan_apps_dir(full, depth + 1, byKey);
         }
     }
 }
@@ -277,6 +362,19 @@ char *doraemon_sel_list_apps_json(void) {
     }
 }
 
+static NSView *sel_find_wkwebview(NSView *root) {
+    if (!root) return nil;
+    Class wkClass = NSClassFromString(@"WKWebView");
+    if (wkClass && [root isKindOfClass:wkClass]) {
+        return root;
+    }
+    for (NSView *sub in root.subviews) {
+        NSView *found = sel_find_wkwebview(sub);
+        if (found) return found;
+    }
+    return nil;
+}
+
 void doraemon_sel_order_front_inactive(void *ns_win_ptr) {
     if (!ns_win_ptr) return;
     @autoreleasepool {
@@ -288,6 +386,34 @@ void doraemon_sel_order_front_inactive(void *ns_win_ptr) {
              NSWindowCollectionBehaviorFullScreenAuxiliary)];
         [win setHasShadow:NO];
         [win orderFrontRegardless];
+    }
+}
+
+void doraemon_sel_order_front_active(void *ns_win_ptr) {
+    if (!ns_win_ptr) return;
+    @autoreleasepool {
+        NSWindow *win = (__bridge NSWindow *)ns_win_ptr;
+        [win setLevel:101]; // NSPopUpMenuWindowLevel
+        [win setCollectionBehavior:
+            (NSWindowCollectionBehaviorCanJoinAllSpaces |
+             NSWindowCollectionBehaviorStationary |
+             NSWindowCollectionBehaviorFullScreenAuxiliary)];
+        [win setHasShadow:NO];
+        [win setAcceptsMouseMovedEvents:YES];
+        [win setAllowsToolTipsWhenApplicationIsInactive:YES];
+        // Make this popup key/main before activating so AppKit brings it to front cleanly,
+        // then reinforce key status and WKWebView firstResponder so hover, tooltips and shortcuts work.
+        [win makeKeyAndOrderFront:nil];
+        [win orderFrontRegardless];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+        [win makeKeyAndOrderFront:nil];
+        NSView *webView = sel_find_wkwebview(win.contentView);
+        if (webView) {
+            [win makeFirstResponder:webView];
+        }
     }
 }
 
@@ -515,6 +641,19 @@ static bool sel_post_cmd_c(int32_t pid) {
     return true;
 }
 
+static bool sel_pb_is_promised_type(NSPasteboardType t) {
+    if (!t || t.length == 0) return true;
+    if ([t isEqualToString:@"com.apple.pasteboard.promised-file-url"] ||
+        [t isEqualToString:@"com.apple.pasteboard.promised-file-content-type"] ||
+        [t isEqualToString:@"com.apple.pasteboard.promised-suggested-file-name"] ||
+        [t isEqualToString:@"com.apple.NSFilePromiseItemMetaData"] ||
+        [t isEqualToString:@"NSFilesPromisePboardType"]) {
+        return true;
+    }
+    NSString *lower = [t lowercaseString];
+    return ([lower containsString:@"promised"] || [lower containsString:@"promise"]);
+}
+
 /// Captures selection via Cmd+C and restores previous NSPasteboard contents.
 /// Writes the resulting post-restore changeCount to *out_final_change_count.
 char *doraemon_sel_capture_cmd_c(
@@ -543,20 +682,45 @@ char *doraemon_sel_capture_cmd_c(
                 snapshot = [NSMutableArray arrayWithCapacity:items.count];
                 NSUInteger totalBytes = 0;
                 for (NSPasteboardItem *item in items) {
-                    NSMutableDictionary<NSPasteboardType, NSData *> *entry = [NSMutableDictionary dictionary];
-                    for (NSPasteboardType t in item.types) {
-                        NSData *d = [item dataForType:t];
-                        if (!d) continue;
-                        if (d.length > kSelMaxFlavorBytes || d.length > kSelMaxTotalBytes - totalBytes) {
-                            snapshotTooLarge = true;
-                            snapshot = nil;
-                            return;
+                    @autoreleasepool {
+                        NSArray<NSPasteboardType> *types = item.types ?: @[];
+                        bool hasCompressedImage = false;
+                        for (NSPasteboardType t in types) {
+                            if ([t isEqualToString:NSPasteboardTypePNG] ||
+                                [t isEqualToString:@"public.jpeg"]) {
+                                hasCompressedImage = true;
+                                break;
+                            }
                         }
-                        totalBytes += d.length;
-                        entry[t] = [d copy];
-                    }
-                    if (entry.count > 0) {
-                        [snapshot addObject:entry];
+
+                        NSMutableDictionary<NSPasteboardType, NSData *> *entry = [NSMutableDictionary dictionary];
+                        for (NSPasteboardType t in types) {
+                            @autoreleasepool {
+                                // Skip promised/deferred flavors that trigger synchronous cross-process rendering.
+                                if (sel_pb_is_promised_type(t)) continue;
+                                // Avoid forcing huge uncompressed TIFF/PICT synthesis when PNG/JPEG already exists.
+                                if (hasCompressedImage &&
+                                    ([t isEqualToString:NSPasteboardTypeTIFF] ||
+                                     [t isEqualToString:@"com.apple.pict"])) {
+                                    continue;
+                                }
+                                NSData *d = [item dataForType:t];
+                                if (!d) continue;
+                                if (d.length > kSelMaxFlavorBytes || d.length > kSelMaxTotalBytes - totalBytes) {
+                                    snapshotTooLarge = true;
+                                    snapshot = nil;
+                                    break;
+                                }
+                                totalBytes += d.length;
+                                entry[t] = [d copy];
+                            }
+                        }
+                        if (snapshotTooLarge) {
+                            break;
+                        }
+                        if (entry.count > 0) {
+                            [snapshot addObject:entry];
+                        }
                     }
                 }
             }
@@ -568,20 +732,22 @@ char *doraemon_sel_capture_cmd_c(
         }
 
         if (!sel_post_cmd_c(target_pid)) {
+            snapshot = nil;
             if (out_final_change_count) *out_final_change_count = (intptr_t)beforeCount;
             return NULL;
         }
 
-        __block bool changed = false;
+        // Poll changeCount directly on the worker thread instead of blocking the main RunLoop.
+        bool changed = false;
         int waited = 0;
         const int stepMs = 15;
         while (waited < timeout_ms) {
             usleep((useconds_t)(stepMs * 1000));
             waited += stepMs;
-            __block NSInteger cur = beforeCount;
-            sel_run_on_main_sync(^{
+            NSInteger cur = beforeCount;
+            @autoreleasepool {
                 cur = [NSPasteboard generalPasteboard].changeCount;
-            });
+            }
             if (cur != beforeCount) {
                 changed = true;
                 break;
@@ -589,6 +755,7 @@ char *doraemon_sel_capture_cmd_c(
         }
 
         if (!changed) {
+            snapshot = nil;
             if (out_final_change_count) *out_final_change_count = (intptr_t)beforeCount;
             return NULL;
         }
@@ -597,33 +764,278 @@ char *doraemon_sel_capture_cmd_c(
         __block NSInteger afterRestoreCount = beforeCount;
 
         sel_run_on_main_sync(^{
-            NSPasteboard *pb = [NSPasteboard generalPasteboard];
-            if (!sel_pb_has_concealed_marker(pb)) {
-                captured = [pb stringForType:NSPasteboardTypeString];
-            }
-
-            // Restore original pasteboard contents faithfully, preserving CurrentHostOnly for concealed secrets.
-            if (hadConcealed) {
-                (void)[pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
-            } else {
-                [pb clearContents];
-            }
-            if (snapshot.count > 0) {
-                NSMutableArray<NSPasteboardItem *> *restored = [NSMutableArray arrayWithCapacity:snapshot.count];
-                for (NSDictionary<NSPasteboardType, NSData *> *entry in snapshot) {
-                    NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
-                    for (NSPasteboardType t in entry) {
-                        [item setData:entry[t] forType:t];
-                    }
-                    [restored addObject:item];
+            @autoreleasepool {
+                NSPasteboard *pb = [NSPasteboard generalPasteboard];
+                if (!sel_pb_has_concealed_marker(pb)) {
+                    captured = [pb stringForType:NSPasteboardTypeString];
                 }
-                [pb writeObjects:restored];
+
+                // Restore original pasteboard contents faithfully, preserving CurrentHostOnly for concealed secrets.
+                if (hadConcealed) {
+                    (void)[pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+                } else {
+                    [pb clearContents];
+                }
+                if (snapshot.count > 0) {
+                    NSMutableArray<NSPasteboardItem *> *restored = [NSMutableArray arrayWithCapacity:snapshot.count];
+                    for (NSDictionary<NSPasteboardType, NSData *> *entry in snapshot) {
+                        NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+                        for (NSPasteboardType t in entry) {
+                            [item setData:entry[t] forType:t];
+                        }
+                        [restored addObject:item];
+                    }
+                    [pb writeObjects:restored];
+                }
+                snapshot = nil;
+                afterRestoreCount = pb.changeCount;
             }
-            afterRestoreCount = pb.changeCount;
         });
 
+        snapshot = nil;
         if (out_final_change_count) *out_final_change_count = (intptr_t)afterRestoreCount;
         return sel_dup_nsstring_utf8(captured);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native macOS AX window preset positioning (replaces spawning osascript)
+// ---------------------------------------------------------------------------
+
+static bool sel_compute_preset_rect(
+    const char *preset,
+    int64_t vx,
+    int64_t vy,
+    int64_t vw,
+    int64_t vh,
+    CGRect *outRect
+) {
+    if (!preset || preset[0] == '\0' || vw <= 0 || vh <= 0) return false;
+
+    int64_t halfW = vw / 2;
+    int64_t rightW = vw - halfW;
+    int64_t halfH = vh / 2;
+    int64_t bottomH = vh - halfH;
+    int64_t third1 = vw / 3;
+    int64_t third2 = (vw * 2) / 3;
+
+    int64_t x = vx, y = vy, w = vw, h = vh;
+
+    if (strcmp(preset, "left") == 0 || strcmp(preset, "left_half") == 0 || strcmp(preset, "left-half") == 0) {
+        w = halfW > 1 ? halfW : 1;
+    } else if (strcmp(preset, "right") == 0 || strcmp(preset, "right_half") == 0 || strcmp(preset, "right-half") == 0) {
+        x = vx + halfW;
+        w = rightW > 1 ? rightW : 1;
+    } else if (strcmp(preset, "top") == 0 || strcmp(preset, "top_half") == 0 || strcmp(preset, "top-half") == 0) {
+        h = halfH > 1 ? halfH : 1;
+    } else if (strcmp(preset, "bottom") == 0 || strcmp(preset, "bottom_half") == 0 || strcmp(preset, "bottom-half") == 0) {
+        y = vy + halfH;
+        h = bottomH > 1 ? bottomH : 1;
+    } else if (strcmp(preset, "top-left") == 0 || strcmp(preset, "top_left") == 0) {
+        w = halfW > 1 ? halfW : 1;
+        h = halfH > 1 ? halfH : 1;
+    } else if (strcmp(preset, "top-right") == 0 || strcmp(preset, "top_right") == 0) {
+        x = vx + halfW;
+        w = rightW > 1 ? rightW : 1;
+        h = halfH > 1 ? halfH : 1;
+    } else if (strcmp(preset, "bottom-left") == 0 || strcmp(preset, "bottom_left") == 0) {
+        y = vy + halfH;
+        w = halfW > 1 ? halfW : 1;
+        h = bottomH > 1 ? bottomH : 1;
+    } else if (strcmp(preset, "bottom-right") == 0 || strcmp(preset, "bottom_right") == 0) {
+        x = vx + halfW;
+        y = vy + halfH;
+        w = rightW > 1 ? rightW : 1;
+        h = bottomH > 1 ? bottomH : 1;
+    } else if (strcmp(preset, "maximize") == 0) {
+        // full visibleFrame
+    } else if (strcmp(preset, "almost_maximize") == 0 || strcmp(preset, "almost-maximize") == 0) {
+        w = (vw * 9) / 10;
+        if (w < 1) w = 1;
+        h = (vh * 9) / 10;
+        if (h < 1) h = 1;
+        x = vx + (vw - w) / 2;
+        y = vy + (vh - h) / 2;
+    } else if (strcmp(preset, "center") == 0) {
+        w = (vw * 70) / 100;
+        if (w < 1) w = 1;
+        h = (vh * 75) / 100;
+        if (h < 1) h = 1;
+        x = vx + (vw - w) / 2;
+        y = vy + (vh - h) / 2;
+    } else if (strcmp(preset, "left-third") == 0 || strcmp(preset, "left_third") == 0) {
+        w = third1 > 1 ? third1 : 1;
+    } else if (strcmp(preset, "center-third") == 0 || strcmp(preset, "center_third") == 0) {
+        x = vx + third1;
+        w = (third2 - third1) > 1 ? (third2 - third1) : 1;
+    } else if (strcmp(preset, "right-third") == 0 || strcmp(preset, "right_third") == 0) {
+        x = vx + third2;
+        w = (vw - third2) > 1 ? (vw - third2) : 1;
+    } else if (strcmp(preset, "left-two-thirds") == 0 || strcmp(preset, "left_two_thirds") == 0) {
+        w = third2 > 1 ? third2 : 1;
+    } else if (strcmp(preset, "right-two-thirds") == 0 || strcmp(preset, "right_two_thirds") == 0) {
+        x = vx + third1;
+        w = (vw - third1) > 1 ? (vw - third1) : 1;
+    } else {
+        return false;
+    }
+
+    if (outRect) {
+        *outRect = CGRectMake((CGFloat)x, (CGFloat)y, (CGFloat)w, (CGFloat)h);
+    }
+    return true;
+}
+
+typedef struct {
+    CGRect frameTopLeft;
+    CGRect visibleTopLeft;
+} SelScreenBounds;
+
+bool doraemon_sel_apply_window_preset(const char *preset) {
+    if (!preset || preset[0] == '\0') return false;
+    // Validate preset name up front before touching AppKit / AX.
+    if (!sel_compute_preset_rect(preset, 0, 0, 1920, 1080, NULL)) return false;
+    if (!AXIsProcessTrusted()) return false;
+
+    @autoreleasepool {
+        __block pid_t frontPid = 0;
+        __block NSUInteger screenCount = 0;
+        SelScreenBounds screensBuf[16];
+        SelScreenBounds *screensPtr = screensBuf;
+
+        sel_run_on_main_sync(^{
+            @autoreleasepool {
+                NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+                if (front && !front.isTerminated) {
+                    frontPid = front.processIdentifier;
+                }
+                NSArray<NSScreen *> *screens = [NSScreen screens];
+                if (screens.count == 0) return;
+                CGFloat primaryH = screens[0].frame.size.height;
+                for (NSScreen *sc in screens) {
+                    if (screenCount >= 16) break;
+                    NSRect f = sc.frame;
+                    NSRect vf = sc.visibleFrame;
+                    screensPtr[screenCount].frameTopLeft = CGRectMake(
+                        f.origin.x,
+                        primaryH - (f.origin.y + f.size.height),
+                        f.size.width,
+                        f.size.height
+                    );
+                    screensPtr[screenCount].visibleTopLeft = CGRectMake(
+                        vf.origin.x,
+                        primaryH - (vf.origin.y + vf.size.height),
+                        vf.size.width,
+                        vf.size.height
+                    );
+                    screenCount++;
+                }
+            }
+        });
+
+        if (frontPid <= 0 || screenCount == 0) return false;
+
+        static const float kPresetAxTimeoutSec = 0.15f;
+        AXUIElementRef appEl = AXUIElementCreateApplication(frontPid);
+        if (!appEl) return false;
+        AXUIElementSetMessagingTimeout(appEl, kPresetAxTimeoutSec);
+
+        AXUIElementRef winEl = NULL;
+        CFTypeRef ref = NULL;
+        if (AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute, &ref) == kAXErrorSuccess && ref) {
+            if (CFGetTypeID(ref) == AXUIElementGetTypeID()) {
+                winEl = (AXUIElementRef)ref;
+            } else {
+                CFRelease(ref);
+            }
+        }
+        if (!winEl) {
+            ref = NULL;
+            if (AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute, &ref) == kAXErrorSuccess && ref) {
+                if (CFGetTypeID(ref) == AXUIElementGetTypeID()) {
+                    winEl = (AXUIElementRef)ref;
+                } else {
+                    CFRelease(ref);
+                }
+            }
+        }
+        if (!winEl) {
+            ref = NULL;
+            if (AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute, &ref) == kAXErrorSuccess && ref) {
+                if (CFGetTypeID(ref) == CFArrayGetTypeID() && CFArrayGetCount((CFArrayRef)ref) > 0) {
+                    CFTypeRef first = CFArrayGetValueAtIndex((CFArrayRef)ref, 0);
+                    if (first && CFGetTypeID(first) == AXUIElementGetTypeID()) {
+                        winEl = (AXUIElementRef)CFRetain(first);
+                    }
+                }
+                CFRelease(ref);
+            }
+        }
+        CFRelease(appEl);
+
+        if (!winEl) return false;
+        AXUIElementSetMessagingTimeout(winEl, kPresetAxTimeoutSec);
+
+        CGPoint curPos = CGPointZero;
+        CGSize curSize = CGSizeZero;
+        CFTypeRef posRef = NULL;
+        CFTypeRef sizeRef = NULL;
+        bool gotPos = (AXUIElementCopyAttributeValue(winEl, kAXPositionAttribute, &posRef) == kAXErrorSuccess &&
+                       posRef && CFGetTypeID(posRef) == AXValueGetTypeID() &&
+                       AXValueGetValue((AXValueRef)posRef, kAXValueTypeCGPoint, &curPos));
+        bool gotSize = (AXUIElementCopyAttributeValue(winEl, kAXSizeAttribute, &sizeRef) == kAXErrorSuccess &&
+                        sizeRef && CFGetTypeID(sizeRef) == AXValueGetTypeID() &&
+                        AXValueGetValue((AXValueRef)sizeRef, kAXValueTypeCGSize, &curSize));
+        if (posRef) CFRelease(posRef);
+        if (sizeRef) CFRelease(sizeRef);
+
+        NSUInteger pickedIdx = 0;
+        if (gotPos && gotSize) {
+            double cx = (double)curPos.x + (double)curSize.width * 0.5;
+            double cy = (double)curPos.y + (double)curSize.height * 0.5;
+            for (NSUInteger i = 0; i < screenCount; i++) {
+                CGRect f = screensBuf[i].frameTopLeft;
+                if (cx >= f.origin.x && cx <= CGRectGetMaxX(f) &&
+                    cy >= f.origin.y && cy <= CGRectGetMaxY(f)) {
+                    pickedIdx = i;
+                    break;
+                }
+            }
+        }
+
+        CGRect vf = screensBuf[pickedIdx].visibleTopLeft;
+        int64_t vx = (int64_t)llround((double)vf.origin.x);
+        int64_t vy = (int64_t)llround((double)vf.origin.y);
+        int64_t vw = (int64_t)llround((double)vf.size.width);
+        int64_t vh = (int64_t)llround((double)vf.size.height);
+
+        CGRect target = CGRectZero;
+        if (!sel_compute_preset_rect(preset, vx, vy, vw, vh, &target)) {
+            CFRelease(winEl);
+            return false;
+        }
+
+        CGPoint targetPos = target.origin;
+        CGSize targetSize = target.size;
+        AXValueRef newPosVal = AXValueCreate(kAXValueTypeCGPoint, &targetPos);
+        AXValueRef newSizeVal = AXValueCreate(kAXValueTypeCGSize, &targetSize);
+        if (!newPosVal || !newSizeVal) {
+            if (newPosVal) CFRelease(newPosVal);
+            if (newSizeVal) CFRelease(newSizeVal);
+            CFRelease(winEl);
+            return false;
+        }
+
+        AXError errPos1 = AXUIElementSetAttributeValue(winEl, kAXPositionAttribute, newPosVal);
+        AXError errSize = AXUIElementSetAttributeValue(winEl, kAXSizeAttribute, newSizeVal);
+        AXError errPos2 = AXUIElementSetAttributeValue(winEl, kAXPositionAttribute, newPosVal);
+
+        CFRelease(newPosVal);
+        CFRelease(newSizeVal);
+        CFRelease(winEl);
+
+        return ((errPos1 == kAXErrorSuccess || errPos2 == kAXErrorSuccess) &&
+                errSize == kAXErrorSuccess);
     }
 }
 
@@ -632,6 +1044,7 @@ char *doraemon_sel_capture_cmd_c(
 // ---------------------------------------------------------------------------
 
 static id g_mouseMonitor = nil;
+static id g_dismissMonitor = nil;
 static DoraemonSelTriggerFn g_triggerCb = NULL;
 static DoraemonSelDismissFn g_dismissCb = NULL;
 
@@ -701,16 +1114,49 @@ static bool sel_point_in_popup(CGPoint pt) {
     return CGRectContainsPoint(CGRectInset(g_popupFrame, -6.0, -6.0), pt);
 }
 
+static void sel_remove_dismiss_monitor_on_main(void) {
+    if (g_dismissMonitor) {
+        [NSEvent removeMonitor:g_dismissMonitor];
+        g_dismissMonitor = nil;
+    }
+}
+
+static void sel_install_dismiss_monitor_on_main(void) {
+    if (g_dismissMonitor || !g_popupVisible || !g_dismissCb) {
+        return;
+    }
+    NSEventMask dismissMask =
+        NSEventMaskRightMouseDown |
+        NSEventMaskScrollWheel |
+        NSEventMaskKeyDown;
+    g_dismissMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:dismissMask handler:^(NSEvent *event) {
+        NSEventType type = event.type;
+        bool restoreFocus = (type == NSEventTypeScrollWheel && g_popupVisible);
+        g_downActive = false;
+        atomic_fetch_add(&g_latestDownSeq, 1);
+        DoraemonSelDismissFn cb = g_dismissCb;
+        if (cb) {
+            cb(restoreFocus);
+        }
+    }];
+}
+
 void doraemon_sel_set_popup_frame(double x, double y, double w, double h, bool visible) {
     dispatch_async(dispatch_get_main_queue(), ^{
         g_popupVisible = visible;
         g_popupFrame = CGRectMake(x, y, w, h);
+        if (visible) {
+            sel_install_dismiss_monitor_on_main();
+        } else {
+            sel_remove_dismiss_monitor_on_main();
+        }
     });
 }
 
 void doraemon_sel_stop_mouse_monitor(void) {
     atomic_fetch_add(&g_latestDownSeq, 1);
     dispatch_async(dispatch_get_main_queue(), ^{
+        sel_remove_dismiss_monitor_on_main();
         if (g_mouseMonitor) {
             [NSEvent removeMonitor:g_mouseMonitor];
             g_mouseMonitor = nil;
@@ -723,6 +1169,7 @@ void doraemon_sel_stop_mouse_monitor(void) {
 
 void doraemon_sel_start_mouse_monitor(DoraemonSelTriggerFn trigger_cb, DoraemonSelDismissFn dismiss_cb) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        sel_remove_dismiss_monitor_on_main();
         if (g_mouseMonitor) {
             [NSEvent removeMonitor:g_mouseMonitor];
             g_mouseMonitor = nil;
@@ -732,39 +1179,27 @@ void doraemon_sel_start_mouse_monitor(DoraemonSelTriggerFn trigger_cb, DoraemonS
         g_downActive = false;
         if (!trigger_cb) return;
 
+        if (g_popupVisible && g_dismissCb) {
+            sel_install_dismiss_monitor_on_main();
+        }
+
         const pid_t selfPid = getpid();
         NSEventMask mask =
             NSEventMaskLeftMouseDown |
-            NSEventMaskLeftMouseUp |
-            NSEventMaskRightMouseDown |
-            NSEventMaskScrollWheel |
-            NSEventMaskKeyDown;
+            NSEventMaskLeftMouseUp;
 
         g_mouseMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:mask handler:^(NSEvent *event) {
             NSEventType type = event.type;
-            if (type == NSEventTypeRightMouseDown ||
-                type == NSEventTypeScrollWheel ||
-                type == NSEventTypeKeyDown) {
-                g_downActive = false;
-                atomic_fetch_add(&g_latestDownSeq, 1);
-                if (g_dismissCb) {
-                    g_dismissCb();
-                }
-                return;
-            }
-
             CGPoint pt = sel_event_top_left_point(event);
 
             if (type == NSEventTypeLeftMouseDown) {
-                if (!sel_point_in_popup(pt) && g_dismissCb) {
-                    g_dismissCb();
-                }
-                NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
-                pid_t frontPid = front ? front.processIdentifier : 0;
-                if (frontPid <= 0 || frontPid == selfPid) {
+                if (sel_point_in_popup(pt)) {
                     g_downActive = false;
                     atomic_fetch_add(&g_latestDownSeq, 1);
                     return;
+                }
+                if (g_popupVisible && g_dismissCb) {
+                    g_dismissCb(false);
                 }
                 NSEventModifierFlags mods = event.modifierFlags &
                     (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption);
@@ -773,14 +1208,20 @@ void doraemon_sel_start_mouse_monitor(DoraemonSelTriggerFn trigger_cb, DoraemonS
                     atomic_fetch_add(&g_latestDownSeq, 1);
                     return;
                 }
+                NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+                pid_t frontPid = front ? front.processIdentifier : 0;
+                // Global monitors only observe events targeted at OTHER apps. When our popup
+                // (or main window) was just focused, frontmostApplication may still report
+                // selfPid on LeftMouseDown before macOS finishes activating the clicked app;
+                // keep tracking so LeftMouseUp can validate the newly activated external app.
                 uint64_t seq = atomic_fetch_add(&g_latestDownSeq, 1) + 1;
                 g_downActive = true;
                 g_downX = pt.x;
                 g_downY = pt.y;
                 g_downTimeSec = [NSDate timeIntervalSinceReferenceDate];
-                g_downPid = (int32_t)frontPid;
+                g_downPid = (frontPid > 0 && frontPid != selfPid) ? (int32_t)frontPid : 0;
                 g_downSeq = seq;
-                if (AXIsProcessTrusted()) {
+                if (g_downPid > 0 && AXIsProcessTrusted()) {
                     int32_t capturedPid = g_downPid;
                     dispatch_async(sel_ax_queue(), ^{
                         if (atomic_load(&g_latestDownSeq) != seq) return;

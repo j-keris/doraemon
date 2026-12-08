@@ -36,6 +36,7 @@ import {
 } from "@/lib/aiPresets";
 import { renderSafeMarkdown } from "@/lib/safeMarkdown";
 import { api, copyText, isTauri, openExternalUrl } from "@/lib/tauri";
+import { registerTauriListeners } from "@/lib/useTauriEvents";
 import { useAppStore } from "@/store/useAppStore";
 import type { AiChatMessage, AiPopupOpenedPayload, AiStreamEvent } from "@/types/tools";
 
@@ -57,6 +58,55 @@ function makeRequestId(): string {
   return `ai-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function splitMarkdownBlocks(content: string): string[] {
+  if (!content) return [];
+  const lines = content.split("\n");
+  const blocks: string[] = [];
+  let buf: string[] = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen && /^\s*$/.test(line.slice(fenceMatch[0].length))) {
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      buf.push(line);
+      continue;
+    }
+
+    if (!inFence && line.trim() === "") {
+      if (buf.length > 0) {
+        blocks.push(buf.join("\n"));
+        buf = [];
+      }
+      continue;
+    }
+
+    buf.push(line);
+  }
+
+  if (buf.length > 0) {
+    blocks.push(buf.join("\n"));
+  }
+  return blocks;
+}
+
+const MarkdownBlock = React.memo(function MarkdownBlock({ block }: { block: string }) {
+  const html = useMemo(() => renderSafeMarkdown(block, { blockRemoteImages: true }), [block]);
+  return <div style={{ display: "contents" }} dangerouslySetInnerHTML={{ __html: html }} />;
+});
+
 const AssistantMarkdown = React.memo(function AssistantMarkdown({
   content,
   isStreaming,
@@ -66,18 +116,18 @@ const AssistantMarkdown = React.memo(function AssistantMarkdown({
   isStreaming: boolean;
   onClick: (e: ReactMouseEvent<HTMLDivElement>) => void;
 }) {
-  const html = useMemo(
-    () => renderSafeMarkdown(content, { blockRemoteImages: true }),
-    [content],
-  );
+  const blocks = useMemo(() => splitMarkdownBlocks(content), [content]);
   return (
     <div
       onClick={onClick}
       className={`ai-md text-[12.5px] leading-[1.65] break-words ${
         isStreaming ? "ai-md-streaming" : ""
       }`}
-      dangerouslySetInnerHTML={{ __html: html }}
-    />
+    >
+      {blocks.map((block, idx) => (
+        <MarkdownBlock key={idx} block={block} />
+      ))}
+    </div>
   );
 });
 
@@ -103,10 +153,10 @@ function createPreviewPayload(): AiPopupOpenedPayload {
 export default function AiPopupWindow() {
   const native = isTauri();
   const resolvedTheme = useAppStore((s) => s.resolvedTheme);
+  const aiConfig = useAppStore((s) => s.settings.ai);
   const isDark = resolvedTheme === "dark";
 
   const [mode, setMode] = useState<PopupMode>("bar");
-  const [openAnimKey, setOpenAnimKey] = useState(0);
   const [sourceText, setSourceText] = useState("");
   const [truncated, setTruncated] = useState(false);
   const [sourceApp, setSourceApp] = useState("");
@@ -114,8 +164,10 @@ export default function AiPopupWindow() {
   const [editingSource, setEditingSource] = useState(false);
 
   const [hasApiKey, setHasApiKey] = useState(false);
-  const [isLocalEndpoint, setIsLocalEndpoint] = useState(false);
-  const [modelName, setModelName] = useState("gpt-4o-mini");
+  const [isLocalEndpoint, setIsLocalEndpoint] = useState(() =>
+    isLocalEndpointUrl(aiConfig.baseUrl),
+  );
+  const [modelName, setModelName] = useState(() => aiConfig.model || "gpt-4o-mini");
   const [isPinned, setIsPinned] = useState(false);
   const [hasTargetApp, setHasTargetApp] = useState(false);
 
@@ -133,6 +185,13 @@ export default function AiPopupWindow() {
   modeRef.current = mode;
   const activeReqIdRef = useRef<string | null>(null);
   const activeAssistantIdRef = useRef<string | null>(null);
+  const streamBufferRef = useRef<{ asstId: string | null; delta: string; reasoning: string }>({
+    asstId: null,
+    delta: "",
+    reasoning: "",
+  });
+  const streamFlushRafRef = useRef<number | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
   const lastMessagesRef = useRef<{
     messages: AiChatMessage[];
     action: AiActionId | null;
@@ -146,13 +205,57 @@ export default function AiPopupWindow() {
   const shouldStickBottomRef = useRef(true);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
   const autoRunTimerRef = useRef<number | null>(null);
   const focusTimerRef = useRef<number | null>(null);
+
+  // Sync model & endpoint automatically from Zustand store (updated via App's single settings-changed listener)
+  useEffect(() => {
+    if (aiConfig.model) setModelName(aiConfig.model);
+    if (aiConfig.baseUrl) setIsLocalEndpoint(isLocalEndpointUrl(aiConfig.baseUrl));
+  }, [aiConfig.baseUrl, aiConfig.model]);
+
+  const flushStreamBuffer = useCallback(() => {
+    if (streamFlushRafRef.current !== null) {
+      cancelAnimationFrame(streamFlushRafRef.current);
+      streamFlushRafRef.current = null;
+    }
+    const buf = streamBufferRef.current;
+    const asstId = buf.asstId;
+    const delta = buf.delta;
+    const reasoning = buf.reasoning;
+    if (!asstId || (!delta && !reasoning)) return;
+    buf.delta = "";
+    buf.reasoning = "";
+    setTurns((prev) =>
+      prev.map((t) =>
+        t.id === asstId
+          ? {
+              ...t,
+              content: delta ? t.content + delta : t.content,
+              apiContent: delta ? t.apiContent + delta : t.apiContent,
+              reasoning: reasoning ? (t.reasoning ?? "") + reasoning : t.reasoning,
+            }
+          : t,
+      ),
+    );
+  }, []);
+
+  const clearStreamBuffer = useCallback(() => {
+    if (streamFlushRafRef.current !== null) {
+      cancelAnimationFrame(streamFlushRafRef.current);
+      streamFlushRafRef.current = null;
+    }
+    streamBufferRef.current = { asstId: null, delta: "", reasoning: "" };
+  }, []);
 
   const flashToast = useCallback((msg: string) => {
     setToastMsg(msg);
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 1600);
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToastMsg(null);
+    }, 1600);
   }, []);
 
   const flashCopied = useCallback(
@@ -162,7 +265,9 @@ export default function AiPopupWindow() {
         await copyText(value);
         setCopiedId(id);
         flashToast(label);
-        window.setTimeout(() => {
+        if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = window.setTimeout(() => {
+          copiedTimerRef.current = null;
           setCopiedId((prev) => (prev === id ? null : prev));
         }, 1300);
       } catch (err) {
@@ -175,6 +280,7 @@ export default function AiPopupWindow() {
   const stopActiveStream = useCallback(
     async (invalidate = true) => {
       if (invalidate) streamGenRef.current += 1;
+      flushStreamBuffer();
       const reqId = activeReqIdRef.current;
       if (!reqId) return;
       activeReqIdRef.current = null;
@@ -193,7 +299,7 @@ export default function AiPopupWindow() {
         );
       }
     },
-    [native],
+    [flushStreamBuffer, native],
   );
 
   const hideWindow = useCallback(
@@ -313,7 +419,6 @@ export default function AiPopupWindow() {
       if (modeRef.current !== "panel") {
         modeRef.current = "panel";
         setMode("panel");
-        setOpenAnimKey((k) => k + 1);
         if (native) {
           await api.setAiPopupMode("panel").catch(() => false);
           if (streamGenRef.current !== gen) return;
@@ -340,11 +445,14 @@ export default function AiPopupWindow() {
 
   const expandToAsk = useCallback(async () => {
     setMode("panel");
-    setOpenAnimKey((k) => k + 1);
     if (native) {
       await api.setAiPopupMode("panel").catch(() => false);
     }
-    window.setTimeout(() => inputRef.current?.focus(), 60);
+    if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+    focusTimerRef.current = window.setTimeout(() => {
+      focusTimerRef.current = null;
+      inputRef.current?.focus();
+    }, 60);
   }, [native]);
 
   const handleSendFollowUp = useCallback(async () => {
@@ -415,7 +523,6 @@ export default function AiPopupWindow() {
       const nextMode: PopupMode = payload.mode === "panel" ? "panel" : "bar";
       modeRef.current = nextMode;
       setMode(nextMode);
-      setOpenAnimKey((k) => k + 1);
       setSourceText(payload.text);
       sourceTextRef.current = payload.text;
       setTruncated(payload.truncated);
@@ -427,11 +534,22 @@ export default function AiPopupWindow() {
       setModelName(payload.model || "gpt-4o-mini");
       setIsPinned(payload.pinned);
       setHasTargetApp(payload.hasTargetApp);
+      clearStreamBuffer();
       setTurns([]);
       setFollowUp("");
       setActiveAction(null);
       setOpenReasoningIds({});
       lastMessagesRef.current = null;
+
+      if (native) {
+        const openedSeq = payload.seq;
+        void api
+          .getAiKeyStatus()
+          .then((st) => {
+            if (st && openedSeq === lastSeqRef.current) setHasApiKey(st.hasKey);
+          })
+          .catch(() => {});
+      }
 
       if (nextMode === "panel" && isAiActionId(payload.action) && payload.text.trim()) {
         const chosen = payload.action;
@@ -444,11 +562,17 @@ export default function AiPopupWindow() {
       } else if (nextMode === "panel") {
         focusTimerRef.current = window.setTimeout(() => {
           focusTimerRef.current = null;
+          window.focus();
           inputRef.current?.focus();
         }, 60);
+      } else {
+        focusTimerRef.current = window.setTimeout(() => {
+          focusTimerRef.current = null;
+          window.focus();
+        }, 0);
       }
     },
-    [runPresetAction, stopActiveStream],
+    [clearStreamBuffer, native, runPresetAction, stopActiveStream],
   );
 
   const applyOpenedPayloadRef = useRef(applyOpenedPayload);
@@ -462,107 +586,85 @@ export default function AiPopupWindow() {
         if (autoRunTimerRef.current !== null) window.clearTimeout(autoRunTimerRef.current);
         if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
         if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+        if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+        if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
+        clearStreamBuffer();
       };
     }
 
     let disposed = false;
-    const unlisteners: Array<() => void> = [];
 
-    void (async () => {
-      try {
-        const { listen } = await import("@tauri-apps/api/event");
-        if (disposed) return;
+    const scheduleStreamFlush = () => {
+      if (streamFlushRafRef.current !== null) return;
+      streamFlushRafRef.current = requestAnimationFrame(() => {
+        streamFlushRafRef.current = null;
+        if (!disposed) flushStreamBuffer();
+      });
+    };
 
-        const bind = async <T,>(
-          event: string,
-          handler: (ev: { payload: T }) => void | Promise<void>,
-        ) => {
-          const unlisten = await listen<T>(event, (ev) => {
-            if (disposed) return;
-            void handler(ev);
-          });
-          if (disposed) {
-            unlisten();
-          } else {
-            unlisteners.push(unlisten);
-          }
-        };
+    const stopListening = registerTauriListeners(async (bind) => {
+      await bind<AiPopupOpenedPayload>("doraemon://ai-popup-opened", (payload) => {
+        applyOpenedPayloadRef.current(payload);
+      });
+      await bind<AiStreamEvent>("doraemon://ai-stream", (data) => {
+        if (data.requestId !== activeReqIdRef.current) return;
+        const asstId = activeAssistantIdRef.current;
+        if (!asstId) return;
 
-        await bind<AiPopupOpenedPayload>("doraemon://ai-popup-opened", (ev) => {
-          applyOpenedPayloadRef.current(ev.payload);
-        });
-        await bind<AiStreamEvent>("doraemon://ai-stream", (ev) => {
-          const data = ev.payload;
-          if (data.requestId !== activeReqIdRef.current) return;
-          const asstId = activeAssistantIdRef.current;
-          if (!asstId) return;
+        if (data.kind === "delta" && data.text) {
+          const buf = streamBufferRef.current;
+          if (buf.asstId && buf.asstId !== asstId) flushStreamBuffer();
+          buf.asstId = asstId;
+          buf.delta += data.text;
+          scheduleStreamFlush();
+        } else if (data.kind === "reasoning" && data.text) {
+          const buf = streamBufferRef.current;
+          if (buf.asstId && buf.asstId !== asstId) flushStreamBuffer();
+          buf.asstId = asstId;
+          buf.reasoning += data.text;
+          scheduleStreamFlush();
+        } else if (data.kind === "done") {
+          flushStreamBuffer();
+          activeReqIdRef.current = null;
+          setStreamingReqId(null);
+          setTurns((prev) =>
+            prev.map((t) => (t.id === asstId ? { ...t, status: "done" } : t)),
+          );
+        } else if (data.kind === "aborted") {
+          flushStreamBuffer();
+          activeReqIdRef.current = null;
+          setStreamingReqId(null);
+          setTurns((prev) =>
+            prev.map((t) => (t.id === asstId ? { ...t, status: "aborted" } : t)),
+          );
+        } else if (data.kind === "error") {
+          flushStreamBuffer();
+          activeReqIdRef.current = null;
+          setStreamingReqId(null);
+          setTurns((prev) =>
+            prev.map((t) =>
+              t.id === asstId
+                ? { ...t, status: "error", error: data.error || "请求失败" }
+                : t,
+            ),
+          );
+        }
+      });
+    });
 
-          if (data.kind === "delta" && data.text) {
-            const piece = data.text;
-            setTurns((prev) =>
-              prev.map((t) =>
-                t.id === asstId
-                  ? { ...t, content: t.content + piece, apiContent: t.apiContent + piece }
-                  : t,
-              ),
-            );
-          } else if (data.kind === "reasoning" && data.text) {
-            const piece = data.text;
-            setTurns((prev) =>
-              prev.map((t) =>
-                t.id === asstId ? { ...t, reasoning: (t.reasoning ?? "") + piece } : t,
-              ),
-            );
-          } else if (data.kind === "done") {
-            activeReqIdRef.current = null;
-            setStreamingReqId(null);
-            setTurns((prev) =>
-              prev.map((t) => (t.id === asstId ? { ...t, status: "done" } : t)),
-            );
-          } else if (data.kind === "aborted") {
-            activeReqIdRef.current = null;
-            setStreamingReqId(null);
-            setTurns((prev) =>
-              prev.map((t) => (t.id === asstId ? { ...t, status: "aborted" } : t)),
-            );
-          } else if (data.kind === "error") {
-            activeReqIdRef.current = null;
-            setStreamingReqId(null);
-            setTurns((prev) =>
-              prev.map((t) =>
-                t.id === asstId
-                  ? { ...t, status: "error", error: data.error || "请求失败" }
-                  : t,
-              ),
-            );
-          }
-        });
-        await bind("doraemon://settings-changed", async () => {
-          const [st, s] = await Promise.all([
-            api.getAiKeyStatus().catch(() => null),
-            api.getSettings().catch(() => null),
-          ]);
-          if (disposed) return;
-          if (st) setHasApiKey(st.hasKey);
-          if (s?.ai) {
-            setModelName(s.ai.model || "gpt-4o-mini");
-            setIsLocalEndpoint(isLocalEndpointUrl(s.ai.baseUrl));
-          }
-        });
-      } catch (err) {
-        console.warn("[ai-popup] failed to register event listeners:", err);
-      }
-
-      if (disposed) return;
-
-      const initial = await api.getAiPopupState().catch(() => null);
-      if (!disposed && initial) {
-        applyOpenedPayloadRef.current(initial);
-      }
-    })();
+    void api
+      .getAiPopupState()
+      .then((initial) => {
+        if (!disposed && initial) {
+          applyOpenedPayloadRef.current(initial);
+        }
+      })
+      .catch(() => {});
 
     return () => {
       disposed = true;
+      stopListening();
+      clearStreamBuffer();
       if (autoRunTimerRef.current !== null) {
         window.clearTimeout(autoRunTimerRef.current);
         autoRunTimerRef.current = null;
@@ -575,15 +677,28 @@ export default function AiPopupWindow() {
         window.clearTimeout(toastTimerRef.current);
         toastTimerRef.current = null;
       }
-      for (const u of unlisteners) u();
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
     };
-  }, [native]);
+  }, [clearStreamBuffer, flushStreamBuffer, native]);
 
-  // Auto-scroll stream smoothly while user stays near bottom.
+  // Auto-scroll stream smoothly inside rAF while user stays near bottom (avoids sync layout reflow).
   useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || !shouldStickBottomRef.current) return;
-    el.scrollTop = el.scrollHeight;
+    if (!shouldStickBottomRef.current || !scrollRef.current) return;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = scrollRef.current;
+      if (el && shouldStickBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
   }, [turns]);
 
   // Keyboard shortcuts: Esc, Cmd+1..5
@@ -599,6 +714,18 @@ export default function AiPopupWindow() {
         return;
       }
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        if (modeRef.current === "bar" && e.key.toLowerCase() === "c") {
+          const text = sourceTextRef.current;
+          if (text) {
+            e.preventDefault();
+            void copyText(text)
+              .catch(() => {})
+              .finally(() => {
+                void hideWindow(true);
+              });
+          }
+          return;
+        }
         const num = Number(e.key);
         if (num >= 1 && num <= AI_ACTION_PRESETS.length) {
           const preset = AI_ACTION_PRESETS[num - 1];
@@ -681,8 +808,7 @@ export default function AiPopupWindow() {
     return (
       <div className="clip-dock-shell flex h-dvh w-full items-center justify-center overflow-hidden bg-transparent p-2 select-none">
         <div
-          key={`bar-${openAnimKey}`}
-          className="clip-dock-animate flex h-[38px] items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-glass)] px-1.5 text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-[28px] backdrop-saturate-[160%]"
+          className="clip-dock-animate flex h-[38px] items-center gap-0.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-glass)] px-1.5 text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-xl"
         >
           <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--accent)]">
             <Sparkles className="h-3.5 w-3.5" />
@@ -728,7 +854,7 @@ export default function AiPopupWindow() {
 
           <button
             type="button"
-            onClick={() => void hideWindow(false)}
+            onClick={() => void hideWindow(true)}
             title="关闭 (Esc)"
             aria-label="关闭浮条"
             className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -744,8 +870,7 @@ export default function AiPopupWindow() {
   return (
     <div className="clip-dock-shell box-border flex h-dvh min-h-0 w-full flex-col overflow-hidden bg-transparent p-2 select-none">
       <div
-        key={`panel-${openAnimKey}`}
-        className="clip-dock-animate relative isolate flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[rgba(242,242,237,0.96)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-[32px] backdrop-saturate-[160%] dark:bg-[rgba(24,24,24,0.96)]"
+        className="clip-dock-animate relative isolate flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[rgba(242,242,237,0.96)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-xl dark:bg-[rgba(24,24,24,0.96)]"
       >
         {/* Top Header + Action buttons */}
         <div className="flex shrink-0 flex-col gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-header-glass)] px-3.5 pt-2.5 pb-2.5">
@@ -913,7 +1038,7 @@ export default function AiPopupWindow() {
                     type="button"
                     onClick={() => void flashCopied(sourceText, "src", "已复制原文")}
                     title="复制原文"
-                    className="inline-flex h-5.5 cursor-pointer items-center gap-0.5 rounded-md px-1.5 text-[10.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    className="inline-flex h-5.5 cursor-pointer items-center gap-0.5 rounded-full px-1.5 text-[10.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
                     {copiedId === "src" ? (
                       <Check className="h-3 w-3 text-emerald-500" />
@@ -926,7 +1051,7 @@ export default function AiPopupWindow() {
                   type="button"
                   onClick={() => setEditingSource((v) => !v)}
                   title={editingSource ? "完成编辑" : "编辑原文"}
-                  className={`inline-flex h-5.5 cursor-pointer items-center gap-0.5 rounded-md px-1.5 text-[10.5px] transition-colors ${
+                  className={`inline-flex h-5.5 cursor-pointer items-center gap-0.5 rounded-full px-1.5 text-[10.5px] transition-colors ${
                     editingSource
                       ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
                       : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -938,7 +1063,9 @@ export default function AiPopupWindow() {
                   <button
                     type="button"
                     onClick={() => setSourceExpanded((v) => !v)}
-                    className="inline-flex h-5.5 cursor-pointer items-center rounded-md px-1 text-[10.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    title={sourceExpanded ? "收起原文" : "展开原文"}
+                    aria-label={sourceExpanded ? "收起原文" : "展开原文"}
+                    className="inline-flex h-5.5 cursor-pointer items-center rounded-full px-1 text-[10.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
                     {sourceExpanded ? (
                       <ChevronUp className="h-3.5 w-3.5" />

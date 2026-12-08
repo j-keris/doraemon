@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type {
   AiChatMessage,
   AiKeyStatus,
@@ -71,6 +71,11 @@ export function isTauri(): boolean {
     typeof window !== "undefined" &&
     ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
   );
+}
+
+export function toAssetUrl(path?: string | null): string | null {
+  if (!path || !isTauri()) return null;
+  return convertFileSrc(path);
 }
 
 export async function copyText(text: string): Promise<void> {
@@ -201,6 +206,8 @@ export const api = {
   openCaptureWindow: (mode: "screenshot" | "color" | "ocr" | "qr") =>
     invoke<CaptureSnapshot>("open_capture_window", { mode }),
   revealCaptureWindow: (label: string) => invoke<void>("reveal_capture_window", { label }),
+  setCaptureWindowsSuspended: (suspended: boolean) =>
+    invoke<void>("set_capture_windows_suspended", { suspended }),
   getLastCapture: () => invoke<CaptureSnapshot | null>("get_last_capture"),
   getCaptureSnapshot: (label?: string | null) =>
     invoke<CaptureSnapshot | null>("get_capture_snapshot", { label: label ?? null }),
@@ -238,6 +245,7 @@ export const api = {
       limit: params?.limit ?? 200,
       pinnedOnly: params?.pinnedOnly ?? false,
     }),
+  getClipboardItem: (id: string) => invoke<ClipboardItem>("get_clipboard_item", { id }),
   toggleClipboardPin: (id: string) => invoke<ClipboardItem>("toggle_clipboard_pin", { id }),
   updateClipboardItemText: (id: string, content: string) =>
     invoke<ClipboardItem>("update_clipboard_item_text", { id, content }),

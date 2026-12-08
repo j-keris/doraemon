@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Eye, EyeOff, Pencil, X } from "lucide-react";
-import { renderSafeMarkdown } from "@/lib/safeMarkdown";
 import { api, isTauri, openExternalUrl } from "@/lib/tauri";
+import { registerTauriListeners } from "@/lib/useTauriEvents";
 import type { StickyNote } from "@/types/tools";
+
+type RenderSafeMarkdownFn = typeof import("@/lib/safeMarkdown")["renderSafeMarkdown"];
+let cachedMarkdownRenderer: RenderSafeMarkdownFn | null = null;
 
 const LOCAL_NOTES_KEY = "doraemon.sticky_notes.v1";
 
@@ -65,6 +68,9 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
   const [opacity, setOpacity] = useState<number>(0.98);
   const [pinned, setPinned] = useState<boolean>(true);
   const [previewMode, setPreviewMode] = useState(false);
+  const [markdownRenderer, setMarkdownRenderer] = useState<RenderSafeMarkdownFn | null>(
+    () => cachedMarkdownRenderer,
+  );
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -174,28 +180,21 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
           if (!disposed) setLoaded(true);
         });
 
-      void import("@tauri-apps/api/event")
-        .then(({ listen }) =>
-          listen<StickyNote>("doraemon://note-updated", (e) => {
-            const payload = e.payload;
-            if (disposed || !payload || payload.id !== noteId) return;
-            if (dirtyRef.current || savingRef.current) return;
-            if (
-              lastSavedUpdatedAtRef.current !== null &&
-              payload.updatedAt === lastSavedUpdatedAtRef.current
-            ) {
-              return;
-            }
-            if (titleFocusedRef.current && latestRef.current.title === "") return;
-            lastSavedUpdatedAtRef.current = payload.updatedAt;
-            hydrate(payload, true);
-          }),
-        )
-        .then((fn) => {
-          if (disposed) fn();
-          else unlisten = fn;
-        })
-        .catch(() => {});
+      unlisten = registerTauriListeners(async (bind) => {
+        await bind<StickyNote>("doraemon://note-updated", (payload) => {
+          if (disposed || !payload || payload.id !== noteId) return;
+          if (dirtyRef.current || savingRef.current) return;
+          if (
+            lastSavedUpdatedAtRef.current !== null &&
+            payload.updatedAt === lastSavedUpdatedAtRef.current
+          ) {
+            return;
+          }
+          if (titleFocusedRef.current && latestRef.current.title === "") return;
+          lastSavedUpdatedAtRef.current = payload.updatedAt;
+          hydrate(payload, true);
+        });
+      });
     } else {
       try {
         const raw = localStorage.getItem(LOCAL_NOTES_KEY);
@@ -235,13 +234,27 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
     scheduleSave();
   };
 
+  useEffect(() => {
+    if (!previewMode || markdownRenderer) return;
+    let cancelled = false;
+    void import("@/lib/safeMarkdown")
+      .then((mod) => {
+        cachedMarkdownRenderer = mod.renderSafeMarkdown;
+        if (!cancelled) setMarkdownRenderer(() => mod.renderSafeMarkdown);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [markdownRenderer, previewMode]);
+
   const palette = PASTEL_THEMES[color] ?? PASTEL_THEMES.yellow;
   const renderedHtml = useMemo(
     () =>
-      previewMode
-        ? renderSafeMarkdown(content || "*暂无内容*", { blockRemoteImages: true })
+      previewMode && markdownRenderer
+        ? markdownRenderer(content || "*暂无内容*", { blockRemoteImages: true })
         : "",
-    [content, previewMode],
+    [content, markdownRenderer, previewMode],
   );
 
   const handleHeaderMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -300,7 +313,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
             type="button"
             onClick={() => setPreviewMode((v) => !v)}
             title={previewMode ? "切换到编辑" : "Markdown 预览"}
-            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg opacity-70 transition hover:bg-black/10 hover:opacity-100"
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full opacity-70 transition hover:bg-black/10 hover:opacity-100"
           >
             {previewMode ? <Pencil className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
           </button>
@@ -308,7 +321,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
             type="button"
             onClick={cycleOpacity}
             title={`不透明度：${Math.round(opacity * 100)}%（点击切换）`}
-            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg opacity-70 transition hover:bg-black/10 hover:opacity-100"
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full opacity-70 transition hover:bg-black/10 hover:opacity-100"
           >
             <EyeOff className="h-3.5 w-3.5" />
           </button>
@@ -316,7 +329,7 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
             type="button"
             onClick={() => void closeNote()}
             title="关闭便签窗口"
-            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg opacity-70 transition hover:bg-black/15 hover:opacity-100"
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full opacity-70 transition hover:bg-black/15 hover:opacity-100"
           >
             <X className="h-3.5 w-3.5" />
           </button>

@@ -1,7 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   ImagePlus,
   Plus,
@@ -31,8 +33,11 @@ import {
   utf8ToBase64,
   verifyJwtHs256,
 } from "@/lib/devUtils";
-import { api, isTauri, pickSavePath } from "@/lib/tauri";
+import { api, copyText, isTauri, pickSavePath } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
+
+const IMAGE_TEXTAREA_LIMIT = 256 * 1024;
+const IMAGE_PREVIEW_SLICE = 4096;
 
 type CodecTab = "base64" | "base64-image" | "url" | "unicode" | "html" | "jwt";
 
@@ -170,7 +175,15 @@ export default function CodecTool() {
   // Base64 image
   const [imgDataUrl, setImgDataUrl] = useState("");
   const [imgMeta, setImgMeta] = useState<{ name?: string; size?: number; w?: number; h?: number }>({});
+  const [copiedImgTag, setCopiedImgTag] = useState(false);
+  const imgTagTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (imgTagTimerRef.current !== null) clearTimeout(imgTagTimerRef.current);
+    };
+  }, []);
 
   // URL codec & query editor
   const [urlInput, setUrlInput] = useState(
@@ -199,35 +212,50 @@ export default function CodecTool() {
     error?: string;
   }>({ checked: false, valid: false });
 
+  const deferredB64Input = useDeferredValue(b64Input);
+  const deferredUrlInput = useDeferredValue(urlInput);
+  const deferredUniInput = useDeferredValue(uniInput);
+  const deferredHtmlInput = useDeferredValue(htmlInput);
+  const deferredJwtToken = useDeferredValue(jwtToken);
+
   const b64Output = useMemo(() => {
-    if (!b64Input) return { text: "", error: "" };
+    if (tab !== "base64" || !deferredB64Input) return { text: "", error: "" };
     try {
       return {
-        text: b64Mode === "encode" ? utf8ToBase64(b64Input, b64UrlSafe) : base64ToUtf8(b64Input),
+        text:
+          b64Mode === "encode"
+            ? utf8ToBase64(deferredB64Input, b64UrlSafe)
+            : base64ToUtf8(deferredB64Input),
         error: "",
       };
     } catch (e) {
       return { text: "", error: e instanceof Error ? e.message : String(e) };
     }
-  }, [b64Input, b64Mode, b64UrlSafe]);
+  }, [tab, deferredB64Input, b64Mode, b64UrlSafe]);
 
   const urlOutput = useMemo(() => {
-    if (!urlInput) return { text: "", error: "" };
+    if (tab !== "url" || !deferredUrlInput) return { text: "", error: "" };
     try {
       if (urlDir === "encode") {
         return {
-          text: urlMode === "component" ? encodeURIComponent(urlInput) : encodeURI(urlInput),
+          text:
+            urlMode === "component"
+              ? encodeURIComponent(deferredUrlInput)
+              : encodeURI(deferredUrlInput),
           error: "",
         };
       }
       return {
-        text: urlMode === "component" ? decodeURIComponent(urlInput) : decodeURI(urlInput),
+        text:
+          urlMode === "component"
+            ? decodeURIComponent(deferredUrlInput)
+            : decodeURI(deferredUrlInput),
         error: "",
       };
     } catch (e) {
       return { text: "", error: `URL 解码失败: ${e instanceof Error ? e.message : String(e)}` };
     }
-  }, [urlInput, urlDir, urlMode]);
+  }, [tab, deferredUrlInput, urlDir, urlMode]);
 
   const syncFromRawUrl = (next: string) => {
     setUrlInput(next);
@@ -243,16 +271,33 @@ export default function CodecTool() {
   };
 
   const uniOutput = useMemo(() => {
-    if (!uniInput) return "";
-    return uniDir === "encode" ? unicodeEscape(uniInput) : unicodeUnescape(uniInput);
-  }, [uniInput, uniDir]);
+    if (tab !== "unicode" || !deferredUniInput) return "";
+    return uniDir === "encode"
+      ? unicodeEscape(deferredUniInput)
+      : unicodeUnescape(deferredUniInput);
+  }, [tab, deferredUniInput, uniDir]);
 
   const htmlOutput = useMemo(() => {
-    if (!htmlInput) return "";
-    return htmlDir === "encode" ? htmlEntitiesEncode(htmlInput) : htmlEntitiesDecode(htmlInput);
-  }, [htmlInput, htmlDir]);
+    if (tab !== "html" || !deferredHtmlInput) return "";
+    return htmlDir === "encode"
+      ? htmlEntitiesEncode(deferredHtmlInput)
+      : htmlEntitiesDecode(deferredHtmlInput);
+  }, [tab, deferredHtmlInput, htmlDir]);
 
-  const jwtDecoded = useMemo(() => (jwtToken.trim() ? decodeJwt(jwtToken) : null), [jwtToken]);
+  const jwtDecoded = useMemo(
+    () => (tab === "jwt" && deferredJwtToken.trim() ? decodeJwt(deferredJwtToken) : null),
+    [tab, deferredJwtToken],
+  );
+
+  const jwtHeaderJson = useMemo(
+    () => (jwtDecoded && jwtDecoded.ok ? JSON.stringify(jwtDecoded.header, null, 2) : ""),
+    [jwtDecoded],
+  );
+
+  const jwtPayloadJson = useMemo(
+    () => (jwtDecoded && jwtDecoded.ok ? JSON.stringify(jwtDecoded.payload, null, 2) : ""),
+    [jwtDecoded],
+  );
 
   useEffect(() => {
     if (!jwtToken.trim() || !jwtSecret.trim()) {
@@ -289,6 +334,29 @@ export default function CodecTool() {
     }
     return "";
   }, [imgDataUrl]);
+
+  const isLargeImgDataUrl = imgDataUrl.length > IMAGE_TEXTAREA_LIMIT;
+  const imgPreviewSnippet = useMemo(() => {
+    if (!isLargeImgDataUrl) return imgDataUrl;
+    return `${imgDataUrl.slice(0, IMAGE_PREVIEW_SLICE)}\n\n... [内容较大，共 ${formatBytes(
+      imgDataUrl.length,
+    )}，已省略尾部预览以保证流畅；左侧预览图、下载及上方复制按钮均使用完整 Data URL]`;
+  }, [imgDataUrl, isLargeImgDataUrl]);
+
+  const handleCopyImgTag = useCallback(async () => {
+    if (!normalizedImgSrc) return;
+    try {
+      await copyText(`<img src="${normalizedImgSrc}" alt="" />`);
+      setCopiedImgTag(true);
+      if (imgTagTimerRef.current !== null) clearTimeout(imgTagTimerRef.current);
+      imgTagTimerRef.current = setTimeout(() => {
+        imgTagTimerRef.current = null;
+        setCopiedImgTag(false);
+      }, 1400);
+    } catch (e) {
+      toast(`复制失败: ${String(e)}`, "error");
+    }
+  }, [normalizedImgSrc, toast]);
 
   const handleDownloadImage = async () => {
     if (!normalizedImgSrc) return;
@@ -518,11 +586,18 @@ export default function CodecTool() {
                 </span>
                 <div className="flex items-center gap-1.5">
                   <CopyButton text={normalizedImgSrc} label="复制 Data URL" size="xs" />
-                  <CopyButton
-                    text={normalizedImgSrc ? `<img src="${normalizedImgSrc}" alt="" />` : ""}
-                    label="<img>"
+                  <Button
                     size="xs"
-                  />
+                    disabled={!normalizedImgSrc}
+                    onClick={() => void handleCopyImgTag()}
+                  >
+                    {copiedImgTag ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5 opacity-80" />
+                    )}
+                    <span>{copiedImgTag ? "已复制" : "<img>"}</span>
+                  </Button>
                   <Button
                     size="xs"
                     variant="ghost"
@@ -535,16 +610,30 @@ export default function CodecTool() {
                   </Button>
                 </div>
               </div>
-              <textarea
-                value={imgDataUrl}
-                onChange={(e) => {
-                  setImgDataUrl(e.target.value);
-                  setImgMeta({});
-                }}
-                spellCheck={false}
-                placeholder="在此粘贴 data:image/png;base64,... 或纯 Base64 字符串即可实时预览..."
-                className="min-h-0 flex-1 resize-none bg-transparent p-3.5 font-mono text-[11.5px] leading-relaxed break-all text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
-              />
+              {isLargeImgDataUrl ? (
+                <>
+                  <div className="shrink-0 border-b border-amber-500/25 bg-amber-500/10 px-3.5 py-2 text-[11.5px] text-amber-800 dark:text-amber-200">
+                    Data URL 超过 256KB（当前 {formatBytes(imgDataUrl.length)}），已切换为截断只读预览以防卡顿；点击「清空」可粘贴新内容。
+                  </div>
+                  <textarea
+                    readOnly
+                    value={imgPreviewSnippet}
+                    spellCheck={false}
+                    className="min-h-0 flex-1 resize-none bg-transparent p-3.5 font-mono text-[11.5px] leading-relaxed break-all text-[var(--text-secondary)] outline-none"
+                  />
+                </>
+              ) : (
+                <textarea
+                  value={imgDataUrl}
+                  onChange={(e) => {
+                    setImgDataUrl(e.target.value);
+                    setImgMeta({});
+                  }}
+                  spellCheck={false}
+                  placeholder="在此粘贴 data:image/png;base64,... 或纯 Base64 字符串即可实时预览..."
+                  className="min-h-0 flex-1 resize-none bg-transparent p-3.5 font-mono text-[11.5px] leading-relaxed break-all text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+                />
+              )}
             </div>
           </div>
         )}
@@ -701,7 +790,7 @@ export default function CodecTool() {
                           <button
                             type="button"
                             onClick={() => updateQueryRows(urlRows.filter((r) => r.id !== row.id))}
-                            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-rose-500"
+                            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-rose-500"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -921,24 +1010,20 @@ export default function CodecTool() {
                   title="Header"
                   className="flex min-h-0 flex-[0.75] flex-col"
                   bodyClassName="flex min-h-0 flex-1 flex-col"
-                  extra={
-                    <CopyButton text={JSON.stringify(jwtDecoded.header, null, 2)} size="xs" />
-                  }
+                  extra={<CopyButton text={jwtHeaderJson} size="xs" />}
                 >
                   <pre className="min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3 font-mono text-[12px] text-rose-600 dark:text-rose-300">
-                    {JSON.stringify(jwtDecoded.header, null, 2)}
+                    {jwtHeaderJson}
                   </pre>
                 </SectionCard>
                 <SectionCard
                   title="Payload"
                   className="flex min-h-0 flex-[1.25] flex-col"
                   bodyClassName="flex min-h-0 flex-1 flex-col"
-                  extra={
-                    <CopyButton text={JSON.stringify(jwtDecoded.payload, null, 2)} size="xs" />
-                  }
+                  extra={<CopyButton text={jwtPayloadJson} size="xs" />}
                 >
                   <pre className="min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3 font-mono text-[12px] text-purple-600 dark:text-purple-300">
-                    {JSON.stringify(jwtDecoded.payload, null, 2)}
+                    {jwtPayloadJson}
                   </pre>
                 </SectionCard>
               </div>

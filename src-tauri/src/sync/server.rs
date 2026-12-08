@@ -1,6 +1,6 @@
 use crate::db::Database;
 use crate::sync::diff::{
-    compile_ignore_matcher, compute_file_sha256, has_exact_case_entry, is_protected_ignore_file,
+    compute_file_sha256, has_exact_case_entry, is_protected_ignore_file,
     is_same_file_identity, metadata_is_executable, metadata_mtime_ms, move_distinct_file,
     normalize_and_validate_rel_path, resolve_safe_path, scan_local_folder, set_file_mtime_and_exec,
     strip_sync_conflict_suffix, two_stage_case_rename, FileEntry,
@@ -14,29 +14,75 @@ use crate::sync::{
     delete_manifest_entry, load_folder_row, load_manifest_map, record_sync_log,
     upsert_manifest_entry, ActiveUpload, FolderLease, SyncRuntime,
 };
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use futures_core::Stream;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf, Take};
+use tokio::sync::OwnedSemaphorePermit;
 
 pub const MAX_HTTP_CHUNK_BYTES: usize = 8 * 1024 * 1024; // 8 MiB hard cap (client sends 4 MiB chunks)
+const STREAM_READ_CHUNK_BYTES: usize = 64 * 1024; // 64 KiB streaming read buffer
+const PEER_AUTH_CACHE_TTL: Duration = Duration::from_secs(15);
+const PEER_LAST_SEEN_THROTTLE_MS: i64 = 60_000;
 const MAX_PAIR_ATTEMPTS: u32 = 5;
 const LEASE_TTL_MS: i64 = 60_000;
 const MAX_ACK_ENTRIES: usize = 50_000;
 const MAX_ACTIVE_UPLOADS: usize = 256;
 const UPLOAD_SESSION_TTL_MS: i64 = 6 * 3_600_000;
 pub const SYNC_SESSION_HEADER: &str = "x-sync-session";
+
+struct FileChunkStream {
+    file: Take<tokio::fs::File>,
+    buf: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl FileChunkStream {
+    fn new(file: Take<tokio::fs::File>, permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            file,
+            buf: vec![0u8; STREAM_READ_CHUNK_BYTES],
+            _permit: permit,
+        }
+    }
+}
+
+impl Stream for FileChunkStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let mut read_buf = ReadBuf::new(&mut this.buf);
+        match Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(Ok(())) => {
+                let filled = read_buf.filled();
+                if filled.is_empty() {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Ready(Some(Ok(Bytes::copy_from_slice(filled))))
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ServerContext {
@@ -142,6 +188,40 @@ fn verify_expected_node_id(
     }
 }
 
+async fn load_cached_peers_for_auth(
+    ctx: &ServerContext,
+) -> Result<Vec<(String, String, Option<String>, String)>, ApiError> {
+    if let Ok(guard) = ctx.runtime.peer_auth_cache.lock() {
+        if let Some((fetched_at, peers)) = guard.as_ref() {
+            if fetched_at.elapsed() < PEER_AUTH_CACHE_TTL {
+                return Ok(peers.clone());
+            }
+        }
+    }
+    let db = Arc::clone(&ctx.db);
+    let peers: Vec<(String, String, Option<String>, String)> =
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let conn = db.read_conn()?;
+            let mut stmt = conn
+                .prepare("SELECT id, name, tailscale_node_id, shared_token FROM sync_peers")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect();
+            Ok(rows)
+        })
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    if let Ok(mut guard) = ctx.runtime.peer_auth_cache.lock() {
+        *guard = Some((Instant::now(), peers.clone()));
+    }
+    Ok(peers)
+}
+
 async fn authenticate(
     ctx: &ServerContext,
     headers: &HeaderMap,
@@ -157,22 +237,7 @@ async fn authenticate(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "缺少 Bearer 令牌"))?;
 
-    let peers: Vec<(String, String, Option<String>, String)> = {
-        let conn = ctx
-            .db
-            .conn
-            .lock()
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let mut stmt = conn
-            .prepare("SELECT id, name, tailscale_node_id, shared_token FROM sync_peers")
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .filter_map(Result::ok)
-            .collect();
-        rows
-    };
+    let peers = load_cached_peers_for_auth(ctx).await?;
 
     let mut matched: Option<AuthenticatedPeer> = None;
     for (id, name, node_id, token) in peers {
@@ -202,12 +267,34 @@ async fn authenticate(
         }
     }
 
-    if let Ok(conn) = ctx.db.conn.lock() {
-        let now = chrono::Utc::now().timestamp_millis();
-        let _ = conn.execute(
-            "UPDATE sync_peers SET last_seen_at = ?1 WHERE id = ?2",
-            params![now, peer.id],
-        );
+    // Throttle `last_seen_at` persistence to once per 60s per peer and offload to `spawn_blocking`.
+    let now = chrono::Utc::now().timestamp_millis();
+    let should_flush = ctx
+        .runtime
+        .peer_last_seen_flushed
+        .lock()
+        .ok()
+        .map(|mut map| {
+            let due = map
+                .get(&peer.id)
+                .is_none_or(|&prev| now.saturating_sub(prev) >= PEER_LAST_SEEN_THROTTLE_MS);
+            if due {
+                map.insert(peer.id.clone(), now);
+            }
+            due
+        })
+        .unwrap_or(false);
+    if should_flush {
+        let db = Arc::clone(&ctx.db);
+        let peer_id = peer.id.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(conn) = db.conn.lock() {
+                let _ = conn.execute(
+                    "UPDATE sync_peers SET last_seen_at = ?1 WHERE id = ?2",
+                    params![now, peer_id],
+                );
+            }
+        });
     }
 
     Ok(peer)
@@ -313,11 +400,16 @@ fn is_path_blocked_by_matcher(
 }
 
 fn ensure_path_not_ignored(
+    runtime: &SyncRuntime,
     folder: &crate::sync::FolderRow,
     rel: &str,
     allow_conflict_copy: bool,
 ) -> Result<(), ApiError> {
-    let matcher = compile_ignore_matcher(Some(Path::new(&folder.local_path)), &folder.ignore_patterns);
+    let matcher = runtime.get_or_compile_ignore_matcher(
+        &folder.id,
+        Path::new(&folder.local_path),
+        &folder.ignore_patterns,
+    );
     if is_path_blocked_by_matcher(&matcher, rel, allow_conflict_copy) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -325,6 +417,15 @@ fn ensure_path_not_ignored(
         ));
     }
     Ok(())
+}
+
+async fn acquire_io_permit(ctx: &ServerContext) -> Result<OwnedSemaphorePermit, ApiError> {
+    ctx.runtime
+        .http_io_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "同步服务正在关闭"))
 }
 
 /// Atomically replace `dst` with `src_temp`, staging inside `dst`'s parent when crossing filesystems.
@@ -682,6 +783,7 @@ async fn handle_pair(
             }
         })?;
     }
+    ctx.runtime.invalidate_peer_auth_cache();
 
     let self_node_id = ctx
         .runtime
@@ -723,30 +825,34 @@ async fn handle_list_folders(
     headers: HeaderMap,
 ) -> Result<Json<Vec<RemoteFolderDto>>, ApiError> {
     let peer = authenticate(&ctx, &headers, remote).await?;
-    let conn = ctx
-        .db
-        .conn
-        .lock()
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, name, mode, ignore_patterns FROM sync_folders WHERE peer_id = ?1 ORDER BY created_at DESC",
-        )
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let list: Vec<RemoteFolderDto> = stmt
-        .query_map(params![peer.id], |r| {
-            let raw_ig: String = r.get(3)?;
-            let ignore_patterns: Vec<String> = serde_json::from_str(&raw_ig).unwrap_or_default();
-            Ok(RemoteFolderDto {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                mode: r.get(2)?,
-                ignore_patterns,
+    let db = Arc::clone(&ctx.db);
+    let peer_id = peer.id.clone();
+    let list = tokio::task::spawn_blocking(move || -> Result<Vec<RemoteFolderDto>, String> {
+        let conn = db.read_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, mode, ignore_patterns FROM sync_folders WHERE peer_id = ?1 ORDER BY created_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<RemoteFolderDto> = stmt
+            .query_map(params![peer_id], |r| {
+                let raw_ig: String = r.get(3)?;
+                let ignore_patterns: Vec<String> = serde_json::from_str(&raw_ig).unwrap_or_default();
+                Ok(RemoteFolderDto {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    mode: r.get(2)?,
+                    ignore_patterns,
+                })
             })
-        })
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .filter_map(Result::ok)
-        .collect();
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(rows)
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(list))
 }
 
@@ -880,6 +986,7 @@ async fn handle_snapshot(
     AxumPath(folder_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<Json<SnapshotResponse>, ApiError> {
+    let _permit = acquire_io_permit(&ctx).await?;
     let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
     let db = Arc::clone(&ctx.db);
@@ -928,73 +1035,90 @@ async fn handle_get_file(
     Query(q): Query<FilePathQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let permit = acquire_io_permit(&ctx).await?;
     let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
     let rel = normalize_and_validate_rel_path(&q.path)
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
-    ensure_path_not_ignored(&folder, &rel, false)?;
-    let abs = resolve_safe_path(Path::new(&folder.local_path), &rel)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     let range_hdr = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(String::from);
+    let rt = Arc::clone(&ctx.runtime);
 
-    let (status, bytes, total_size, mtime_ms, exec, content_range) =
+    let (std_file, total_size, mtime_ms, exec) =
         tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+            ensure_path_not_ignored(&rt, &folder, &rel, false)?;
+            let abs = resolve_safe_path(Path::new(&folder.local_path), &rel)
+                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
             let meta = fs::symlink_metadata(&abs)
                 .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "文件不存在"))?;
-            if !meta.is_file() {
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err(ApiError::new(StatusCode::BAD_REQUEST, "目标不是普通文件"));
             }
-            let total = meta.len();
-            let mtime = metadata_mtime_ms(&meta);
-            let exec = metadata_is_executable(&meta);
-            let mut file = fs::File::open(&abs)
+            let file = fs::File::open(&abs)
                 .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            if let Some(rh) = range_hdr {
-                if total == 0 {
-                    return Ok((StatusCode::OK, Vec::new(), 0, mtime, exec, None));
-                }
-                let (start, end) = parse_byte_range(&rh, total)
-                    .ok_or_else(|| ApiError::new(StatusCode::RANGE_NOT_SATISFIABLE, "Range 无效"))?;
-                let len = (end - start + 1) as usize;
-                file.seek(SeekFrom::Start(start))
-                    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let mut buf = vec![0u8; len];
-                file.read_exact(&mut buf)
-                    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                Ok((
-                    StatusCode::PARTIAL_CONTENT,
-                    buf,
-                    total,
-                    mtime,
-                    exec,
-                    Some(format!("bytes {start}-{end}/{total}")),
-                ))
-            } else {
-                if total > MAX_HTTP_CHUNK_BYTES as u64 {
-                    return Err(ApiError::new(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "文件超过单次直传上限，请使用 Range 分块下载",
-                    ));
-                }
-                let mut buf = Vec::with_capacity(total as usize);
-                file.read_to_end(&mut buf)
-                    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                Ok((StatusCode::OK, buf, total, mtime, exec, None))
+            let fd_meta = file
+                .metadata()
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            if !fd_meta.is_file() {
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, "目标不是普通文件"));
             }
+            let total = fd_meta.len();
+            let mtime = metadata_mtime_ms(&fd_meta);
+            let exec = metadata_is_executable(&fd_meta);
+            Ok((file, total, mtime, exec))
         })
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
-    let mut resp = (status, bytes).into_response();
+    let mut async_file = tokio::fs::File::from_std(std_file);
+    let (status, body, content_len, content_range) = if let Some(rh) = range_hdr {
+        if total_size == 0 {
+            drop(permit);
+            (StatusCode::OK, Body::empty(), 0u64, None)
+        } else {
+            let (start, end) = parse_byte_range(&rh, total_size)
+                .ok_or_else(|| ApiError::new(StatusCode::RANGE_NOT_SATISFIABLE, "Range 无效"))?;
+            let len = end - start + 1;
+            async_file
+                .seek(SeekFrom::Start(start))
+                .await
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let stream = FileChunkStream::new(async_file.take(len), permit);
+            (
+                StatusCode::PARTIAL_CONTENT,
+                Body::from_stream(stream),
+                len,
+                Some(format!("bytes {start}-{end}/{total_size}")),
+            )
+        }
+    } else {
+        if total_size > MAX_HTTP_CHUNK_BYTES as u64 {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "文件超过单次直传上限，请使用 Range 分块下载",
+            ));
+        }
+        if total_size == 0 {
+            drop(permit);
+            (StatusCode::OK, Body::empty(), 0u64, None)
+        } else {
+            let stream = FileChunkStream::new(async_file.take(total_size), permit);
+            (StatusCode::OK, Body::from_stream(stream), total_size, None)
+        }
+    };
+
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
+    if let Ok(v) = HeaderValue::from_str(&content_len.to_string()) {
+        h.insert(header::CONTENT_LENGTH, v);
+    }
     if let Ok(v) = HeaderValue::from_str(&total_size.to_string()) {
         h.insert("x-file-size", v);
     }
@@ -1021,6 +1145,7 @@ async fn handle_put_file(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _permit = acquire_io_permit(&ctx).await?;
     let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
     ensure_folder_writable(&folder)?;
@@ -1028,7 +1153,6 @@ async fn handle_put_file(
     let rel = normalize_and_validate_rel_path(&q.path)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     let skip_manifest = q.skip_manifest.unwrap_or(false);
-    ensure_path_not_ignored(&folder, &rel, skip_manifest)?;
     let expected_sha = q
         .sha256
         .as_deref()
@@ -1037,14 +1161,6 @@ async fn handle_put_file(
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "缺少 sha256 校验参数"))?
         .to_ascii_lowercase();
 
-    let actual_sha = hex::encode(Sha256::digest(&body));
-    if actual_sha != expected_sha {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "上传文件 SHA-256 校验失败",
-        ));
-    }
-
     let mtime_ms = q.mtime_ms.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
     let executable = q.executable.unwrap_or(false);
     let base_sha = q.base_sha256.clone();
@@ -1052,8 +1168,18 @@ async fn handle_put_file(
     let rt = Arc::clone(&ctx.runtime);
     let peer_name = peer.name.clone();
     let size = body.len() as u64;
+    let expected_for_task = expected_sha.clone();
 
     tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        ensure_path_not_ignored(&rt, &folder, &rel, skip_manifest)?;
+        let actual_sha = hex::encode(Sha256::digest(&body));
+        if actual_sha != expected_for_task {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "上传文件 SHA-256 校验失败",
+            ));
+        }
+
         let root = Path::new(&folder.local_path);
         ensure_disk_space(root, size)
             .map_err(|e| ApiError::new(StatusCode::INSUFFICIENT_STORAGE, e))?;
@@ -1093,6 +1219,8 @@ async fn handle_put_file(
             return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e));
         }
         set_file_mtime_and_exec(&dst, mtime_ms, executable);
+        // Refresh echo suppression AFTER install + mtime/exec updates so delayed FSEvents are ignored.
+        rt.suppress_echo(&folder.id, &rel, &actual_sha);
         let final_mtime = fs::metadata(&dst)
             .map(|m| metadata_mtime_ms(&m))
             .unwrap_or(mtime_ms);
@@ -1136,24 +1264,17 @@ async fn handle_init_upload(
     headers: HeaderMap,
     Json(req): Json<InitUploadRequest>,
 ) -> Result<Json<InitUploadResponse>, ApiError> {
+    let _permit = acquire_io_permit(&ctx).await?;
     let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
     ensure_folder_writable(&folder)?;
     ensure_valid_lease(&ctx, &folder_id, &peer, &headers)?;
     let rel = normalize_and_validate_rel_path(&req.rel_path)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
-    ensure_path_not_ignored(&folder, &rel, req.skip_manifest.unwrap_or(false))?;
     let expected_sha = req.expected_sha256.trim().to_ascii_lowercase();
     if expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "SHA-256 格式无效"));
     }
-
-    fs::create_dir_all(&ctx.db.sync_partial_dir)
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    ensure_disk_space(Path::new(&folder.local_path), req.total_size)
-        .map_err(|e| ApiError::new(StatusCode::INSUFFICIENT_STORAGE, e))?;
-    ensure_disk_space(&ctx.db.sync_partial_dir, req.total_size)
-        .map_err(|e| ApiError::new(StatusCode::INSUFFICIENT_STORAGE, e))?;
 
     let now = chrono::Utc::now().timestamp_millis();
     let stale_parts: Vec<std::path::PathBuf> = {
@@ -1183,9 +1304,6 @@ async fn handle_init_upload(
         }
         expired
     };
-    for stale in stale_parts {
-        let _ = fs::remove_file(stale);
-    }
 
     // Deterministic partial filename enables automatic resumable uploads across disconnects.
     let safe_fid: String = folder_id
@@ -1197,13 +1315,33 @@ async fn handle_init_upload(
         .sync_partial_dir
         .join(format!("{safe_fid}-{expected_sha}.part"));
 
-    let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-    let received_bytes = if existing_len <= req.total_size {
-        existing_len
-    } else {
-        let _ = fs::remove_file(&part_path);
-        0
-    };
+    let db_bg = Arc::clone(&ctx.db);
+    let rt_bg = Arc::clone(&ctx.runtime);
+    let rel_bg = rel.clone();
+    let part_bg = part_path.clone();
+    let skip_manifest = req.skip_manifest.unwrap_or(false);
+    let total_size = req.total_size;
+    let received_bytes = tokio::task::spawn_blocking(move || -> Result<u64, ApiError> {
+        ensure_path_not_ignored(&rt_bg, &folder, &rel_bg, skip_manifest)?;
+        fs::create_dir_all(&db_bg.sync_partial_dir)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        ensure_disk_space(Path::new(&folder.local_path), total_size)
+            .map_err(|e| ApiError::new(StatusCode::INSUFFICIENT_STORAGE, e))?;
+        ensure_disk_space(&db_bg.sync_partial_dir, total_size)
+            .map_err(|e| ApiError::new(StatusCode::INSUFFICIENT_STORAGE, e))?;
+        for stale in stale_parts {
+            let _ = fs::remove_file(stale);
+        }
+        let existing_len = fs::metadata(&part_bg).map(|m| m.len()).unwrap_or(0);
+        if existing_len <= total_size {
+            Ok(existing_len)
+        } else {
+            let _ = fs::remove_file(&part_bg);
+            Ok(0)
+        }
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
     let upload_id = uuid::Uuid::new_v4().to_string();
     {
@@ -1229,7 +1367,7 @@ async fn handle_init_upload(
                 mtime_ms: req.mtime_ms,
                 executable: req.executable,
                 base_sha256: req.base_sha256,
-                skip_manifest: req.skip_manifest.unwrap_or(false),
+                skip_manifest,
                 part_path,
                 updated_at: now,
             },
@@ -1250,6 +1388,7 @@ async fn handle_put_upload_chunk(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _permit = acquire_io_permit(&ctx).await?;
     let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
     ensure_folder_writable(&folder)?;
@@ -1267,14 +1406,15 @@ async fn handle_put_upload_chunk(
         u.updated_at = chrono::Utc::now().timestamp_millis();
         (u.part_path.clone(), u.total_size, u.rel_path.clone(), u.skip_manifest)
     };
-    ensure_path_not_ignored(&folder, &rel_path, skip_manifest)?;
 
     let end = q.offset.saturating_add(body.len() as u64);
     if end > total_size {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "分块偏移量超出文件大小"));
     }
 
+    let rt = Arc::clone(&ctx.runtime);
     let written_end = tokio::task::spawn_blocking(move || -> Result<u64, ApiError> {
+        ensure_path_not_ignored(&rt, &folder, &rel_path, skip_manifest)?;
         let mut f = OpenOptions::new()
             .create(true)
             .write(true)
@@ -1301,12 +1441,15 @@ async fn handle_commit_upload(
     AxumPath((folder_id, upload_id)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let _permit = acquire_io_permit(&ctx).await?;
     let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
     ensure_folder_writable(&folder)?;
     ensure_valid_lease(&ctx, &folder_id, &peer, &headers)?;
-    let session = {
-        let mut map = ctx
+
+    // Inspect session metadata and release `uploads.lock()` BEFORE path/ignore validation.
+    let (check_rel, check_skip) = {
+        let map = ctx
             .runtime
             .uploads
             .lock()
@@ -1317,7 +1460,29 @@ async fn handle_commit_upload(
         else {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "上传会话不存在"));
         };
-        ensure_path_not_ignored(&folder, &entry.rel_path, entry.skip_manifest)?;
+        (entry.rel_path.clone(), entry.skip_manifest)
+    };
+
+    let rt_check = Arc::clone(&ctx.runtime);
+    let folder_check = folder.clone();
+    tokio::task::spawn_blocking(move || {
+        ensure_path_not_ignored(&rt_check, &folder_check, &check_rel, check_skip)
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+    let session = {
+        let mut map = ctx
+            .runtime
+            .uploads
+            .lock()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let valid = map
+            .get(&upload_id)
+            .is_some_and(|u| u.folder_id == folder_id && u.peer_id == peer.id);
+        if !valid {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "上传会话不存在"));
+        }
         map.remove(&upload_id).unwrap()
     };
 
@@ -1373,6 +1538,7 @@ async fn handle_commit_upload(
         )
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         set_file_mtime_and_exec(&dst, session.mtime_ms, session.executable);
+        rt.suppress_echo(&folder.id, &session.rel_path, &actual_sha);
         let final_mtime = fs::metadata(&dst)
             .map(|m| metadata_mtime_ms(&m))
             .unwrap_or(session.mtime_ms);
@@ -1416,19 +1582,20 @@ async fn handle_delete_file(
     Query(q): Query<FilePathQuery>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
+    let _permit = acquire_io_permit(&ctx).await?;
     let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
     ensure_folder_writable(&folder)?;
     ensure_valid_lease(&ctx, &folder_id, &peer, &headers)?;
     let rel = normalize_and_validate_rel_path(&q.path)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
-    ensure_path_not_ignored(&folder, &rel, false)?;
     let expected = q.expected_sha256.clone();
     let db = Arc::clone(&ctx.db);
     let rt = Arc::clone(&ctx.runtime);
     let peer_name = peer.name.clone();
 
     tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        ensure_path_not_ignored(&rt, &folder, &rel, false)?;
         let root = Path::new(&folder.local_path);
         let dst = resolve_safe_path(root, &rel)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
@@ -1446,6 +1613,7 @@ async fn handle_delete_file(
             rt.suppress_echo(&folder.id, &rel, "");
             move_to_trash(&db, &folder.id, &folder.name, &rel, &dst, "delete")
                 .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            rt.suppress_echo(&folder.id, &rel, "");
         }
         delete_manifest_entry(&db, &folder.id, &rel)
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -1473,6 +1641,7 @@ async fn handle_copy_by_hash(
     headers: HeaderMap,
     Json(req): Json<CopyByHashRequest>,
 ) -> Result<StatusCode, ApiError> {
+    let _permit = acquire_io_permit(&ctx).await?;
     let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
     ensure_folder_writable(&folder)?;
@@ -1481,13 +1650,13 @@ async fn handle_copy_by_hash(
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     let to_rel = normalize_and_validate_rel_path(&req.to_path)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
-    ensure_path_not_ignored(&folder, &from_rel, false)?;
     let allow_conflict_dst = !req.move_file && req.skip_manifest.unwrap_or(false);
-    ensure_path_not_ignored(&folder, &to_rel, allow_conflict_dst)?;
     let db = Arc::clone(&ctx.db);
     let rt = Arc::clone(&ctx.runtime);
 
     tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        ensure_path_not_ignored(&rt, &folder, &from_rel, false)?;
+        ensure_path_not_ignored(&rt, &folder, &to_rel, allow_conflict_dst)?;
         let root = Path::new(&folder.local_path);
         let src = resolve_safe_path(root, &from_rel)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
@@ -1565,6 +1734,10 @@ async fn handle_copy_by_hash(
                 .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         }
         set_file_mtime_and_exec(&dst, req.mtime_ms, req.executable);
+        rt.suppress_echo(&folder.id, &to_rel, &actual);
+        if req.move_file {
+            rt.suppress_echo(&folder.id, &from_rel, "");
+        }
         let final_mtime = fs::metadata(&dst)
             .map(|m| metadata_mtime_ms(&m))
             .unwrap_or(req.mtime_ms);
@@ -1613,25 +1786,34 @@ async fn handle_mkdir(
     ensure_valid_lease(&ctx, &folder_id, &peer, &headers)?;
     let rel = normalize_and_validate_rel_path(&q.path)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
-    ensure_path_not_ignored(&folder, &rel, false)?;
-    let abs = resolve_safe_path(Path::new(&folder.local_path), &rel)
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
-    ctx.runtime.suppress_echo(&folder.id, &rel, "");
-    fs::create_dir_all(&abs)
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    upsert_manifest_entry(
-        &ctx.db,
-        &folder.id,
-        &FileEntry {
-            rel_path: rel,
-            entry_type: "dir".to_string(),
-            size: 0,
-            mtime_ms: 0,
-            sha256: String::new(),
-            executable: false,
-        },
-    )
-    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let db = Arc::clone(&ctx.db);
+    let rt = Arc::clone(&ctx.runtime);
+
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        ensure_path_not_ignored(&rt, &folder, &rel, false)?;
+        let abs = resolve_safe_path(Path::new(&folder.local_path), &rel)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+        rt.suppress_echo(&folder.id, &rel, "");
+        fs::create_dir_all(&abs)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        rt.suppress_echo(&folder.id, &rel, "");
+        upsert_manifest_entry(
+            &db,
+            &folder.id,
+            &FileEntry {
+                rel_path: rel,
+                entry_type: "dir".to_string(),
+                size: 0,
+                mtime_ms: 0,
+                sha256: String::new(),
+                executable: false,
+            },
+        )
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1648,15 +1830,23 @@ async fn handle_rmdir(
     ensure_valid_lease(&ctx, &folder_id, &peer, &headers)?;
     let rel = normalize_and_validate_rel_path(&q.path)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
-    ensure_path_not_ignored(&folder, &rel, false)?;
-    let abs = resolve_safe_path(Path::new(&folder.local_path), &rel)
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
-    ctx.runtime.suppress_echo(&folder.id, &rel, "");
-    if abs.is_dir() {
-        // Remove only if empty so stray ignored files never get destroyed silently.
-        let _ = fs::remove_dir(&abs);
-    }
-    let _ = delete_manifest_entry(&ctx.db, &folder.id, &rel);
+    let db = Arc::clone(&ctx.db);
+    let rt = Arc::clone(&ctx.runtime);
+
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        ensure_path_not_ignored(&rt, &folder, &rel, false)?;
+        let abs = resolve_safe_path(Path::new(&folder.local_path), &rel)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+        rt.suppress_echo(&folder.id, &rel, "");
+        if abs.is_dir() {
+            // Remove only if empty so stray ignored files never get destroyed silently.
+            let _ = fs::remove_dir(&abs);
+        }
+        let _ = delete_manifest_entry(&db, &folder.id, &rel);
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1667,6 +1857,7 @@ async fn handle_ack(
     headers: HeaderMap,
     Json(req): Json<AckRequest>,
 ) -> Result<StatusCode, ApiError> {
+    let _permit = acquire_io_permit(&ctx).await?;
     let peer = authenticate(&ctx, &headers, remote).await?;
     let folder = ensure_folder_owned_by_peer(&ctx.db, &folder_id, &peer)?;
     if folder.paused {
@@ -1682,25 +1873,31 @@ async fn handle_ack(
             format!("单次 ack 条目数超过上限 ({MAX_ACK_ENTRIES})"),
         ));
     }
-    let matcher =
-        compile_ignore_matcher(Some(Path::new(&folder.local_path)), &folder.ignore_patterns);
-    let mut normalized_entries: Vec<(String, AckEntry)> = Vec::with_capacity(req.entries.len());
-    for e in req.entries {
-        let rel = normalize_and_validate_rel_path(&e.rel_path)
-            .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
-        if is_path_blocked_by_matcher(&matcher, &rel, false) {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                format!("路径命中忽略规则，拒绝写入同步清单: {rel}"),
-            ));
-        }
-        normalized_entries.push((rel, e));
-    }
 
     let now = chrono::Utc::now().timestamp_millis();
     let db = Arc::clone(&ctx.db);
+    let rt = Arc::clone(&ctx.runtime);
     let fid = folder_id.clone();
     tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let matcher = rt.get_or_compile_ignore_matcher(
+            &folder.id,
+            Path::new(&folder.local_path),
+            &folder.ignore_patterns,
+        );
+        let mut normalized_entries: Vec<(String, AckEntry)> =
+            Vec::with_capacity(req.entries.len());
+        for e in req.entries {
+            let rel = normalize_and_validate_rel_path(&e.rel_path)
+                .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
+            if is_path_blocked_by_matcher(&matcher, &rel, false) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    format!("路径命中忽略规则，拒绝写入同步清单: {rel}"),
+                ));
+            }
+            normalized_entries.push((rel, e));
+        }
+
         let mut conn = db
             .conn
             .lock()
@@ -1784,6 +1981,7 @@ async fn handle_notify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::diff::compile_ignore_matcher;
 
     #[test]
     fn verify_expected_node_id_is_fail_closed() {

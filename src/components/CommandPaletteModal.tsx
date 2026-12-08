@@ -150,7 +150,7 @@ export function CommandPaletteContent({
   autoFocus?: boolean;
   className?: string;
 }) {
-  const settings = useAppStore((s) => s.settings);
+  const disabledTools = useAppStore((s) => s.settings.disabledTools);
   const resolvedTheme = useAppStore((s) => s.resolvedTheme);
   const setActiveTool = useAppStore((s) => s.setActiveTool);
   const updateSettings = useAppStore((s) => s.updateSettings);
@@ -419,7 +419,7 @@ export function CommandPaletteContent({
       });
     }
 
-    const disabled = new Set(settings.disabledTools);
+    const disabled = new Set(disabledTools);
     const pool = [...TOOL_REGISTRY.filter((t) => !disabled.has(t.id)), SETTINGS_META];
     const matchedTools = q
       ? pool
@@ -540,7 +540,7 @@ export function CommandPaletteContent({
     }
 
     return out;
-  }, [clips, mathResult, navigateTool, onClose, query, quickActions, settings.disabledTools, snippets, toast]);
+  }, [clips, disabledTools, mathResult, navigateTool, onClose, query, quickActions, snippets, toast]);
 
   useEffect(() => {
     setSelectedIndex(0);
@@ -594,7 +594,7 @@ export function CommandPaletteContent({
   return (
     <div
       onKeyDown={handleKeyDown}
-      className={`quick-runner-animate flex flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] backdrop-blur-2xl [box-shadow:var(--panel-shadow)] ${className}`}
+      className={`quick-runner-animate flex flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] ${className}`}
     >
       {/* Search bar */}
       <div

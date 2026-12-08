@@ -117,23 +117,44 @@ export default function ColorStudioTool() {
     }
   };
 
-  const harmonies = useMemo(() => generateHarmonies(hex), [hex]);
+  const swatchTextColor = useMemo(() => bestTextColor(hex), [hex]);
+
+  const harmonies = useMemo(
+    () => (subTab === "palette" ? generateHarmonies(hex) : null),
+    [subTab, hex],
+  );
 
   const shadesCssSnippet = useMemo(
     () =>
-      `:root {\n${harmonies.shades.map((s) => `  --color-primary-${s.stop}: ${s.hex};`).join("\n")}\n}`,
-    [harmonies.shades],
+      harmonies
+        ? `:root {\n${harmonies.shades.map((s) => `  --color-primary-${s.stop}: ${s.hex};`).join("\n")}\n}`
+        : "",
+    [harmonies],
   );
 
   const gradientCss = useMemo(() => {
+    if (subTab !== "gradient") return "";
     const sorted = [...gradStops].sort((a, b) => a.position - b.position);
     const stopStr = sorted.map((s) => `${s.color} ${s.position}%`).join(", ");
     return gradType === "linear"
       ? `linear-gradient(${gradAngle}deg, ${stopStr})`
       : `radial-gradient(circle, ${stopStr})`;
-  }, [gradType, gradAngle, gradStops]);
+  }, [subTab, gradType, gradAngle, gradStops]);
 
-  const wcag = useMemo(() => evaluateWcagContrast(fgHex, bgHex), [fgHex, bgHex]);
+  const fgPickerHex = useMemo(() => {
+    const parsed = parseColor(fgHex);
+    return parsed ? rgbaToHex(parsed) : "#FFFFFF";
+  }, [fgHex]);
+
+  const bgPickerHex = useMemo(() => {
+    const parsed = parseColor(bgHex);
+    return parsed ? rgbaToHex(parsed) : "#0071E3";
+  }, [bgHex]);
+
+  const wcag = useMemo(
+    () => (subTab === "contrast" ? evaluateWcagContrast(fgHex, bgHex) : null),
+    [subTab, fgHex, bgHex],
+  );
 
   const formatCards: { key: keyof typeof formatted; label: string }[] = [
     { key: "hex", label: rgba.a < 0.999 ? "HEXA" : "HEX" },
@@ -164,7 +185,7 @@ export default function ColorStudioTool() {
                 className="flex h-full w-full items-end justify-between p-2.5"
                 style={{
                   backgroundColor: `rgba(${rgba.r}, ${rgba.g}, ${rgba.b}, ${rgba.a})`,
-                  color: bestTextColor(hex),
+                  color: swatchTextColor,
                 }}
               >
                 <span className="font-mono text-[13px] font-semibold drop-shadow-xs">
@@ -254,7 +275,7 @@ export default function ColorStudioTool() {
 
           <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
             {/* Tab 1: Palette & 50..900 Shades */}
-            {subTab === "palette" && (
+            {subTab === "palette" && harmonies && (
               <div className="space-y-3.5">
                 <SectionCard
                   title="OKLCH 感知均匀色阶 (50–900 · 点击复制 HEX，双击设为当前色)"
@@ -350,7 +371,7 @@ export default function ColorStudioTool() {
                               key={deg}
                               type="button"
                               onClick={() => setGradAngle(deg)}
-                              className={`flex-1 cursor-pointer rounded-lg border py-1 font-mono text-[11px] font-medium transition ${
+                              className={`flex-1 cursor-pointer rounded-full border py-1 font-mono text-[11px] font-medium transition ${
                                 gradAngle === deg
                                   ? "border-transparent bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)]"
                                   : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
@@ -434,7 +455,7 @@ export default function ColorStudioTool() {
                               onClick={() =>
                                 setGradStops((prev) => prev.filter((s) => s.id !== stop.id))
                               }
-                              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-rose-500 disabled:cursor-not-allowed disabled:opacity-30"
+                              className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-rose-500 disabled:cursor-not-allowed disabled:opacity-30"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -461,7 +482,7 @@ export default function ColorStudioTool() {
                                 })),
                               );
                             }}
-                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-1 text-[11.5px] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
                           >
                             <span
                               className="h-3.5 w-3.5 rounded-full"
@@ -497,7 +518,7 @@ export default function ColorStudioTool() {
             )}
 
             {/* Tab 3: WCAG Contrast Checker */}
-            {subTab === "contrast" && (
+            {subTab === "contrast" && wcag && (
               <div className="grid min-h-full grid-cols-1 gap-3.5 xl:grid-cols-2">
                 <SectionCard
                   title="前景色 / 背景色对比"
@@ -529,7 +550,7 @@ export default function ColorStudioTool() {
                       <div className="flex items-center gap-2">
                         <input
                           type="color"
-                          value={parseColor(fgHex) ? rgbaToHex(parseColor(fgHex)!) : "#FFFFFF"}
+                          value={fgPickerHex}
                           onChange={(e) => setFgHex(e.target.value.toUpperCase())}
                           className="h-9 w-9 shrink-0 cursor-pointer rounded-lg border border-[var(--border-color)] bg-transparent p-0.5"
                         />
@@ -556,7 +577,7 @@ export default function ColorStudioTool() {
                       <div className="flex items-center gap-2">
                         <input
                           type="color"
-                          value={parseColor(bgHex) ? rgbaToHex(parseColor(bgHex)!) : "#0071E3"}
+                          value={bgPickerHex}
                           onChange={(e) => setBgHex(e.target.value.toUpperCase())}
                           className="h-9 w-9 shrink-0 cursor-pointer rounded-lg border border-[var(--border-color)] bg-transparent p-0.5"
                         />

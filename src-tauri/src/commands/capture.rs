@@ -10,12 +10,14 @@ use rusqlite::params;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use uuid::Uuid;
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_DATA_URL_BYTES: usize = 64 * 1024 * 1024;
-const MAX_CACHED_CAPTURES: usize = 20;
+const MAX_CACHED_CAPTURES: usize = 8;
+const MAX_ACTIVE_PINS: usize = 16;
 const MAX_COLOR_HISTORY: usize = 200;
 const MIN_PIN_WIDTH: u32 = 120;
 const MIN_PIN_HEIGHT: u32 = 90;
@@ -23,6 +25,8 @@ const MAX_PIN_WIDTH: u32 = 960;
 const MAX_PIN_HEIGHT: u32 = 720;
 const MIN_CAPTURE_RECT_SIDE: f64 = 4.0;
 const RECT_DEDUP_EPSILON: f64 = 2.0;
+#[cfg(target_os = "macos")]
+const SCREENCAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Clip a global rectangle `(rx, ry, rw, rh)` to display `(dx, dy, dw, dh)` and translate into
 /// display-local coordinates. Rejects non-finite rects or clipped rects smaller than 4×4.
@@ -127,10 +131,16 @@ pub fn decode_data_url(data_url: &str) -> Result<Vec<u8>, String> {
     if non_ws_len > max_b64_len {
         return Err("图片数据过大（上限 64 MB）".to_string());
     }
-    let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-    let bytes = BASE64_STANDARD
-        .decode(cleaned.as_bytes())
-        .map_err(|e| format!("Data URL Base64 解码失败: {e}"))?;
+    let bytes = if non_ws_len == payload.len() {
+        BASE64_STANDARD
+            .decode(payload.as_bytes())
+            .map_err(|e| format!("Data URL Base64 解码失败: {e}"))?
+    } else {
+        let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+        BASE64_STANDARD
+            .decode(cleaned.as_bytes())
+            .map_err(|e| format!("Data URL Base64 解码失败: {e}"))?
+    };
     if bytes.is_empty() {
         return Err("无效的 Data URL：解码结果为空".to_string());
     }
@@ -231,6 +241,15 @@ pub fn capture_screen_sync(
     mode: &str,
     region: Option<ScreenRegion>,
 ) -> Result<CaptureSnapshot, String> {
+    capture_screen_sync_inner(data_dir, mode, region, true)
+}
+
+fn capture_screen_sync_inner(
+    data_dir: &Path,
+    mode: &str,
+    region: Option<ScreenRegion>,
+    include_data_url: bool,
+) -> Result<CaptureSnapshot, String> {
     match mode {
         "fullscreen" | "interactive" | "window" | "region" => {}
         other => return Err(format!("不支持的截图模式: {other}")),
@@ -274,8 +293,12 @@ pub fn capture_screen_sync(
         Ok::<(u32, u32), String>((img.width(), img.height()))
     })?;
 
-    let bytes = std::fs::read(&out_path).map_err(|e| format!("读取截图文件失败: {e}"))?;
-    let data_url = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&bytes));
+    let data_url = if include_data_url {
+        let bytes = std::fs::read(&out_path).map_err(|e| format!("读取截图文件失败: {e}"))?;
+        format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&bytes))
+    } else {
+        String::new()
+    };
 
     prune_old_captures(&captures_dir, MAX_CACHED_CAPTURES);
 
@@ -292,6 +315,8 @@ pub fn capture_screen_sync(
         display_width: width as f64,
         display_height: height as f64,
         scale_factor: 1.0,
+        initial_cursor_x: None,
+        initial_cursor_y: None,
         windows: Vec::new(),
     })
 }
@@ -324,8 +349,8 @@ mod macos_native {
     const K_AX_VALUE_TYPE_CGSIZE: u32 = 2;
     const K_AX_ERROR_SUCCESS: AXError = 0;
     const MAX_AX_PARENT_DEPTH: usize = 24;
-    const AX_TOTAL_BUDGET_MS: u64 = 200;
-    const AX_PER_ELEMENT_TIMEOUT_SECS: f32 = 0.05;
+    const AX_TOTAL_BUDGET_MS: u64 = 120;
+    const AX_PER_ELEMENT_TIMEOUT_SECS: f32 = 0.035;
     const MAX_DISPLAYS: usize = 32;
 
     #[repr(C)]
@@ -709,6 +734,7 @@ mod macos_native {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn inspect_element_chain(
         pid: u32,
         global_x: f64,
@@ -717,7 +743,13 @@ mod macos_native {
         dy: f64,
         dw: f64,
         dh: f64,
+        cancel_gen: Option<(&std::sync::atomic::AtomicU64, u64)>,
     ) -> Vec<CaptureRect> {
+        let is_cancelled = || {
+            cancel_gen.is_some_and(|(gen, expected)| {
+                gen.load(std::sync::atomic::Ordering::Acquire) != expected
+            })
+        };
         if pid == 0
             || pid > i32::MAX as u32
             || ![global_x, global_y, dx, dy, dw, dh]
@@ -725,6 +757,7 @@ mod macos_native {
                 .all(|v| v.is_finite())
             || dw <= 0.0
             || dh <= 0.0
+            || is_cancelled()
         {
             return Vec::new();
         }
@@ -784,6 +817,9 @@ mod macos_native {
             let mut next_elem = Some(hit);
 
             for _ in 0..MAX_AX_PARENT_DEPTH {
+                if is_cancelled() {
+                    return Vec::new();
+                }
                 let remaining = deadline
                     .saturating_duration_since(Instant::now())
                     .as_secs_f32();
@@ -826,7 +862,8 @@ mod macos_native {
                 }
 
                 let mut parent_raw: CFTypeRef = std::ptr::null();
-                if Instant::now() < deadline
+                if !is_cancelled()
+                    && Instant::now() < deadline
                     && AXUIElementCopyAttributeValue(
                         elem.as_ptr(),
                         parent_key.as_ptr(),
@@ -837,6 +874,10 @@ mod macos_native {
                 }
 
                 visited.push(elem);
+            }
+
+            if is_cancelled() {
+                return Vec::new();
             }
 
             let mut deduped = dedup_rects(raw_rects);
@@ -876,7 +917,7 @@ pub fn inspect_ui_element_chain(
 ) -> Vec<CaptureRect> {
     #[cfg(target_os = "macos")]
     {
-        macos_native::inspect_element_chain(pid, global_x, global_y, dx, dy, dw, dh)
+        macos_native::inspect_element_chain(pid, global_x, global_y, dx, dy, dw, dh, None)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -885,8 +926,103 @@ pub fn inspect_ui_element_chain(
     }
 }
 
+/// Cancellable variant of `inspect_ui_element_chain` that aborts early as soon as `cancel_gen`
+/// advances past `expected_gen`, preventing superseded hover queries from piling up on target apps.
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_ui_element_chain_cancellable(
+    pid: u32,
+    global_x: f64,
+    global_y: f64,
+    dx: f64,
+    dy: f64,
+    dw: f64,
+    dh: f64,
+    cancel_gen: &AtomicU64,
+    expected_gen: u64,
+) -> Vec<CaptureRect> {
+    if cancel_gen.load(Ordering::Acquire) != expected_gen {
+        return Vec::new();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_native::inspect_element_chain(
+            pid,
+            global_x,
+            global_y,
+            dx,
+            dy,
+            dw,
+            dh,
+            Some((cancel_gen, expected_gen)),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, global_x, global_y, dx, dy, dw, dh);
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("调用 macOS screencapture 失败: {e}"))?;
+
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stderr_handle.join();
+                    return Err("系统截屏超时，请重试或检查屏幕录制权限".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_handle.join();
+                return Err(format!("等待 macOS screencapture 失败: {e}"));
+            }
+        }
+    };
+
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout: Vec::new(),
+        stderr,
+    })
+}
+
 /// Capture all active displays atomically in a single frame with per-display native resolution
 /// and front-to-back clipped window lists (macOS CoreGraphics + single `screencapture` call).
+/// Writes PNGs to `$APPDATA/captures` and leaves `data_url` empty so overlays stream directly via
+/// Tauri's async `asset://` protocol without multi-megabyte Base64 IPC serialization.
 pub fn capture_all_displays_sync(
     data_dir: &Path,
     mode: &str,
@@ -895,7 +1031,7 @@ pub fn capture_all_displays_sync(
     {
         let displays = macos_native::active_display_bounds();
         if displays.is_empty() {
-            let mut single = capture_screen_sync(data_dir, "fullscreen", None)?;
+            let mut single = capture_screen_sync_inner(data_dir, "fullscreen", None, false)?;
             single.mode = mode.to_string();
             single.display_label = Some("capture-0".to_string());
             return Ok(vec![single]);
@@ -926,9 +1062,15 @@ pub fn capture_all_displays_sync(
             cmd.arg(path);
         }
 
-        let output = cmd
-            .output()
-            .map_err(|e| format!("调用 macOS screencapture 失败: {e}"))?;
+        let output = match run_command_with_timeout(&mut cmd, SCREENCAPTURE_TIMEOUT) {
+            Ok(out) => out,
+            Err(err) => {
+                for (_, path, _) in &batch {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(err);
+            }
+        };
 
         if !output.status.success() {
             for (_, path, _) in &batch {
@@ -964,9 +1106,6 @@ pub fn capture_all_displays_sync(
                     image::open(&out_path).map_err(|e| format!("无法解析截图尺寸: {e}"))?;
                 Ok::<(u32, u32), String>((img.width(), img.height()))
             })?;
-            let bytes =
-                std::fs::read(&out_path).map_err(|e| format!("读取截图文件失败: {e}"))?;
-            let data_url = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&bytes));
             let dx = bounds.origin.x;
             let dy = bounds.origin.y;
             let dw = bounds.size.width;
@@ -997,7 +1136,7 @@ pub fn capture_all_displays_sync(
             let label = format!("capture-{}", snapshots.len());
             snapshots.push(CaptureSnapshot {
                 id,
-                data_url,
+                data_url: String::new(),
                 width: pw,
                 height: ph,
                 path: out_path.to_string_lossy().to_string(),
@@ -1008,6 +1147,8 @@ pub fn capture_all_displays_sync(
                 display_width: dw,
                 display_height: dh,
                 scale_factor,
+                initial_cursor_x: None,
+                initial_cursor_y: None,
                 windows: clipped_windows,
             });
         }
@@ -1025,7 +1166,7 @@ pub fn capture_all_displays_sync(
 
     #[cfg(not(target_os = "macos"))]
     {
-        let mut single = capture_screen_sync(data_dir, "fullscreen", None)?;
+        let mut single = capture_screen_sync_inner(data_dir, "fullscreen", None, false)?;
         single.mode = mode.to_string();
         single.display_label = Some("capture-0".to_string());
         Ok(vec![single])
@@ -1063,9 +1204,12 @@ fn run_platform_screencapture(
     }
     cmd.arg(out_path);
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("调用 macOS screencapture 失败: {e}"))?;
+    let output = if mode == "interactive" || mode == "window" {
+        cmd.output()
+            .map_err(|e| format!("调用 macOS screencapture 失败: {e}"))?
+    } else {
+        run_command_with_timeout(&mut cmd, SCREENCAPTURE_TIMEOUT)?
+    };
 
     if !output.status.success() {
         let exists_non_empty = std::fs::metadata(out_path)
@@ -1284,7 +1428,9 @@ pub async fn capture_screen(
             .map_err(|e| format!("截图任务异常中断: {e}"))??;
 
     if let Ok(mut guard) = state.last_capture.lock() {
-        *guard = Some(snapshot.clone());
+        let mut lightweight = snapshot.clone();
+        lightweight.data_url.clear();
+        *guard = Some(lightweight);
     }
     Ok(snapshot)
 }
@@ -1319,12 +1465,17 @@ fn save_data_url_image_sync(data_url: &str, path: &str) -> Result<String, String
         .ok_or_else(|| "保存路径缺少有效父目录".to_string())?;
     let bytes = decode_data_url(data_url)?;
 
-    // Preserve already-encoded PNG/JPEG bytes after verifying full image decode to avoid re-encoding loss and polyglots.
+    // Preserve already-encoded PNG/JPEG bytes after verifying image header & dimensions
+    // without decoding a full uncompressed RGBA buffer (saves ~60 MB + ~200ms on 5K screenshots).
     let output_bytes = match ext.as_str() {
         "jpg" | "jpeg" => {
             if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-                image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
-                    .map_err(|e| format!("JPEG 图像数据无效: {e}"))?;
+                image::ImageReader::with_format(
+                    std::io::Cursor::new(&bytes),
+                    image::ImageFormat::Jpeg,
+                )
+                .into_dimensions()
+                .map_err(|e| format!("JPEG 图像数据无效: {e}"))?;
                 bytes
             } else {
                 let img = image::load_from_memory(&bytes)
@@ -1343,7 +1494,8 @@ fn save_data_url_image_sync(data_url: &str, path: &str) -> Result<String, String
             }
         }
         "png" if bytes.starts_with(PNG_MAGIC) => {
-            image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+            image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png)
+                .into_dimensions()
                 .map_err(|e| format!("PNG 图像数据无效: {e}"))?;
             bytes
         }
@@ -1405,6 +1557,24 @@ pub async fn save_data_url_image(
         .map_err(|e| format!("保存图片任务异常中断: {e}"))?
 }
 
+fn pin_file_extension_from_data_url(data_url: &str) -> &'static str {
+    let lower = data_url
+        .split_once(',')
+        .map(|(h, _)| h.to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower.contains("image/jpeg") || lower.contains("image/jpg") {
+        "jpg"
+    } else if lower.contains("image/webp") {
+        "webp"
+    } else if lower.contains("image/gif") {
+        "gif"
+    } else if lower.contains("image/bmp") {
+        "bmp"
+    } else {
+        "png"
+    }
+}
+
 #[tauri::command]
 pub async fn create_pin_window(
     app: AppHandle,
@@ -1414,23 +1584,40 @@ pub async fn create_pin_window(
     width: Option<u32>,
     height: Option<u32>,
 ) -> Result<PinItem, String> {
-    let (image_data_url, win_w, win_h) = tokio::task::spawn_blocking(move || {
+    {
+        let pins = state.pins.lock().map_err(|e| e.to_string())?;
+        if pins.len() >= MAX_ACTIVE_PINS {
+            return Err(format!(
+                "最多同时打开 {MAX_ACTIVE_PINS} 个贴图窗口，请先关闭部分贴图"
+            ));
+        }
+    }
+
+    let id = Uuid::new_v4().to_string();
+    let pins_dir = state.db.data_dir.join("pins");
+    let id_for_file = id.clone();
+
+    let (image_path, win_w, win_h) = tokio::task::spawn_blocking(move || {
+        let ext = pin_file_extension_from_data_url(&image_data_url);
         let raw_bytes = decode_data_url(&image_data_url)?;
+        drop(image_data_url);
         let (src_w, src_h) = match (width.filter(|&w| w > 0), height.filter(|&h| h > 0)) {
             (Some(w), Some(h)) => (w, h),
-            _ => {
-                let img = image::load_from_memory(&raw_bytes)
-                    .map_err(|e| format!("无法解析贴图图片: {e}"))?;
-                (img.width(), img.height())
-            }
+            _ => image::ImageReader::new(std::io::Cursor::new(&raw_bytes))
+                .with_guessed_format()
+                .map_err(|e| format!("无法识别贴图格式: {e}"))?
+                .into_dimensions()
+                .map_err(|e| format!("无法解析贴图尺寸: {e}"))?,
         };
+        std::fs::create_dir_all(&pins_dir).map_err(|e| format!("创建贴图缓存目录失败: {e}"))?;
+        let file_path = pins_dir.join(format!("{id_for_file}.{ext}"));
+        std::fs::write(&file_path, &raw_bytes).map_err(|e| format!("写入贴图文件失败: {e}"))?;
         let (win_w, win_h) = compute_pin_window_size(src_w, src_h);
-        Ok::<(String, u32, u32), String>((image_data_url, win_w, win_h))
+        Ok::<(String, u32, u32), String>((file_path.to_string_lossy().to_string(), win_w, win_h))
     })
     .await
     .map_err(|e| format!("解析贴图任务异常中断: {e}"))??;
 
-    let id = Uuid::new_v4().to_string();
     let window_label = format!("pin-{id}");
     let pin_title = title
         .as_deref()
@@ -1444,7 +1631,8 @@ pub async fn create_pin_window(
         id: id.clone(),
         window_label: window_label.clone(),
         title: pin_title.clone(),
-        data_url: image_data_url,
+        data_url: String::new(),
+        image_path: Some(image_path.clone()),
         width: win_w,
         height: win_h,
         click_through: false,
@@ -1457,50 +1645,80 @@ pub async fn create_pin_window(
     }
 
     let url = WebviewUrl::App(format!("index.html?window=pin&id={id}").into());
-    let build_res = WebviewWindowBuilder::new(&app, &window_label, url)
-        .title(&pin_title)
-        .inner_size(win_w as f64, win_h as f64)
-        .min_inner_size(MIN_PIN_WIDTH as f64, MIN_PIN_HEIGHT as f64)
-        .center()
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(true)
-        .shadow(true)
-        .build();
+    let app_build = app.clone();
+    let label_build = format!("pin-{id}");
+    let title_build = pin_title.clone();
+    let pin_id_for_event = id.clone();
+    let image_path_for_event = image_path.clone();
 
-    let win = match build_res {
-        Ok(w) => w,
-        Err(e) => {
-            if let Ok(mut pins) = state.pins.lock() {
-                pins.remove(&id);
+    let build_on_main = move || -> Result<(), String> {
+        let win = WebviewWindowBuilder::new(&app_build, &label_build, url)
+            .title(&title_build)
+            .inner_size(win_w as f64, win_h as f64)
+            .min_inner_size(MIN_PIN_WIDTH as f64, MIN_PIN_HEIGHT as f64)
+            .center()
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(true)
+            .shadow(true)
+            .build()
+            .map_err(|e| format!("创建贴图窗口失败: {e}"))?;
+
+        let _ = win.set_visible_on_all_workspaces(true);
+        let _ = win.set_focus();
+
+        let app_for_event = app_build.clone();
+        win.on_window_event(move |event| {
+            if matches!(
+                event,
+                WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+            ) {
+                let removed = app_for_event
+                    .state::<AppState>()
+                    .pins
+                    .lock()
+                    .ok()
+                    .and_then(|mut pins| pins.remove(&pin_id_for_event));
+                if let Some(path) = removed.and_then(|p| p.image_path) {
+                    let _ = std::fs::remove_file(path);
+                } else {
+                    let _ = std::fs::remove_file(&image_path_for_event);
+                }
             }
-            return Err(format!("创建贴图窗口失败: {e}"));
-        }
+        });
+        Ok(())
     };
 
-    let _ = win.set_visible_on_all_workspaces(true);
-    let _ = win.set_focus();
+    #[cfg(target_os = "macos")]
+    let build_res = {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        app.run_on_main_thread(move || {
+            let _ = tx.send(build_on_main());
+        })
+        .map_err(|e| format!("调度创建贴图窗口失败: {e}"))?;
+        rx.await
+            .map_err(|e| format!("等待创建贴图窗口失败: {e}"))?
+    };
+    #[cfg(not(target_os = "macos"))]
+    let build_res = tokio::task::spawn_blocking(build_on_main)
+        .await
+        .map_err(|e| format!("创建贴图窗口任务失败: {e}"))?;
 
-    let app_for_event = app.clone();
-    let pin_id_for_event = id.clone();
-    win.on_window_event(move |event| {
-        if matches!(
-            event,
-            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
-        ) {
-            if let Ok(mut pins) = app_for_event.state::<AppState>().pins.lock() {
-                pins.remove(&pin_id_for_event);
-            }
+    if let Err(err) = build_res {
+        if let Ok(mut pins) = state.pins.lock() {
+            pins.remove(&id);
         }
-    });
+        let _ = std::fs::remove_file(&image_path);
+        return Err(err);
+    }
 
     Ok(item)
 }
 
 #[tauri::command]
-pub fn list_pins(state: State<'_, AppState>) -> Result<Vec<PinItem>, String> {
+pub async fn list_pins(state: State<'_, AppState>) -> Result<Vec<PinItem>, String> {
     let pins = state.pins.lock().map_err(|e| e.to_string())?;
     let mut items: Vec<PinItem> = pins.values().cloned().collect();
     items.sort_by_key(|item| std::cmp::Reverse(item.created_at));
@@ -1508,24 +1726,34 @@ pub fn list_pins(state: State<'_, AppState>) -> Result<Vec<PinItem>, String> {
 }
 
 #[tauri::command]
-pub fn get_pin_item(state: State<'_, AppState>, id: String) -> Option<PinItem> {
-    state.pins.lock().ok().and_then(|p| p.get(&id).cloned())
+pub async fn get_pin_item(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<PinItem>, String> {
+    Ok(state.pins.lock().ok().and_then(|p| p.get(&id).cloned()))
 }
 
 #[tauri::command]
-pub fn close_pin_window(
+pub async fn close_pin_window(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let label = {
+    let (label, image_path) = {
         let mut pins = state.pins.lock().map_err(|e| e.to_string())?;
-        pins.remove(&id)
-            .map(|p| p.window_label)
-            .unwrap_or_else(|| format!("pin-{id}"))
+        match pins.remove(&id) {
+            Some(p) => (p.window_label, p.image_path),
+            None => (format!("pin-{id}"), None),
+        }
     };
     if let Some(win) = app.get_webview_window(&label) {
         win.close().map_err(|e| format!("关闭贴图窗口失败: {e}"))?;
+    }
+    if let Some(path) = image_path {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_file(path);
+        })
+        .await;
     }
     Ok(())
 }
@@ -1558,111 +1786,134 @@ pub fn set_pin_click_through(
 }
 
 #[tauri::command]
-pub fn list_color_history(state: State<'_, AppState>) -> Result<Vec<ColorHistoryItem>, String> {
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, hex, label, created_at
-             FROM color_history
-             ORDER BY created_at DESC
-             LIMIT ?1",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![MAX_COLOR_HISTORY as i64], |r| {
-            Ok(ColorHistoryItem {
-                id: r.get(0)?,
-                hex: r.get(1)?,
-                label: r.get(2)?,
-                created_at: r.get(3)?,
+pub async fn list_color_history(state: State<'_, AppState>) -> Result<Vec<ColorHistoryItem>, String> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = db.read_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, hex, label, created_at
+                 FROM color_history
+                 ORDER BY created_at DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![MAX_COLOR_HISTORY as i64], |r| {
+                Ok(ColorHistoryItem {
+                    id: r.get(0)?,
+                    hex: r.get(1)?,
+                    label: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
             })
-        })
-        .map_err(|e| e.to_string())?;
-    let mut items = Vec::new();
-    for row in rows {
-        items.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(items)
+            .map_err(|e| e.to_string())?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(items)
+    })
+    .await
+    .map_err(|e| format!("读取取色历史失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn add_color_history(
+pub async fn add_color_history(
     state: State<'_, AppState>,
     hex: String,
     label: Option<String>,
 ) -> Result<ColorHistoryItem, String> {
-    let normalized = normalize_hex_color(&hex)?;
-    let clean_label = label
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let now = chrono::Utc::now().timestamp_millis();
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let normalized = normalize_hex_color(&hex)?;
+        let clean_label = label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let now = chrono::Utc::now().timestamp_millis();
 
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
 
-    let existing: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT id, label FROM color_history WHERE UPPER(hex) = ?1 ORDER BY created_at DESC LIMIT 1",
-            params![normalized],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .ok();
+        // `hex` is always stored normalized uppercase; direct equality hits `idx_color_hex`.
+        let existing: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT id, label FROM color_history WHERE hex = ?1 ORDER BY created_at DESC LIMIT 1",
+                params![normalized],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
 
-    let item = if let Some((existing_id, existing_label)) = existing {
-        let final_label = clean_label.or(existing_label);
-        conn.execute(
-            "DELETE FROM color_history WHERE UPPER(hex) = ?1 AND id != ?2",
-            params![normalized, existing_id],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE color_history SET hex = ?1, label = ?2, created_at = ?3 WHERE id = ?4",
-            params![normalized, final_label, now, existing_id],
-        )
-        .map_err(|e| e.to_string())?;
-        ColorHistoryItem {
-            id: existing_id,
-            hex: normalized,
-            label: final_label,
-            created_at: now,
-        }
-    } else {
-        let id = Uuid::new_v4().to_string();
-        conn.execute(
-            "INSERT INTO color_history (id, hex, label, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![id, normalized, clean_label, now],
-        )
-        .map_err(|e| e.to_string())?;
-        let _ = conn.execute(
-            "DELETE FROM color_history WHERE id IN (
-                SELECT id FROM color_history ORDER BY created_at DESC LIMIT -1 OFFSET ?1
-            )",
-            params![MAX_COLOR_HISTORY as i64],
-        );
-        ColorHistoryItem {
-            id,
-            hex: normalized,
-            label: clean_label,
-            created_at: now,
-        }
-    };
+        let item = if let Some((existing_id, existing_label)) = existing {
+            let final_label = clean_label.or(existing_label);
+            tx.execute(
+                "DELETE FROM color_history WHERE hex = ?1 AND id != ?2",
+                params![normalized, existing_id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE color_history SET hex = ?1, label = ?2, created_at = ?3 WHERE id = ?4",
+                params![normalized, final_label, now, existing_id],
+            )
+            .map_err(|e| e.to_string())?;
+            ColorHistoryItem {
+                id: existing_id,
+                hex: normalized,
+                label: final_label,
+                created_at: now,
+            }
+        } else {
+            let id = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO color_history (id, hex, label, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![id, normalized, clean_label, now],
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = tx.execute(
+                "DELETE FROM color_history WHERE id IN (
+                    SELECT id FROM color_history ORDER BY created_at DESC LIMIT -1 OFFSET ?1
+                )",
+                params![MAX_COLOR_HISTORY as i64],
+            );
+            ColorHistoryItem {
+                id,
+                hex: normalized,
+                label: clean_label,
+                created_at: now,
+            }
+        };
 
-    Ok(item)
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(item)
+    })
+    .await
+    .map_err(|e| format!("保存取色历史失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn delete_color_history(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM color_history WHERE id = ?1", params![id])
-        .map_err(|e| e.to_string())?;
-    Ok(())
+pub async fn delete_color_history(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM color_history WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("删除取色记录失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn clear_color_history(state: State<'_, AppState>) -> Result<(), String> {
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM color_history", [])
-        .map_err(|e| e.to_string())?;
-    Ok(())
+pub async fn clear_color_history(state: State<'_, AppState>) -> Result<(), String> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM color_history", [])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("清空取色历史失败: {e}"))?
 }
 
 #[cfg(test)]
@@ -1804,5 +2055,26 @@ mod tests {
             assert_ne!(w.owner, "Window Server");
             assert!(w.width >= MIN_CAPTURE_RECT_SIDE && w.height >= MIN_CAPTURE_RECT_SIDE);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn run_command_with_timeout_kills_stalled_process() {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("5");
+        let start = std::time::Instant::now();
+        let err = run_command_with_timeout(&mut cmd, std::time::Duration::from_millis(80))
+            .expect_err("stalled process should time out");
+        assert!(err.contains("超时"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn inspect_ui_element_chain_cancellable_aborts_when_superseded() {
+        let gen = AtomicU64::new(5);
+        let res = inspect_ui_element_chain_cancellable(
+            1, 10.0, 10.0, 0.0, 0.0, 1440.0, 900.0, &gen, 4,
+        );
+        assert!(res.is_empty());
     }
 }

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeftRight, Pin, Settings } from "lucide-react";
 import { api, isTauri } from "@/lib/tauri";
+import { registerTauriListeners } from "@/lib/useTauriEvents";
 import type { IBarStatusItem, IBarWindowPayload } from "@/types/tools";
 
 const PREVIEW_PAYLOAD: IBarWindowPayload = {
@@ -56,17 +57,14 @@ export default function IBarWindow() {
   const [payload, setPayload] = useState<IBarWindowPayload | null>(() =>
     native ? null : PREVIEW_PAYLOAD,
   );
-  const [animKey, setAnimKey] = useState(0);
+  const [countdownSeq, setCountdownSeq] = useState(0);
   const [pinned, setPinned] = useState(false);
   const [hovered, setHovered] = useState(false);
-  const [progress, setProgress] = useState(1);
   const [notice, setNotice] = useState<{ text: string; needsAccessibility?: boolean } | null>(null);
 
   const lastSeqRef = useRef(0);
-  const deadlineRef = useRef<number | null>(null);
   const hoveredRef = useRef(false);
   const pinnedRef = useRef(false);
-  const secsRef = useRef(0);
   const noticeTimerRef = useRef<number | null>(null);
   hoveredRef.current = hovered;
   pinnedRef.current = pinned;
@@ -78,89 +76,57 @@ export default function IBarWindow() {
     }
   }, []);
 
-  const applyPayload = useCallback((next: IBarWindowPayload) => {
-    if (next.seq <= lastSeqRef.current) return;
-    lastSeqRef.current = next.seq;
-    clearNoticeTimer();
-    hoveredRef.current = false;
-    setHovered(false);
-    setPayload(next);
-    setPinned(next.pinned);
-    pinnedRef.current = next.pinned;
-    secsRef.current = next.autoCollapseSecs;
-    setAnimKey((k) => k + 1);
-    setNotice(null);
-    if (next.autoCollapseSecs > 0 && !next.pinned) {
-      deadlineRef.current = Date.now() + next.autoCollapseSecs * 1000;
-      setProgress(1);
-    } else {
-      deadlineRef.current = null;
-      setProgress(1);
-    }
-  }, [clearNoticeTimer]);
+  const applyPayload = useCallback(
+    (next: IBarWindowPayload) => {
+      if (next.seq <= lastSeqRef.current) return;
+      lastSeqRef.current = next.seq;
+      clearNoticeTimer();
+      hoveredRef.current = false;
+      setHovered(false);
+      setPayload(next);
+      setPinned(next.pinned);
+      pinnedRef.current = next.pinned;
+      setCountdownSeq((k) => k + 1);
+      setNotice(null);
+    },
+    [clearNoticeTimer],
+  );
 
   useEffect(() => {
     if (!native) return;
     let disposed = false;
-    let unlisten: (() => void) | null = null;
 
-    void (async () => {
-      try {
-        const { listen } = await import("@tauri-apps/api/event");
-        if (disposed) return;
-        const stop = await listen<IBarWindowPayload>("doraemon://ibar-opened", (ev) => {
-          if (!disposed && ev.payload) applyPayload(ev.payload);
-        });
-        if (disposed) {
-          stop();
-          return;
-        }
-        unlisten = stop;
-      } catch (err) {
-        console.error("[ibar] failed to listen doraemon://ibar-opened:", err);
-      }
-      if (disposed) return;
-      const initial = await api.getIbarState().catch(() => null);
-      if (!disposed && initial) applyPayload(initial);
-    })();
+    const stopListening = registerTauriListeners(async (bind) => {
+      await bind<IBarWindowPayload>("doraemon://ibar-opened", (incoming) => {
+        if (incoming) applyPayload(incoming);
+      });
+    });
+
+    void api
+      .getIbarState()
+      .then((initial) => {
+        if (!disposed && initial) applyPayload(initial);
+      })
+      .catch(() => {});
 
     return () => {
       disposed = true;
-      unlisten?.();
+      stopListening();
     };
   }, [applyPayload, native]);
 
-  // Smooth auto-collapse countdown (pauses while hovered or pinned).
+  // Single timeout for auto-collapse; visual hairline progress runs purely on GPU compositor transform.
   useEffect(() => {
     const secs = payload?.autoCollapseSecs ?? 0;
-    if (!native || secs <= 0 || pinned) {
-      deadlineRef.current = null;
-      setProgress(1);
+    if (!native || secs <= 0 || pinned || hovered) {
       return;
     }
-    if (hovered) {
-      deadlineRef.current = null;
-      setProgress(1);
-      return;
-    }
-    const totalMs = secs * 1000;
-    deadlineRef.current = Date.now() + totalMs;
-    setProgress(1);
-
-    const timer = window.setInterval(() => {
-      if (hoveredRef.current || pinnedRef.current || deadlineRef.current === null) return;
-      const remain = deadlineRef.current - Date.now();
-      if (remain <= 0) {
-        window.clearInterval(timer);
-        setProgress(0);
-        void api.hideIbarWindow().catch(() => {});
-        return;
-      }
-      setProgress(Math.max(0, Math.min(1, remain / totalMs)));
-    }, 80);
-
-    return () => window.clearInterval(timer);
-  }, [animKey, hovered, native, payload?.autoCollapseSecs, pinned]);
+    const timer = window.setTimeout(() => {
+      if (hoveredRef.current || pinnedRef.current) return;
+      void api.hideIbarWindow().catch(() => {});
+    }, secs * 1000);
+    return () => window.clearTimeout(timer);
+  }, [countdownSeq, hovered, native, payload?.autoCollapseSecs, pinned]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -228,15 +194,16 @@ export default function IBarWindow() {
   const data = payload;
   const isPill = (data?.shape ?? "pill") !== "card";
   const compact = Boolean(data?.compact);
-  const showCountdown = Boolean(data && data.autoCollapseSecs > 0 && !pinned);
+  const autoCollapseSecs = data?.autoCollapseSecs ?? 0;
+  const showCountdown = Boolean(data && autoCollapseSecs > 0 && !pinned);
 
   return (
     <div className="clip-dock-shell flex h-dvh w-full items-start justify-center overflow-hidden bg-transparent p-2 select-none">
+      <style>{`@keyframes ibar-countdown{from{transform:scaleX(1)}to{transform:scaleX(0)}}`}</style>
       <div
-        key={`ibar-${animKey}`}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
-        className={`clip-dock-animate relative flex h-[40px] w-full flex-col overflow-hidden border border-[var(--border-color)] bg-[var(--bg-glass)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-[32px] backdrop-saturate-[180%] ${
+        className={`clip-dock-animate relative flex h-[40px] w-full flex-col overflow-hidden border border-[var(--border-color)] bg-[var(--bg-glass)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-xl ${
           isPill ? "rounded-full" : "rounded-xl"
         }`}
       >
@@ -283,7 +250,7 @@ export default function IBarWindow() {
                       void handleItemClick(item, true);
                     }}
                     title={`${label}${data.accessibility ? "（左/右键转发点击）" : "（需辅助功能权限转发点击）"}`}
-                    className={`inline-flex h-7 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-hover)] active:bg-[var(--bg-chip)] ${
+                    className={`inline-flex h-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-[var(--bg-hover)] active:bg-[var(--bg-chip)] ${
                       compact ? "min-w-[28px] px-1" : "min-w-[32px] px-1.5"
                     }`}
                   >
@@ -318,7 +285,7 @@ export default function IBarWindow() {
             title={pinned ? "已固定（取消后恢复自动收起）" : "固定副栏不自动收起"}
             aria-label="固定副栏"
             aria-pressed={pinned}
-            className={`inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors ${
+            className={`inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${
               pinned
                 ? "bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)]"
                 : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -332,7 +299,7 @@ export default function IBarWindow() {
             onClick={() => void handleExpandReorder()}
             title="临时原位展开顶栏 20 秒（可按住 ⌘ 拖拽调整图标分组）"
             aria-label="临时原位展开排序"
-            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <ArrowLeftRight className="h-3.5 w-3.5" />
           </button>
@@ -342,18 +309,26 @@ export default function IBarWindow() {
             onClick={() => void handleOpenSettings()}
             title="菜单栏收纳设置与图标看板"
             aria-label="iBar 设置"
-            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <Settings className="h-3.5 w-3.5" />
           </button>
         </div>
 
-        {/* Auto-collapse hairline indicator */}
+        {/* Auto-collapse hairline indicator (pure GPU transform animation, zero React re-renders) */}
         {showCountdown && (
-          <div className="h-[2px] w-full shrink-0 bg-[var(--border-subtle)]">
+          <div className="h-[2px] w-full shrink-0 overflow-hidden bg-[var(--border-subtle)]">
             <div
-              className="h-full bg-[var(--accent)] transition-[width] duration-75 ease-linear"
-              style={{ width: `${(progress * 100).toFixed(1)}%` }}
+              key={`${countdownSeq}-${hovered ? "paused" : "run"}-${autoCollapseSecs}`}
+              className="h-full w-full bg-[var(--accent)]"
+              style={{
+                transformOrigin: "left center",
+                transform: "scaleX(1)",
+                willChange: "transform",
+                animation: hovered
+                  ? "none"
+                  : `ibar-countdown ${autoCollapseSecs}s linear forwards`,
+              }}
             />
           </div>
         )}

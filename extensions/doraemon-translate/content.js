@@ -177,12 +177,27 @@
   const KANA_RE = /[\u3040-\u30ff\u31f0-\u31ff]/g;
   const HANGUL_RE = /[\uac00-\ud7af\u1100-\u11ff]/g;
   const LETTER_RE = /\p{L}/gu;
+  const LETTER_TEST_RE = /\p{L}/u;
   const ASCII_WORD_RE = /[A-Za-z]{2,}/g;
   const URL_OR_VER_RE = /^(?:https?:\/\/\S+|www\.\S+|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|v?\d+(?:\.\d+){1,4}(?:[-+][\w.]+)?)$/i;
+
+  const REVEAL_TRANSITION_PROPS = new Set([
+    "opacity",
+    "visibility",
+    "transform",
+    "max-height",
+    "height",
+    "max-width",
+    "width",
+    "clip-path",
+    "display",
+  ]);
 
   const MAX_SINGLE_CHUNK_CHARS = 2800;
   const MAX_BLOCK_CHARS = 20000;
   const MAX_RETRIES = 2;
+  const MAX_TEXT_CACHE = 2000;
+  const PRUNE_INTERVAL_MS = 20000;
 
   const SITE_BRAND = (() => {
     try {
@@ -203,13 +218,18 @@
     displayMode: "bilingual", // "bilingual" | "replace"
     nextId: 1,
     blocks: new Map(), // blockId -> BlockRecord
-    dispatchUnits: new Map(), // dispatchId -> { blockId, chunkIdx, text, requestId, retries }
+    dispatchUnits: new Map(), // dispatchId -> { blockId, chunkIdx, text, requestId, retries, queued }
+    textToUnitIds: new Map(), // sourceText -> Set<dispatchId>
+    requestToUnitIds: new Map(), // requestId -> Set<dispatchId>
+    requestBatches: new Map(), // requestId -> Array<[unitId, text]>
+    inFlightUnitTexts: new Map(), // unitId -> sourceText (survives representative detach mid-flight)
     elToId: new WeakMap(),
     textNodeToId: new WeakMap(),
+    elToTextBlockIds: new WeakMap(), // Element -> Set<blockId> (for kind === "text")
     attrToId: new WeakMap(), // el -> Map<attrName, blockId>
     docTitleId: null,
-    textCache: new Map(), // sourceText -> translatedText (for current effectiveTarget)
-    inFlightTexts: new Map(), // sourceText -> { requestId, unitIds: Set<number> }
+    textCache: new Map(), // LRU: sourceText -> translatedText (for current effectiveTarget)
+    inFlightTexts: new Map(), // sourceText -> { requestId, unitId }
     queue: [], // dispatchIds waiting to be sent
     inFlight: 0,
     maxConcurrency: 3,
@@ -222,11 +242,16 @@
     mo: null,
     observedRoots: new WeakSet(),
     shadowStyles: [],
+    pendingScanRoots: new Set(),
+    pendingFullRescan: false,
+    pendingPruneDetached: false,
+    lastPruneAt: 0,
     moTimer: null,
     flushTimer: null,
     hoverTimer: null,
     scrollTimer: null,
     revealTimer: null,
+    resizeTimer: null,
     pillHost: null,
     pillRefs: null,
     altHeld: false,
@@ -365,46 +390,142 @@
     return parts.join("").replace(/\s+/g, " ").trim();
   }
 
-  function isElementVisiblyRenderable(el, style) {
+  function createScanContext() {
+    return {
+      styleCache: new WeakMap(),
+      rectCache: new WeakMap(),
+      hasLettersCache: new WeakMap(),
+      checkedRegistered: new Set(),
+    };
+  }
+
+  function getStyle(el, ctx) {
+    if (ctx && ctx.styleCache) {
+      let s = ctx.styleCache.get(el);
+      if (!s) {
+        s = window.getComputedStyle(el);
+        ctx.styleCache.set(el, s);
+      }
+      return s;
+    }
+    return window.getComputedStyle(el);
+  }
+
+  function getRect(el, ctx) {
+    if (ctx && ctx.rectCache) {
+      let r = ctx.rectCache.get(el);
+      if (!r) {
+        r = el.getBoundingClientRect();
+        ctx.rectCache.set(el, r);
+      }
+      return r;
+    }
+    return el.getBoundingClientRect();
+  }
+
+  function hasLettersInSubtree(node, ctx) {
+    if (!node) return false;
+    if (node.nodeType === 3) {
+      return LETTER_TEST_RE.test(node.nodeValue || "");
+    }
+    if (node.nodeType !== 1) return false;
+    const cache = ctx && ctx.hasLettersCache;
+    if (cache && cache.has(node)) return cache.get(node);
+
+    let result = false;
+    if (
+      node.tagName !== "BR" &&
+      !EXTRACT_SKIP_TAGS.has(node.tagName) &&
+      !node.hidden &&
+      node.style?.display !== "none" &&
+      node.getAttribute?.("aria-hidden") !== "true" &&
+      !(
+        node.classList &&
+        (node.classList.contains("doraemon-tr-node") || node.classList.contains("doraemon-tr-loading"))
+      )
+    ) {
+      for (const child of node.childNodes) {
+        if (hasLettersInSubtree(child, ctx)) {
+          result = true;
+          break;
+        }
+      }
+    }
+    if (cache) cache.set(node, result);
+    return result;
+  }
+
+  function isElementVisiblyRenderable(el, style, ctx) {
     if (!el || !el.isConnected) return false;
-    const s = style || window.getComputedStyle(el);
+    const s = style || getStyle(el, ctx);
     if (s.display === "none" || s.visibility === "hidden" || s.visibility === "collapse") return false;
     if (parseFloat(s.opacity) === 0) return false;
     if (s.display === "contents") return true;
-    const rect = el.getBoundingClientRect();
+    const rect = getRect(el, ctx);
     return rect.width >= 3 && rect.height >= 3;
   }
 
-  function isSrOnlyHidden(el, style) {
+  function isSrOnlyHidden(el, style, ctx) {
     if (style.display === "contents") return false;
-    const rect = el.getBoundingClientRect();
-    if (rect.width > 2 || rect.height > 2) return false;
-    return (
+    const hasClipStyle =
       style.overflow === "hidden" ||
       style.overflowX === "hidden" ||
       style.clip === "rect(0px, 0px, 0px, 0px)" ||
-      style.clipPath === "inset(50%)"
-    );
+      style.clipPath === "inset(50%)";
+    if (!hasClipStyle) return false;
+    const rect = getRect(el, ctx);
+    return rect.width <= 2 && rect.height <= 2;
   }
 
-  function isGluedSingleWordSpans(el, textBearingChildren) {
-    if (textBearingChildren.length < 2) return false;
-    const combined = extractCleanText(el);
-    if (!combined || /\s/.test(combined)) return false;
-    // Verify no whitespace text node separates children
+  function getGluedSingleWordText(el) {
+    // Verify no whitespace text node separates children before extracting full text
     for (const child of el.childNodes) {
       if (child.nodeType === 3 && /\s/.test(child.nodeValue || "")) {
-        return false;
+        return null;
       }
     }
-    return true;
+    const combined = extractCleanText(el);
+    if (!combined || /\s/.test(combined)) return null;
+    return combined;
+  }
+
+  function findNearestRegisteredAncestor(el) {
+    let parent = el ? el.parentElement : null;
+    while (parent) {
+      const id = state.elToId.get(parent);
+      if (id !== undefined) {
+        if (state.blocks.has(id)) return parent;
+        state.elToId.delete(parent);
+      }
+      parent = parent.parentElement;
+    }
+    return null;
   }
 
   function hasRegisteredAncestor(el) {
-    let parent = el.parentElement;
-    while (parent) {
-      if (state.elToId.has(parent)) return true;
-      parent = parent.parentElement;
+    return findNearestRegisteredAncestor(el) !== null;
+  }
+
+  function hasSkippedAncestor(el) {
+    let p = el ? el.parentElement : null;
+    while (p && p !== document.body && p !== document.documentElement) {
+      if (p.id === "doraemon-tr-pill-host") return true;
+      if (p.classList && (p.classList.contains("doraemon-tr-node") || p.classList.contains("doraemon-tr-loading"))) {
+        return true;
+      }
+      if (p.hasAttribute("data-doraemon-tr-skip")) return true;
+      if (p.getAttribute("translate") === "no" || p.classList?.contains("notranslate")) return true;
+      if (p.getAttribute("aria-hidden") === "true") return true;
+      if (
+        p.isContentEditable ||
+        p.getAttribute("contenteditable") === "true" ||
+        p.getAttribute("contenteditable") === ""
+      ) {
+        return true;
+      }
+      if (p.hidden || p.style?.display === "none") return true;
+      if (SKIP_SUBTREE_TAGS.has(p.tagName)) return true;
+      p = p.parentElement;
     }
     return false;
   }
@@ -423,15 +544,16 @@
     map.set(attrName, id);
   }
 
-  function collectFormAttrs(el, style, found) {
-    if (!isElementVisiblyRenderable(el, style)) return;
+  function collectFormAttrs(el, style, found, ctx) {
     const placeholder = el.getAttribute("placeholder");
+    let cleanedPlaceholder = "";
     if (placeholder && getAttrBlockId(el, "placeholder") === undefined) {
       const cleaned = placeholder.replace(/\s+/g, " ").trim();
       if (cleaned.length >= 2 && countMatches(cleaned, LETTER_RE) >= 2) {
-        found.push({ kind: "attr", el, attrName: "placeholder", text: cleaned });
+        cleanedPlaceholder = cleaned;
       }
     }
+    let cleanedValue = "";
     if (el.tagName === "INPUT") {
       const type = (el.getAttribute("type") || "text").toLowerCase();
       if (type === "button" || type === "submit" || type === "reset") {
@@ -439,24 +561,31 @@
         if (val && getAttrBlockId(el, "value") === undefined) {
           const cleaned = val.replace(/\s+/g, " ").trim();
           if (cleaned.length >= 2 && countMatches(cleaned, LETTER_RE) >= 2) {
-            found.push({ kind: "attr", el, attrName: "value", text: cleaned });
+            cleanedValue = cleaned;
           }
         }
       }
     }
+    if (!cleanedPlaceholder && !cleanedValue) return;
+    if (!isElementVisiblyRenderable(el, style, ctx)) return;
+    if (cleanedPlaceholder) {
+      found.push({ kind: "attr", el, attrName: "placeholder", text: cleanedPlaceholder });
+    }
+    if (cleanedValue) {
+      found.push({ kind: "attr", el, attrName: "value", text: cleanedValue });
+    }
   }
 
-  function collectTitleAttr(el, style, found) {
+  function collectTitleAttr(el, style, found, ctx) {
     if (!el.hasAttribute || !el.hasAttribute("title")) return;
     if (el.dataset && el.dataset.doraemonTrTitle === "1") return;
     if (getAttrBlockId(el, "title") !== undefined) return;
-    if (!isElementVisiblyRenderable(el, style)) return;
     const title = el.getAttribute("title");
     if (!title) return;
     const cleaned = title.replace(/\s+/g, " ").trim();
-    if (cleaned.length >= 2 && countMatches(cleaned, LETTER_RE) >= 2) {
-      found.push({ kind: "attr", el, attrName: "title", text: cleaned });
-    }
+    if (cleaned.length < 2 || countMatches(cleaned, LETTER_RE) < 2) return;
+    if (!isElementVisiblyRenderable(el, style, ctx)) return;
+    found.push({ kind: "attr", el, attrName: "title", text: cleaned });
   }
 
   function ensureShadowSupport(shadowRoot) {
@@ -486,7 +615,29 @@
     }
   }
 
-  function walkElement(el, found) {
+  function checkRegisteredElementUpdate(el, ctx) {
+    if (ctx && ctx.checkedRegistered.has(el)) return true;
+    const existingId = state.elToId.get(el);
+    if (existingId === undefined) return false;
+    const blk = state.blocks.get(existingId);
+    if (!blk) {
+      state.elToId.delete(el);
+      return false;
+    }
+    if (blk.kind === "element") {
+      if (ctx) ctx.checkedRegistered.add(el);
+      if (!blk.savedTextNodes && !blk.savedChildren) {
+        const curText = extractCleanText(el);
+        if (curText && curText !== blk.text && !shouldSkipText(curText, state.effectiveTarget, state.targetLang)) {
+          refreshBlockText(blk, curText);
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function walkElement(el, found, ctx) {
     if (!el || el.nodeType !== 1 || !el.isConnected) return;
     if (el.id === "doraemon-tr-pill-host") return;
     if (el.classList && (el.classList.contains("doraemon-tr-node") || el.classList.contains("doraemon-tr-loading"))) {
@@ -504,47 +655,55 @@
     }
     if (el.hidden) return;
 
-    const style = window.getComputedStyle(el);
+    const tag = el.tagName;
+    const isFormInput = tag === "INPUT" || tag === "TEXTAREA";
+    if (!isFormInput && SKIP_SUBTREE_TAGS.has(tag)) return;
+
+    // Fast-path form inputs that have no translatable placeholder/value before computing style/rect
+    if (isFormInput) {
+      const hasPlaceholder = Boolean(el.getAttribute("placeholder") && getAttrBlockId(el, "placeholder") === undefined);
+      let hasBtnValue = false;
+      if (tag === "INPUT") {
+        const type = (el.getAttribute("type") || "text").toLowerCase();
+        if (type === "button" || type === "submit" || type === "reset") {
+          hasBtnValue = Boolean(el.getAttribute("value") && getAttrBlockId(el, "value") === undefined);
+        }
+      }
+      if (!hasPlaceholder && !hasBtnValue) return;
+      const formStyle = getStyle(el, ctx);
+      if (formStyle.display === "none" || formStyle.visibility === "hidden" || formStyle.visibility === "collapse") {
+        return;
+      }
+      if (isSrOnlyHidden(el, formStyle, ctx)) return;
+      collectFormAttrs(el, formStyle, found, ctx);
+      return;
+    }
+
+    const style = getStyle(el, ctx);
     if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") {
       return;
     }
-    if (isSrOnlyHidden(el, style)) return;
-
-    if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
-      collectFormAttrs(el, style, found);
-      return;
-    }
-    if (SKIP_SUBTREE_TAGS.has(el.tagName)) return;
+    if (isSrOnlyHidden(el, style, ctx)) return;
 
     // Collect tooltip title on visible elements
-    collectTitleAttr(el, style, found);
+    collectTitleAttr(el, style, found, ctx);
 
     // Pierce open Shadow DOM
     if (el.shadowRoot) {
       ensureShadowSupport(el.shadowRoot);
-      walkRoot(el.shadowRoot, found);
+      walkRoot(el.shadowRoot, found, ctx);
     }
 
     // Already tracked element: check for SPA in-place text update
-    const existingId = state.elToId.get(el);
-    if (existingId !== undefined) {
-      const blk = state.blocks.get(existingId);
-      if (blk && blk.kind === "element") {
-        if (!blk.savedTextNodes && !blk.savedChildren) {
-          const curText = extractCleanText(el);
-          if (curText && curText !== blk.text && !shouldSkipText(curText, state.effectiveTarget, state.targetLang)) {
-            refreshBlockText(blk, curText);
-          }
-        }
-        return;
-      }
+    if (checkRegisteredElementUpdate(el, ctx)) {
+      return;
     }
 
-    // Inspect direct child nodes
+    // Inspect direct child nodes without scanning subtrees repeatedly
     const directTextNodes = [];
     let directTextLetters = 0;
     const elementChildren = [];
-    const textBearingChildren = [];
+    const inlineChildren = [];
     let hasBlockChild = false;
     let hasInteractiveOrNonStyleChild = false;
     let hasShadowChild = false;
@@ -569,55 +728,78 @@
           continue;
         }
         if (child.getAttribute?.("aria-hidden") === "true" || child.hidden) continue;
-        if (
-          child.tagName === "SCRIPT" ||
-          child.tagName === "STYLE" ||
-          child.tagName === "NOSCRIPT" ||
-          child.tagName === "TEMPLATE"
-        ) {
+        const ctag = child.tagName;
+        if (ctag === "SCRIPT" || ctag === "STYLE" || ctag === "NOSCRIPT" || ctag === "TEMPLATE") {
           continue;
         }
-        elementChildren.push(child);
         if (child.shadowRoot) hasShadowChild = true;
-        if (child.tagName === "INPUT" || child.tagName === "TEXTAREA") {
+        if (ctag === "INPUT" || ctag === "TEXTAREA") {
+          elementChildren.push(child);
           hasBlockChild = true;
           continue;
         }
-        if (SKIP_SUBTREE_TAGS.has(child.tagName)) {
-          if (child.tagName === "PRE" || child.tagName === "IFRAME" || child.tagName === "SELECT") {
+        if (SKIP_SUBTREE_TAGS.has(ctag)) {
+          if (ctag === "PRE" || ctag === "IFRAME" || ctag === "SELECT") {
             hasBlockChild = true;
           }
           continue;
         }
-        const childStyle = window.getComputedStyle(child);
-        if (childStyle.display === "none" || childStyle.visibility === "hidden" || childStyle.visibility === "collapse") {
+        if (hasBlockChild || hasShadowChild) {
+          elementChildren.push(child);
           continue;
         }
-        if (!PHRASING_TAGS.has(child.tagName) || BLOCK_DISPLAYS.has(childStyle.display)) {
-          hasBlockChild = true;
+        const childStyle = getStyle(child, ctx);
+        if (
+          childStyle.display === "none" ||
+          childStyle.visibility === "hidden" ||
+          childStyle.visibility === "collapse"
+        ) {
+          continue;
         }
-        if (!PURE_STYLE_SPAN_TAGS.has(child.tagName) || childStyle.display !== "inline") {
+        elementChildren.push(child);
+        if (!PHRASING_TAGS.has(ctag) || BLOCK_DISPLAYS.has(childStyle.display)) {
+          hasBlockChild = true;
+          continue;
+        }
+        if (!PURE_STYLE_SPAN_TAGS.has(ctag) || childStyle.display !== "inline") {
           hasInteractiveOrNonStyleChild = true;
         }
-        const childText = extractCleanText(child);
-        if (countMatches(childText, LETTER_RE) > 0) {
-          textBearingChildren.push(child);
-        }
+        inlineChildren.push(child);
       }
     }
 
     const isFlexOrGrid = FLEX_GRID_DISPLAYS.has(style.display);
+    let textBearingCount = 0;
+
+    // Only check whether inline children contain letters when `el` could become a single translation unit
+    if (!hasBlockChild && !hasShadowChild && inlineChildren.length > 0) {
+      const needAtMost =
+        directTextLetters === 0 ? (!isFlexOrGrid && !hasInteractiveOrNonStyleChild ? 2 : 0) : 1;
+      if (needAtMost > 0) {
+        for (let i = 0; i < inlineChildren.length; i++) {
+          if (hasLettersInSubtree(inlineChildren[i], ctx)) {
+            textBearingCount += 1;
+            if (textBearingCount >= needAtMost) break;
+          }
+        }
+      }
+    }
 
     // Case 1: Pure leaf text element (possibly with decorative icons/svgs/images or inline <code>)
-    if (textBearingChildren.length === 0 && !hasShadowChild && !hasBlockChild) {
-      if (directTextLetters >= 2 && isElementVisiblyRenderable(el, style)) {
+    if (textBearingCount === 0 && !hasShadowChild && !hasBlockChild) {
+      if (directTextLetters >= 2) {
         const text = extractCleanText(el);
-        if (text.length >= 2 && countMatches(text, LETTER_RE) >= 2 && !hasRegisteredAncestor(el)) {
+        if (
+          text.length >= 2 &&
+          countMatches(text, LETTER_RE) >= 2 &&
+          isElementVisiblyRenderable(el, style, ctx) &&
+          !hasRegisteredAncestor(el)
+        ) {
           found.push({ kind: "element", el, text });
           return;
         }
       }
-      for (const child of elementChildren) walkElement(child, found);
+      for (const child of elementChildren) walkElement(child, found, ctx);
       return;
     }
 
@@ -629,34 +811,40 @@
         !hasShadowChild &&
         !isFlexOrGrid &&
         !hasInteractiveOrNonStyleChild &&
-        textBearingChildren.length >= 2 &&
-        isGluedSingleWordSpans(el, textBearingChildren)
+        textBearingCount >= 2
       ) {
-        const text = extractCleanText(el);
-        if (text.length >= 2 && countMatches(text, LETTER_RE) >= 2 && isElementVisiblyRenderable(el, style)) {
-          if (!hasRegisteredAncestor(el)) {
-            found.push({ kind: "element", el, text });
-            return;
-          }
-        }
-      }
-      for (const child of elementChildren) walkElement(child, found);
-      return;
-    }
-
-    // Case 3: Coherent inline-rich prose (direct text + phrasing children, no block children, not flex/grid split)
-    if (!hasBlockChild && !hasShadowChild && !(isFlexOrGrid && textBearingChildren.length > 0)) {
-      const text = extractCleanText(el);
-      if (text.length >= 2 && countMatches(text, LETTER_RE) >= 2 && isElementVisiblyRenderable(el, style)) {
-        if (!hasRegisteredAncestor(el)) {
+        const text = getGluedSingleWordText(el);
+        if (
+          text &&
+          text.length >= 2 &&
+          countMatches(text, LETTER_RE) >= 2 &&
+          isElementVisiblyRenderable(el, style, ctx) &&
+          !hasRegisteredAncestor(el)
+        ) {
           found.push({ kind: "element", el, text });
           return;
         }
       }
+      for (const child of elementChildren) walkElement(child, found, ctx);
+      return;
+    }
+
+    // Case 3: Coherent inline-rich prose (direct text + phrasing children, no block children, not flex/grid split)
+    if (!hasBlockChild && !hasShadowChild && !(isFlexOrGrid && textBearingCount > 0)) {
+      const text = extractCleanText(el);
+      if (
+        text.length >= 2 &&
+        countMatches(text, LETTER_RE) >= 2 &&
+        isElementVisiblyRenderable(el, style, ctx) &&
+        !hasRegisteredAncestor(el)
+      ) {
+        found.push({ kind: "element", el, text });
+        return;
+      }
     }
 
     // Case 4: Mixed container (direct text + block/flex children, e.g. <li>Label <ul>...</ul></li>)
-    if (isElementVisiblyRenderable(el, style) && !hasRegisteredAncestor(el)) {
+    if (isElementVisiblyRenderable(el, style, ctx) && !hasRegisteredAncestor(el)) {
       for (const dt of directTextNodes) {
         if (dt.letters >= 2 && !state.textNodeToId.has(dt.node)) {
           found.push({ kind: "text", node: dt.node, el, text: dt.text });
@@ -664,33 +852,47 @@
       }
     }
     for (const child of elementChildren) {
-      walkElement(child, found);
+      walkElement(child, found, ctx);
     }
   }
 
-  function walkRoot(root, found) {
+  function walkRoot(root, found, ctx) {
     if (!root) return;
+    const scanCtx = ctx || createScanContext();
     if (root.nodeType === 1) {
-      walkElement(root, found);
+      if (root !== document.body) {
+        if (hasSkippedAncestor(root)) return;
+        const regAnc = findNearestRegisteredAncestor(root);
+        if (regAnc) {
+          checkRegisteredElementUpdate(regAnc, scanCtx);
+          return;
+        }
+      }
+      walkElement(root, found, scanCtx);
       return;
     }
     // DocumentFragment / ShadowRoot
     for (const child of root.children || []) {
-      walkElement(child, found);
+      walkElement(child, found, scanCtx);
     }
+  }
+
+  function collectCandidatesWithCtx(root, ctx, out = []) {
+    if (!root) return out;
+    if (IS_TOP_FRAME && root === document.body && state.docTitleId === null && document.title) {
+      const title = document.title.replace(/\s+/g, " ").trim();
+      if (title.length >= 2 && countMatches(title, LETTER_RE) >= 2) {
+        out.push({ kind: "doc-title", text: title });
+      }
+    }
+    walkRoot(root, out, ctx);
+    return out;
   }
 
   function collectCandidates(root = document.body) {
     if (!root) return [];
-    const found = [];
-    if (IS_TOP_FRAME && root === document.body && state.docTitleId === null && document.title) {
-      const title = document.title.replace(/\s+/g, " ").trim();
-      if (title.length >= 2 && countMatches(title, LETTER_RE) >= 2) {
-        found.push({ kind: "doc-title", text: title });
-      }
-    }
-    walkRoot(root, found);
-    return found;
+    const ctx = createScanContext();
+    return collectCandidatesWithCtx(root, ctx, []);
   }
 
   function getDirectNonEmptyTextNodes(el) {
@@ -732,24 +934,56 @@
 
   function getBilingualVariant(el, text) {
     const tag = el.tagName;
-    const rect = el.getBoundingClientRect();
-    const inCompactContainer = Boolean(
-      el.closest &&
-        el.closest("nav, button, a, [role='tab'], [role='menuitem'], .tags_plugin, .dropdown-menu-category"),
-    );
-    if ((COMPACT_UI_TAGS.has(tag) || inCompactContainer) && text.length < 64) {
-      if (tag === "TH" || tag === "TD" || tag === "DT" || tag === "SUMMARY") {
-        return "inline";
+    if (text.length < 64) {
+      const inCompactContainer =
+        COMPACT_UI_TAGS.has(tag) ||
+        Boolean(
+          el.closest &&
+            el.closest("nav, button, a, [role='tab'], [role='menuitem'], .tags_plugin, .dropdown-menu-category"),
+        );
+      if (inCompactContainer) {
+        if (tag === "TH" || tag === "TD" || tag === "DT" || tag === "SUMMARY") {
+          return "inline";
+        }
+        return "compact";
       }
-      return "compact";
     }
     if (HEADING_TAGS.has(tag)) {
-      return text.length < 44 && rect.height < 44 ? "inline" : "block";
+      if (text.length >= 44) return "block";
+      const rect = el.getBoundingClientRect();
+      return rect.height < 44 ? "inline" : "block";
     }
-    if (text.length < 36 && rect.height < 34) {
-      return "compact";
+    if (text.length >= 36) return "block";
+    const rect = el.getBoundingClientRect();
+    return rect.height < 34 ? "compact" : "block";
+  }
+
+  function getBlockVariant(blk) {
+    if (blk.cachedVariant) return blk.cachedVariant;
+    if (!blk.el || !blk.el.isConnected) return "block";
+    const variant = getBilingualVariant(blk.el, blk.text);
+    blk.cachedVariant = variant;
+    return variant;
+  }
+
+  function prepareVariants(blocks) {
+    const isReplaceMode = state.displayMode === "replace";
+    for (const blk of blocks) {
+      if (!blk || blk.kind !== "element" || blk.cachedVariant) continue;
+      if (!blk.el || !blk.el.isConnected) continue;
+      const needsVariant = (blk.status === "loading" && !blk.translation) || (!isReplaceMode && Boolean(blk.translation));
+      if (needsVariant) {
+        blk.cachedVariant = getBilingualVariant(blk.el, blk.text);
+      }
     }
-    return "block";
+  }
+
+  function renderBlocksBatch(blocks) {
+    if (!blocks) return;
+    prepareVariants(blocks);
+    for (const blk of blocks) {
+      if (blk) renderBlock(blk);
+    }
   }
 
   function insertTrNodeForElement(el, node, variant) {
@@ -862,10 +1096,9 @@
       blk.loadingNode = null;
     }
 
-    const variant = getBilingualVariant(el, blk.text);
-
     if (blk.status === "loading" && !blk.translation) {
       if (!blk.loadingNode) {
+        const variant = getBlockVariant(blk);
         const loader = document.createElement("span");
         const isCompact = variant === "compact" || blk.text.length < 24;
         loader.className = isCompact
@@ -931,6 +1164,7 @@
         }
         return;
       }
+      const variant = getBlockVariant(blk);
       const cls =
         variant === "compact"
           ? "doraemon-tr-compact"
@@ -1015,50 +1249,239 @@
     restoreElementVisuals(blk);
   }
 
+  function getCachedTranslation(key) {
+    if (!state.textCache.has(key)) return undefined;
+    const val = state.textCache.get(key);
+    state.textCache.delete(key);
+    state.textCache.set(key, val);
+    return val;
+  }
+
+  function setCachedTranslation(key, val) {
+    if (state.textCache.has(key)) {
+      state.textCache.delete(key);
+    }
+    state.textCache.set(key, val);
+    while (state.textCache.size > MAX_TEXT_CACHE) {
+      const oldestKey = state.textCache.keys().next().value;
+      state.textCache.delete(oldestKey);
+    }
+  }
+
+  function isBlockDetached(blk) {
+    if (!blk) return true;
+    if (blk.kind === "doc-title") return false;
+    if (blk.kind === "text") return !blk.node || !blk.node.isConnected;
+    return !blk.el || !blk.el.isConnected;
+  }
+
+  function addDispatchUnit(unitId, unit) {
+    state.dispatchUnits.set(unitId, unit);
+    let textSet = state.textToUnitIds.get(unit.text);
+    if (!textSet) {
+      textSet = new Set();
+      state.textToUnitIds.set(unit.text, textSet);
+    }
+    textSet.add(unitId);
+    const blk = state.blocks.get(unit.blockId);
+    if (blk) {
+      if (!blk.unitIds) blk.unitIds = new Set();
+      blk.unitIds.add(unitId);
+    }
+  }
+
+  function attachUnitToRequest(unitId, unit, requestId) {
+    unit.requestId = requestId;
+    let reqSet = state.requestToUnitIds.get(requestId);
+    if (!reqSet) {
+      reqSet = new Set();
+      state.requestToUnitIds.set(requestId, reqSet);
+    }
+    reqSet.add(unitId);
+  }
+
+  function removeDispatchUnit(unitId) {
+    const unit = state.dispatchUnits.get(unitId);
+    if (!unit) return;
+    state.dispatchUnits.delete(unitId);
+    const textSet = state.textToUnitIds.get(unit.text);
+    if (textSet) {
+      textSet.delete(unitId);
+      if (textSet.size === 0) state.textToUnitIds.delete(unit.text);
+    }
+    if (unit.requestId) {
+      const reqSet = state.requestToUnitIds.get(unit.requestId);
+      if (reqSet) {
+        reqSet.delete(unitId);
+        if (reqSet.size === 0) state.requestToUnitIds.delete(unit.requestId);
+      }
+    }
+    const blk = state.blocks.get(unit.blockId);
+    if (blk && blk.unitIds) {
+      blk.unitIds.delete(unitId);
+    }
+  }
+
+  function removeBlock(blockId) {
+    const blk = state.blocks.get(blockId);
+    if (!blk) return;
+    state.blocks.delete(blockId);
+
+    if (blk.counted) {
+      blk.counted = false;
+      state.translatedCount = Math.max(0, state.translatedCount - 1);
+    }
+
+    if (blk.unitIds && blk.unitIds.size > 0) {
+      for (const unitId of Array.from(blk.unitIds)) {
+        removeDispatchUnit(unitId);
+      }
+      blk.unitIds.clear();
+    }
+
+    if (blk.kind === "element") {
+      if (blk.el && state.elToId.get(blk.el) === blockId) {
+        state.elToId.delete(blk.el);
+      }
+    } else if (blk.kind === "text") {
+      if (blk.node && state.textNodeToId.get(blk.node) === blockId) {
+        state.textNodeToId.delete(blk.node);
+      }
+      if (blk.el) {
+        const textSet = state.elToTextBlockIds.get(blk.el);
+        if (textSet) {
+          textSet.delete(blockId);
+          if (textSet.size === 0) state.elToTextBlockIds.delete(blk.el);
+        }
+      }
+    } else if (blk.kind === "attr") {
+      if (blk.el) {
+        const attrMap = state.attrToId.get(blk.el);
+        if (attrMap && attrMap.get(blk.attrName) === blockId) {
+          attrMap.delete(blk.attrName);
+          if (attrMap.size === 0) state.attrToId.delete(blk.el);
+        }
+      }
+    } else if (blk.kind === "doc-title") {
+      if (state.docTitleId === blockId) state.docTitleId = null;
+    }
+
+    if (
+      blk.el &&
+      state.io &&
+      !state.elToId.has(blk.el) &&
+      !state.attrToId.has(blk.el) &&
+      !state.elToTextBlockIds.has(blk.el)
+    ) {
+      try {
+        state.io.unobserve(blk.el);
+      } catch {}
+    }
+
+    // Release strong references to detached DOM nodes
+    blk.savedChildren = null;
+    blk.savedTextNodes = null;
+    blk.replacedNode = null;
+    blk.trNode = null;
+    blk.loadingNode = null;
+    blk.el = null;
+    blk.node = null;
+  }
+
+  function pruneDetachedBlocks() {
+    state.pendingPruneDetached = false;
+    state.lastPruneAt = Date.now();
+    const detachedIds = [];
+    for (const [id, blk] of state.blocks.entries()) {
+      if (isBlockDetached(blk)) {
+        detachedIds.push(id);
+      }
+    }
+    for (let i = 0; i < detachedIds.length; i++) {
+      removeBlock(detachedIds[i]);
+    }
+    if (state.shadowStyles.length > 0) {
+      state.shadowStyles = state.shadowStyles.filter((st) => st && st.isConnected);
+    }
+    return detachedIds.length;
+  }
+
+  function maybePruneDetached() {
+    if (state.pendingPruneDetached || Date.now() - state.lastPruneAt >= PRUNE_INTERVAL_MS) {
+      return pruneDetachedBlocks();
+    }
+    return 0;
+  }
+
   function refreshBlockText(blk, newText) {
-    const hadTranslation = Boolean(blk.translation);
     restoreElementVisuals(blk);
+    if (blk.unitIds && blk.unitIds.size > 0) {
+      for (const unitId of Array.from(blk.unitIds)) {
+        removeDispatchUnit(unitId);
+      }
+      blk.unitIds.clear();
+    }
     blk.text = newText;
+    blk.cachedVariant = null;
     blk.translation = "";
     blk.status = "idle";
     blk.chunkTexts = splitLongText(newText);
     blk.chunkResults = new Array(blk.chunkTexts.length).fill("");
     blk.chunkDoneCount = 0;
-    if (hadTranslation) {
+    if (blk.counted) {
+      blk.counted = false;
       state.translatedCount = Math.max(0, state.translatedCount - 1);
     }
     enqueueBlock(blk);
   }
 
-  function applyTranslationToText(sourceText, translatedText) {
-    state.textCache.set(sourceText, translatedText);
+  function applyTranslationToText(sourceText, translatedText, deferRender = false) {
+    setCachedTranslation(sourceText, translatedText);
     const affectedBlocks = new Set();
+    const unitSet = state.textToUnitIds.get(sourceText);
 
-    for (const [unitId, unit] of state.dispatchUnits.entries()) {
-      if (unit.text !== sourceText) continue;
-      const blk = state.blocks.get(unit.blockId);
-      if (!blk) {
-        state.dispatchUnits.delete(unitId);
-        continue;
+    if (unitSet && unitSet.size > 0) {
+      const unitIds = Array.from(unitSet);
+      for (let i = 0; i < unitIds.length; i++) {
+        const unitId = unitIds[i];
+        const unit = state.dispatchUnits.get(unitId);
+        if (!unit) {
+          unitSet.delete(unitId);
+          continue;
+        }
+        const blk = state.blocks.get(unit.blockId);
+        removeDispatchUnit(unitId);
+        if (!blk || isBlockDetached(blk)) {
+          if (blk) removeBlock(blk.id);
+          continue;
+        }
+        if (blk.chunkResults[unit.chunkIdx] === "") {
+          blk.chunkDoneCount += 1;
+        }
+        blk.chunkResults[unit.chunkIdx] = translatedText;
+        affectedBlocks.add(blk);
       }
-      if (blk.chunkResults[unit.chunkIdx] === "") {
-        blk.chunkDoneCount += 1;
-      }
-      blk.chunkResults[unit.chunkIdx] = translatedText;
-      state.dispatchUnits.delete(unitId);
-      affectedBlocks.add(blk);
     }
 
-    for (const blk of affectedBlocks) {
-      const hadBefore = Boolean(blk.translation);
-      blk.translation = blk.chunkResults.filter(Boolean).join("\n");
-      if (blk.chunkDoneCount >= blk.chunkTexts.length) {
-        blk.status = "done";
-        if (!hadBefore) state.translatedCount += 1;
+    if (affectedBlocks.size > 0) {
+      for (const blk of affectedBlocks) {
+        blk.translation = blk.chunkResults.filter(Boolean).join("\n");
+        if (blk.chunkDoneCount >= blk.chunkTexts.length) {
+          blk.status = "done";
+          if (!blk.counted) {
+            blk.counted = true;
+            state.translatedCount += 1;
+          }
+        }
       }
-      renderBlock(blk);
+      if (!deferRender) {
+        renderBlocksBatch(affectedBlocks);
+      }
     }
-    updatePill();
+    if (!deferRender) {
+      updatePill();
+    }
+    return affectedBlocks;
   }
 
   function ensurePort() {
@@ -1070,15 +1493,25 @@
       // Recover cleanly from MV3 service worker suspension / disconnect
       if (state.inFlight > 0) {
         state.inFlight = 0;
+        const requeueIds = [];
         for (const [unitId, unit] of state.dispatchUnits.entries()) {
           if (unit.requestId) {
             unit.requestId = null;
             if (unit.retries < MAX_RETRIES) {
               unit.retries += 1;
-              if (!state.queue.includes(unitId)) state.queue.unshift(unitId);
+              if (!unit.queued) {
+                unit.queued = true;
+                requeueIds.push(unitId);
+              }
             }
           }
         }
+        if (requeueIds.length > 0) {
+          state.queue = requeueIds.concat(state.queue);
+        }
+        state.requestToUnitIds.clear();
+        state.requestBatches.clear();
+        state.inFlightUnitTexts.clear();
         state.inFlightTexts.clear();
         scheduleFlush(300);
       }
@@ -1089,8 +1522,9 @@
         state.consecutiveErrors = 0;
         state.errorMsg = "";
         const unit = state.dispatchUnits.get(msg.id);
-        if (unit) {
-          const srcText = unit.text;
+        const srcText = unit ? unit.text : state.inFlightUnitTexts.get(msg.id);
+        state.inFlightUnitTexts.delete(msg.id);
+        if (srcText) {
           state.inFlightTexts.delete(srcText);
           applyTranslationToText(srcText, msg.t);
         }
@@ -1099,30 +1533,56 @@
         if (msg.effectiveTarget) state.effectiveTarget = msg.effectiveTarget;
         state.inFlight = Math.max(0, state.inFlight - 1);
 
+        const sentEntries = state.requestBatches.get(msg.requestId);
+        if (sentEntries) {
+          state.requestBatches.delete(msg.requestId);
+          for (let i = 0; i < sentEntries.length; i++) {
+            const [sentUnitId, sentText] = sentEntries[i];
+            state.inFlightUnitTexts.delete(sentUnitId);
+            const flight = state.inFlightTexts.get(sentText);
+            if (flight && flight.requestId === msg.requestId) {
+              state.inFlightTexts.delete(sentText);
+            }
+          }
+        }
+
         // Retry any units from this batch that the model omitted
         let requeued = false;
-        for (const [unitId, unit] of state.dispatchUnits.entries()) {
-          if (unit.requestId !== msg.requestId) continue;
-          unit.requestId = null;
-          state.inFlightTexts.delete(unit.text);
-          const blk = state.blocks.get(unit.blockId);
-          if (!blk) {
-            state.dispatchUnits.delete(unitId);
-            continue;
-          }
-          if (unit.retries < MAX_RETRIES) {
-            unit.retries += 1;
-            if (!state.queue.includes(unitId)) {
-              state.queue.push(unitId);
+        const errorBlocks = [];
+        const reqUnits = state.requestToUnitIds.get(msg.requestId);
+        if (reqUnits && reqUnits.size > 0) {
+          const remainingIds = Array.from(reqUnits);
+          state.requestToUnitIds.delete(msg.requestId);
+          for (let i = 0; i < remainingIds.length; i++) {
+            const unitId = remainingIds[i];
+            const unit = state.dispatchUnits.get(unitId);
+            if (!unit || unit.requestId !== msg.requestId) continue;
+            unit.requestId = null;
+            state.inFlightTexts.delete(unit.text);
+            const blk = state.blocks.get(unit.blockId);
+            if (!blk || isBlockDetached(blk)) {
+              if (blk) removeBlock(blk.id);
+              else removeDispatchUnit(unitId);
+              continue;
             }
-            requeued = true;
-          } else {
-            state.dispatchUnits.delete(unitId);
-            if (!blk.translation) {
-              blk.status = "error";
-              renderBlock(blk);
+            if (unit.retries < MAX_RETRIES) {
+              unit.retries += 1;
+              if (!unit.queued) {
+                unit.queued = true;
+                state.queue.push(unitId);
+              }
+              requeued = true;
+            } else {
+              removeDispatchUnit(unitId);
+              if (!blk.translation) {
+                blk.status = "error";
+                errorBlocks.push(blk);
+              }
             }
           }
+        }
+        if (errorBlocks.length > 0) {
+          renderBlocksBatch(errorBlocks);
         }
         updatePill();
         scheduleFlush(requeued ? 280 : 35);
@@ -1131,26 +1591,54 @@
         state.consecutiveErrors += 1;
         state.errorMsg = msg.error || "翻译请求失败";
         const isFatal = /Token|未配置|无法连接|401|403/i.test(state.errorMsg);
+        const errorBlocks = [];
 
-        for (const [unitId, unit] of state.dispatchUnits.entries()) {
-          if (unit.requestId !== msg.requestId) continue;
-          unit.requestId = null;
-          state.inFlightTexts.delete(unit.text);
-          const blk = state.blocks.get(unit.blockId);
-          if (!blk) {
-            state.dispatchUnits.delete(unitId);
-            continue;
-          }
-          if (!isFatal && unit.retries < 1 && state.consecutiveErrors < 3) {
-            unit.retries += 1;
-            if (!state.queue.includes(unitId)) state.queue.push(unitId);
-          } else {
-            state.dispatchUnits.delete(unitId);
-            if (!blk.translation) {
-              blk.status = "error";
-              renderBlock(blk);
+        const sentEntries = state.requestBatches.get(msg.requestId);
+        if (sentEntries) {
+          state.requestBatches.delete(msg.requestId);
+          for (let i = 0; i < sentEntries.length; i++) {
+            const [sentUnitId, sentText] = sentEntries[i];
+            state.inFlightUnitTexts.delete(sentUnitId);
+            const flight = state.inFlightTexts.get(sentText);
+            if (flight && flight.requestId === msg.requestId) {
+              state.inFlightTexts.delete(sentText);
             }
           }
+        }
+
+        const reqUnits = state.requestToUnitIds.get(msg.requestId);
+        if (reqUnits && reqUnits.size > 0) {
+          const remainingIds = Array.from(reqUnits);
+          state.requestToUnitIds.delete(msg.requestId);
+          for (let i = 0; i < remainingIds.length; i++) {
+            const unitId = remainingIds[i];
+            const unit = state.dispatchUnits.get(unitId);
+            if (!unit || unit.requestId !== msg.requestId) continue;
+            unit.requestId = null;
+            state.inFlightTexts.delete(unit.text);
+            const blk = state.blocks.get(unit.blockId);
+            if (!blk || isBlockDetached(blk)) {
+              if (blk) removeBlock(blk.id);
+              else removeDispatchUnit(unitId);
+              continue;
+            }
+            if (!isFatal && unit.retries < 1 && state.consecutiveErrors < 3) {
+              unit.retries += 1;
+              if (!unit.queued) {
+                unit.queued = true;
+                state.queue.push(unitId);
+              }
+            } else {
+              removeDispatchUnit(unitId);
+              if (!blk.translation) {
+                blk.status = "error";
+                errorBlocks.push(blk);
+              }
+            }
+          }
+        }
+        if (errorBlocks.length > 0) {
+          renderBlocksBatch(errorBlocks);
         }
         updatePill();
         if (!isFatal && state.consecutiveErrors < 3 && state.queue.length > 0) {
@@ -1162,24 +1650,26 @@
     return port;
   }
 
-  function enqueueBlock(blk) {
-    if (!state.active || blk.status !== "idle") return;
+  function enqueueBlock(blk, deferRender = false) {
+    if (!state.active || blk.status !== "idle") return false;
 
-    // Resolve any chunks already in our local in-page cache instantly!
+    // Resolve any chunks already in our local in-page LRU cache instantly!
     let pendingChunks = 0;
     for (let i = 0; i < blk.chunkTexts.length; i++) {
       const chunkText = blk.chunkTexts[i];
-      if (state.textCache.has(chunkText)) {
+      const cachedTr = getCachedTranslation(chunkText);
+      if (cachedTr !== undefined) {
         if (blk.chunkResults[i] === "") blk.chunkDoneCount += 1;
-        blk.chunkResults[i] = state.textCache.get(chunkText);
+        blk.chunkResults[i] = cachedTr;
       } else {
         const unitId = state.nextId++;
-        state.dispatchUnits.set(unitId, {
+        addDispatchUnit(unitId, {
           blockId: blk.id,
           chunkIdx: i,
           text: chunkText,
           requestId: null,
           retries: 0,
+          queued: true,
         });
         state.queue.push(unitId);
         pendingChunks += 1;
@@ -1187,17 +1677,22 @@
     }
 
     if (pendingChunks === 0) {
-      const hadBefore = Boolean(blk.translation);
       blk.translation = blk.chunkResults.filter(Boolean).join("\n");
       blk.status = "done";
-      if (!hadBefore) state.translatedCount += 1;
-      renderBlock(blk);
-      updatePill();
-      return;
+      if (!blk.counted) {
+        blk.counted = true;
+        state.translatedCount += 1;
+      }
+      if (!deferRender) {
+        renderBlock(blk);
+        updatePill();
+      }
+      return true;
     }
 
     blk.status = "queued";
     scheduleFlush();
+    return false;
   }
 
   function scheduleFlush(delayMs = 35) {
@@ -1208,13 +1703,12 @@
     }, delayMs);
   }
 
-  function getBlockRectTop(blk) {
+  function getBlockRectTop(blk, vh) {
     if (!blk) return { vis: 1, top: 1e9 };
     if (blk.kind === "doc-title") return { vis: 0, top: -1000 };
     const target = blk.el;
     if (!target || !target.isConnected) return { vis: 2, top: 1e9 };
     const r = target.getBoundingClientRect();
-    const vh = window.innerHeight || 900;
     const vis = r.bottom >= 0 && r.top <= vh ? 0 : 1;
     return { vis, top: r.top };
   }
@@ -1222,19 +1716,48 @@
   function flushQueue() {
     if (!state.active || state.queue.length === 0) return;
 
-    // Sort queued units so viewport-visible items always translate first!
-    state.queue.sort((aId, bId) => {
-      const ua = state.dispatchUnits.get(aId);
-      const ub = state.dispatchUnits.get(bId);
-      const ba = ua ? state.blocks.get(ua.blockId) : null;
-      const bb = ub ? state.blocks.get(ub.blockId) : null;
-      const ra = getBlockRectTop(ba);
-      const rb = getBlockRectTop(bb);
-      if (ra.vis !== rb.vis) return ra.vis - rb.vis;
-      return ra.top - rb.top;
-    });
+    maybePruneDetached();
 
-    while (state.inFlight < state.maxConcurrency && state.queue.length > 0) {
+    // Schwartzian transform: single read pass before sorting so sort comparator does O(1) lookups
+    const vh = window.innerHeight || 900;
+    const blockPos = new Map();
+    const seenUnitIds = new Set();
+    const sortable = [];
+    for (let i = 0; i < state.queue.length; i++) {
+      const unitId = state.queue[i];
+      if (seenUnitIds.has(unitId)) continue;
+      seenUnitIds.add(unitId);
+      const unit = state.dispatchUnits.get(unitId);
+      if (!unit || unit.requestId) continue;
+      const blk = state.blocks.get(unit.blockId);
+      if (!blk || isBlockDetached(blk)) {
+        if (blk) removeBlock(blk.id);
+        else removeDispatchUnit(unitId);
+        continue;
+      }
+      let pos = blockPos.get(blk.id);
+      if (!pos) {
+        pos = getBlockRectTop(blk, vh);
+        blockPos.set(blk.id, pos);
+      }
+      sortable.push({ unitId, vis: pos.vis, top: pos.top });
+    }
+    if (sortable.length === 0) {
+      state.queue = [];
+      updatePill();
+      return;
+    }
+    if (sortable.length > 1) {
+      sortable.sort((a, b) => (a.vis !== b.vis ? a.vis - b.vis : a.top - b.top));
+    }
+    const queue = sortable.map((item) => item.unitId);
+    const queueLen = queue.length;
+    let cursor = 0;
+
+    const toRenderSet = new Set();
+    const batchesToSend = [];
+
+    while (state.inFlight < state.maxConcurrency && cursor < queueLen) {
       const maxItems = state.firstBatchSent ? 24 : 12;
       const maxChars = state.firstBatchSent ? 2400 : 1000;
       const requestId = `ext-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -1244,75 +1767,89 @@
       let chars = 0;
       let hasRetryItem = false;
 
-      // Collect unique texts for this batch; duplicate texts piggyback on the in-flight representative!
-      const remainingQueue = [];
-      while (state.queue.length > 0) {
-        const unitId = state.queue.shift();
+      // Collect unique texts using an index cursor; duplicate texts piggyback on in-flight representative
+      while (cursor < queueLen) {
+        const unitId = queue[cursor];
         const unit = state.dispatchUnits.get(unitId);
-        if (!unit || unit.requestId) continue;
+        if (!unit || unit.requestId) {
+          cursor += 1;
+          continue;
+        }
         const blk = state.blocks.get(unit.blockId);
-        if (!blk || (blk.el && !blk.el.isConnected)) {
-          state.dispatchUnits.delete(unitId);
+        if (!blk || isBlockDetached(blk)) {
+          if (blk) removeBlock(blk.id);
+          else removeDispatchUnit(unitId);
+          cursor += 1;
           continue;
         }
         // Cache may have been filled while queued
-        if (state.textCache.has(unit.text)) {
-          applyTranslationToText(unit.text, state.textCache.get(unit.text));
+        const cachedTr = getCachedTranslation(unit.text);
+        if (cachedTr !== undefined) {
+          unit.queued = false;
+          cursor += 1;
+          const affected = applyTranslationToText(unit.text, cachedTr, true);
+          for (const ablk of affected) toRenderSet.add(ablk);
           continue;
         }
         // Already in-flight in another request: attach to that request's lifecycle
         const activeFlight = state.inFlightTexts.get(unit.text);
         if (activeFlight) {
-          unit.requestId = activeFlight.requestId;
+          unit.queued = false;
+          cursor += 1;
+          attachUnitToRequest(unitId, unit, activeFlight.requestId);
           if (blk.status === "queued") {
             blk.status = "loading";
-            renderBlock(blk);
+            toRenderSet.add(blk);
           }
           continue;
         }
         // Already picked in this batch: attach to this request's lifecycle
         if (batchTexts.has(unit.text)) {
-          piggybacks.push({ unit, blk });
+          unit.queued = false;
+          cursor += 1;
+          piggybacks.push({ unitId, unit, blk });
           continue;
         }
         const effectiveMaxItems = hasRetryItem || unit.retries > 0 ? Math.min(maxItems, 6) : maxItems;
         const cost = unit.text.length + 16;
         if (batch.length >= effectiveMaxItems || (batch.length > 0 && chars + cost > maxChars)) {
-          remainingQueue.push(unitId);
-          continue;
+          break;
         }
+        unit.queued = false;
+        cursor += 1;
         batch.push({ unitId, unit, blk });
         batchTexts.add(unit.text);
         chars += cost;
         if (unit.retries > 0) hasRetryItem = true;
-      }
-      if (remainingQueue.length > 0) {
-        state.queue = remainingQueue.concat(state.queue);
       }
 
       if (batch.length === 0) break;
       state.firstBatchSent = true;
       state.inFlight += 1;
 
-      for (const { unitId, unit, blk } of batch) {
-        unit.requestId = requestId;
+      const sentEntries = [];
+      for (let i = 0; i < batch.length; i++) {
+        const { unitId, unit, blk } = batch[i];
+        attachUnitToRequest(unitId, unit, requestId);
         state.inFlightTexts.set(unit.text, { requestId, unitId });
+        state.inFlightUnitTexts.set(unitId, unit.text);
+        sentEntries.push([unitId, unit.text]);
         if (blk.status !== "loading") {
           blk.status = "loading";
-          renderBlock(blk);
+          toRenderSet.add(blk);
         }
       }
-      for (const { unit, blk } of piggybacks) {
-        unit.requestId = requestId;
+      state.requestBatches.set(requestId, sentEntries);
+      for (let i = 0; i < piggybacks.length; i++) {
+        const { unitId, unit, blk } = piggybacks[i];
+        attachUnitToRequest(unitId, unit, requestId);
         if (blk.status === "queued") {
           blk.status = "loading";
-          renderBlock(blk);
+          toRenderSet.add(blk);
         }
       }
-      updatePill();
 
-      const port = ensurePort();
-      port.postMessage({
+      batchesToSend.push({
         type: "TRANSLATE_BATCH",
         requestId,
         targetLang: state.targetLang === "auto" ? state.effectiveTarget : state.targetLang,
@@ -1320,9 +1857,24 @@
         items: batch.map(({ unitId, unit }) => ({ id: unitId, text: unit.text })),
       });
     }
+
+    state.queue = cursor < queueLen ? queue.slice(cursor) : [];
+
+    // Strict Read-Then-Write batch render before dispatching over port
+    if (toRenderSet.size > 0) {
+      renderBlocksBatch(toRenderSet);
+    }
+    updatePill();
+
+    if (batchesToSend.length > 0) {
+      const port = ensurePort();
+      for (let i = 0; i < batchesToSend.length; i++) {
+        port.postMessage(batchesToSend[i]);
+      }
+    }
   }
 
-  function registerCandidates(rawCandidates) {
+  function registerCandidates(rawCandidates, rectCache) {
     if (rawCandidates.length === 0) return;
 
     if (!state.targetLocked) {
@@ -1334,9 +1886,24 @@
       }
     }
 
+    // Pass 1 (READ ONLY): filter candidates and collect rects before any DOM writes
     const vh = window.innerHeight || 900;
-    for (const cand of rawCandidates) {
+    const validEntries = [];
+    for (let i = 0; i < rawCandidates.length; i++) {
+      const cand = rawCandidates[i];
       if (shouldSkipText(cand.text, state.effectiveTarget, state.targetLang)) continue;
+      let isNear = true;
+      if (cand.kind !== "doc-title" && cand.el) {
+        const rect = (rectCache && rectCache.get(cand.el)) || cand.el.getBoundingClientRect();
+        isNear = rect.bottom >= -160 && rect.top <= vh + 420;
+      }
+      validEntries.push({ cand, isNear });
+    }
+
+    // Pass 2 (REGISTER & ENQUEUE): defer cache-hit DOM renders to batch after loop
+    const cacheHitBlocks = [];
+    for (let i = 0; i < validEntries.length; i++) {
+      const { cand, isNear } = validEntries[i];
 
       // Double-check against duplicate registration inside the same scan batch
       if (cand.kind === "element") {
@@ -1366,9 +1933,12 @@
                 ? cand.node.nodeValue || ""
                 : undefined,
         text: cand.text,
+        cachedVariant: null,
         chunkTexts,
         chunkResults: new Array(chunkTexts.length).fill(""),
         chunkDoneCount: 0,
+        unitIds: null,
+        counted: false,
         status: "idle",
         translation: "",
         trNode: null,
@@ -1384,51 +1954,135 @@
         state.elToId.set(cand.el, id);
       } else if (cand.kind === "text") {
         state.textNodeToId.set(cand.node, id);
+        if (cand.el) {
+          let textIds = state.elToTextBlockIds.get(cand.el);
+          if (!textIds) {
+            textIds = new Set();
+            state.elToTextBlockIds.set(cand.el, textIds);
+          }
+          textIds.add(id);
+        }
       } else if (cand.kind === "attr") {
         setAttrBlockId(cand.el, cand.attrName, id);
       } else if (cand.kind === "doc-title") {
         state.docTitleId = id;
       }
 
-      if (cand.kind === "doc-title") {
-        enqueueBlock(blk);
-      } else {
-        const rect = cand.el.getBoundingClientRect();
-        if (rect.bottom >= -160 && rect.top <= vh + 420) {
-          enqueueBlock(blk);
-        } else if (state.io) {
-          state.io.observe(cand.el);
-        } else {
-          enqueueBlock(blk);
+      if (cand.kind === "doc-title" || isNear || !state.io) {
+        if (enqueueBlock(blk, true)) {
+          cacheHitBlocks.push(blk);
         }
+      } else {
+        state.io.observe(cand.el);
       }
+    }
+
+    if (cacheHitBlocks.length > 0) {
+      renderBlocksBatch(cacheHitBlocks);
     }
     updatePill();
   }
 
   function enqueueNearbyIdleBlocks() {
     if (!state.active) return;
+    maybePruneDetached();
     const vh = window.innerHeight || 900;
+    const toEnqueue = [];
+    // Pass 1 (READ ONLY): collect all nearby idle blocks before any DOM writes
     for (const blk of state.blocks.values()) {
       if (blk.status !== "idle" || !blk.el || !blk.el.isConnected) continue;
       const rect = blk.el.getBoundingClientRect();
       if (rect.bottom >= -160 && rect.top <= vh + 420 && rect.width >= 3 && rect.height >= 3) {
-        enqueueBlock(blk);
-        state.io?.unobserve(blk.el);
+        toEnqueue.push(blk);
       }
+    }
+    if (toEnqueue.length === 0) return;
+    // Pass 2 (ENQUEUE + BATCH RENDER)
+    const cacheHitBlocks = [];
+    for (let i = 0; i < toEnqueue.length; i++) {
+      const blk = toEnqueue[i];
+      if (enqueueBlock(blk, true)) {
+        cacheHitBlocks.push(blk);
+      }
+      state.io?.unobserve(blk.el);
+    }
+    if (cacheHitBlocks.length > 0) {
+      renderBlocksBatch(cacheHitBlocks);
+      updatePill();
     }
   }
 
-  function scheduleRescan(delayMs = 260, root = document.body) {
+  function dedupeScanRoots(rootSet) {
+    if (rootSet.size <= 1) {
+      const out = [];
+      for (const r of rootSet) {
+        if (r && r.isConnected && !isOwnNode(r)) out.push(r);
+      }
+      return out;
+    }
+    const out = [];
+    for (const r of rootSet) {
+      if (!r || !r.isConnected || isOwnNode(r)) continue;
+      let covered = false;
+      let p = r.parentNode;
+      while (p) {
+        if (rootSet.has(p)) {
+          covered = true;
+          break;
+        }
+        p = p.parentNode;
+      }
+      if (!covered) out.push(r);
+    }
+    return out;
+  }
+
+  function runIncrementalScan() {
+    if (!state.active) return;
+    const pruned = maybePruneDetached();
+    const full =
+      state.pendingFullRescan ||
+      state.pendingScanRoots.has(document.body) ||
+      state.pendingScanRoots.has(document.documentElement);
+    state.pendingFullRescan = false;
+    const roots = full ? [document.body] : dedupeScanRoots(state.pendingScanRoots);
+    state.pendingScanRoots.clear();
+
+    if (roots.length > 0) {
+      const ctx = createScanContext();
+      const found = [];
+      for (let i = 0; i < roots.length; i++) {
+        const root = roots[i];
+        if (!root || !root.isConnected) continue;
+        collectCandidatesWithCtx(root, ctx, found);
+      }
+      if (found.length > 0) {
+        registerCandidates(found, ctx.rectCache);
+      }
+    }
+    enqueueNearbyIdleBlocks();
+    if (pruned > 0) {
+      updatePill();
+    }
+  }
+
+  function scheduleIncrementalScan(delayMs = 260) {
     if (!state.active) return;
     if (state.moTimer) clearTimeout(state.moTimer);
     state.moTimer = setTimeout(() => {
       state.moTimer = null;
-      if (state.active) {
-        registerCandidates(collectCandidates(root || document.body));
-        enqueueNearbyIdleBlocks();
-      }
+      runIncrementalScan();
     }, delayMs);
+  }
+
+  function scheduleRescan(delayMs = 260, root = document.body) {
+    if (!state.active) return;
+    if (!root || root === document.body || root === document.documentElement) {
+      state.pendingFullRescan = true;
+    } else {
+      state.pendingScanRoots.add(root);
+    }
+    scheduleIncrementalScan(delayMs);
   }
 
   function isOwnMutation(record) {
@@ -1463,20 +2117,63 @@
       ) {
         return true;
       }
+      if (
+        (record.addedNodes.length === 0 || allOwnAdded) &&
+        record.target &&
+        state.elToId.has(record.target)
+      ) {
+        const blk = state.blocks.get(state.elToId.get(record.target));
+        if (
+          blk &&
+          blk.savedChildren &&
+          Array.from(record.removedNodes).every((n) => isOwnNode(n) || blk.savedChildren.includes(n))
+        ) {
+          return true;
+        }
+      }
     }
     return false;
   }
 
-  function onDynamicReveal() {
+  function onDynamicReveal(e) {
     if (!state.active) return;
+    if (e && e.target && isOwnNode(e.target)) return;
+    if (e && e.type === "transitionend") {
+      if (e.propertyName && !REVEAL_TRANSITION_PROPS.has(e.propertyName)) return;
+      if (e.target && e.target.nodeType === 1) {
+        state.pendingScanRoots.add(e.target);
+        scheduleIncrementalScan(220);
+        return;
+      }
+    }
+    if (e && e.type === "toggle" && e.target && e.target.nodeType === 1) {
+      state.pendingScanRoots.add(e.target);
+      scheduleIncrementalScan(160);
+      return;
+    }
     if (state.revealTimer) clearTimeout(state.revealTimer);
     state.revealTimer = setTimeout(() => {
       state.revealTimer = null;
       if (state.active) {
-        registerCandidates(collectCandidates(document.body));
+        const ctx = createScanContext();
+        registerCandidates(collectCandidatesWithCtx(document.body, ctx), ctx.rectCache);
         enqueueNearbyIdleBlocks();
       }
     }, 220);
+  }
+
+  function onWindowResize() {
+    if (!state.active) return;
+    for (const blk of state.blocks.values()) {
+      if (blk.cachedVariant) blk.cachedVariant = null;
+    }
+    if (state.resizeTimer) clearTimeout(state.resizeTimer);
+    state.resizeTimer = setTimeout(() => {
+      state.resizeTimer = null;
+      if (!state.active) return;
+      enqueueNearbyIdleBlocks();
+      scheduleRescan(120, document.body);
+    }, 240);
   }
 
   function onHoverReveal(e) {
@@ -1490,7 +2187,8 @@
     state.hoverTimer = setTimeout(() => {
       state.hoverTimer = null;
       if (state.active && container.isConnected) {
-        registerCandidates(collectCandidates(container));
+        const ctx = createScanContext();
+        registerCandidates(collectCandidatesWithCtx(container, ctx), ctx.rectCache);
         enqueueNearbyIdleBlocks();
       }
     }, 220);
@@ -1509,24 +2207,22 @@
     if (state.dynamicListenersBound) return;
     state.dynamicListenersBound = true;
     document.addEventListener("transitionend", onDynamicReveal, true);
-    document.addEventListener("animationend", onDynamicReveal, true);
     document.addEventListener("toggle", onDynamicReveal, true);
     document.addEventListener("click", onDynamicReveal, true);
     document.addEventListener("mouseover", onHoverReveal, true);
     window.addEventListener("scroll", onScrollFallback, { capture: true, passive: true });
-    window.addEventListener("resize", onDynamicReveal, { passive: true });
+    window.addEventListener("resize", onWindowResize, { passive: true });
   }
 
   function unbindDynamicListeners() {
     if (!state.dynamicListenersBound) return;
     state.dynamicListenersBound = false;
     document.removeEventListener("transitionend", onDynamicReveal, true);
-    document.removeEventListener("animationend", onDynamicReveal, true);
     document.removeEventListener("toggle", onDynamicReveal, true);
     document.removeEventListener("click", onDynamicReveal, true);
     document.removeEventListener("mouseover", onHoverReveal, true);
     window.removeEventListener("scroll", onScrollFallback, true);
-    window.removeEventListener("resize", onDynamicReveal);
+    window.removeEventListener("resize", onWindowResize);
   }
 
   function syncTabStateToSubframes(payload) {
@@ -1731,9 +2427,11 @@
         chrome.storage.local.set({ displayMode: state.displayMode });
       } catch {}
     }
+    const toRender = [];
     for (const blk of state.blocks.values()) {
-      if (blk.translation) renderBlock(blk);
+      if (blk.translation) toRender.push(blk);
     }
+    renderBlocksBatch(toRender);
     updatePill();
   }
 
@@ -1754,6 +2452,15 @@
     state.textCache.clear();
     state.inFlightTexts.clear();
     state.dispatchUnits.clear();
+    state.textToUnitIds.clear();
+    state.requestToUnitIds.clear();
+    state.requestBatches.clear();
+    state.inFlightUnitTexts.clear();
+    state.elToTextBlockIds = new WeakMap();
+    state.pendingScanRoots.clear();
+    state.pendingFullRescan = false;
+    state.pendingPruneDetached = false;
+    state.lastPruneAt = Date.now();
     state.docTitleId = null;
 
     mountPill();
@@ -1762,27 +2469,40 @@
       state.io = new IntersectionObserver(
         (entries) => {
           if (!state.active) return;
+          const cacheHitBlocks = [];
           for (const entry of entries) {
             if (!entry.isIntersecting) continue;
-            // Enqueue element block AND any attr/text blocks hosted on this element
+            // Enqueue element block AND any attr/text blocks hosted on this element in O(1)
             const elId = state.elToId.get(entry.target);
             if (elId !== undefined) {
               const blk = state.blocks.get(elId);
-              if (blk && blk.status === "idle") enqueueBlock(blk);
+              if (blk && blk.status === "idle" && enqueueBlock(blk, true)) {
+                cacheHitBlocks.push(blk);
+              }
             }
             const attrMap = state.attrToId.get(entry.target);
             if (attrMap) {
               for (const aid of attrMap.values()) {
                 const ablk = state.blocks.get(aid);
-                if (ablk && ablk.status === "idle") enqueueBlock(ablk);
+                if (ablk && ablk.status === "idle" && enqueueBlock(ablk, true)) {
+                  cacheHitBlocks.push(ablk);
+                }
               }
             }
-            for (const blk of state.blocks.values()) {
-              if (blk.kind === "text" && blk.el === entry.target && blk.status === "idle") {
-                enqueueBlock(blk);
+            const textIds = state.elToTextBlockIds.get(entry.target);
+            if (textIds) {
+              for (const tid of textIds) {
+                const tblk = state.blocks.get(tid);
+                if (tblk && tblk.status === "idle" && enqueueBlock(tblk, true)) {
+                  cacheHitBlocks.push(tblk);
+                }
               }
             }
             state.io?.unobserve(entry.target);
+          }
+          if (cacheHitBlocks.length > 0) {
+            renderBlocksBatch(cacheHitBlocks);
+            updatePill();
           }
         },
         { rootMargin: "420px 0px" },
@@ -1792,13 +2512,66 @@
     if (typeof MutationObserver === "function") {
       state.mo = new MutationObserver((records) => {
         if (!state.active) return;
-        const hasRelevant = records.some((r) => !isOwnMutation(r));
-        if (!hasRelevant) return;
-        scheduleRescan(280, document.body);
+        let hasScanWork = false;
+        let hasRemovedNodes = false;
+
+        for (let i = 0; i < records.length; i++) {
+          const r = records[i];
+          if (isOwnMutation(r)) continue;
+
+          if (r.type === "childList") {
+            if (r.addedNodes && r.addedNodes.length > 0) {
+              for (let j = 0; j < r.addedNodes.length; j++) {
+                const node = r.addedNodes[j];
+                if (isOwnNode(node)) continue;
+                if (node.nodeType === 1) {
+                  state.pendingScanRoots.add(node);
+                  hasScanWork = true;
+                } else if (node.nodeType === 3) {
+                  const parent = r.target && r.target.nodeType === 1 ? r.target : node.parentElement;
+                  if (parent && !isOwnNode(parent)) {
+                    state.pendingScanRoots.add(parent);
+                    hasScanWork = true;
+                  }
+                }
+              }
+            }
+            if (r.removedNodes && r.removedNodes.length > 0) {
+              for (let j = 0; j < r.removedNodes.length; j++) {
+                const node = r.removedNodes[j];
+                if (!isOwnNode(node) && (node.nodeType === 1 || node.nodeType === 3)) {
+                  hasRemovedNodes = true;
+                  break;
+                }
+              }
+            }
+          } else if (r.type === "attributes") {
+            const target = r.target;
+            if (target && target.nodeType === 1 && !isOwnNode(target)) {
+              state.pendingScanRoots.add(target);
+              hasScanWork = true;
+            }
+          } else if (r.type === "characterData") {
+            const parent = r.target && r.target.parentElement;
+            if (parent && !isOwnNode(parent)) {
+              const regAnc = findNearestRegisteredAncestor(parent);
+              state.pendingScanRoots.add(regAnc || parent);
+              hasScanWork = true;
+            }
+          }
+        }
+
+        if (hasRemovedNodes) {
+          state.pendingPruneDetached = true;
+        }
+        if (hasScanWork || hasRemovedNodes) {
+          scheduleIncrementalScan(260);
+        }
       });
     }
 
-    registerCandidates(collectCandidates(document.body));
+    const initCtx = createScanContext();
+    registerCandidates(collectCandidatesWithCtx(document.body, initCtx), initCtx.rectCache);
 
     if (document.body && state.mo) {
       state.observedRoots.add(document.body);
@@ -1822,7 +2595,7 @@
     state.consecutiveErrors = 0;
     state.errorMsg = "";
     state.targetLocked = false;
-    for (const timerKey of ["flushTimer", "moTimer", "hoverTimer", "scrollTimer", "revealTimer"]) {
+    for (const timerKey of ["flushTimer", "moTimer", "hoverTimer", "scrollTimer", "revealTimer", "resizeTimer"]) {
       if (state[timerKey]) {
         clearTimeout(state[timerKey]);
         state[timerKey] = null;
@@ -1838,6 +2611,9 @@
       state.mo = null;
     }
     state.observedRoots = new WeakSet();
+    state.pendingScanRoots.clear();
+    state.pendingFullRescan = false;
+    state.pendingPruneDetached = false;
     for (const st of state.shadowStyles) {
       try {
         st.remove();
@@ -1845,8 +2621,15 @@
     }
     state.shadowStyles = [];
     if (state.port) {
+      const port = state.port;
+      state.port = null;
       try {
-        state.port.postMessage({ type: "ABORT_ALL" });
+        port.postMessage({ type: "ABORT_ALL" });
+      } catch {}
+      try {
+        if (typeof port.disconnect === "function") {
+          port.disconnect();
+        }
       } catch {}
     }
     for (const blk of state.blocks.values()) {
@@ -1854,10 +2637,15 @@
     }
     state.blocks.clear();
     state.dispatchUnits.clear();
+    state.textToUnitIds.clear();
+    state.requestToUnitIds.clear();
+    state.requestBatches.clear();
+    state.inFlightUnitTexts.clear();
     state.inFlightTexts.clear();
     state.textCache.clear();
     state.elToId = new WeakMap();
     state.textNodeToId = new WeakMap();
+    state.elToTextBlockIds = new WeakMap();
     state.attrToId = new WeakMap();
     state.docTitleId = null;
     state.translatedCount = 0;
@@ -1873,22 +2661,26 @@
     }
   }
 
+  function rerenderAllTranslatedBlocks() {
+    const toRender = [];
+    for (const blk of state.blocks.values()) {
+      if (blk.translation) toRender.push(blk);
+    }
+    renderBlocksBatch(toRender);
+  }
+
   // Hold Alt in Replace mode to peek original text cleanly
   window.addEventListener("keydown", (e) => {
     if (e.key === "Alt" && state.active && state.displayMode === "replace" && !state.altHeld) {
       state.altHeld = true;
-      for (const blk of state.blocks.values()) {
-        if (blk.translation) renderBlock(blk);
-      }
+      rerenderAllTranslatedBlocks();
     }
   });
   window.addEventListener("keyup", (e) => {
     if (e.key === "Alt" && state.altHeld) {
       state.altHeld = false;
       if (state.active && state.displayMode === "replace") {
-        for (const blk of state.blocks.values()) {
-          if (blk.translation) renderBlock(blk);
-        }
+        rerenderAllTranslatedBlocks();
       }
     }
   });
@@ -1896,9 +2688,7 @@
     if (state.altHeld) {
       state.altHeld = false;
       if (state.active && state.displayMode === "replace") {
-        for (const blk of state.blocks.values()) {
-          if (blk.translation) renderBlock(blk);
-        }
+        rerenderAllTranslatedBlocks();
       }
     }
   });

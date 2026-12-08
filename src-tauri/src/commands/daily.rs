@@ -1,6 +1,6 @@
 use crate::db::{
-    secret_delete_with_db, secret_get_with_db, secret_set_with_db, secret_storage_kind, AppState,
-    KeepAwakeHandle, KEYCHAIN_SERVICE,
+    secret_delete_with_db, secret_exists_with_db, secret_get_with_db, secret_set_with_db,
+    secret_storage_kind, AppState, Database, KeepAwakeHandle, KEYCHAIN_SERVICE,
 };
 use crate::models::{
     HostsPayload, HostsProfile, HostsProfileInput, KeepAwakeStatus, NetworkInfo,
@@ -13,15 +13,103 @@ use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 #[cfg(not(target_os = "windows"))]
 use std::process::Command;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const CMD_OUTPUT_CAP_BYTES: usize = 4 * 1024 * 1024;
+const CMD_DEFAULT_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const CMD_ELEVATED_TIMEOUT: Duration = Duration::from_secs(120);
+const STICKY_NOTES_LIST_LIMIT: i64 = 500;
+const HOSTS_BACKUP_KEEP_COUNT: usize = 5;
+
+struct BoundedCommandOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn read_stream_capped<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let take = n.min(max_bytes - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn run_command_bounded(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<BoundedCommandOutput, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_thread = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|p| read_stream_capped(p, max_bytes))
+            .unwrap_or_default()
+    });
+    let err_thread = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|p| read_stream_capped(p, max_bytes))
+            .unwrap_or_default()
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err(format!("命令执行超时（超过 {} 秒）", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err(format!("等待子进程失败: {e}"));
+            }
+        }
+    };
+
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(BoundedCommandOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 // ── Sticky Notes (#23) ──────────────────────────────────────────────────────
 
@@ -66,52 +154,62 @@ fn map_sticky_note_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StickyNote> 
 }
 
 #[tauri::command]
-pub fn list_sticky_notes(
+pub async fn list_sticky_notes(
     state: State<'_, AppState>,
     query: Option<String>,
 ) -> Result<Vec<StickyNote>, String> {
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-    let trimmed = query.as_deref().map(str::trim).unwrap_or("");
-    let mut notes = Vec::new();
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let conn = db.read_conn()?;
+        let trimmed = query.as_deref().map(str::trim).unwrap_or("");
+        let mut notes = Vec::new();
 
-    if trimmed.is_empty() {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, title, content, color, pinned, opacity, created_at, updated_at
-                 FROM sticky_notes
-                 ORDER BY pinned DESC, updated_at DESC",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], map_sticky_note_row)
-            .map_err(|e| e.to_string())?;
-        for r in rows {
-            notes.push(r.map_err(|e| e.to_string())?);
+        if trimmed.is_empty() {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, content, color, pinned, opacity, created_at, updated_at
+                     FROM sticky_notes
+                     ORDER BY pinned DESC, updated_at DESC
+                     LIMIT ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![STICKY_NOTES_LIST_LIMIT], map_sticky_note_row)
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                notes.push(r.map_err(|e| e.to_string())?);
+            }
+        } else {
+            let pattern = escape_like_pattern(trimmed);
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, content, color, pinned, opacity, created_at, updated_at
+                     FROM sticky_notes
+                     WHERE title LIKE ?1 ESCAPE '\\' OR content LIKE ?1 ESCAPE '\\'
+                     ORDER BY pinned DESC, updated_at DESC
+                     LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(
+                    params![pattern, STICKY_NOTES_LIST_LIMIT],
+                    map_sticky_note_row,
+                )
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                notes.push(r.map_err(|e| e.to_string())?);
+            }
         }
-    } else {
-        let pattern = escape_like_pattern(trimmed);
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, title, content, color, pinned, opacity, created_at, updated_at
-                 FROM sticky_notes
-                 WHERE title LIKE ?1 ESCAPE '\\' OR content LIKE ?1 ESCAPE '\\'
-                 ORDER BY pinned DESC, updated_at DESC",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![pattern], map_sticky_note_row)
-            .map_err(|e| e.to_string())?;
-        for r in rows {
-            notes.push(r.map_err(|e| e.to_string())?);
-        }
-    }
 
-    Ok(notes)
+        Ok(notes)
+    })
+    .await
+    .map_err(|e| format!("查询便签任务异常: {e}"))?
 }
 
 #[tauri::command]
 pub fn get_sticky_note(state: State<'_, AppState>, id: String) -> Option<StickyNote> {
-    let conn = state.db.conn.lock().ok()?;
+    let conn = state.db.read_conn().ok()?;
     conn.query_row(
         "SELECT id, title, content, color, pinned, opacity, created_at, updated_at
          FROM sticky_notes WHERE id = ?1",
@@ -239,45 +337,68 @@ pub async fn open_sticky_note_window(
         return Err("无效的便签 ID".into());
     }
 
-    let note = {
-        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    let db = Arc::clone(&state.db);
+    let id_for_db = id.clone();
+    let note = tokio::task::spawn_blocking(move || {
+        let conn = db.read_conn()?;
         conn.query_row(
             "SELECT id, title, content, color, pinned, opacity, created_at, updated_at
              FROM sticky_notes WHERE id = ?1",
-            params![&id],
+            params![&id_for_db],
             map_sticky_note_row,
         )
         .optional()
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "便签不存在".to_string())?
-    };
+        .ok_or_else(|| "便签不存在".to_string())
+    })
+    .await
+    .map_err(|e| format!("读取便签任务异常: {e}"))??;
 
     let label = format!("note-{id}");
-    if let Some(win) = app.get_webview_window(&label) {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-        return Ok(());
-    }
-
     let title = if note.title.trim().is_empty() {
-        "悬浮便签"
+        "悬浮便签".to_string()
     } else {
-        note.title.trim()
+        note.title.trim().to_string()
     };
     let url = format!("index.html?window=note&id={id}");
-    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
-        .title(title)
-        .inner_size(320.0, 340.0)
-        .min_inner_size(220.0, 200.0)
-        .resizable(true)
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .build()
-        .map_err(|e| format!("创建便签窗口失败: {e}"))?;
+    let app_clone = app.clone();
+    let create_or_focus = move || -> Result<(), String> {
+        if let Some(win) = app_clone.get_webview_window(&label) {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+            return Ok(());
+        }
+        WebviewWindowBuilder::new(&app_clone, &label, WebviewUrl::App(url.into()))
+            .title(title)
+            .inner_size(320.0, 340.0)
+            .min_inner_size(220.0, 200.0)
+            .resizable(true)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .build()
+            .map(|_| ())
+            .map_err(|e| format!("创建便签窗口失败: {e}"))
+    };
 
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        app.run_on_main_thread(move || {
+            let _ = tx.send(create_or_focus());
+        })
+        .map_err(|e| format!("调度主线程创建便签窗口失败: {e}"))?;
+        rx.await
+            .map_err(|_| "主线程创建便签窗口通道意外关闭".to_string())?
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        tokio::task::spawn_blocking(create_or_focus)
+            .await
+            .map_err(|e| format!("创建便签窗口任务异常: {e}"))?
+    }
 }
 
 // ── Translator (#24) ────────────────────────────────────────────────────────
@@ -517,8 +638,7 @@ pub(crate) fn list_configured_translator_providers(state: &AppState) -> Vec<Stri
         .iter()
         .filter(|&&p| {
             let slot = translator_api_key_slot(p);
-            secret_get_with_db(state, &slot, KEYCHAIN_SERVICE, &slot)
-                .is_some_and(|s| !s.trim().is_empty())
+            secret_exists_with_db(&state.db, &slot, KEYCHAIN_SERVICE, &slot)
         })
         .map(|&p| p.to_string())
         .collect()
@@ -583,61 +703,84 @@ fn resolve_translator_api_key_checked(
 }
 
 #[tauri::command]
-pub fn get_translator_api_key_status(
+pub async fn get_translator_api_key_status(
+    app: AppHandle,
     provider: String,
-    state: State<'_, AppState>,
 ) -> Result<TranslatorApiKeyStatus, String> {
-    let mut settings = state.db.load_settings();
-    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
-    let low = provider.trim().to_ascii_lowercase();
-    if low == "ai" {
-        let ai_key = crate::commands::ai::read_stored_api_key(&state);
-        return Ok(build_translator_key_status(&state, "ai", &ai_key, None));
-    }
-    if low.is_empty() || low == "mymemory" {
-        return Ok(build_translator_key_status(&state, "mymemory", "", None));
-    }
-    let norm = normalize_keyed_translator_provider(&low)?;
-    let slot = translator_api_key_slot(norm);
-    let stored = secret_get_with_db(&state, &slot, KEYCHAIN_SERVICE, &slot).unwrap_or_default();
-    Ok(build_translator_key_status(&state, norm, &stored, None))
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut settings = state.db.load_settings();
+        crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
+        let low = provider.trim().to_ascii_lowercase();
+        if low == "ai" {
+            let ai_key = if crate::commands::ai::has_stored_api_key(&state.db) {
+                crate::commands::ai::read_stored_api_key(&state)
+            } else {
+                String::new()
+            };
+            return Ok(build_translator_key_status(&state, "ai", &ai_key, None));
+        }
+        if low.is_empty() || low == "mymemory" {
+            return Ok(build_translator_key_status(&state, "mymemory", "", None));
+        }
+        let norm = normalize_keyed_translator_provider(&low)?;
+        let slot = translator_api_key_slot(norm);
+        let stored = if secret_exists_with_db(&state.db, &slot, KEYCHAIN_SERVICE, &slot) {
+            secret_get_with_db(&state, &slot, KEYCHAIN_SERVICE, &slot).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Ok(build_translator_key_status(&state, norm, &stored, None))
+    })
+    .await
+    .map_err(|e| format!("读取翻译密钥状态任务异常: {e}"))?
 }
 
 #[tauri::command]
-pub fn save_translator_api_key(
+pub async fn save_translator_api_key(
     window: WebviewWindow,
+    app: AppHandle,
     provider: String,
     api_key: String,
-    state: State<'_, AppState>,
 ) -> Result<TranslatorApiKeyStatus, String> {
     crate::commands::system::ensure_main_window(&window)?;
-    let mut settings = state.db.load_settings();
-    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
-    let norm = normalize_keyed_translator_provider(&provider)?;
-    let slot = translator_api_key_slot(norm);
-    let trimmed = api_key.trim();
-    let storage = secret_set_with_db(&state, &slot, KEYCHAIN_SERVICE, &slot, trimmed)?;
-    Ok(build_translator_key_status(
-        &state,
-        norm,
-        trimmed,
-        Some(storage),
-    ))
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut settings = state.db.load_settings();
+        crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
+        let norm = normalize_keyed_translator_provider(&provider)?;
+        let slot = translator_api_key_slot(norm);
+        let trimmed = api_key.trim();
+        let storage = secret_set_with_db(&state, &slot, KEYCHAIN_SERVICE, &slot, trimmed)?;
+        Ok(build_translator_key_status(
+            &state,
+            norm,
+            trimmed,
+            Some(storage),
+        ))
+    })
+    .await
+    .map_err(|e| format!("保存翻译密钥任务异常: {e}"))?
 }
 
 #[tauri::command]
-pub fn delete_translator_api_key(
+pub async fn delete_translator_api_key(
     window: WebviewWindow,
+    app: AppHandle,
     provider: String,
-    state: State<'_, AppState>,
 ) -> Result<TranslatorApiKeyStatus, String> {
     crate::commands::system::ensure_main_window(&window)?;
-    let mut settings = state.db.load_settings();
-    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
-    let norm = normalize_keyed_translator_provider(&provider)?;
-    let slot = translator_api_key_slot(norm);
-    secret_delete_with_db(&state, &slot, KEYCHAIN_SERVICE, &slot)?;
-    Ok(build_translator_key_status(&state, norm, "", None))
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut settings = state.db.load_settings();
+        crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
+        let norm = normalize_keyed_translator_provider(&provider)?;
+        let slot = translator_api_key_slot(norm);
+        secret_delete_with_db(&state, &slot, KEYCHAIN_SERVICE, &slot)?;
+        Ok(build_translator_key_status(&state, norm, "", None))
+    })
+    .await
+    .map_err(|e| format!("删除翻译密钥任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -687,11 +830,8 @@ pub async fn translate_text(
         ""
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+    let client = crate::http::shared_http_client();
+    let req_timeout = Duration::from_secs(20);
 
     let start = Instant::now();
     let (translated_text, detected_lang): (String, Option<String>) = match provider.as_str() {
@@ -727,7 +867,7 @@ pub async fn translate_text(
                 ]),
             );
             let payload = serde_json::Value::Object(body);
-            let mut builder = client.post(&api_url).json(&payload);
+            let mut builder = client.post(&api_url).timeout(req_timeout).json(&payload);
             if !effective_key.is_empty() {
                 builder = builder.bearer_auth(&effective_key);
             }
@@ -736,8 +876,7 @@ pub async fn translate_text(
                 .await
                 .map_err(|e| format!("全局 AI 翻译请求失败: {e}"))?;
             let status = resp.status();
-            let raw = resp
-                .text()
+            let raw = crate::http::read_response_text_capped(resp, MAX_HTTP_RESPONSE_BYTES)
                 .await
                 .map_err(|e| format!("读取响应失败: {e}"))?;
             if !status.is_success() {
@@ -765,6 +904,7 @@ pub async fn translate_text(
             let langpair = format!("{src}|{dst}");
             let resp = client
                 .get("https://api.mymemory.translated.net/get")
+                .timeout(req_timeout)
                 .query(&[("q", req.text.as_str()), ("langpair", langpair.as_str())])
                 .send()
                 .await
@@ -773,10 +913,11 @@ pub async fn translate_text(
             if !status.is_success() {
                 return Err(format!("MyMemory HTTP 错误 ({status})"));
             }
-            let body: serde_json::Value = resp
-                .json()
+            let raw = crate::http::read_response_text_capped(resp, MAX_HTTP_RESPONSE_BYTES)
                 .await
-                .map_err(|e| format!("解析 MyMemory 响应失败: {e}"))?;
+                .map_err(|e| format!("读取 MyMemory 响应失败: {e}"))?;
+            let body: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| format!("解析 MyMemory 响应失败: {e}"))?;
             let api_status = body
                 .get("responseStatus")
                 .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
@@ -842,7 +983,7 @@ pub async fn translate_text(
                 effective_saved_url,
                 &api_url,
             )?;
-            let mut builder = client.post(&api_url).json(&payload);
+            let mut builder = client.post(&api_url).timeout(req_timeout).json(&payload);
             if !effective_key.is_empty() {
                 builder = builder.bearer_auth(&effective_key);
             }
@@ -851,8 +992,7 @@ pub async fn translate_text(
                 .await
                 .map_err(|e| format!("OpenAI 兼容接口请求失败: {e}"))?;
             let status = resp.status();
-            let raw = resp
-                .text()
+            let raw = crate::http::read_response_text_capped(resp, MAX_HTTP_RESPONSE_BYTES)
                 .await
                 .map_err(|e| format!("读取响应失败: {e}"))?;
             if !status.is_success() {
@@ -930,6 +1070,7 @@ pub async fn translate_text(
             }
             let resp = client
                 .post(&api_url)
+                .timeout(req_timeout)
                 .header(
                     "Authorization",
                     format!("DeepL-Auth-Key {effective_key}"),
@@ -939,8 +1080,7 @@ pub async fn translate_text(
                 .await
                 .map_err(|e| format!("DeepL 请求失败: {e}"))?;
             let status = resp.status();
-            let raw = resp
-                .text()
+            let raw = crate::http::read_response_text_capped(resp, MAX_HTTP_RESPONSE_BYTES)
                 .await
                 .map_err(|e| format!("读取 DeepL 响应失败: {e}"))?;
             if !status.is_success() {
@@ -997,13 +1137,13 @@ pub async fn translate_text(
             }
             let resp = client
                 .post(api_url)
+                .timeout(req_timeout)
                 .json(&serde_json::Value::Object(body))
                 .send()
                 .await
                 .map_err(|e| format!("LibreTranslate 请求失败: {e}"))?;
             let status = resp.status();
-            let raw = resp
-                .text()
+            let raw = crate::http::read_response_text_capped(resp, MAX_HTTP_RESPONSE_BYTES)
                 .await
                 .map_err(|e| format!("读取 LibreTranslate 响应失败: {e}"))?;
             if !status.is_success() {
@@ -1074,7 +1214,7 @@ pub fn list_translation_history(
     limit: Option<u32>,
 ) -> Result<Vec<TranslationHistoryItem>, String> {
     let cap = limit.unwrap_or(50).clamp(1, 200) as i64;
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    let conn = state.db.read_conn()?;
     let mut stmt = conn
         .prepare(
             "SELECT id, source_lang, target_lang, source_text, translated_text, provider, created_at
@@ -1114,6 +1254,96 @@ pub fn clear_translation_history(state: State<'_, AppState>) -> Result<(), Strin
 
 // ── Keep Awake (#25) ────────────────────────────────────────────────────────
 
+#[cfg(target_os = "windows")]
+mod win_keep_awake {
+    use std::sync::{mpsc, Mutex, OnceLock};
+
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+
+    enum Cmd {
+        Enable {
+            prevent_display: bool,
+            reply: mpsc::SyncSender<Result<(), String>>,
+        },
+        Disable,
+    }
+
+    static WORKER_TX: OnceLock<Mutex<Option<mpsc::Sender<Cmd>>>> = OnceLock::new();
+
+    fn get_or_spawn_tx() -> Result<mpsc::Sender<Cmd>, String> {
+        let slot = WORKER_TX.get_or_init(|| Mutex::new(None));
+        let mut guard = slot.lock().map_err(|e| e.to_string())?;
+        if let Some(tx) = guard.as_ref() {
+            return Ok(tx.clone());
+        }
+        let (tx, rx) = mpsc::channel::<Cmd>();
+        std::thread::Builder::new()
+            .name("doraemon-win-keep-awake".to_string())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        Cmd::Enable {
+                            prevent_display,
+                            reply,
+                        } => {
+                            let flags = if prevent_display {
+                                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+                            } else {
+                                ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+                            };
+                            let prev = unsafe { SetThreadExecutionState(flags) };
+                            let res = if prev == 0 {
+                                Err("调用 SetThreadExecutionState 启用防休眠失败".into())
+                            } else {
+                                Ok(())
+                            };
+                            let _ = reply.send(res);
+                        }
+                        Cmd::Disable => unsafe {
+                            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+                        },
+                    }
+                }
+                unsafe {
+                    let _ = SetThreadExecutionState(ES_CONTINUOUS);
+                }
+            })
+            .map_err(|e| format!("无法启动 Windows 防休眠线程: {e}"))?;
+        *guard = Some(tx.clone());
+        Ok(tx)
+    }
+
+    pub fn enable(prevent_display: bool) -> Result<(), String> {
+        let tx = get_or_spawn_tx()?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(Cmd::Enable {
+            prevent_display,
+            reply: reply_tx,
+        })
+        .map_err(|_| "Windows 防休眠线程已关闭".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "Windows 防休眠线程响应超时".to_string())?
+    }
+
+    pub fn disable() {
+        if let Some(slot) = WORKER_TX.get() {
+            if let Ok(guard) = slot.lock() {
+                if let Some(tx) = guard.as_ref() {
+                    let _ = tx.send(Cmd::Disable);
+                }
+            }
+        }
+    }
+}
+
 fn keep_awake_to_status(ka: &KeepAwakeHandle) -> KeepAwakeStatus {
     KeepAwakeStatus {
         active: ka.active,
@@ -1129,6 +1359,8 @@ fn cleanup_keep_awake_child(ka: &mut KeepAwakeHandle) {
         let _ = child.kill();
         let _ = child.wait();
     }
+    #[cfg(target_os = "windows")]
+    win_keep_awake::disable();
     ka.active = false;
     ka.started_at = None;
     ka.expires_at = None;
@@ -1156,10 +1388,10 @@ pub(crate) fn refresh_keep_awake_if_expired(ka: &mut KeepAwakeHandle) -> bool {
     }
 }
 
-fn spawn_keep_awake_process(
+fn start_keep_awake_backend(
     prevent_display: bool,
     duration_secs: Option<u64>,
-) -> Result<(std::process::Child, &'static str), String> {
+) -> Result<(Option<std::process::Child>, &'static str), String> {
     #[cfg(target_os = "macos")]
     {
         let mut cmd = Command::new("/usr/bin/caffeinate");
@@ -1177,42 +1409,14 @@ fn spawn_keep_awake_process(
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("无法启动 caffeinate: {e}"))?;
-        Ok((child, "caffeinate"))
+        Ok((Some(child), "caffeinate"))
     }
 
     #[cfg(target_os = "windows")]
     {
-        let flags: u32 = if prevent_display {
-            0x8000_0003 // ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
-        } else {
-            0x8000_0001 // ES_CONTINUOUS | ES_SYSTEM_REQUIRED
-        };
-        let loop_body = match duration_secs {
-            Some(secs) => format!(
-                "$end=(Get-Date).AddSeconds({secs}); while((Get-Date) -lt $end){{ [K]::SetThreadExecutionState({flags}) | Out-Null; Start-Sleep -Seconds 30 }}"
-            ),
-            None => format!(
-                "while($true){{ [K]::SetThreadExecutionState({flags}) | Out-Null; Start-Sleep -Seconds 30 }}"
-            ),
-        };
-        let script = format!(
-            "Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class K {{ [DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint esFlags); }}'; {loop_body}"
-        );
-        let child = crate::db::hidden_command("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &script,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("无法启动 PowerShell 防休眠进程: {e}"))?;
-        Ok((child, "powershell-execution-state"))
+        let _ = duration_secs;
+        win_keep_awake::enable(prevent_display)?;
+        Ok((None, "win32-execution-state"))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1234,7 +1438,7 @@ fn spawn_keep_awake_process(
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("无法启动 systemd-inhibit（请确认系统已安装 systemd）: {e}"))?;
-        Ok((child, "systemd-inhibit"))
+        Ok((Some(child), "systemd-inhibit"))
     }
 }
 
@@ -1244,7 +1448,7 @@ static KEEP_AWAKE_GEN: AtomicU64 = AtomicU64::new(0);
 static KEEP_AWAKE_TIMER: OnceLock<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>> =
     OnceLock::new();
 
-fn abort_keep_awake_timer() {
+pub fn abort_keep_awake_timer() {
     if let Some(slot) = KEEP_AWAKE_TIMER.get() {
         if let Ok(mut guard) = slot.lock() {
             if let Some(prev) = guard.take() {
@@ -1252,6 +1456,8 @@ fn abort_keep_awake_timer() {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    win_keep_awake::disable();
 }
 
 pub fn set_keep_awake_internal(
@@ -1276,7 +1482,7 @@ pub fn set_keep_awake_internal(
             let duration_secs = duration_minutes
                 .filter(|&m| m > 0)
                 .map(|m| m.min(MAX_KEEP_AWAKE_MINUTES).saturating_mul(60));
-            match spawn_keep_awake_process(prevent_disp, duration_secs) {
+            match start_keep_awake_backend(prevent_disp, duration_secs) {
                 Ok((child, backend)) => {
                     let now = Utc::now().timestamp_millis();
                     let expires_at =
@@ -1287,7 +1493,7 @@ pub fn set_keep_awake_internal(
                     ka.started_at = Some(now);
                     ka.expires_at = expires_at;
                     ka.backend = backend.to_string();
-                    ka.child = Some(child);
+                    ka.child = child;
 
                     let watch = duration_secs.map(|secs| (session_gen, secs));
                     Ok((keep_awake_to_status(&ka), watch))
@@ -1354,8 +1560,7 @@ pub fn set_keep_awake_internal(
     Ok(status)
 }
 
-#[tauri::command]
-pub fn get_keep_awake_status(state: State<'_, AppState>) -> KeepAwakeStatus {
+pub(crate) fn get_keep_awake_status_sync(state: &AppState) -> KeepAwakeStatus {
     match state.keep_awake.lock() {
         Ok(mut ka) => {
             refresh_keep_awake_if_expired(&mut ka);
@@ -1366,21 +1571,34 @@ pub fn get_keep_awake_status(state: State<'_, AppState>) -> KeepAwakeStatus {
 }
 
 #[tauri::command]
-pub fn set_keep_awake(
+pub async fn get_keep_awake_status(app: AppHandle) -> KeepAwakeStatus {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        get_keep_awake_status_sync(&state)
+    })
+    .await
+    .unwrap_or_else(|_| keep_awake_to_status(&KeepAwakeHandle::default()))
+}
+
+#[tauri::command]
+pub async fn set_keep_awake(
     app: AppHandle,
-    state: State<'_, AppState>,
     enabled: bool,
     duration_minutes: Option<u64>,
     prevent_display: Option<bool>,
 ) -> Result<KeepAwakeStatus, String> {
-    set_keep_awake_internal(&app, &state, enabled, duration_minutes, prevent_display)
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        set_keep_awake_internal(&app, &state, enabled, duration_minutes, prevent_display)
+    })
+    .await
+    .map_err(|e| format!("切换防休眠任务异常: {e}"))?
 }
 
 // ── Pomodoro (#26) ──────────────────────────────────────────────────────────
 
-#[tauri::command]
-pub fn get_pomodoro_stats(state: State<'_, AppState>) -> Result<PomodoroStats, String> {
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+fn get_pomodoro_stats_blocking(db: &Database) -> Result<PomodoroStats, String> {
+    let conn = db.read_conn()?;
     let today = Local::now().date_naive();
     let today_str = today.format("%Y-%m-%d").to_string();
 
@@ -1452,31 +1670,44 @@ pub fn get_pomodoro_stats(state: State<'_, AppState>) -> Result<PomodoroStats, S
 }
 
 #[tauri::command]
-pub fn record_pomodoro_session(
+pub async fn get_pomodoro_stats(state: State<'_, AppState>) -> Result<PomodoroStats, String> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || get_pomodoro_stats_blocking(&db))
+        .await
+        .map_err(|e| format!("查询番茄钟统计任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn record_pomodoro_session(
     state: State<'_, AppState>,
     kind: String,
     duration_minutes: u32,
 ) -> Result<PomodoroStats, String> {
-    let clean_kind = if kind.trim().is_empty() {
-        "focus".to_string()
-    } else {
-        kind.trim().to_string()
-    };
-    let day = Local::now().format("%Y-%m-%d").to_string();
-    let now = Utc::now().timestamp_millis();
-    let id = uuid::Uuid::new_v4().to_string();
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let clean_kind = if kind.trim().is_empty() {
+            "focus".to_string()
+        } else {
+            kind.trim().to_string()
+        };
+        let day = Local::now().format("%Y-%m-%d").to_string();
+        let now = Utc::now().timestamp_millis();
+        let id = uuid::Uuid::new_v4().to_string();
 
-    {
-        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT INTO pomodoro_sessions (id, kind, duration_minutes, day, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, clean_kind, duration_minutes as i64, day, now],
-        )
-        .map_err(|e| format!("记录番茄钟失败: {e}"))?;
-    }
+        {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO pomodoro_sessions (id, kind, duration_minutes, day, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, clean_kind, duration_minutes as i64, day, now],
+            )
+            .map_err(|e| format!("记录番茄钟失败: {e}"))?;
+        }
 
-    get_pomodoro_stats(state)
+        get_pomodoro_stats_blocking(&db)
+    })
+    .await
+    .map_err(|e| format!("记录番茄钟任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -1682,22 +1913,43 @@ pub async fn list_listening_ports() -> Result<Vec<PortInfo>, String> {
 fn list_listening_ports_blocking() -> Result<Vec<PortInfo>, String> {
     #[cfg(target_os = "macos")]
     {
-        let tcp_out = Command::new("/usr/sbin/lsof")
-            .args(["-iTCP", "-sTCP:LISTEN", "-nP", "-F", "pcLPun"])
-            .output()
-            .or_else(|_| {
-                Command::new("lsof")
-                    .args(["-iTCP", "-sTCP:LISTEN", "-nP", "-F", "pcLPun"])
-                    .output()
-            })
-            .map_err(|e| format!("无法执行 lsof: {e}"))?;
+        let (tcp_res, udp_res) = std::thread::scope(|s| {
+            let tcp_handle = s.spawn(|| {
+                let mut primary = Command::new("/usr/sbin/lsof");
+                primary.args(["-iTCP", "-sTCP:LISTEN", "-nP", "-F", "pcLPun"]);
+                run_command_bounded(primary, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES).or_else(
+                    |_| {
+                        let mut fallback = Command::new("lsof");
+                        fallback.args(["-iTCP", "-sTCP:LISTEN", "-nP", "-F", "pcLPun"]);
+                        run_command_bounded(fallback, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES)
+                    },
+                )
+            });
+            let udp_handle = s.spawn(|| {
+                let mut primary = Command::new("/usr/sbin/lsof");
+                primary.args(["-iUDP", "-nP", "-F", "pcLPun"]);
+                run_command_bounded(primary, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES).or_else(
+                    |_| {
+                        let mut fallback = Command::new("lsof");
+                        fallback.args(["-iUDP", "-nP", "-F", "pcLPun"]);
+                        run_command_bounded(fallback, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES)
+                    },
+                )
+            });
+            (
+                tcp_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("TCP lsof 线程异常".into())),
+                udp_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("UDP lsof 线程异常".into())),
+            )
+        });
 
+        let tcp_out = tcp_res.map_err(|e| format!("无法执行 lsof: {e}"))?;
         let mut all = parse_lsof_field_output(&String::from_utf8_lossy(&tcp_out.stdout), "TCP");
 
-        if let Ok(udp_out) = Command::new("/usr/sbin/lsof")
-            .args(["-iUDP", "-nP", "-F", "pcLPun"])
-            .output()
-        {
+        if let Ok(udp_out) = udp_res {
             all.extend(parse_lsof_field_output(
                 &String::from_utf8_lossy(&udp_out.stdout),
                 "UDP",
@@ -1709,16 +1961,30 @@ fn list_listening_ports_blocking() -> Result<Vec<PortInfo>, String> {
 
     #[cfg(target_os = "linux")]
     {
-        if let Ok(tcp_out) = Command::new("lsof")
-            .args(["-iTCP", "-sTCP:LISTEN", "-nP", "-F", "pcLPun"])
-            .output()
-        {
+        let (tcp_res, udp_res) = std::thread::scope(|s| {
+            let tcp_handle = s.spawn(|| {
+                let mut cmd = Command::new("lsof");
+                cmd.args(["-iTCP", "-sTCP:LISTEN", "-nP", "-F", "pcLPun"]);
+                run_command_bounded(cmd, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES)
+            });
+            let udp_handle = s.spawn(|| {
+                let mut cmd = Command::new("lsof");
+                cmd.args(["-iUDP", "-nP", "-F", "pcLPun"]);
+                run_command_bounded(cmd, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES)
+            });
+            (
+                tcp_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("TCP lsof 线程异常".into())),
+                udp_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("UDP lsof 线程异常".into())),
+            )
+        });
+        if let Ok(tcp_out) = tcp_res {
             let mut all =
                 parse_lsof_field_output(&String::from_utf8_lossy(&tcp_out.stdout), "TCP");
-            if let Ok(udp_out) = Command::new("lsof")
-                .args(["-iUDP", "-nP", "-F", "pcLPun"])
-                .output()
-            {
+            if let Ok(udp_out) = udp_res {
                 all.extend(parse_lsof_field_output(
                     &String::from_utf8_lossy(&udp_out.stdout),
                     "UDP",
@@ -1726,9 +1992,9 @@ fn list_listening_ports_blocking() -> Result<Vec<PortInfo>, String> {
             }
             return Ok(finalize_ports(all));
         }
-        let ss_out = Command::new("ss")
-            .args(["-tulpnH"])
-            .output()
+        let mut ss_cmd = Command::new("ss");
+        ss_cmd.args(["-tulpnH"]);
+        let ss_out = run_command_bounded(ss_cmd, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES)
             .map_err(|e| format!("未找到 lsof 或 ss 命令: {e}"))?;
         Ok(parse_ss_output(&String::from_utf8_lossy(&ss_out.stdout)))
     }
@@ -1736,10 +2002,9 @@ fn list_listening_ports_blocking() -> Result<Vec<PortInfo>, String> {
     #[cfg(target_os = "windows")]
     {
         let mut pid_names = HashMap::new();
-        if let Ok(tl) = crate::db::hidden_command("tasklist")
-            .args(["/FO", "CSV", "/NH"])
-            .output()
-        {
+        let mut tl_cmd = crate::db::hidden_command("tasklist");
+        tl_cmd.args(["/FO", "CSV", "/NH"]);
+        if let Ok(tl) = run_command_bounded(tl_cmd, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES) {
             for line in String::from_utf8_lossy(&tl.stdout).lines() {
                 let mut parts = line.split("\",\"");
                 if let (Some(name), Some(pid_raw)) = (parts.next(), parts.next()) {
@@ -1750,9 +2015,9 @@ fn list_listening_ports_blocking() -> Result<Vec<PortInfo>, String> {
                 }
             }
         }
-        let out = crate::db::hidden_command("netstat")
-            .args(["-ano"])
-            .output()
+        let mut ns_cmd = crate::db::hidden_command("netstat");
+        ns_cmd.args(["-ano"]);
+        let out = run_command_bounded(ns_cmd, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES)
             .map_err(|e| format!("无法执行 netstat: {e}"))?;
         Ok(parse_windows_netstat(
             &String::from_utf8_lossy(&out.stdout),
@@ -1789,10 +2054,14 @@ fn kill_process_by_pid_blocking(pid: u32, force_kill: bool) -> Result<(), String
     {
         let sig = if force_kill { "-KILL" } else { "-TERM" };
         let pid_str = pid.to_string();
-        let output = Command::new("/bin/kill")
-            .args([sig, &pid_str])
-            .output()
-            .or_else(|_| Command::new("kill").args([sig, &pid_str]).output())
+        let mut primary = Command::new("/bin/kill");
+        primary.args([sig, &pid_str]);
+        let output = run_command_bounded(primary, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES)
+            .or_else(|_| {
+                let mut fb = Command::new("kill");
+                fb.args([sig, &pid_str]);
+                run_command_bounded(fb, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES)
+            })
             .map_err(|e| format!("无法执行 kill: {e}"))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1811,9 +2080,8 @@ fn kill_process_by_pid_blocking(pid: u32, force_kill: bool) -> Result<(), String
         if force_kill {
             cmd.arg("/F");
         }
-        let output = cmd
-            .args(["/PID", &pid.to_string()])
-            .output()
+        cmd.args(["/PID", &pid.to_string()]);
+        let output = run_command_bounded(cmd, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES)
             .map_err(|e| format!("无法执行 taskkill: {e}"))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1840,43 +2108,48 @@ fn system_hosts_path() -> String {
 }
 
 #[tauri::command]
-pub fn read_system_hosts(state: State<'_, AppState>) -> Result<HostsPayload, String> {
-    let hosts_path_owned = system_hosts_path();
-    let hosts_path = hosts_path_owned.as_str();
-    let system_content =
-        fs::read_to_string(hosts_path).map_err(|e| format!("读取 {hosts_path} 失败: {e}"))?;
+pub async fn read_system_hosts(state: State<'_, AppState>) -> Result<HostsPayload, String> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let hosts_path_owned = system_hosts_path();
+        let hosts_path = hosts_path_owned.as_str();
+        let system_content =
+            fs::read_to_string(hosts_path).map_err(|e| format!("读取 {hosts_path} 失败: {e}"))?;
 
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, name, content, enabled, updated_at
-             FROM hosts_profiles
-             ORDER BY updated_at DESC",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |r| {
-            let enabled: i64 = r.get(3)?;
-            Ok(HostsProfile {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                content: r.get(2)?,
-                enabled: enabled != 0,
-                updated_at: r.get(4)?,
+        let conn = db.read_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, content, enabled, updated_at
+                 FROM hosts_profiles
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let enabled: i64 = r.get(3)?;
+                Ok(HostsProfile {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    content: r.get(2)?,
+                    enabled: enabled != 0,
+                    updated_at: r.get(4)?,
+                })
             })
+            .map_err(|e| e.to_string())?;
+
+        let mut profiles = Vec::new();
+        for r in rows {
+            profiles.push(r.map_err(|e| e.to_string())?);
+        }
+
+        Ok(HostsPayload {
+            hosts_path: hosts_path.to_string(),
+            system_content,
+            profiles,
         })
-        .map_err(|e| e.to_string())?;
-
-    let mut profiles = Vec::new();
-    for r in rows {
-        profiles.push(r.map_err(|e| e.to_string())?);
-    }
-
-    Ok(HostsPayload {
-        hosts_path: hosts_path.to_string(),
-        system_content,
-        profiles,
     })
+    .await
+    .map_err(|e| format!("读取系统 Hosts 任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -2036,9 +2309,45 @@ fn create_temp_hosts_file_windows(content: &[u8]) -> Result<std::path::PathBuf, 
     Ok(tmp_path)
 }
 
+fn rotate_hosts_backups(hosts_path: &str, keep: usize) {
+    let path = Path::new(hosts_path);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(base_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!("{base_name}.doraemon.bak.");
+    let Ok(rd) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut backups: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(&prefix) {
+            let p = entry.path();
+            if fs::symlink_metadata(&p)
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                backups.push((name, p));
+            }
+        }
+    }
+    if backups.len() <= keep {
+        return;
+    }
+    // Timestamp suffix (`%Y%m%d_%H%M%S_%3f`) sorts chronologically in lexicographical order.
+    backups.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, old_path) in backups.into_iter().skip(keep) {
+        let _ = fs::remove_file(old_path);
+    }
+}
+
 /// Builds the elevated macOS `/bin/sh` script that rejects symlinks, verifies owner UID,
 /// stages into a root-only `0600` file under `/private/etc`, checks SHA-256 on the staged
-/// copy (closing the TOCTOU window), backs up `/etc/hosts`, and atomically swaps via `mv -f`.
+/// copy (closing the TOCTOU window), backs up `/etc/hosts`, rotates old backups (keeping 5),
+/// and atomically swaps via `mv -f`.
 #[cfg(any(target_os = "macos", test))]
 fn build_macos_hosts_elevated_shell(
     hosts_path: &str,
@@ -2062,6 +2371,7 @@ actual=\"$(/usr/bin/shasum -a 256 \"$stage\" | /usr/bin/awk '{{print $1}}')\"; \
 /bin/cp -p -- \"$hosts\" \"$bak\"; \
 /bin/mv -f -- \"$stage\" \"$hosts\"; \
 trap - EXIT; \
+/bin/ls -1t -- \"${{hosts}}.doraemon.bak.\"* 2>/dev/null | /usr/bin/tail -n +6 | while IFS= read -r old_bak; do [ -f \"$old_bak\" ] && [ ! -L \"$old_bak\" ] && /bin/rm -f -- \"$old_bak\"; done || true; \
 /usr/bin/dscacheutil -flushcache 2>/dev/null || true; \
 /usr/bin/killall -HUP mDNSResponder 2>/dev/null || true",
         t = shell_single_quote(tmp_path),
@@ -2096,7 +2406,8 @@ actual=\"$(sha256sum \"$stage\" | awk '{print $1}')\"
 chmod 644 \"$stage\"
 cp -p -- \"$hosts\" \"$bak\"
 mv -f -- \"$stage\" \"$hosts\"
-trap - EXIT";
+trap - EXIT
+ls -1t -- \"${hosts}.doraemon.bak.\"* 2>/dev/null | tail -n +6 | while IFS= read -r old_bak; do [ -f \"$old_bak\" ] && [ ! -L \"$old_bak\" ] && rm -f -- \"$old_bak\"; done || true";
 
 #[cfg(unix)]
 fn try_direct_atomic_hosts_write(
@@ -2186,21 +2497,18 @@ fn apply_system_hosts_blocking(content: &str) -> Result<String, String> {
 
     match direct_res {
         Ok(()) => {
+            rotate_hosts_backups(hosts_path, HOSTS_BACKUP_KEEP_COUNT);
             #[cfg(target_os = "macos")]
             {
-                let _ = Command::new("/usr/bin/dscacheutil")
-                    .arg("-flushcache")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                let mut cmd = Command::new("/usr/bin/dscacheutil");
+                cmd.arg("-flushcache");
+                let _ = run_command_bounded(cmd, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES);
             }
             #[cfg(target_os = "windows")]
             {
-                let _ = crate::db::hidden_command("ipconfig")
-                    .arg("/flushdns")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                let mut cmd = crate::db::hidden_command("ipconfig");
+                cmd.arg("/flushdns");
+                let _ = run_command_bounded(cmd, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES);
             }
             return Ok(format!("已成功更新 {hosts_path}（备份: {backup_path}）"));
         }
@@ -2227,9 +2535,9 @@ fn apply_system_hosts_blocking(content: &str) -> Result<String, String> {
             "do shell script \"{}\" with administrator privileges",
             applescript_escape(&shell_cmd)
         );
-        let output = Command::new("/usr/bin/osascript")
-            .args(["-e", &script])
-            .output()
+        let mut cmd = Command::new("/usr/bin/osascript");
+        cmd.args(["-e", &script]);
+        let output = run_command_bounded(cmd, CMD_ELEVATED_TIMEOUT, CMD_OUTPUT_CAP_BYTES)
             .map_err(|e| format!("无法调用管理员授权弹窗: {e}"))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -2247,19 +2555,19 @@ fn apply_system_hosts_blocking(content: &str) -> Result<String, String> {
             .to_str()
             .ok_or_else(|| "临时文件路径包含无效 UTF-8".to_string())?;
         let uid_str = caller_uid.to_string();
-        let output = Command::new("pkexec")
-            .args([
-                "sh",
-                "-c",
-                LINUX_HOSTS_ELEVATED_SCRIPT,
-                "--",
-                hosts_path,
-                &backup_path,
-                tmp_str,
-                &uid_str,
-                &expected_sha256,
-            ])
-            .output()
+        let mut cmd = Command::new("pkexec");
+        cmd.args([
+            "sh",
+            "-c",
+            LINUX_HOSTS_ELEVATED_SCRIPT,
+            "--",
+            hosts_path,
+            &backup_path,
+            tmp_str,
+            &uid_str,
+            &expected_sha256,
+        ]);
+        let output = run_command_bounded(cmd, CMD_ELEVATED_TIMEOUT, CMD_OUTPUT_CAP_BYTES)
             .map_err(|_| {
                 format!("权限不足且未检测到 pkexec，请使用 sudo 手动备份并更新 {hosts_path}")
             })?;
@@ -2348,16 +2656,22 @@ pub(crate) fn parse_ifconfig_output(output: &str) -> Vec<NetworkInterfaceInfo> {
 }
 
 fn collect_local_network_info() -> NetworkInfo {
-    let hostname = crate::db::hidden_command("hostname")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
+    let hostname = run_command_bounded(
+        crate::db::hidden_command("hostname"),
+        CMD_DEFAULT_TIMEOUT,
+        CMD_OUTPUT_CAP_BYTES,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "unknown".to_string());
 
-    let interfaces = collect_interfaces();
-    let dns_servers = collect_dns_servers();
+    #[cfg(target_os = "windows")]
+    let (interfaces, dns_servers) = collect_windows_interfaces_and_dns();
+
+    #[cfg(not(target_os = "windows"))]
+    let (interfaces, dns_servers) = (collect_interfaces(), collect_dns_servers());
 
     NetworkInfo {
         hostname,
@@ -2367,12 +2681,98 @@ fn collect_local_network_info() -> NetworkInfo {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn collect_windows_interfaces_and_dns() -> (Vec<NetworkInterfaceInfo>, Vec<String>) {
+    let mut cmd = crate::db::hidden_command("ipconfig");
+    cmd.arg("/all");
+    let Ok(o) = run_command_bounded(cmd, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES) else {
+        return (Vec::new(), Vec::new());
+    };
+    let text = String::from_utf8_lossy(&o.stdout);
+    let mut list = Vec::new();
+    let mut current: Option<NetworkInterfaceInfo> = None;
+    let mut servers = Vec::new();
+    let mut in_dns = false;
+
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) && line.trim_end().ends_with(':') {
+            in_dns = false;
+            if let Some(prev) = current.take() {
+                if !prev.ipv4.is_empty() || !prev.ipv6.is_empty() {
+                    list.push(prev);
+                }
+            }
+            let name = line.trim().trim_end_matches(':').to_string();
+            current = Some(NetworkInterfaceInfo {
+                name,
+                ipv4: Vec::new(),
+                ipv6: Vec::new(),
+            });
+            continue;
+        }
+
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.to_ascii_lowercase();
+            // Matches both English ("DNS Servers") and localized Windows labels (e.g. "DNS 服务器").
+            in_dns = key.contains("dns servers")
+                || (key.contains("dns")
+                    && v.trim()
+                        .split('%')
+                        .next()
+                        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                        .is_some());
+            if in_dns {
+                if let Some(ip) = v.trim().split('%').next() {
+                    push_unique_dns(&mut servers, ip);
+                }
+            }
+            if let Some(iface) = current.as_mut() {
+                let val = v.trim().split('(').next().unwrap_or("").trim();
+                let val = val.split('%').next().unwrap_or("").trim();
+                if !val.is_empty() {
+                    if key.contains("ipv4") && !iface.ipv4.contains(&val.to_string()) {
+                        iface.ipv4.push(val.to_string());
+                    } else if key.contains("ipv6") && !iface.ipv6.contains(&val.to_string()) {
+                        iface.ipv6.push(val.to_string());
+                    }
+                }
+            }
+        } else if in_dns && line.starts_with("   ") {
+            let cand = line.trim().split('%').next().unwrap_or("");
+            if cand.parse::<std::net::IpAddr>().is_ok() {
+                push_unique_dns(&mut servers, cand);
+            } else {
+                in_dns = false;
+            }
+        } else {
+            in_dns = false;
+        }
+    }
+
+    if let Some(prev) = current {
+        if !prev.ipv4.is_empty() || !prev.ipv6.is_empty() {
+            list.push(prev);
+        }
+    }
+    (list, servers)
+}
+
+#[cfg(not(target_os = "windows"))]
 fn collect_interfaces() -> Vec<NetworkInterfaceInfo> {
     #[cfg(target_os = "macos")]
     {
-        let out = Command::new("/sbin/ifconfig")
-            .output()
-            .or_else(|_| Command::new("ifconfig").output());
+        let out = run_command_bounded(
+            Command::new("/sbin/ifconfig"),
+            CMD_DEFAULT_TIMEOUT,
+            CMD_OUTPUT_CAP_BYTES,
+        )
+        .or_else(|_| {
+            run_command_bounded(
+                Command::new("ifconfig"),
+                CMD_DEFAULT_TIMEOUT,
+                CMD_OUTPUT_CAP_BYTES,
+            )
+        });
         match out {
             Ok(o) => parse_ifconfig_output(&String::from_utf8_lossy(&o.stdout)),
             Err(_) => Vec::new(),
@@ -2381,7 +2781,9 @@ fn collect_interfaces() -> Vec<NetworkInterfaceInfo> {
 
     #[cfg(target_os = "linux")]
     {
-        if let Ok(o) = Command::new("ip").args(["-j", "addr"]).output() {
+        let mut ip_cmd = Command::new("ip");
+        ip_cmd.args(["-j", "addr"]);
+        if let Ok(o) = run_command_bounded(ip_cmd, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES) {
             if o.status.success() {
                 if let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&o.stdout) {
                     let mut list = Vec::new();
@@ -2415,55 +2817,13 @@ fn collect_interfaces() -> Vec<NetworkInterfaceInfo> {
                 }
             }
         }
-        Command::new("ifconfig")
-            .output()
-            .map(|o| parse_ifconfig_output(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default()
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let Ok(o) = crate::db::hidden_command("ipconfig").output() else {
-            return Vec::new();
-        };
-        let text = String::from_utf8_lossy(&o.stdout);
-        let mut list = Vec::new();
-        let mut current: Option<NetworkInterfaceInfo> = None;
-        for line in text.lines() {
-            if !line.starts_with(char::is_whitespace) && line.trim_end().ends_with(':') {
-                if let Some(prev) = current.take() {
-                    if !prev.ipv4.is_empty() || !prev.ipv6.is_empty() {
-                        list.push(prev);
-                    }
-                }
-                let name = line.trim().trim_end_matches(':').to_string();
-                current = Some(NetworkInterfaceInfo {
-                    name,
-                    ipv4: Vec::new(),
-                    ipv6: Vec::new(),
-                });
-            } else if let Some(iface) = current.as_mut() {
-                if let Some((k, v)) = line.split_once(':') {
-                    let key = k.to_ascii_lowercase();
-                    let val = v.trim().split('(').next().unwrap_or("").trim();
-                    let val = val.split('%').next().unwrap_or("").trim();
-                    if val.is_empty() {
-                        continue;
-                    }
-                    if key.contains("ipv4") {
-                        iface.ipv4.push(val.to_string());
-                    } else if key.contains("ipv6") {
-                        iface.ipv6.push(val.to_string());
-                    }
-                }
-            }
-        }
-        if let Some(prev) = current {
-            if !prev.ipv4.is_empty() || !prev.ipv6.is_empty() {
-                list.push(prev);
-            }
-        }
-        list
+        run_command_bounded(
+            Command::new("ifconfig"),
+            CMD_DEFAULT_TIMEOUT,
+            CMD_OUTPUT_CAP_BYTES,
+        )
+        .map(|o| parse_ifconfig_output(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
     }
 }
 
@@ -2474,65 +2834,31 @@ fn push_unique_dns(servers: &mut Vec<String>, ip: &str) {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn collect_dns_servers() -> Vec<String> {
     let mut servers = Vec::new();
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Ok(resolv) = fs::read_to_string("/etc/resolv.conf") {
-            for line in resolv.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("nameserver") {
-                    if let Some(ip) = rest.split_whitespace().next() {
-                        push_unique_dns(&mut servers, ip);
-                    }
-                }
-            }
-        }
-        #[cfg(target_os = "macos")]
-        if servers.is_empty() {
-            if let Ok(out) = Command::new("/usr/sbin/scutil").arg("--dns").output() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("nameserver[") {
-                        if let Some((_, ip)) = trimmed.split_once(':') {
-                            push_unique_dns(&mut servers, ip);
-                        }
-                    }
+    if let Ok(resolv) = fs::read_to_string("/etc/resolv.conf") {
+        for line in resolv.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("nameserver") {
+                if let Some(ip) = rest.split_whitespace().next() {
+                    push_unique_dns(&mut servers, ip);
                 }
             }
         }
     }
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(out) = crate::db::hidden_command("ipconfig").arg("/all").output() {
-            let mut in_dns = false;
+    #[cfg(target_os = "macos")]
+    if servers.is_empty() {
+        let mut sc_cmd = Command::new("/usr/sbin/scutil");
+        sc_cmd.arg("--dns");
+        if let Ok(out) = run_command_bounded(sc_cmd, CMD_DEFAULT_TIMEOUT, CMD_OUTPUT_CAP_BYTES) {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Some((k, v)) = line.split_once(':') {
-                    let k_low = k.to_ascii_lowercase();
-                    // Matches both English ("DNS Servers") and localized Windows labels (e.g. "DNS 服务器").
-                    in_dns = k_low.contains("dns servers")
-                        || (k_low.contains("dns")
-                            && v.trim()
-                                .split('%')
-                                .next()
-                                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
-                                .is_some());
-                    if in_dns {
-                        if let Some(ip) = v.trim().split('%').next() {
-                            push_unique_dns(&mut servers, ip);
-                        }
+                let trimmed = line.trim();
+                if trimmed.starts_with("nameserver[") {
+                    if let Some((_, ip)) = trimmed.split_once(':') {
+                        push_unique_dns(&mut servers, ip);
                     }
-                } else if in_dns && line.starts_with("   ") {
-                    let cand = line.trim().split('%').next().unwrap_or("");
-                    if cand.parse::<std::net::IpAddr>().is_ok() {
-                        push_unique_dns(&mut servers, cand);
-                    } else {
-                        in_dns = false;
-                    }
-                } else {
-                    in_dns = false;
                 }
             }
         }
@@ -2548,17 +2874,20 @@ pub async fn get_network_info(fetch_public_ip: Option<bool>) -> Result<NetworkIn
         .map_err(|e| format!("获取网络信息失败: {e}"))?;
 
     if fetch_public_ip == Some(true) {
-        if let Ok(client) = reqwest::Client::builder()
+        let client = crate::http::shared_http_client();
+        if let Ok(resp) = client
+            .get("https://api.ipify.org?format=text")
             .timeout(Duration::from_secs(5))
-            .build()
+            .send()
+            .await
         {
-            if let Ok(resp) = client.get("https://api.ipify.org?format=text").send().await {
-                if resp.status().is_success() {
-                    if let Ok(text) = resp.text().await {
-                        let ip = text.trim();
-                        if ip.parse::<std::net::IpAddr>().is_ok() {
-                            info.public_ip = Some(ip.to_string());
-                        }
+            if resp.status().is_success() {
+                if let Ok(text) =
+                    crate::http::read_response_text_capped(resp, MAX_HTTP_RESPONSE_BYTES).await
+                {
+                    let ip = text.trim();
+                    if ip.parse::<std::net::IpAddr>().is_ok() {
+                        info.public_ip = Some(ip.to_string());
                     }
                 }
             }

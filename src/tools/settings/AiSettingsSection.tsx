@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AppWindow,
   ArrowRight,
@@ -40,19 +40,22 @@ export function AiSettingsSection({
   onOpenAccessibility: () => void;
 }) {
   const native = isTauri();
-  const settings = useAppStore((s) => s.settings);
+  const ai = useAppStore((s) => s.settings.ai);
+  const translatorApiKey = useAppStore((s) => s.settings.translator.apiKey);
+  const aiAnalyzeShortcut = useAppStore((s) => s.settings.shortcuts.ai_analyze);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const toast = useAppStore((s) => s.toast);
 
-  const ai = settings.ai;
   const [baseUrl, setBaseUrl] = useState(ai.baseUrl);
   const [model, setModel] = useState(ai.model);
+  const [minCharsDraft, setMinCharsDraft] = useState(() => String(ai.selectionMinChars));
+  const minCharsTimerRef = useRef<number | null>(null);
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [keyStatus, setKeyStatus] = useState<AiKeyStatus>({
     hasKey: false,
     masked: "",
-    storage: isMac ? "keychain" : "local",
+    storage: "local",
   });
   const [hasTranslatorOpenAiKey, setHasTranslatorOpenAiKey] = useState(false);
   const [savingKey, setSavingKey] = useState(false);
@@ -66,11 +69,53 @@ export function AiSettingsSection({
   const [loadingApps, setLoadingApps] = useState(false);
   const [installedApps, setInstalledApps] = useState<SelectableAppInfo[]>([]);
   const [appIcons, setAppIcons] = useState<Record<string, string>>({});
+  const mountedRef = useRef(true);
+  const appsLoadSeqRef = useRef(0);
+  const fetchedIconIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (minCharsTimerRef.current !== null) {
+        window.clearTimeout(minCharsTimerRef.current);
+        minCharsTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setBaseUrl(ai.baseUrl);
     setModel(ai.model);
   }, [ai.baseUrl, ai.model]);
+
+  useEffect(() => {
+    setMinCharsDraft(String(ai.selectionMinChars));
+  }, [ai.selectionMinChars]);
+
+  const commitMinChars = useCallback(
+    (raw: string) => {
+      if (minCharsTimerRef.current !== null) {
+        window.clearTimeout(minCharsTimerRef.current);
+        minCharsTimerRef.current = null;
+      }
+      const parsed = Number(raw.trim());
+      const currentAi = useAppStore.getState().settings.ai;
+      const clamped = Number.isFinite(parsed)
+        ? Math.max(1, Math.min(50, Math.round(parsed)))
+        : currentAi.selectionMinChars;
+      setMinCharsDraft(String(clamped));
+      if (clamped !== currentAi.selectionMinChars) {
+        void updateSettings({
+          ai: {
+            ...currentAi,
+            selectionMinChars: clamped,
+          },
+        });
+      }
+    },
+    [updateSettings],
+  );
 
   const refreshKeyStatus = useCallback(async () => {
     if (!native) return;
@@ -112,8 +157,9 @@ export function AiSettingsSection({
       }
     }
 
+    const currentTranslator = useAppStore.getState().settings.translator;
     const autoBindTranslator =
-      settings.translator.provider === "mymemory" &&
+      currentTranslator.provider === "mymemory" &&
       (effectiveHasKey || isLocalEndpointUrl(cleanUrl));
     const ok = await updateSettings({
       ai: {
@@ -122,7 +168,7 @@ export function AiSettingsSection({
         model: cleanModel,
       },
       ...(autoBindTranslator
-        ? { translator: { ...settings.translator, provider: "ai", apiKey: "" } }
+        ? { translator: { ...currentTranslator, provider: "ai", apiKey: "" } }
         : {}),
     });
     if (ok) {
@@ -139,7 +185,7 @@ export function AiSettingsSection({
 
   const handleSaveApiKey = async () => {
     if (!native) {
-      toast("API Key 钥匙串存储需在桌面端使用", "info");
+      toast("API Key 安全存储需在桌面端使用", "info");
       return;
     }
     const trimmed = apiKeyDraft.trim();
@@ -157,12 +203,13 @@ export function AiSettingsSection({
       const cleanUrl = baseUrl.trim() || "https://api.openai.com/v1";
       const cleanModel = model.trim() || "gpt-4o-mini";
       const needEndpointSave = cleanUrl !== ai.baseUrl || cleanModel !== ai.model;
-      const autoBindTranslator = settings.translator.provider === "mymemory";
+      const currentTranslator = useAppStore.getState().settings.translator;
+      const autoBindTranslator = currentTranslator.provider === "mymemory";
       if (needEndpointSave || autoBindTranslator) {
         await updateSettings({
           ...(needEndpointSave ? { ai: { ...ai, baseUrl: cleanUrl, model: cleanModel } } : {}),
           ...(autoBindTranslator
-            ? { translator: { ...settings.translator, provider: "ai", apiKey: "" } }
+            ? { translator: { ...currentTranslator, provider: "ai", apiKey: "" } }
             : {}),
         });
       }
@@ -199,7 +246,7 @@ export function AiSettingsSection({
   };
 
   const handleImportFromTranslator = async () => {
-    const tr = settings.translator;
+    const tr = useAppStore.getState().settings.translator;
     const isOpenAiLike = tr.provider === "openai" || tr.provider === "ollama";
     const importedUrl = isOpenAiLike
       ? (tr.apiUrl || "https://api.openai.com/v1")
@@ -320,28 +367,21 @@ export function AiSettingsSection({
 
   const loadSelectableApps = useCallback(async () => {
     if (!native) return;
+    const seq = ++appsLoadSeqRef.current;
     setLoadingApps(true);
     try {
       const apps = await api.listSelectableApps();
+      if (!mountedRef.current || seq !== appsLoadSeqRef.current) return;
       setInstalledApps(apps);
-      if (isMac) {
-        const bundleIds = Array.from(
-          new Set(apps.map((a) => a.bundleId).filter((b) => b.length > 0)),
-        ).slice(0, 256);
-        for (let i = 0; i < bundleIds.length; i += 64) {
-          const chunk = bundleIds.slice(i, i + 64);
-          const icons = await api.getClipboardAppIcons(chunk).catch(() => ({}));
-          if (icons && typeof icons === "object") {
-            setAppIcons((prev) => ({ ...prev, ...icons }));
-          }
-        }
-      }
     } catch (err) {
+      if (!mountedRef.current || seq !== appsLoadSeqRef.current) return;
       toast(`读取本机应用列表失败: ${String(err)}`, "error");
     } finally {
-      setLoadingApps(false);
+      if (mountedRef.current && seq === appsLoadSeqRef.current) {
+        setLoadingApps(false);
+      }
     }
-  }, [isMac, native, toast]);
+  }, [native, toast]);
 
   useEffect(() => {
     if (appPickerOpen && native && installedApps.length === 0 && !loadingApps) {
@@ -358,16 +398,23 @@ export function AiSettingsSection({
     return map;
   }, [installedApps]);
 
+  const activeAppSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const entry of activeAppList) {
+      const norm = entry.trim().toLowerCase();
+      if (norm) set.add(norm);
+    }
+    return set;
+  }, [activeAppList]);
+
   const isAppSelected = useCallback(
     (app: SelectableAppInfo) => {
-      const nameLow = app.name.trim().toLowerCase();
       const bundleLow = app.bundleId.trim().toLowerCase();
-      return activeAppList.some((entry) => {
-        const t = entry.trim().toLowerCase();
-        return (bundleLow && t === bundleLow) || (nameLow && t === nameLow);
-      });
+      if (bundleLow && activeAppSet.has(bundleLow)) return true;
+      const nameLow = app.name.trim().toLowerCase();
+      return Boolean(nameLow && activeAppSet.has(nameLow));
     },
-    [activeAppList],
+    [activeAppSet],
   );
 
   const handleToggleSelectableApp = async (app: SelectableAppInfo) => {
@@ -393,7 +440,7 @@ export function AiSettingsSection({
   const handleAddCustomApp = async () => {
     const clean = appInput.trim();
     if (!clean) return;
-    if (activeAppList.some((a) => a.toLowerCase() === clean.toLowerCase())) {
+    if (activeAppSet.has(clean.toLowerCase())) {
       setAppInput("");
       return;
     }
@@ -414,13 +461,46 @@ export function AiSettingsSection({
     );
   }, [appPickerQuery, installedApps]);
 
+  // Lazily load app icons prioritized by current search filter while picker is open; cancel on close/unmount.
+  useEffect(() => {
+    if (!appPickerOpen || !native || !isMac || filteredSelectableApps.length === 0) return;
+    let cancelled = false;
+    const missing: string[] = [];
+    const seen = new Set<string>();
+    for (const app of filteredSelectableApps) {
+      const bid = app.bundleId;
+      if (!bid || seen.has(bid) || fetchedIconIdsRef.current.has(bid)) continue;
+      seen.add(bid);
+      missing.push(bid);
+      if (missing.length >= 256) break;
+    }
+    if (missing.length === 0) return;
+
+    void (async () => {
+      for (let i = 0; i < missing.length; i += 32) {
+        if (cancelled) return;
+        const chunk = missing.slice(i, i + 32);
+        const icons = await api.getClipboardAppIcons(chunk).catch(() => ({}));
+        if (cancelled) return;
+        for (const bid of chunk) fetchedIconIdsRef.current.add(bid);
+        if (icons && typeof icons === "object" && Object.keys(icons).length > 0) {
+          setAppIcons((prev) => ({ ...prev, ...icons }));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [appPickerOpen, filteredSelectableApps, isMac, native]);
+
   const endpointDirty = baseUrl.trim() !== ai.baseUrl || model.trim() !== ai.model;
   const hasTranslatorOpenAi = native
     ? hasTranslatorOpenAiKey
-    : Boolean(settings.translator.apiKey?.trim());
+    : Boolean(translatorApiKey?.trim());
   const isLocal = isLocalEndpointUrl(baseUrl);
   const shortcutText = formatShortcutDisplay(
-    settings.shortcuts.ai_analyze || "CmdOrCtrl+Shift+E",
+    aiAnalyzeShortcut || "CmdOrCtrl+Shift+E",
     isMac,
   );
 
@@ -609,7 +689,7 @@ export function AiSettingsSection({
                   type="button"
                   onClick={() => setShowKey((v) => !v)}
                   aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
-                  className="absolute top-1/2 right-1.5 inline-flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="absolute top-1/2 right-1.5 inline-flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                 </button>
@@ -739,16 +819,24 @@ export function AiSettingsSection({
                 type="number"
                 min={1}
                 max={50}
-                value={ai.selectionMinChars}
+                value={minCharsDraft}
                 onChange={(e) => {
-                  const v = Number(e.target.value);
-                  if (Number.isFinite(v)) {
-                    void updateSettings({
-                      ai: {
-                        ...ai,
-                        selectionMinChars: Math.max(1, Math.min(50, Math.round(v))),
-                      },
-                    });
+                  const raw = e.target.value;
+                  setMinCharsDraft(raw);
+                  if (minCharsTimerRef.current !== null) {
+                    window.clearTimeout(minCharsTimerRef.current);
+                  }
+                  minCharsTimerRef.current = window.setTimeout(() => {
+                    commitMinChars(raw);
+                  }, 400);
+                }}
+                onBlur={() => commitMinChars(minCharsDraft)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitMinChars(minCharsDraft);
+                    e.currentTarget.blur();
                   }
                 }}
                 className="h-8 w-20 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 text-center font-mono text-[12px] text-[var(--text-primary)] tabular-nums"
@@ -832,7 +920,7 @@ export function AiSettingsSection({
                             type="button"
                             aria-label={`移除 ${label}`}
                             onClick={() => void handleRemoveAppEntry(entry)}
-                            className="inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded-[5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                            className="inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                           >
                             <X className="h-3 w-3" />
                           </button>
@@ -909,85 +997,87 @@ export function AiSettingsSection({
                   </Button>
                 }
               >
-                <div className="space-y-3">
-                  <SearchInput
-                    value={appPickerQuery}
-                    onChange={setAppPickerQuery}
-                    placeholder="搜索本机已安装或运行中的应用…"
-                    ariaLabel="搜索本机已安装或运行中的应用"
-                  />
+                {appPickerOpen && native && isMac && (
+                  <div className="space-y-3">
+                    <SearchInput
+                      value={appPickerQuery}
+                      onChange={setAppPickerQuery}
+                      placeholder="搜索本机已安装或运行中的应用…"
+                      ariaLabel="搜索本机已安装或运行中的应用"
+                    />
 
-                  {loadingApps && installedApps.length === 0 ? (
-                    <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-[var(--text-muted)]">
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      正在读取本机应用列表…
-                    </div>
-                  ) : filteredSelectableApps.length === 0 ? (
-                    <div className="py-10 text-center text-[12px] text-[var(--text-muted)]">
-                      未找到匹配的应用
-                    </div>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {filteredSelectableApps.map((app) => {
-                        const selected = isAppSelected(app);
-                        const iconSrc = app.bundleId ? appIcons[app.bundleId] : undefined;
-                        return (
-                          <button
-                            key={`${app.bundleId || app.name}`}
-                            type="button"
-                            onClick={() => void handleToggleSelectableApp(app)}
-                            className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition-colors ${
-                              selected
-                                ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
-                                : "border-[var(--border-color)] bg-[var(--bg-subtle)]/50 hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
-                            }`}
-                          >
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              {iconSrc ? (
-                                <img
-                                  src={iconSrc}
-                                  alt=""
-                                  className="h-6 w-6 shrink-0 rounded-md"
-                                />
-                              ) : (
-                                <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]">
-                                  <AppWindow className="h-3.5 w-3.5" />
-                                </div>
-                              )}
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
-                                    {app.name}
-                                  </span>
-                                  {app.running && (
-                                    <span
-                                      title="当前运行中"
-                                      className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
-                                    />
-                                  )}
-                                </div>
-                                {app.bundleId && (
-                                  <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
-                                    {app.bundleId}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                            <span
-                              className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border transition-colors ${
+                    {loadingApps && installedApps.length === 0 ? (
+                      <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-[var(--text-muted)]">
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        正在读取本机应用列表…
+                      </div>
+                    ) : filteredSelectableApps.length === 0 ? (
+                      <div className="py-10 text-center text-[12px] text-[var(--text-muted)]">
+                        未找到匹配的应用
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {filteredSelectableApps.map((app) => {
+                          const selected = isAppSelected(app);
+                          const iconSrc = app.bundleId ? appIcons[app.bundleId] : undefined;
+                          return (
+                            <button
+                              key={`${app.bundleId || app.name}`}
+                              type="button"
+                              onClick={() => void handleToggleSelectableApp(app)}
+                              className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition-colors ${
                                 selected
-                                  ? "border-[var(--accent)] bg-[var(--accent)] text-white"
-                                  : "border-[var(--border-color)] bg-[var(--bg-surface)]"
+                                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+                                  : "border-[var(--border-color)] bg-[var(--bg-subtle)]/50 hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
                               }`}
                             >
-                              {selected && <Check className="h-3 w-3" />}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                {iconSrc ? (
+                                  <img
+                                    src={iconSrc}
+                                    alt=""
+                                    className="h-6 w-6 shrink-0 rounded-md"
+                                  />
+                                ) : (
+                                  <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]">
+                                    <AppWindow className="h-3.5 w-3.5" />
+                                  </div>
+                                )}
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                                      {app.name}
+                                    </span>
+                                    {app.running && (
+                                      <span
+                                        title="当前运行中"
+                                        className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
+                                      />
+                                    )}
+                                  </div>
+                                  {app.bundleId && (
+                                    <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                                      {app.bundleId}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                              <span
+                                className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border transition-colors ${
+                                  selected
+                                    ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                                    : "border-[var(--border-color)] bg-[var(--bg-surface)]"
+                                }`}
+                              >
+                                {selected && <Check className="h-3 w-3" />}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
               </SideDrawer>
             </div>
           </div>

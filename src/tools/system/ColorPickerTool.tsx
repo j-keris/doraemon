@@ -160,7 +160,10 @@ function makeSpectrumSampleDataUrl(): string {
     ctx.fillStyle = hex;
     ctx.fillRect(idx * sw, 220, sw + 1, 140);
   });
-  return c.toDataURL("image/png");
+  const url = c.toDataURL("image/png");
+  c.width = 0;
+  c.height = 0;
+  return url;
 }
 
 function loadLocalHistory(): ColorHistoryItem[] {
@@ -203,7 +206,35 @@ export default function ColorPickerTool() {
   const imgCanvasRef = useRef<HTMLCanvasElement>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement>(null);
   const imgDataRef = useRef<ImageData | null>(null);
+  const canvasRectRef = useRef<DOMRect | null>(null);
+  const moveRafRef = useRef<number | null>(null);
+  const pendingPointerRef = useRef<{ clientX: number; clientY: number } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const invalidateRect = () => {
+      canvasRectRef.current = null;
+    };
+    window.addEventListener("resize", invalidateRect, { passive: true });
+    window.addEventListener("scroll", invalidateRect, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener("resize", invalidateRect);
+      window.removeEventListener("scroll", invalidateRect, true);
+      if (moveRafRef.current !== null) cancelAnimationFrame(moveRafRef.current);
+      const mainCanvas = imgCanvasRef.current;
+      if (mainCanvas) {
+        mainCanvas.width = 0;
+        mainCanvas.height = 0;
+      }
+      const loupeCanvas = loupeCanvasRef.current;
+      if (loupeCanvas) {
+        loupeCanvas.width = 0;
+        loupeCanvas.height = 0;
+      }
+      imgDataRef.current = null;
+      canvasRectRef.current = null;
+    };
+  }, []);
 
   const hasEyeDropper =
     typeof window !== "undefined" && "EyeDropper" in window;
@@ -320,10 +351,12 @@ export default function ColorPickerTool() {
     return () => window.removeEventListener("paste", onPaste);
   }, [toast]);
 
-  // Draw active image to picking canvas
+  // Draw active image to picking canvas with race guard
   useEffect(() => {
+    let cancelled = false;
     const img = new Image();
     img.onload = () => {
+      if (cancelled) return;
       const canvas = imgCanvasRef.current;
       if (!canvas) return;
       canvas.width = img.naturalWidth;
@@ -332,62 +365,91 @@ export default function ColorPickerTool() {
       if (!ctx) return;
       ctx.drawImage(img, 0, 0);
       imgDataRef.current = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      canvasRectRef.current = null;
     };
     img.src = imageUrl;
+    return () => {
+      cancelled = true;
+    };
   }, [imageUrl]);
 
-  const handleCanvasMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const canvas = imgCanvasRef.current;
-    const data = imgDataRef.current;
-    if (!canvas || !data) return;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return;
-    const relX = e.clientX - rect.left;
-    const relY = e.clientY - rect.top;
-    const px = Math.max(0, Math.min(canvas.width - 1, Math.floor((relX / rect.width) * canvas.width)));
-    const py = Math.max(0, Math.min(canvas.height - 1, Math.floor((relY / rect.height) * canvas.height)));
-    const idx = (py * data.width + px) * 4;
-    const hex = rgbToHex(data.data[idx], data.data[idx + 1], data.data[idx + 2]);
-    setHoverInfo({ x: relX, y: relY, hex, boxW: rect.width, boxH: rect.height });
+  const drawLoupeAt = useCallback((canvas: HTMLCanvasElement, px: number, py: number) => {
+    const loupe = loupeCanvasRef.current;
+    if (!loupe) return;
+    if (loupe.width !== LOUPE_SIZE) loupe.width = LOUPE_SIZE;
+    if (loupe.height !== LOUPE_SIZE) loupe.height = LOUPE_SIZE;
+    const lctx = loupe.getContext("2d");
+    if (!lctx) return;
+    const half = Math.floor(LOUPE_GRID / 2);
+    lctx.fillStyle = "#111111";
+    lctx.fillRect(0, 0, LOUPE_SIZE, LOUPE_SIZE);
+    lctx.imageSmoothingEnabled = false;
+    lctx.drawImage(
+      canvas,
+      px - half,
+      py - half,
+      LOUPE_GRID,
+      LOUPE_GRID,
+      0,
+      0,
+      LOUPE_SIZE,
+      LOUPE_SIZE,
+    );
+    lctx.strokeStyle = "rgba(255,255,255,0.2)";
+    lctx.lineWidth = 1;
+    for (let i = 1; i < LOUPE_GRID; i += 1) {
+      const p = i * LOUPE_CELL + 0.5;
+      lctx.beginPath();
+      lctx.moveTo(p, 0);
+      lctx.lineTo(p, LOUPE_SIZE);
+      lctx.moveTo(0, p);
+      lctx.lineTo(LOUPE_SIZE, p);
+      lctx.stroke();
+    }
+    const cp = half * LOUPE_CELL;
+    lctx.strokeStyle = "#000";
+    lctx.lineWidth = 2;
+    lctx.strokeRect(cp, cp, LOUPE_CELL, LOUPE_CELL);
+    lctx.strokeStyle = "#fff";
+    lctx.lineWidth = 1;
+    lctx.strokeRect(cp, cp, LOUPE_CELL, LOUPE_CELL);
+  }, []);
 
-    requestAnimationFrame(() => {
-      const loupe = loupeCanvasRef.current;
-      if (!loupe) return;
-      const lctx = loupe.getContext("2d");
-      if (!lctx) return;
-      const half = Math.floor(LOUPE_GRID / 2);
-      lctx.fillStyle = "#111111";
-      lctx.fillRect(0, 0, LOUPE_SIZE, LOUPE_SIZE);
-      lctx.imageSmoothingEnabled = false;
-      lctx.drawImage(
-        canvas,
-        px - half,
-        py - half,
-        LOUPE_GRID,
-        LOUPE_GRID,
-        0,
-        0,
-        LOUPE_SIZE,
-        LOUPE_SIZE,
-      );
-      lctx.strokeStyle = "rgba(255,255,255,0.2)";
-      lctx.lineWidth = 1;
-      for (let i = 1; i < LOUPE_GRID; i += 1) {
-        const p = i * LOUPE_CELL + 0.5;
-        lctx.beginPath();
-        lctx.moveTo(p, 0);
-        lctx.lineTo(p, LOUPE_SIZE);
-        lctx.moveTo(0, p);
-        lctx.lineTo(LOUPE_SIZE, p);
-        lctx.stroke();
-      }
-      const cp = half * LOUPE_CELL;
-      lctx.strokeStyle = "#000";
-      lctx.lineWidth = 2;
-      lctx.strokeRect(cp, cp, LOUPE_CELL, LOUPE_CELL);
-      lctx.strokeStyle = "#fff";
-      lctx.lineWidth = 1;
-      lctx.strokeRect(cp, cp, LOUPE_CELL, LOUPE_CELL);
+  const handleCanvasEnter = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    canvasRectRef.current = e.currentTarget.getBoundingClientRect();
+  };
+
+  const handleCanvasLeave = () => {
+    canvasRectRef.current = null;
+    pendingPointerRef.current = null;
+    if (moveRafRef.current !== null) {
+      cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = null;
+    }
+    setHoverInfo(null);
+  };
+
+  const handleCanvasMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!imgCanvasRef.current || !imgDataRef.current) return;
+    pendingPointerRef.current = { clientX: e.clientX, clientY: e.clientY };
+    if (moveRafRef.current !== null) return;
+    moveRafRef.current = requestAnimationFrame(() => {
+      moveRafRef.current = null;
+      const pt = pendingPointerRef.current;
+      const canvas = imgCanvasRef.current;
+      const data = imgDataRef.current;
+      if (!pt || !canvas || !data) return;
+      const rect = canvasRectRef.current ?? canvas.getBoundingClientRect();
+      canvasRectRef.current = rect;
+      if (rect.width === 0 || rect.height === 0) return;
+      const relX = pt.clientX - rect.left;
+      const relY = pt.clientY - rect.top;
+      const px = Math.max(0, Math.min(canvas.width - 1, Math.floor((relX / rect.width) * canvas.width)));
+      const py = Math.max(0, Math.min(canvas.height - 1, Math.floor((relY / rect.height) * canvas.height)));
+      const idx = (py * data.width + px) * 4;
+      const hex = rgbToHex(data.data[idx], data.data[idx + 1], data.data[idx + 2]);
+      setHoverInfo({ x: relX, y: relY, hex, boxW: rect.width, boxH: rect.height });
+      drawLoupeAt(canvas, px, py);
     });
   };
 
@@ -606,7 +668,7 @@ export default function ColorPickerTool() {
                           type="button"
                           onClick={() => void handleDeleteHistory(item.id)}
                           aria-label="删除颜色"
-                          className="absolute -top-1 -right-1 hidden h-4 w-4 cursor-pointer items-center justify-center rounded-[5px] bg-[var(--text-primary)] text-[var(--bg-surface)] shadow group-hover:inline-flex"
+                          className="absolute -top-1 -right-1 hidden h-4 w-4 cursor-pointer items-center justify-center rounded-full bg-[var(--text-primary)] text-[var(--bg-surface)] shadow group-hover:inline-flex"
                         >
                           <X className="h-2.5 w-2.5" />
                         </button>
@@ -658,42 +720,48 @@ export default function ColorPickerTool() {
                 <div className="relative inline-flex max-h-full max-w-full min-h-0 items-center justify-center">
                   <canvas
                     ref={imgCanvasRef}
+                    onMouseEnter={handleCanvasEnter}
                     onMouseMove={handleCanvasMove}
-                    onMouseLeave={() => setHoverInfo(null)}
+                    onMouseLeave={handleCanvasLeave}
                     onClick={() => {
                       if (hoverInfo) void recordColor(hoverInfo.hex, true);
                     }}
                     className="block max-h-full max-w-full cursor-crosshair rounded-lg shadow-sm"
                   />
-                  {hoverInfo && (
-                    <div
-                      style={{
-                        left:
-                          hoverInfo.x + LOUPE_SIZE + 32 > hoverInfo.boxW
-                            ? Math.max(4, hoverInfo.x - LOUPE_SIZE - 26)
-                            : hoverInfo.x + 18,
-                        top:
-                          hoverInfo.y + LOUPE_SIZE + 56 > hoverInfo.boxH
-                            ? Math.max(4, hoverInfo.y - LOUPE_SIZE - 52)
-                            : hoverInfo.y + 18,
-                      }}
-                      className="pointer-events-none absolute z-20 flex flex-col items-center rounded-xl border border-white/15 bg-[#181818]/95 p-1.5 shadow-2xl"
-                    >
-                      <canvas
-                        ref={loupeCanvasRef}
-                        width={LOUPE_SIZE}
-                        height={LOUPE_SIZE}
-                        className="block rounded-md"
-                      />
-                      <div className="mt-1.5 flex items-center gap-1.5 font-mono text-[11px] font-semibold text-white tabular-nums">
-                        <span
-                          className="h-3 w-3 rounded-[4px] border border-white/30"
-                          style={{ backgroundColor: hoverInfo.hex }}
-                        />
-                        <span>{hoverInfo.hex}</span>
-                      </div>
-                    </div>
-                  )}
+                  {hoverInfo &&
+                    (() => {
+                      const tx =
+                        hoverInfo.x + LOUPE_SIZE + 32 > hoverInfo.boxW
+                          ? Math.max(4, hoverInfo.x - LOUPE_SIZE - 26)
+                          : hoverInfo.x + 18;
+                      const ty =
+                        hoverInfo.y + LOUPE_SIZE + 56 > hoverInfo.boxH
+                          ? Math.max(4, hoverInfo.y - LOUPE_SIZE - 52)
+                          : hoverInfo.y + 18;
+                      return (
+                        <div
+                          style={{
+                            transform: `translate3d(${tx}px, ${ty}px, 0)`,
+                            willChange: "transform",
+                          }}
+                          className="pointer-events-none absolute top-0 left-0 z-20 flex flex-col items-center rounded-xl border border-white/15 bg-[#181818]/95 p-1.5 shadow-2xl"
+                        >
+                          <canvas
+                            ref={loupeCanvasRef}
+                            width={LOUPE_SIZE}
+                            height={LOUPE_SIZE}
+                            className="block rounded-md"
+                          />
+                          <div className="mt-1.5 flex items-center gap-1.5 font-mono text-[11px] font-semibold text-white tabular-nums">
+                            <span
+                              className="h-3 w-3 rounded-[4px] border border-white/30"
+                              style={{ backgroundColor: hoverInfo.hex }}
+                            />
+                            <span>{hoverInfo.hex}</span>
+                          </div>
+                        </div>
+                      );
+                    })()}
                 </div>
               </div>
               <p className="m-0 shrink-0 text-[11.5px] text-[var(--text-muted)]">

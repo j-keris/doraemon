@@ -3,8 +3,10 @@ use crate::db::AppState;
 use crate::models::{SnippetInput, SnippetItem};
 use chrono::Local;
 use rusqlite::{params, params_from_iter, types::Value};
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
+
+const MAX_LIST_SNIPPETS: usize = 500;
 
 fn escape_like(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -101,109 +103,138 @@ where
 }
 
 #[tauri::command]
-pub fn list_snippets(
+pub async fn list_snippets(
     state: State<'_, AppState>,
     query: Option<String>,
     category: Option<String>,
 ) -> Result<Vec<SnippetItem>, String> {
-    let mut sql = String::from(
-        "SELECT id, title, keyword, category, content, use_count, created_at, updated_at
-         FROM snippets WHERE 1 = 1",
-    );
-    let mut values: Vec<Value> = Vec::new();
-
-    if let Some(cat) = category
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "all" && *s != "全部")
-    {
-        sql.push_str(" AND category = ?");
-        values.push(Value::Text(cat.to_string()));
-    }
-
-    if let Some(q) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let pattern = format!("%{}%", escape_like(q));
-        sql.push_str(
-            " AND (title LIKE ? ESCAPE '\\' OR keyword LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\')",
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut sql = String::from(
+            "SELECT id, title, keyword, category, content, use_count, created_at, updated_at
+             FROM snippets WHERE 1 = 1",
         );
-        for _ in 0..4 {
-            values.push(Value::Text(pattern.clone()));
+        let mut values: Vec<Value> = Vec::new();
+
+        if let Some(cat) = category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all" && *s != "全部")
+        {
+            sql.push_str(" AND category = ?");
+            values.push(Value::Text(cat.to_string()));
         }
-    }
 
-    sql.push_str(" ORDER BY use_count DESC, updated_at DESC");
+        if let Some(q) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let pattern = format!("%{}%", escape_like(q));
+            sql.push_str(
+                " AND (title LIKE ? ESCAPE '\\' OR keyword LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\')",
+            );
+            for _ in 0..4 {
+                values.push(Value::Text(pattern.clone()));
+            }
+        }
 
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params_from_iter(values.iter()), row_to_snippet)
-        .map_err(|e| e.to_string())?;
+        sql.push_str(&format!(
+            " ORDER BY use_count DESC, updated_at DESC LIMIT {MAX_LIST_SNIPPETS}"
+        ));
 
-    let mut items = Vec::new();
-    for row in rows {
-        items.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(items)
+        let conn = db.read_conn()?;
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params_from_iter(values.iter()), row_to_snippet)
+            .map_err(|e| e.to_string())?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(items)
+    })
+    .await
+    .map_err(|e| format!("读取短语列表失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn upsert_snippet(
+pub async fn upsert_snippet(
     state: State<'_, AppState>,
     input: SnippetInput,
 ) -> Result<SnippetItem, String> {
-    let title = input.title.trim().to_string();
-    if title.is_empty() {
-        return Err("短语标题不能为空".to_string());
-    }
-    if input.content.is_empty() {
-        return Err("短语内容不能为空".to_string());
-    }
-    let keyword = input.keyword.trim().to_string();
-    let category = {
-        let c = input.category.trim();
-        if c.is_empty() {
-            "通用".to_string()
-        } else {
-            c.to_string()
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let title = input.title.trim().to_string();
+        if title.is_empty() {
+            return Err("短语标题不能为空".to_string());
         }
-    };
-    let now = chrono::Utc::now().timestamp_millis();
+        if input.content.is_empty() {
+            return Err("短语内容不能为空".to_string());
+        }
+        let keyword = input.keyword.trim().to_string();
+        let category = {
+            let c = input.category.trim();
+            if c.is_empty() {
+                "通用".to_string()
+            } else {
+                c.to_string()
+            }
+        };
+        let now = chrono::Utc::now().timestamp_millis();
 
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
-    if let Some(existing_id) = input
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let updated = conn
-            .execute(
-                "UPDATE snippets
-                 SET title = ?1, keyword = ?2, category = ?3, content = ?4, updated_at = ?5
-                 WHERE id = ?6",
-                params![title, keyword, category, input.content, now, existing_id],
+        if let Some(existing_id) = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let updated = conn
+                .execute(
+                    "UPDATE snippets
+                     SET title = ?1, keyword = ?2, category = ?3, content = ?4, updated_at = ?5
+                     WHERE id = ?6",
+                    params![title, keyword, category, input.content, now, existing_id],
+                )
+                .map_err(|e| e.to_string())?;
+            if updated > 0 {
+                return conn
+                    .query_row(
+                        "SELECT id, title, keyword, category, content, use_count, created_at, updated_at
+                         FROM snippets WHERE id = ?1",
+                        params![existing_id],
+                        row_to_snippet,
+                    )
+                    .map_err(|e| e.to_string());
+            }
+
+            conn.execute(
+                "INSERT INTO snippets (id, title, keyword, category, content, use_count, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+                params![existing_id, title, keyword, category, input.content, now],
             )
             .map_err(|e| e.to_string())?;
-        if updated > 0 {
-            return conn
-                .query_row(
-                    "SELECT id, title, keyword, category, content, use_count, created_at, updated_at
-                     FROM snippets WHERE id = ?1",
-                    params![existing_id],
-                    row_to_snippet,
-                )
-                .map_err(|e| e.to_string());
+            return Ok(SnippetItem {
+                id: existing_id.to_string(),
+                title,
+                keyword,
+                category,
+                content: input.content,
+                use_count: 0,
+                created_at: now,
+                updated_at: now,
+            });
         }
 
+        let id = Uuid::new_v4().to_string();
         conn.execute(
             "INSERT INTO snippets (id, title, keyword, category, content, use_count, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
-            params![existing_id, title, keyword, category, input.content, now],
+            params![id, title, keyword, category, input.content, now],
         )
         .map_err(|e| e.to_string())?;
-        return Ok(SnippetItem {
-            id: existing_id.to_string(),
+
+        Ok(SnippetItem {
+            id,
             title,
             keyword,
             category,
@@ -211,73 +242,66 @@ pub fn upsert_snippet(
             use_count: 0,
             created_at: now,
             updated_at: now,
-        });
-    }
-
-    let id = Uuid::new_v4().to_string();
-    conn.execute(
-        "INSERT INTO snippets (id, title, keyword, category, content, use_count, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
-        params![id, title, keyword, category, input.content, now],
-    )
-    .map_err(|e| e.to_string())?;
-
-    Ok(SnippetItem {
-        id,
-        title,
-        keyword,
-        category,
-        content: input.content,
-        use_count: 0,
-        created_at: now,
-        updated_at: now,
+        })
     })
+    .await
+    .map_err(|e| format!("保存短语失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn delete_snippet(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-    let affected = conn
-        .execute("DELETE FROM snippets WHERE id = ?1", params![id])
-        .map_err(|e| e.to_string())?;
-    if affected == 0 {
-        return Err("未找到对应的短语模板".to_string());
-    }
-    Ok(())
+pub async fn delete_snippet(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let affected = conn
+            .execute("DELETE FROM snippets WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        if affected == 0 {
+            return Err("未找到对应的短语模板".to_string());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("删除短语失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn render_and_copy_snippet(state: State<'_, AppState>, id: String) -> Result<String, String> {
-    let content: String = {
+pub async fn render_and_copy_snippet(app: AppHandle, id: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let content: String = {
+            let conn = state.db.read_conn()?;
+            conn.query_row(
+                "SELECT content FROM snippets WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "未找到对应的短语模板".to_string())?
+        };
+
+        let clipboard_text = if template_uses_clipboard(&content) {
+            arboard::Clipboard::new()
+                .and_then(|mut cb| cb.get_text())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let rendered = render_snippet_template(&content, &clipboard_text);
+
+        write_text_to_clipboard(&state, &rendered)?;
+
+        let now = chrono::Utc::now().timestamp_millis();
         let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        conn.query_row(
-            "SELECT content FROM snippets WHERE id = ?1",
-            params![id],
-            |r| r.get(0),
+        conn.execute(
+            "UPDATE snippets SET use_count = use_count + 1, updated_at = ?1 WHERE id = ?2",
+            params![now, id],
         )
-        .map_err(|_| "未找到对应的短语模板".to_string())?
-    };
+        .map_err(|e| e.to_string())?;
 
-    let clipboard_text = if template_uses_clipboard(&content) {
-        arboard::Clipboard::new()
-            .and_then(|mut cb| cb.get_text())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let rendered = render_snippet_template(&content, &clipboard_text);
-
-    write_text_to_clipboard(&state, &rendered)?;
-
-    let now = chrono::Utc::now().timestamp_millis();
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-    conn.execute(
-        "UPDATE snippets SET use_count = use_count + 1, updated_at = ?1 WHERE id = ?2",
-        params![now, id],
-    )
-    .map_err(|e| e.to_string())?;
-
-    Ok(rendered)
+        Ok(rendered)
+    })
+    .await
+    .map_err(|e| format!("渲染短语失败: {e}"))?
 }
 
 #[cfg(test)]

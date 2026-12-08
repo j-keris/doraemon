@@ -331,9 +331,15 @@ pub fn hide_ibar_window_internal(app: &AppHandle) {
     IBAR_VISIBLE.store(false, Ordering::SeqCst);
     #[cfg(target_os = "macos")]
     hidden_bar::set_subbar_state(0.0, 0.0, 0.0, 0.0, false, IBAR_PINNED.load(Ordering::SeqCst));
+    if let Some(slot) = IBAR_LAST_PAYLOAD.get() {
+        if let Ok(mut g) = slot.lock() {
+            *g = None;
+        }
+    }
     if let Some(win) = app.get_webview_window("ibar") {
         let _ = win.hide();
     }
+    commands::system::schedule_auxiliary_window_idle_destroy(app, "ibar", 90);
 }
 
 pub fn set_ibar_pinned_internal(pinned: bool) -> bool {
@@ -441,9 +447,14 @@ pub fn show_ibar_window_internal(
     #[cfg(target_os = "macos")]
     {
         let show_gen = IBAR_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        commands::system::cancel_auxiliary_window_idle_destroy("ibar");
         let cfg = app.state::<AppState>().db.load_settings().menubar;
         let scan = {
             let _guard = lock_hidden_bar();
+            // Re-check generation after acquiring lock so superseded hover/click requests skip scanning.
+            if IBAR_GEN.load(Ordering::SeqCst) != show_gen {
+                return Ok(());
+            }
             hidden_bar::scan_items(true, true)
         };
         if IBAR_GEN.load(Ordering::SeqCst) != show_gen {
@@ -630,9 +641,12 @@ struct AppliedTrayVisual {
     is_template: bool,
     multi_dot: bool,
     title: Option<String>,
+    tooltip: String,
 }
 
 static LAST_TRAY_VISUAL: OnceLock<Mutex<Option<AppliedTrayVisual>>> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static LAST_ACTIVATION_POLICY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[derive(Debug, Clone, Default)]
 pub struct TrayStatusState {
@@ -986,8 +1000,9 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
         load_tray_image(initial_visual.state, &cfg.icon_style, initial_visual.multi_dot)?;
     let show_menu_on_left = cfg.left_click_action == "menu";
 
+    let initial_tooltip = format_tray_tooltip(&initial_snapshot);
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip(format_tray_tooltip(&initial_snapshot))
+        .tooltip(&initial_tooltip)
         .menu(&menu)
         .show_menu_on_left_click(show_menu_on_left);
 
@@ -1015,7 +1030,7 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
                 "popover" => {
                     let handle = app.clone();
                     let rect = app.tray_by_id(TRAY_ID).and_then(|t| t.rect().ok().flatten());
-                    tauri::async_runtime::spawn(async move {
+                    tauri::async_runtime::spawn_blocking(move || {
                         let _ = commands::system::toggle_menubar_window_internal(&handle, rect);
                     });
                 }
@@ -1062,13 +1077,13 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
                 }
                 "palette" => {
                     let handle = app.clone();
-                    tauri::async_runtime::spawn(async move {
+                    tauri::async_runtime::spawn_blocking(move || {
                         let _ = commands::system::toggle_palette_window_internal(&handle);
                     });
                 }
                 "clipboard_popup" => {
                     let handle = app.clone();
-                    tauri::async_runtime::spawn(async move {
+                    tauri::async_runtime::spawn_blocking(move || {
                         let _ = commands::system::toggle_clipboard_window_internal(&handle);
                     });
                 }
@@ -1079,15 +1094,26 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
                     });
                 }
                 "screenshot" => {
-                    let _ = app.emit("doraemon://trigger-action", "screenshot");
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ =
+                            commands::system::open_capture_window_internal(&handle, "screenshot")
+                                .await;
+                    });
                 }
                 "color" => {
-                    let _ = app.emit("doraemon://navigate", "color-picker");
-                    let _ = app.emit("doraemon://trigger-action", "color-picker");
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ =
+                            commands::system::open_capture_window_internal(&handle, "color").await;
+                    });
                 }
                 "ocr" => {
-                    let _ = app.emit("doraemon://navigate", "ocr");
-                    let _ = app.emit("doraemon://trigger-action", "ocr");
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ =
+                            commands::system::open_capture_window_internal(&handle, "ocr").await;
+                    });
                 }
                 "pin" => {
                     let _ = app.emit("doraemon://trigger-action", "pin-clipboard");
@@ -1155,7 +1181,7 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
                     _ => {
                         let handle = app.clone();
                         let anchor: Option<Rect> = Some(rect);
-                        tauri::async_runtime::spawn(async move {
+                        tauri::async_runtime::spawn_blocking(move || {
                             let _ =
                                 commands::system::toggle_menubar_window_internal(&handle, anchor);
                         });
@@ -1172,6 +1198,7 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
             is_template,
             multi_dot: initial_visual.multi_dot,
             title: initial_visual.title.clone(),
+            tooltip: initial_tooltip,
         });
     }
     #[cfg(target_os = "macos")]
@@ -1200,14 +1227,13 @@ pub fn apply_menubar_config(app: &AppHandle, cfg: &MenubarConfig) {
         }
     }
     if !cfg.enabled {
-        if let Some(win) = app.get_webview_window("menubar") {
-            let _ = win.hide();
-        }
+        commands::system::destroy_auxiliary_window_now(app, "menubar");
     } else {
         refresh_tray_title_with_cfg_inner(app, cfg, true);
     }
     if !cfg.hidden_bar_enabled || cfg.hidden_bar_mode == "inline" {
         hide_ibar_window_internal(app);
+        commands::system::destroy_auxiliary_window_now(app, "ibar");
     }
     #[cfg(target_os = "macos")]
     hidden_bar::apply(cfg);
@@ -1222,11 +1248,14 @@ pub fn sync_macos_activation_policy(app: &AppHandle, cfg: &MenubarConfig) {
             .and_then(|w| w.is_visible().ok())
             .unwrap_or(false);
         // Never hide both the menu bar icon and the Dock icon at the same time.
-        let policy = if !cfg.enabled || !cfg.hide_dock_icon || (main_visible && cfg.show_dock_when_main_open) {
-            tauri::ActivationPolicy::Regular
+        let (policy, code) = if !cfg.enabled || !cfg.hide_dock_icon || (main_visible && cfg.show_dock_when_main_open) {
+            (tauri::ActivationPolicy::Regular, 1u8)
         } else {
-            tauri::ActivationPolicy::Accessory
+            (tauri::ActivationPolicy::Accessory, 2u8)
         };
+        if LAST_ACTIVATION_POLICY.swap(code, Ordering::SeqCst) == code {
+            return;
+        }
         let app_clone = app.clone();
         let _ = app.run_on_main_thread(move || {
             let _ = app_clone.set_activation_policy(policy);
@@ -1265,7 +1294,7 @@ fn refresh_tray_title_with_cfg_inner(app: &AppHandle, cfg: &MenubarConfig, force
         return;
     };
 
-    let (need_icon, need_title) = {
+    let (need_icon, need_title, need_tooltip) = {
         let guard = LAST_TRAY_VISUAL
             .get_or_init(|| Mutex::new(None))
             .lock()
@@ -1277,10 +1306,15 @@ fn refresh_tray_title_with_cfg_inner(app: &AppHandle, cfg: &MenubarConfig, force
                     || prev.is_template != target_is_template
                     || prev.multi_dot != visual.multi_dot,
                 force_icon || prev.title != visual.title,
+                force_icon || prev.tooltip != tooltip,
             ),
-            None => (true, true),
+            None => (true, true, true),
         }
     };
+
+    if !need_icon && !need_title && !need_tooltip {
+        return;
+    }
 
     if need_icon {
         if let Ok((img, is_template)) =
@@ -1309,7 +1343,9 @@ fn refresh_tray_title_with_cfg_inner(app: &AppHandle, cfg: &MenubarConfig, force
         }
     }
 
-    let _ = tray.set_tooltip(Some(&tooltip));
+    if need_tooltip {
+        let _ = tray.set_tooltip(Some(&tooltip));
+    }
 
     if let Ok(mut guard) = LAST_TRAY_VISUAL.get_or_init(|| Mutex::new(None)).lock() {
         *guard = Some(AppliedTrayVisual {
@@ -1317,6 +1353,7 @@ fn refresh_tray_title_with_cfg_inner(app: &AppHandle, cfg: &MenubarConfig, force
             is_template: target_is_template,
             multi_dot: visual.multi_dot,
             title: visual.title,
+            tooltip,
         });
     }
 }

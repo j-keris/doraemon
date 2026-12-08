@@ -27,6 +27,7 @@ import type { IBarScanSnapshot, IBarStatusItem } from "@/types/tools";
 type ZoneFilter = "all" | "visible" | "hidden";
 
 // Keep row order fixed across show/hide toggles, refreshes, and tab switches within the session.
+const MAX_SAVED_ROW_ORDER = 256;
 const savedRowOrder: number[] = [];
 
 function applyStableRowOrder(
@@ -68,6 +69,19 @@ function applyStableRowOrder(
       ? { ...item, iconDataUrl: cached.iconDataUrl, isNativeIcon: cached.isNativeIcon }
       : item;
   });
+  if (savedRowOrder.length > MAX_SAVED_ROW_ORDER) {
+    let writeIdx = 0;
+    for (let i = 0; i < savedRowOrder.length; i += 1) {
+      if (present.has(savedRowOrder[i])) {
+        savedRowOrder[writeIdx] = savedRowOrder[i];
+        writeIdx += 1;
+      }
+    }
+    savedRowOrder.length = writeIdx;
+    if (savedRowOrder.length > MAX_SAVED_ROW_ORDER) {
+      savedRowOrder.splice(0, savedRowOrder.length - MAX_SAVED_ROW_ORDER);
+    }
+  }
   const items = merged.sort(
     (a, b) => (rank.get(a.windowId) ?? 0) - (rank.get(b.windowId) ?? 0),
   );
@@ -83,13 +97,12 @@ function isSelfAppItem(item: IBarStatusItem): boolean {
 
 export default function MenubarTool() {
   const native = isTauri();
-  const settings = useAppStore((s) => s.settings);
+  const mb = useAppStore((s) => s.settings.menubar);
   const platformInfo = useAppStore((s) => s.platformInfo);
   const openPermissions = useAppStore((s) => s.openPermissions);
   const sendHandoff = useAppStore((s) => s.sendHandoff);
   const toast = useAppStore((s) => s.toast);
 
-  const mb = settings.menubar;
   const isMac =
     platformInfo?.os === "macos" ||
     (typeof navigator !== "undefined" && navigator.platform.includes("Mac"));

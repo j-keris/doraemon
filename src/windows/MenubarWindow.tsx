@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { Badge, ToastHost, formatBytes, formatRelativeTime } from "@/components/ui";
 import { api, isTauri } from "@/lib/tauri";
+import { registerTauriListeners } from "@/lib/useTauriEvents";
 import { useAppStore } from "@/store/useAppStore";
 import type {
   KeepAwakeStatus,
@@ -66,7 +67,9 @@ function syncBadgeMeta(ov: SyncOverviewStatus): {
 
 export default function MenubarWindow() {
   const toast = useAppStore((s) => s.toast);
-  const settings = useAppStore((s) => s.settings);
+  const shortcuts = useAppStore((s) => s.settings.shortcuts);
+  const selectionEnabled = useAppStore((s) => s.settings.ai.selectionEnabled);
+  const menubarCfg = useAppStore((s) => s.settings.menubar);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const isMac = useAppStore((s) =>
     s.platformInfo?.os ? s.platformInfo.os === "macos" : /Mac/i.test(navigator.platform),
@@ -76,8 +79,12 @@ export default function MenubarWindow() {
   const [folders, setFolders] = useState<SyncFolder[]>([]);
   const [progressMap, setProgressMap] = useState<Record<string, SyncProgressEvent>>({});
   const [syncingAll, setSyncingAll] = useState(false);
+  const capturingRef = useRef(false);
+  const visibleRef = useRef(true);
+  const dirtyRef = useRef(false);
 
   const hidePopover = useCallback(async () => {
+    visibleRef.current = false;
     if (!isTauri()) return;
     await api.closeWindowByLabel("menubar").catch(async () => {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
@@ -113,37 +120,48 @@ export default function MenubarWindow() {
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
-    const unlisteners: Array<() => void> = [];
 
-    const bindEvents = async () => {
-      const { listen } = await import("@tauri-apps/api/event");
-      const bind = async <T,>(name: string, fn: (payload: T) => void) => {
-        const u = await listen<T>(name, (e) => {
-          if (!disposed) fn(e.payload);
-        });
-        if (disposed) u();
-        else unlisteners.push(u);
-      };
-
+    const stopListening = registerTauriListeners(async (bind) => {
       await bind<number>("doraemon://menubar-opened", () => {
+        visibleRef.current = true;
+        dirtyRef.current = false;
         void refreshAll();
       });
+      await bind("doraemon://menubar-closed", () => {
+        visibleRef.current = false;
+      });
       await bind<KeepAwakeStatus>("doraemon://keep-awake-changed", (ka) => {
+        if (!visibleRef.current) {
+          dirtyRef.current = true;
+          return;
+        }
         setStatus((prev) => (prev ? { ...prev, keepAwake: ka } : prev));
       });
       await bind<string | null>("doraemon://pomodoro-tray-changed", (title) => {
+        if (!visibleRef.current) {
+          dirtyRef.current = true;
+          return;
+        }
         setStatus((prev) => (prev ? { ...prev, pomodoroTitle: title } : prev));
       });
       await bind<SyncOverviewStatus>("doraemon://sync-overview-changed", (ov) => {
+        if (!visibleRef.current) {
+          dirtyRef.current = true;
+          return;
+        }
         setStatus((prev) => (prev ? { ...prev, sync: ov } : prev));
         void api
           .listSyncFolders()
           .then((list) => {
-            if (!disposed) setFolders(list);
+            if (!disposed && visibleRef.current) setFolders(list);
           })
           .catch(() => {});
       });
       await bind<SyncProgressEvent>("doraemon://sync-status-changed", (evt) => {
+        if (!visibleRef.current) {
+          dirtyRef.current = true;
+          return;
+        }
         setProgressMap((prev) => {
           const next = { ...prev };
           if (evt.phase === "scanning" || evt.phase === "transferring") {
@@ -154,12 +172,21 @@ export default function MenubarWindow() {
           return next;
         });
       });
-    };
+    });
 
-    void bindEvents();
+    const onFocus = () => {
+      visibleRef.current = true;
+      if (dirtyRef.current) {
+        dirtyRef.current = false;
+        void refreshAll();
+      }
+    };
+    window.addEventListener("focus", onFocus);
+
     return () => {
       disposed = true;
-      for (const u of unlisteners) u();
+      window.removeEventListener("focus", onFocus);
+      stopListening();
     };
   }, [refreshAll]);
 
@@ -170,12 +197,15 @@ export default function MenubarWindow() {
   };
 
   const triggerCapture = async (mode: "screenshot" | "color" | "ocr") => {
-    if (!isTauri()) return;
+    if (!isTauri() || capturingRef.current) return;
+    capturingRef.current = true;
     // Let open_capture_window hide the popover after suppressing main-window focus promotion on macOS.
     try {
       await api.openCaptureWindow(mode);
     } catch (e) {
       toast(`启动失败: ${String(e)}`, "error");
+    } finally {
+      capturingRef.current = false;
     }
   };
 
@@ -328,7 +358,7 @@ export default function MenubarWindow() {
       icon: ClipboardList,
       active: false,
       accent: false,
-      title: `唤起独立剪贴板浮窗 (${settings.shortcuts.clipboard || "⌘⇧V"})`,
+      title: `唤起独立剪贴板浮窗 (${shortcuts.clipboard || "⌘⇧V"})`,
       onClick: async () => {
         await hidePopover();
         await api.toggleClipboardWindow().catch(() => {});
@@ -340,7 +370,7 @@ export default function MenubarWindow() {
       icon: Sparkles,
       active: false,
       accent: true,
-      title: `唤起 AI 划词分析 (${settings.shortcuts.ai_analyze || "⌘⇧E"})`,
+      title: `唤起 AI 划词分析 (${shortcuts.ai_analyze || "⌘⇧E"})`,
       onClick: async () => {
         await hidePopover();
         await api.triggerAiSelectionShortcut().catch(() => {});
@@ -367,17 +397,17 @@ export default function MenubarWindow() {
     },
   ];
 
-  const hiddenBarTag = !settings.menubar.hiddenBarEnabled
+  const hiddenBarTag = !menubarCfg.hiddenBarEnabled
     ? "未开启"
-    : settings.menubar.hiddenBarMode === "inline"
-      ? settings.menubar.hiddenBarCollapsed
+    : menubarCfg.hiddenBarMode === "inline"
+      ? menubarCfg.hiddenBarCollapsed
         ? "已收起"
         : "已展开"
       : "副栏";
 
   return (
     <div className="flex h-screen w-screen flex-col p-1.5 select-none">
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-glass)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-[32px] backdrop-saturate-[160%]">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--border-color)] bg-[var(--bg-glass)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-xl">
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-header-glass)] px-3.5 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
@@ -503,8 +533,8 @@ export default function MenubarWindow() {
                   onClick={() =>
                     void updateSettings({
                       ai: {
-                        ...settings.ai,
-                        selectionEnabled: !settings.ai.selectionEnabled,
+                        ...useAppStore.getState().settings.ai,
+                        selectionEnabled: !selectionEnabled,
                       },
                     })
                   }
@@ -516,7 +546,7 @@ export default function MenubarWindow() {
                   </span>
                   <span
                     className={`inline-flex h-[18px] w-[30px] shrink-0 items-center rounded-full p-0.5 transition-colors ${
-                      settings.ai.selectionEnabled
+                      selectionEnabled
                         ? "justify-end bg-[var(--accent)]"
                         : "justify-start bg-black/15 dark:bg-white/18"
                     }`}
@@ -537,7 +567,7 @@ export default function MenubarWindow() {
                     </span>
                     <span
                       className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                        settings.menubar.hiddenBarEnabled
+                        menubarCfg.hiddenBarEnabled
                           ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
                           : "bg-[var(--bg-chip)] text-[var(--text-muted)]"
                       }`}
@@ -653,7 +683,7 @@ export default function MenubarWindow() {
                   <button
                     type="button"
                     onClick={() => void openMainTool("file-sync")}
-                    className="mt-2 flex w-full cursor-pointer items-center justify-between rounded-lg bg-amber-500/12 px-2.5 py-1.5 text-[11px] font-medium text-amber-800 transition hover:bg-amber-500/18 dark:text-amber-200"
+                    className="mt-2 flex w-full cursor-pointer items-center justify-between rounded-full bg-amber-500/12 px-3 py-1.5 text-[11px] font-medium text-amber-800 transition hover:bg-amber-500/18 dark:text-amber-200"
                   >
                     <span className="flex items-center gap-1.5">
                       <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
@@ -689,7 +719,7 @@ export default function MenubarWindow() {
                   type="button"
                   disabled={!syncOv.enabled || folders.length === 0 || syncingAll}
                   onClick={() => void handleSyncAll()}
-                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-[var(--cta-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] transition hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)] disabled:opacity-40"
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full bg-[var(--cta-bg)] px-3 py-1 text-[11px] font-medium text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] transition hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)] disabled:opacity-40"
                 >
                   <RefreshCw className={`h-3 w-3 ${syncingAll ? "animate-spin" : ""}`} />
                   全部同步
@@ -705,7 +735,7 @@ export default function MenubarWindow() {
                   <button
                     type="button"
                     onClick={() => void openMainTool("file-sync")}
-                    className="mt-2.5 cursor-pointer rounded-lg bg-[var(--cta-bg)] px-3.5 py-1.5 text-[11.5px] font-medium text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] transition hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)]"
+                    className="mt-2.5 cursor-pointer rounded-full bg-[var(--cta-bg)] px-4 py-1.5 text-[11.5px] font-medium text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] transition hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)]"
                   >
                     前往配置 Tailscale 同步
                   </button>

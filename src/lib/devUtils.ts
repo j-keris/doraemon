@@ -1,5 +1,11 @@
 // Pure utilities for Developer & Text Tools (#14-#19, #22)
 
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER_FATAL = new TextDecoder("utf-8", { fatal: true });
+const MAX_TS_ARRAY_SAMPLE = 200;
+const MAX_JSON_PATH_RESULTS = 50_000;
+const MAX_RADIX_INPUT_DIGITS = 50_000;
+
 export type JsonParseResult =
   | { ok: true; value: unknown }
   | { ok: false; error: string; line?: number; column?: number; position?: number };
@@ -172,10 +178,14 @@ export function jsonToTypeScript(value: unknown, rootName = "Root"): string {
     if (freshObjects.length === 0) {
       return "unknown";
     }
+    const sampledObjects =
+      freshObjects.length > MAX_TS_ARRAY_SAMPLE
+        ? freshObjects.slice(0, MAX_TS_ARRAY_SAMPLE)
+        : freshObjects;
     const fieldMap = new Map<string, MergedField>();
-    const total = freshObjects.length;
+    const total = sampledObjects.length;
 
-    for (const obj of freshObjects) {
+    for (const obj of sampledObjects) {
       seen.add(obj);
       for (const [k, v] of Object.entries(obj)) {
         const entry = fieldMap.get(k);
@@ -205,7 +215,7 @@ export function jsonToTypeScript(value: unknown, rootName = "Root"): string {
       lines.push("}");
       return registerInterface(preferredName, lines.join("\n"), forceName);
     } finally {
-      for (const obj of freshObjects) {
+      for (const obj of sampledObjects) {
         seen.delete(obj);
       }
     }
@@ -245,7 +255,15 @@ export function jsonToTypeScript(value: unknown, rootName = "Root"): string {
       if (freshArrays.length > 0) {
         for (const arr of freshArrays) seen.add(arr);
         try {
-          const flatItems = freshArrays.flat();
+          const flatItems: unknown[] = [];
+          for (const arr of freshArrays) {
+            const remaining = MAX_TS_ARRAY_SAMPLE - flatItems.length;
+            if (remaining <= 0) break;
+            const limit = Math.min(arr.length, remaining);
+            for (let i = 0; i < limit; i += 1) {
+              flatItems.push(arr[i]);
+            }
+          }
           const itemHint = toPascalCase(singularize(hint), "Item");
           if (flatItems.length === 0) {
             parts.push("unknown[]");
@@ -417,9 +435,26 @@ export function queryJsonPath(value: unknown, path: string): JsonPathResult {
       if (token.type === "wildcard") {
         isMulti = true;
         if (Array.isArray(node)) {
-          next.push(...node);
+          if (next.length + node.length > MAX_JSON_PATH_RESULTS) {
+            return {
+              ok: false,
+              error: `查询结果超过上限（最多 ${MAX_JSON_PATH_RESULTS.toLocaleString()} 项），请缩小 JSONPath 范围`,
+            };
+          }
+          for (let i = 0; i < node.length; i += 1) {
+            next.push(node[i]);
+          }
         } else if (isPlainObject(node)) {
-          next.push(...Object.values(node));
+          const keys = Object.keys(node);
+          if (next.length + keys.length > MAX_JSON_PATH_RESULTS) {
+            return {
+              ok: false,
+              error: `查询结果超过上限（最多 ${MAX_JSON_PATH_RESULTS.toLocaleString()} 项），请缩小 JSONPath 范围`,
+            };
+          }
+          for (let i = 0; i < keys.length; i += 1) {
+            next.push(node[keys[i]]);
+          }
         }
       } else if (token.type === "index") {
         if (Array.isArray(node)) {
@@ -472,7 +507,7 @@ function binaryToBytes(binary: string): Uint8Array {
 }
 
 export function utf8ToBase64(text: string, urlSafe = false): string {
-  const bytes = new TextEncoder().encode(text);
+  const bytes = UTF8_ENCODER.encode(text);
   const b64 = btoa(bytesToBinary(bytes));
   if (!urlSafe) return b64;
   return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -494,22 +529,17 @@ export function base64ToBytes(b64: string): Uint8Array {
 export function base64ToUtf8(b64: string): string {
   if (!b64.trim()) return "";
   const bytes = base64ToBytes(b64);
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  return UTF8_DECODER_FATAL.decode(bytes);
 }
 
 // --- Unicode Escape / Unescape ---
 
+const UNICODE_ESCAPE_NON_ASCII_RE = /[^\x00-\x7f]/g;
+const UNICODE_ESCAPE_WITH_CTRL_RE = /[^\x20-\x7f]/g;
+
 export function unicodeEscape(text: string, escapeAsciiControl = false): string {
-  let out = "";
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code > 0x7f || (escapeAsciiControl && code < 0x20)) {
-      out += `\\u${code.toString(16).padStart(4, "0")}`;
-    } else {
-      out += text[i];
-    }
-  }
-  return out;
+  const re = escapeAsciiControl ? UNICODE_ESCAPE_WITH_CTRL_RE : UNICODE_ESCAPE_NON_ASCII_RE;
+  return text.replace(re, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 export function unicodeUnescape(text: string): string {
@@ -677,10 +707,9 @@ export async function verifyJwtHs256(
   }
 
   try {
-    const encoder = new TextEncoder();
     const key = await globalThis.crypto.subtle.importKey(
       "raw",
-      encoder.encode(secret),
+      UTF8_ENCODER.encode(secret),
       { name: "HMAC", hash: "SHA-256" },
       false,
       ["verify"],
@@ -688,7 +717,7 @@ export async function verifyJwtHs256(
     const sigBytes = base64ToBytes(decoded.rawParts[2]);
     const sigCopy = new Uint8Array(sigBytes.length);
     sigCopy.set(sigBytes);
-    const data = encoder.encode(`${decoded.rawParts[0]}.${decoded.rawParts[1]}`);
+    const data = UTF8_ENCODER.encode(`${decoded.rawParts[0]}.${decoded.rawParts[1]}`);
     const valid = await globalThis.crypto.subtle.verify("HMAC", key, sigCopy, data);
     return { valid };
   } catch (e) {
@@ -921,11 +950,61 @@ export function generateRandomBase64Key(byteLength = 32, urlSafe = true): string
 
 // --- BigInt Radix Converter (bases 2..36) ---
 
-const RADIX_DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-
 export type RadixConvertResult =
   | { ok: true; value: string; bigint: bigint; negative: boolean; bitLength: number }
   | { ok: false; error: string };
+
+function charCodeToRadixDigit(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48; // 0-9
+  if (code >= 65 && code <= 90) return code - 55; // A-Z
+  if (code >= 97 && code <= 122) return code - 87; // a-z
+  return -1;
+}
+
+const RADIX_CHUNK_SPECS: ReadonlyArray<{ size: number; baseBig: bigint }> = (() => {
+  const specs: { size: number; baseBig: bigint }[] = new Array(37);
+  for (let base = 2; base <= 36; base += 1) {
+    let size = 1;
+    let chunkBaseNum = base;
+    const maxSafeDivBase = Math.floor(Number.MAX_SAFE_INTEGER / base);
+    while (chunkBaseNum <= maxSafeDivBase) {
+      chunkBaseNum *= base;
+      size += 1;
+    }
+    specs[base] = { size, baseBig: BigInt(chunkBaseNum) };
+  }
+  return specs;
+})();
+
+function combineRadixChunks(
+  chunks: number[],
+  start: number,
+  end: number,
+  chunkBase: bigint,
+  powCache: Map<number, bigint>,
+): bigint {
+  const len = end - start;
+  if (len === 0) return 0n;
+  if (len === 1) return BigInt(chunks[start]);
+  if (len <= 16) {
+    let acc = 0n;
+    for (let i = start; i < end; i += 1) {
+      acc = acc * chunkBase + BigInt(chunks[i]);
+    }
+    return acc;
+  }
+  const mid = start + (len >> 1);
+  const rightLen = end - mid;
+  let pow = powCache.get(rightLen);
+  if (pow === undefined) {
+    pow = chunkBase ** BigInt(rightLen);
+    powCache.set(rightLen, pow);
+  }
+  return (
+    combineRadixChunks(chunks, start, mid, chunkBase, powCache) * pow +
+    combineRadixChunks(chunks, mid, end, chunkBase, powCache)
+  );
+}
 
 export function parseRadixBigInt(
   input: string,
@@ -954,19 +1033,48 @@ export function parseRadixBigInt(
   if (!s) {
     return { ok: false, error: "前缀后缺少有效数字" };
   }
+  if (s.length > MAX_RADIX_INPUT_DIGITS) {
+    return {
+      ok: false,
+      error: `输入长度超过上限（最多 ${MAX_RADIX_INPUT_DIGITS.toLocaleString()} 位数字）`,
+    };
+  }
 
-  const baseBig = BigInt(fromBase);
-  const upper = s.toUpperCase();
-  let acc = 0n;
-  for (let i = 0; i < upper.length; i += 1) {
-    const digit = RADIX_DIGITS.indexOf(upper[i]);
-    if (digit === -1 || digit >= fromBase) {
-      return {
-        ok: false,
-        error: `字符 '${s[i]}' 不是有效的 ${fromBase} 进制数字`,
-      };
+  const { size: chunkSize, baseBig: chunkBaseBig } = RADIX_CHUNK_SPECS[fromBase];
+  const fullChunks: number[] = [];
+  let tailVal = 0;
+  let tailLen = 0;
+
+  let i = 0;
+  const len = s.length;
+  while (i < len) {
+    const end = Math.min(i + chunkSize, len);
+    let chunkVal = 0;
+    for (let j = i; j < end; j += 1) {
+      const digit = charCodeToRadixDigit(s.charCodeAt(j));
+      if (digit === -1 || digit >= fromBase) {
+        return {
+          ok: false,
+          error: `字符 '${s[j]}' 不是有效的 ${fromBase} 进制数字`,
+        };
+      }
+      chunkVal = chunkVal * fromBase + digit;
     }
-    acc = acc * baseBig + BigInt(digit);
+    if (end - i === chunkSize) {
+      fullChunks.push(chunkVal);
+    } else {
+      tailVal = chunkVal;
+      tailLen = end - i;
+    }
+    i = end;
+  }
+
+  let acc =
+    fullChunks.length > 0
+      ? combineRadixChunks(fullChunks, 0, fullChunks.length, chunkBaseBig, new Map())
+      : 0n;
+  if (tailLen > 0) {
+    acc = acc * BigInt(fromBase) ** BigInt(tailLen) + BigInt(tailVal);
   }
 
   const value = negative && acc !== 0n ? -acc : acc;
@@ -1005,7 +1113,8 @@ export function groupRadixString(value: string, groupSize: number, sep = " "): s
   const body = neg ? value.slice(1) : value;
   const parts: string[] = [];
   for (let i = body.length; i > 0; i -= groupSize) {
-    parts.unshift(body.slice(Math.max(0, i - groupSize), i));
+    parts.push(body.slice(Math.max(0, i - groupSize), i));
   }
+  parts.reverse();
   return (neg ? "-" : "") + parts.join(sep);
 }

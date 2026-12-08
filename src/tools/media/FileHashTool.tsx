@@ -38,6 +38,7 @@ const ALGORITHMS: { key: keyof Pick<FileHashResult, "md5" | "sha1" | "sha256" | 
 ];
 
 const GROUP_TONES: Array<"green" | "blue" | "amber" | "red"> = ["green", "blue", "amber", "red"];
+const UTF8_ENCODER = new TextEncoder();
 
 function bufferToHex(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
@@ -93,6 +94,7 @@ export default function FileHashTool() {
   const [computingText, setComputingText] = useState(false);
 
   const normalizedExpected = expected.trim().toLowerCase();
+  const textByteLength = useMemo(() => UTF8_ENCODER.encode(textInput).length, [textInput]);
 
   // Live text hashing
   useEffect(() => {
@@ -111,7 +113,7 @@ export default function FileHashTool() {
             const res = await api.computeTextHashes(textInput);
             if (!cancelled) setTextResult(res);
           } else {
-            const encoded = new TextEncoder().encode(textInput);
+            const encoded = UTF8_ENCODER.encode(textInput);
             const buf = encoded.buffer.slice(
               encoded.byteOffset,
               encoded.byteOffset + encoded.byteLength,
@@ -421,7 +423,7 @@ export default function FileHashTool() {
                 bodyClassName="flex flex-1 min-h-0 flex-col"
                 extra={
                   <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
-                    <span>{formatBytes(new TextEncoder().encode(textInput).length)}</span>
+                    <span>{formatBytes(textByteLength)}</span>
                     {textInput && (
                       <Button size="xs" variant="ghost" onClick={() => setTextInput("")}>
                         清空
@@ -600,7 +602,7 @@ export default function FileHashTool() {
                                     prev.filter((r) => r.label !== item.label),
                                   )
                                 }
-                                className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-500"
+                                className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-500"
                               >
                                 <X className="h-3.5 w-3.5" />
                               </button>

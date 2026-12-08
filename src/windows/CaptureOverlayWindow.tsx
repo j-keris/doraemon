@@ -31,7 +31,9 @@ import {
   Undo2,
   X,
 } from "lucide-react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { api, copyImageDataUrl, copyText, isTauri, pickSavePath } from "@/lib/tauri";
+import { registerTauriListeners } from "@/lib/useTauriEvents";
 import type { CaptureRect, CaptureSnapshot, DetectedWindow, ToolId } from "@/types/tools";
 import {
   DEVOO_ANNOTATION_COLORS,
@@ -41,6 +43,7 @@ import {
   WHEEL_GESTURE_GAP_MS,
   annotationAt,
   annotationBounds,
+  canvasToPngDataUrlAsync,
   clearCanvasSurface,
   constrainShape,
   drawAnnotation,
@@ -54,6 +57,7 @@ import {
   nudgeSelectionRect,
   rectFromDrag,
   regionHandleAt,
+  releaseAnnotationScratchCanvases,
   renderCommittedLayer,
   textBounds,
   textFont,
@@ -62,7 +66,7 @@ import {
   type Point,
   type Rect,
   type ResizeHandle,
-} from "@/tools/system/AnnotationCanvas";
+} from "@/lib/annotationEngine";
 
 const HANDLES: readonly ResizeHandle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
 const HANDLE_CURSORS: Record<ResizeHandle, string> = {
@@ -86,8 +90,8 @@ const MIN_SELECTION = 4;
 const DRAG_THRESHOLD = 3;
 const HANDLE_TOLERANCE = 6;
 const TOOLBAR_GAP = 8;
-const ELEMENT_CACHE_LIMIT = 120;
-const AX_DEBOUNCE_MS = 45;
+const ELEMENT_CACHE_LIMIT = 400;
+const AX_DEBOUNCE_MS = 75;
 const WHEEL_STEP = 60;
 const ARROW_KEYS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
 const LAST_REGION_KEY_PREFIX = "doraemon.capture.lastRegion.";
@@ -177,22 +181,42 @@ function rgbToHsl({ r, g, b }: PixelColor): string {
   return `hsl(${Math.round(h * 360)}, ${Math.round(s * 100)}%, ${Math.round(l * 100)}%)`;
 }
 
-function samplePixel(
-  data: ImageData | null,
+let pixelSampleCanvas: HTMLCanvasElement | null = null;
+let pixelSampleCtx: CanvasRenderingContext2D | null = null;
+
+/**
+ * Reads a single pixel from the GPU-backed frame canvas without allocating or reading back
+ * a full-screen ImageData buffer (4 bytes vs ~60 MB on 5K Retina displays).
+ */
+function sampleFramePixel(
+  frame: HTMLCanvasElement | null,
   viewport: { w: number; h: number },
   pt: Point,
 ): { color: PixelColor; px: number; py: number } | null {
-  if (!data || data.width <= 0 || data.height <= 0 || viewport.w <= 0 || viewport.h <= 0) {
+  if (!frame || frame.width <= 0 || frame.height <= 0 || viewport.w <= 0 || viewport.h <= 0) {
     return null;
   }
-  const px = Math.min(data.width - 1, Math.max(0, Math.floor((pt.x * data.width) / viewport.w)));
-  const py = Math.min(data.height - 1, Math.max(0, Math.floor((pt.y * data.height) / viewport.h)));
-  const idx = (py * data.width + px) * 4;
-  return {
-    color: { r: data.data[idx], g: data.data[idx + 1], b: data.data[idx + 2] },
-    px,
-    py,
-  };
+  const px = Math.min(frame.width - 1, Math.max(0, Math.floor((pt.x * frame.width) / viewport.w)));
+  const py = Math.min(frame.height - 1, Math.max(0, Math.floor((pt.y * frame.height) / viewport.h)));
+  try {
+    if (!pixelSampleCanvas) {
+      pixelSampleCanvas = document.createElement("canvas");
+      pixelSampleCanvas.width = 1;
+      pixelSampleCanvas.height = 1;
+      pixelSampleCtx = pixelSampleCanvas.getContext("2d", { willReadFrequently: true });
+    }
+    if (!pixelSampleCtx) return null;
+    pixelSampleCtx.clearRect(0, 0, 1, 1);
+    pixelSampleCtx.drawImage(frame, px, py, 1, 1, 0, 0, 1, 1);
+    const d = pixelSampleCtx.getImageData(0, 0, 1, 1).data;
+    return {
+      color: { r: d[0], g: d[1], b: d[2] },
+      px,
+      py,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function sameRectApprox(a: Rect, b: Rect, tol = 2): boolean {
@@ -411,9 +435,11 @@ function makeBrowserDemoSnapshot(displayLabel: string): CaptureSnapshot {
   ctx.fillText("SECRET_KEY=sk-blur-demo-94f281a", win2.x + 18, win2.y + 96);
   ctx.fillText("✓ capture overlay pool ready", win2.x + 18, win2.y + 126);
 
+  const dataUrl = c.toDataURL("image/png");
+  clearCanvasSurface(c);
   return {
     id: `demo-${Date.now()}`,
-    dataUrl: c.toDataURL("image/png"),
+    dataUrl,
     width: w,
     height: h,
     path: "",
@@ -538,13 +564,12 @@ const MagnifierTracker = memo(
       active: boolean;
       colorMode: boolean;
       frame: HTMLCanvasElement | null;
-      frameData: ImageData | null;
       frameVersion: number;
       viewport: { w: number; h: number };
       scaleFactor: number;
     }
   >(function MagnifierTracker(
-    { active, colorMode, frame, frameData, frameVersion, viewport, scaleFactor },
+    { active, colorMode, frame, frameVersion, viewport, scaleFactor },
     ref,
   ) {
     const [point, setPoint] = useState<Point | null>(null);
@@ -578,6 +603,7 @@ const MagnifierTracker = memo(
     useEffect(() => {
       return () => {
         if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+        clearCanvasSurface(canvasRef.current);
       };
     }, []);
 
@@ -617,9 +643,9 @@ const MagnifierTracker = memo(
       ctx.strokeRect(center + 0.5, center + 0.5, MAG_ZOOM - 1, MAG_ZOOM - 1);
     }, [active, effectivePoint, frame, frameVersion, fx, fy]);
 
-    if (!active || !effectivePoint || !frame || !frameData) return null;
+    if (!active || !effectivePoint || !frame || frame.width === 0 || frame.height === 0) return null;
 
-    const sampled = samplePixel(frameData, viewport, effectivePoint);
+    const sampled = sampleFramePixel(frame, viewport, effectivePoint);
     const hex = sampled ? rgbToHex(sampled.color) : "—";
     const width = MAG_VIEW + 2;
     const height = colorMode ? MAG_VIEW + 86 : MAG_VIEW + 58;
@@ -636,8 +662,12 @@ const MagnifierTracker = memo(
 
     return (
       <div
-        className="pointer-events-none fixed z-30 overflow-hidden rounded-xl border border-white/10 bg-[#181818]/95 text-white/90 shadow-[0_16px_40px_-8px_rgba(0,0,0,0.68)] backdrop-blur-xl"
-        style={{ left, top, width }}
+        className="pointer-events-none fixed top-0 left-0 z-30 overflow-hidden rounded-xl border border-white/10 bg-[#181818]/96 text-white/90 shadow-[0_12px_28px_-6px_rgba(0,0,0,0.62)]"
+        style={{
+          width,
+          transform: `translate3d(${left}px, ${top}px, 0)`,
+          willChange: "transform",
+        }}
       >
         <canvas ref={canvasRef} style={{ width: MAG_VIEW, height: MAG_VIEW, display: "block" }} />
         <div className="flex flex-col gap-0.5 border-t border-white/10 px-2 py-1.5 font-mono text-[11px] leading-[1.35] tabular-nums">
@@ -701,7 +731,6 @@ export default function CaptureOverlayWindow({
   const annCanvasRef = useRef<HTMLCanvasElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const magnifierRef = useRef<MagnifierTrackerHandle>(null);
-  const frameDataRef = useRef<ImageData | null>(null);
   const textAreaRef = useRef<HTMLTextAreaElement>(null);
 
   const pointerRef = useRef<Point | null>(null);
@@ -709,6 +738,8 @@ export default function CaptureOverlayWindow({
   const axTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoverRafRef = useRef<number | null>(null);
   const pendingHoverPtRef = useRef<Point | null>(null);
+  const dragRafRef = useRef<number | null>(null);
+  const pendingDragRef = useRef<{ pt: Point; shiftKey: boolean; strokePts: Point[] } | null>(null);
   const axSeqRef = useRef(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wheelAccumRef = useRef(0);
@@ -716,7 +747,8 @@ export default function CaptureOverlayWindow({
   const snapshotIdRef = useRef<string>("");
 
   const [snapshot, setSnapshot] = useState<CaptureSnapshot | null>(null);
-  const [frameReadyUrl, setFrameReadyUrl] = useState("");
+  const [frameReadyId, setFrameReadyId] = useState("");
+  const [forceVisible, setForceVisible] = useState(false);
   const [frameVersion, setFrameVersion] = useState(0);
   const [activeMode, setActiveMode] = useState(mode);
   const [activeDisplay, setActiveDisplay] = useState(true);
@@ -739,7 +771,23 @@ export default function CaptureOverlayWindow({
   const [undoStack, setUndoStack] = useState<Annotation[][]>([]);
   const [redoStack, setRedoStack] = useState<Annotation[][]>([]);
   const [draft, setDraft] = useState<Annotation | null>(null);
+  const [movingAnn, setMovingAnn] = useState<Annotation | null>(null);
   const [editing, setEditing] = useState<EditingText | null>(null);
+
+  const hoverSnapRef = useRef(hoverSnap);
+  hoverSnapRef.current = hoverSnap;
+  const dragRef = useRef(drag);
+  dragRef.current = drag;
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const activeModeRef = useRef(activeMode);
+  activeModeRef.current = activeMode;
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
+  const updateHoverSnapRef = useRef<(pt: Point) => void>(() => {});
+  const syncCursorRef = useRef<(pt: Point) => void>(() => {});
 
   const flashStatus = useCallback((msg: string, durationMs = 1500) => {
     setStatusText(msg);
@@ -765,9 +813,18 @@ export default function CaptureOverlayWindow({
     }
   }, []);
 
+  const cancelDragRaf = useCallback(() => {
+    if (dragRafRef.current !== null) {
+      cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
+    pendingDragRef.current = null;
+  }, []);
+
   const clearSelectionAndAnnotations = useCallback(
     (clearCache = false) => {
       clearPendingAx();
+      cancelDragRaf();
       setSelection(null);
       setHoverSnap(null);
       setDrag(null);
@@ -777,6 +834,7 @@ export default function CaptureOverlayWindow({
       setUndoStack([]);
       setRedoStack([]);
       setDraft(null);
+      setMovingAnn(null);
       setEditing(null);
       setOverToolbar(false);
       setBusy(false);
@@ -784,14 +842,14 @@ export default function CaptureOverlayWindow({
       wheelGestureRef.current = { lastTs: 0, stepped: false };
       if (clearCache) elementCacheRef.current.clear();
     },
-    [clearPendingAx],
+    [cancelDragRaf, clearPendingAx],
   );
 
   const releaseCanvases = useCallback(() => {
-    frameDataRef.current = null;
     clearCanvasSurface(frameCanvasRef.current);
     clearCanvasSurface(committedCanvasRef.current);
     clearCanvasSurface(annCanvasRef.current);
+    releaseAnnotationScratchCanvases();
   }, []);
 
   const closeOverlay = useCallback(
@@ -823,11 +881,12 @@ export default function CaptureOverlayWindow({
     return () => {
       clearPendingAx();
       cancelHoverRaf();
+      cancelDragRaf();
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       releaseCanvases();
       committedCanvasRef.current = null;
     };
-  }, [cancelHoverRaf, clearPendingAx, releaseCanvases]);
+  }, [cancelDragRaf, cancelHoverRaf, clearPendingAx, releaseCanvases]);
 
   useEffect(() => {
     const onResize = () => setViewport({ w: window.innerWidth, h: window.innerHeight });
@@ -848,7 +907,17 @@ export default function CaptureOverlayWindow({
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === "Alt") setAltPressed(false);
     };
-    const onBlur = () => setAltPressed(false);
+    const onBlur = () => {
+      setAltPressed(false);
+      if (!selectionRef.current && !dragRef.current) {
+        cancelHoverRaf();
+        clearPendingAx();
+        setActiveDisplay(false);
+        pointerRef.current = null;
+        magnifierRef.current?.updatePoint(null);
+        setHoverSnap(null);
+      }
+    };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", onBlur);
@@ -857,37 +926,69 @@ export default function CaptureOverlayWindow({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, []);
+  }, [cancelHoverRaf, clearPendingAx]);
 
   // Multi-display & pooled overlay lifecycle
   useEffect(() => {
     let disposed = false;
-    const unlisteners: Array<() => void> = [];
 
     const applyIncomingSnapshot = (snap: CaptureSnapshot) => {
       if (disposed) return;
       if (snap.displayLabel && resolvedLabel && snap.displayLabel !== resolvedLabel) return;
+      if (snap.id && snapshotIdRef.current === snap.id) return;
       snapshotIdRef.current = snap.id;
       clearSelectionAndAnnotations(true);
       setAltPressed(false);
       setStatusText(null);
-      pointerRef.current = null;
-      magnifierRef.current?.updatePoint(null);
-      setActiveDisplay(document.hasFocus() || !isTauri());
-      setSnapshot(snap);
-      const vw = snap.displayWidth || window.innerWidth;
-      const vh = snap.displayHeight || window.innerHeight;
-      setLastRegion(loadLastRegion(resolvedLabel, vw, vh));
-      if (
+      setForceVisible(false);
+      setFrameReadyId("");
+
+      const nextMode =
         snap.mode === "screenshot" ||
         snap.mode === "color" ||
         snap.mode === "ocr" ||
         snap.mode === "qr"
-      ) {
-        setActiveMode(snap.mode);
+          ? snap.mode
+          : mode;
+      setActiveMode(nextMode);
+
+      const vw = window.innerWidth || snap.displayWidth || 0;
+      const vh = window.innerHeight || snap.displayHeight || 0;
+      if (vw > 0 && vh > 0) {
+        setViewport((prev) => (prev.w === vw && prev.h === vh ? prev : { w: vw, h: vh }));
       }
+
+      const hasInitialCursor =
+        typeof snap.initialCursorX === "number" &&
+        Number.isFinite(snap.initialCursorX) &&
+        typeof snap.initialCursorY === "number" &&
+        Number.isFinite(snap.initialCursorY);
+      if (hasInitialCursor && vw > 0 && vh > 0) {
+        const initPt: Point = {
+          x: Math.max(0, Math.min(vw, snap.initialCursorX as number)),
+          y: Math.max(0, Math.min(vh, snap.initialCursorY as number)),
+        };
+        pointerRef.current = initPt;
+        setActiveDisplay(true);
+        magnifierRef.current?.updatePoint(initPt);
+        if (nextMode !== "color") {
+          const win = findTopWindowAt(snap.windows ?? [], initPt);
+          const candidates = mergeSnapCandidates(initPt, [], win, vw, vh);
+          if (candidates.length > 0) {
+            setHoverSnap({ windowId: win?.id ?? 0, candidates, level: 0 });
+          }
+        }
+      } else {
+        pointerRef.current = null;
+        magnifierRef.current?.updatePoint(null);
+        setActiveDisplay(document.hasFocus() || !isTauri());
+      }
+
+      setSnapshot(snap);
+      setLastRegion(loadLastRegion(resolvedLabel, vw, vh));
     };
 
+    let stopListening: (() => void) | null = null;
     if (isTauri()) {
       void api
         .getCaptureSnapshot(resolvedLabel)
@@ -896,36 +997,73 @@ export default function CaptureOverlayWindow({
         })
         .catch(() => {});
 
-      void import("@tauri-apps/api/event")
-        .then(async ({ listen }) => {
-          const bind = async <T,>(ev: string, fn: (p: T) => void) => {
-            const u = await listen<T>(ev, (e) => {
-              if (!disposed) fn(e.payload);
-            });
-            if (disposed) u();
-            else unlisteners.push(u);
+      stopListening = registerTauriListeners(async (bind) => {
+        await bind<CaptureSnapshot>("doraemon://capture-ready", (p) => {
+          if (p) applyIncomingSnapshot(p);
+        });
+        await bind("doraemon://capture-cleared", () => {
+          snapshotIdRef.current = "";
+          clearSelectionAndAnnotations(true);
+          pointerRef.current = null;
+          magnifierRef.current?.updatePoint(null);
+          setStatusText(null);
+          setForceVisible(false);
+          setFrameReadyId("");
+          setSnapshot(null);
+          releaseCanvases();
+        });
+        await bind("doraemon://capture-force-reveal", () => {
+          setForceVisible(true);
+          if (!snapshotIdRef.current) {
+            void api
+              .getCaptureSnapshot(resolvedLabel)
+              .then((snap) => {
+                if (snap) applyIncomingSnapshot(snap);
+              })
+              .catch(() => {});
+          }
+        });
+        await bind<{ x?: number; y?: number }>("doraemon://capture-cursor-move", (p) => {
+          if (
+            !p ||
+            typeof p.x !== "number" ||
+            typeof p.y !== "number" ||
+            !snapshotRef.current ||
+            dragRef.current ||
+            selectionRef.current
+          ) {
+            return;
+          }
+          const vp = viewportRef.current;
+          if (vp.w <= 0 || vp.h <= 0) return;
+          const pt: Point = {
+            x: Math.max(0, Math.min(vp.w, p.x)),
+            y: Math.max(0, Math.min(vp.h, p.y)),
           };
-          await bind<CaptureSnapshot>("doraemon://capture-ready", (p) => {
-            if (p) applyIncomingSnapshot(p);
-          });
-          await bind("doraemon://capture-cleared", () => {
-            snapshotIdRef.current = "";
-            clearSelectionAndAnnotations(true);
+          setActiveDisplay(true);
+          pointerRef.current = pt;
+          magnifierRef.current?.updatePoint(pt);
+          if (activeModeRef.current === "color") return;
+          syncCursorRef.current(pt);
+          updateHoverSnapRef.current(pt);
+        });
+        await bind("doraemon://capture-cursor-leave", () => {
+          cancelHoverRaf();
+          if (!selectionRef.current && !dragRef.current) {
+            clearPendingAx();
+            setActiveDisplay(false);
             pointerRef.current = null;
             magnifierRef.current?.updatePoint(null);
-            setStatusText(null);
-            setFrameReadyUrl("");
-            setSnapshot(null);
-            releaseCanvases();
-          });
-          await bind<{ label?: string }>("doraemon://capture-selection-started", (p) => {
-            if (p?.label && p.label !== resolvedLabel) {
-              clearSelectionAndAnnotations(false);
-              setActiveDisplay(false);
-            }
-          });
-        })
-        .catch(() => {});
+            setHoverSnap(null);
+          }
+        });
+        await bind<{ label?: string }>("doraemon://capture-selection-started", (p) => {
+          if (p?.label && p.label !== resolvedLabel) {
+            clearSelectionAndAnnotations(false);
+            setActiveDisplay(false);
+          }
+        });
+      });
     } else {
       const demo = makeBrowserDemoSnapshot(resolvedLabel);
       snapshotIdRef.current = demo.id;
@@ -936,46 +1074,59 @@ export default function CaptureOverlayWindow({
 
     return () => {
       disposed = true;
-      for (const fn of unlisteners) fn();
+      stopListening?.();
     };
-  }, [clearSelectionAndAnnotations, mode, releaseCanvases, resolvedLabel]);
+  }, [cancelHoverRaf, clearPendingAx, clearSelectionAndAnnotations, mode, releaseCanvases, resolvedLabel]);
 
-  // Draw snapshot into backing frame canvas before revealing overlay to prevent a black flash.
+  const snapshotSrc = useMemo(() => {
+    if (!snapshot) return "";
+    if (snapshot.dataUrl) return snapshot.dataUrl;
+    if (snapshot.path && isTauri()) return convertFileSrc(snapshot.path);
+    return "";
+  }, [snapshot]);
+
+  // Draw snapshot into GPU-backed frame canvas before revealing overlay to prevent a black flash.
   useEffect(() => {
-    const dataUrl = snapshot?.dataUrl;
-    if (!dataUrl) {
-      frameDataRef.current = null;
-      setFrameReadyUrl("");
+    const snapId = snapshot?.id ?? "";
+    if (!snapId || !snapshotSrc) {
+      setFrameReadyId("");
       clearCanvasSurface(frameCanvasRef.current);
       return;
     }
     let cancelled = false;
     const img = new Image();
-    img.onload = () => {
+    if (!snapshotSrc.startsWith("data:")) {
+      img.crossOrigin = "anonymous";
+    }
+    const commitLoadedImage = () => {
       if (cancelled) return;
       const canvas = frameCanvasRef.current;
       if (!canvas) return;
       canvas.width = img.naturalWidth;
       canvas.height = img.naturalHeight;
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const ctx = canvas.getContext("2d");
       if (!ctx) return;
       ctx.drawImage(img, 0, 0);
-      try {
-        frameDataRef.current = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      } catch {
-        frameDataRef.current = null;
-      }
-      setFrameReadyUrl(dataUrl);
+      setFrameReadyId(snapId);
       setFrameVersion((v) => v + 1);
     };
-    img.onerror = () => {
-      if (!cancelled) setFrameReadyUrl(dataUrl);
+    img.onload = () => {
+      if (cancelled) return;
+      if (typeof img.decode === "function") {
+        void img.decode().catch(() => {}).finally(commitLoadedImage);
+      } else {
+        commitLoadedImage();
+      }
     };
-    img.src = dataUrl;
+    img.onerror = () => {
+      console.warn("[capture] failed to load snapshot image:", snapshotSrc);
+      if (!cancelled) setFrameReadyId(snapId);
+    };
+    img.src = snapshotSrc;
     return () => {
       cancelled = true;
     };
-  }, [snapshot?.dataUrl]);
+  }, [snapshot?.id, snapshotSrc]);
 
   // Update window + debounced AX element auto-snap candidates when hovering before selection
   const updateHoverSnap = useCallback(
@@ -1021,7 +1172,7 @@ export default function CaptureOverlayWindow({
         return;
       }
 
-      const cacheKey = `${win.pid}:${Math.round(pt.x / 4)}:${Math.round(pt.y / 4)}`;
+      const cacheKey = `${win.pid}:${Math.round(pt.x / 8)}:${Math.round(pt.y / 8)}`;
       const cached = elementCacheRef.current.get(cacheKey);
       if (cached) {
         clearPendingAx();
@@ -1029,7 +1180,13 @@ export default function CaptureOverlayWindow({
         return;
       }
 
-      applyCandidates([]);
+      // Avoid flashing back to the full window rect if the pointer is still inside the current
+      // hovered candidate of the same window while the debounced AX query settles.
+      const curHover = hoverSnapRef.current;
+      const curRect = curHover && curHover.windowId === winId ? curHover.candidates[curHover.level] : null;
+      if (!curRect || !rectContains(curRect, pt)) {
+        applyCandidates([]);
+      }
 
       if (!isTauri()) {
         const demoRects = mockDemoElements(win, pt);
@@ -1074,6 +1231,7 @@ export default function CaptureOverlayWindow({
     },
     [activeMode, altPressed, clearPendingAx, drag, selection, snapshot, viewport.h, viewport.w],
   );
+  updateHoverSnapRef.current = updateHoverSnap;
 
   useEffect(() => {
     if (altPressed || selection || drag || activeMode === "color") {
@@ -1084,16 +1242,25 @@ export default function CaptureOverlayWindow({
     }
   }, [activeMode, altPressed, clearPendingAx, drag, selection, snapshot, updateHoverSnap]);
 
-  // Visible committed annotations (hides the text item currently being re-edited)
+  // Visible committed annotations (hides the text item being re-edited or annotation being dragged)
+  const hiddenAnnId = editing?.id ?? movingAnn?.id ?? null;
   const visibleAnnotations = useMemo(
-    () => (editing?.id ? annotations.filter((a) => a.id !== editing.id) : annotations),
-    [annotations, editing?.id],
+    () => (hiddenAnnId ? annotations.filter((a) => a.id !== hiddenAnnId) : annotations),
+    [annotations, hiddenAnnId],
   );
 
-  // Offscreen committed annotation cache
+  // Offscreen committed annotation cache (allocated lazily only when annotations exist)
   useEffect(() => {
     const frame = frameCanvasRef.current;
-    if (!frame || !frame.width || !frame.height || !snapshot || viewport.w <= 0 || viewport.h <= 0) {
+    if (
+      !frame ||
+      !frame.width ||
+      !frame.height ||
+      !snapshot ||
+      viewport.w <= 0 ||
+      viewport.h <= 0 ||
+      visibleAnnotations.length === 0
+    ) {
       clearCanvasSurface(committedCanvasRef.current);
       return;
     }
@@ -1117,11 +1284,21 @@ export default function CaptureOverlayWindow({
     );
   }, [frameVersion, snapshot, viewport.h, viewport.w, visibleAnnotations]);
 
-  // Fast composite of display annotation layer
+  // Fast composite of display annotation layer (allocated lazily only when needed)
+  const liveAnnotation = draft ?? movingAnn;
   useEffect(() => {
     const annCanvas = annCanvasRef.current;
     const frame = frameCanvasRef.current;
-    if (!annCanvas || !frame || !frame.width || !snapshot || viewport.w <= 0 || viewport.h <= 0) {
+    if (
+      !annCanvas ||
+      !frame ||
+      !frame.width ||
+      !snapshot ||
+      viewport.w <= 0 ||
+      viewport.h <= 0 ||
+      !selection ||
+      (visibleAnnotations.length === 0 && !liveAnnotation)
+    ) {
       clearCanvasSurface(annCanvasRef.current);
       return;
     }
@@ -1136,7 +1313,6 @@ export default function CaptureOverlayWindow({
     if (!ctx) return;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, tw, th);
-    if (!selection || (visibleAnnotations.length === 0 && !draft)) return;
 
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -1161,11 +1337,19 @@ export default function CaptureOverlayWindow({
       );
     }
 
-    if (draft) {
-      drawAnnotation(ctx, draft, frame, 1, frame.width / viewport.w, frame.height / viewport.h);
+    if (liveAnnotation) {
+      drawAnnotation(
+        ctx,
+        liveAnnotation,
+        frame,
+        1,
+        frame.width / viewport.w,
+        frame.height / viewport.h,
+        true,
+      );
     }
     ctx.restore();
-  }, [draft, frameVersion, selection, snapshot, viewport.h, viewport.w, visibleAnnotations]);
+  }, [frameVersion, liveAnnotation, selection, snapshot, viewport.h, viewport.w, visibleAnnotations]);
 
   useEffect(() => {
     if (editing) requestAnimationFrame(() => textAreaRef.current?.focus());
@@ -1261,8 +1445,11 @@ export default function CaptureOverlayWindow({
     setSelectedAnnId(null);
   }, [annotations, redoStack]);
 
-  const cropSelectionDataUrl = useCallback(
-    (rect: Rect, list: Annotation[]): { dataUrl: string; width: number; height: number } | null => {
+  const cropSelectionDataUrlAsync = useCallback(
+    async (
+      rect: Rect,
+      list: Annotation[],
+    ): Promise<{ dataUrl: string; width: number; height: number } | null> => {
       const frame = frameCanvasRef.current;
       if (!frame || !frame.width || !frame.height || viewport.w <= 0 || viewport.h <= 0) return null;
       const rx = frame.width / viewport.w;
@@ -1275,16 +1462,21 @@ export default function CaptureOverlayWindow({
       const out = document.createElement("canvas");
       out.width = sw;
       out.height = sh;
-      const ctx = out.getContext("2d");
-      if (!ctx) return null;
-      ctx.drawImage(frame, sx, sy, sw, sh, 0, 0, sw, sh);
-      if (list.length > 0) {
-        ctx.save();
-        ctx.setTransform(rx, 0, 0, ry, -rect.x * rx, -rect.y * ry);
-        drawAnnotations(ctx, list, frame, 1, rx, ry);
-        ctx.restore();
+      try {
+        const ctx = out.getContext("2d");
+        if (!ctx) return null;
+        ctx.drawImage(frame, sx, sy, sw, sh, 0, 0, sw, sh);
+        if (list.length > 0) {
+          ctx.save();
+          ctx.setTransform(rx, 0, 0, ry, -rect.x * rx, -rect.y * ry);
+          drawAnnotations(ctx, list, frame, 1, rx, ry);
+          ctx.restore();
+        }
+        const dataUrl = await canvasToPngDataUrlAsync(out);
+        return { dataUrl, width: sw, height: sh };
+      } finally {
+        clearCanvasSurface(out);
       }
-      return { dataUrl: out.toDataURL("image/png"), width: sw, height: sh };
     },
     [viewport.h, viewport.w],
   );
@@ -1305,12 +1497,15 @@ export default function CaptureOverlayWindow({
       const rect = rectOverride ?? selection;
       if (!rect || rect.w < MIN_SELECTION || rect.h < MIN_SELECTION || busy) return;
       const list = commitEditing();
-      const cropped = cropSelectionDataUrl(rect, list);
-      if (!cropped) return;
       saveLastRegion(resolvedLabel, rect);
       setLastRegion(rect);
       setBusy(true);
       try {
+        const cropped = await cropSelectionDataUrlAsync(rect, list);
+        if (!cropped) {
+          setBusy(false);
+          return;
+        }
         if (action === "copy") {
           await copyImageDataUrl(cropped.dataUrl);
           if (!isTauri()) {
@@ -1321,17 +1516,31 @@ export default function CaptureOverlayWindow({
           await closeOverlay(true);
         } else if (action === "save") {
           if (isTauri()) {
-            const path = await pickSavePath({
-              title: "保存截图",
-              defaultPath: `doraemon-${Date.now()}.png`,
-              filters: [{ name: "PNG 图片", extensions: ["png"] }],
-            });
-            if (!path) {
-              setBusy(false);
-              return;
+            let suspended = false;
+            try {
+              // Temporarily hide Level-1000 capture overlays so macOS NSSavePanel is never trapped behind them.
+              await api.setCaptureWindowsSuspended(true);
+              suspended = true;
+              const path = await pickSavePath({
+                title: "保存截图",
+                defaultPath: `doraemon-${Date.now()}.png`,
+                filters: [{ name: "PNG 图片", extensions: ["png"] }],
+              });
+              if (!path) {
+                await api.setCaptureWindowsSuspended(false).catch(() => {});
+                suspended = false;
+                setBusy(false);
+                return;
+              }
+              await api.saveDataUrlImage(cropped.dataUrl, path);
+              suspended = false;
+              await closeOverlay(true);
+            } catch (err) {
+              if (suspended) {
+                await api.setCaptureWindowsSuspended(false).catch(() => {});
+              }
+              throw err;
             }
-            await api.saveDataUrlImage(cropped.dataUrl, path);
-            await closeOverlay(true);
           } else {
             const a = document.createElement("a");
             a.href = cropped.dataUrl;
@@ -1369,7 +1578,7 @@ export default function CaptureOverlayWindow({
       busy,
       closeOverlay,
       commitEditing,
-      cropSelectionDataUrl,
+      cropSelectionDataUrlAsync,
       emitHandoffAndOpen,
       flashStatus,
       resolvedLabel,
@@ -1381,7 +1590,7 @@ export default function CaptureOverlayWindow({
     async (opts: { asRgb?: boolean; dismiss: boolean; point?: Point | null }) => {
       if (busy) return;
       const pt = opts.point ?? pointerRef.current ?? { x: viewport.w / 2, y: viewport.h / 2 };
-      const sampled = samplePixel(frameDataRef.current, viewport, pt);
+      const sampled = sampleFramePixel(frameCanvasRef.current, viewport, pt);
       if (!sampled) return;
       const hex = rgbToHex(sampled.color);
       const value = opts.asRgb
@@ -1497,155 +1706,140 @@ export default function CaptureOverlayWindow({
     },
     [activeMode, annotations, selection, tool],
   );
+  syncCursorRef.current = syncCursor;
 
-  // Keyboard shortcuts matching devoo RegionScreenshotOverlay + Doraemon QR/color support
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (!snapshot) {
-        if (e.key === "Escape") void closeOverlay(true);
-        return;
-      }
-      if (busy) return;
-      const mod = isMac ? e.metaKey : e.ctrlKey;
-      const k = e.key.toLowerCase();
+  // Keyboard shortcuts matching devoo RegionScreenshotOverlay + Doraemon QR/color support.
+  // Stabilized via ref so dragging a selection never detaches/re-attaches the global listener.
+  const onKeyDownRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  onKeyDownRef.current = (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (!snapshot) {
+      if (e.key === "Escape") void closeOverlay(true);
+      return;
+    }
+    if (busy) return;
+    const mod = isMac ? e.metaKey : e.ctrlKey;
+    const k = e.key.toLowerCase();
 
-      if (editing) {
-        if (e.key === "Escape" || (mod && e.key === "Enter")) {
-          e.preventDefault();
-          commitEditing();
-        }
-        return;
+    if (editing) {
+      if (e.key === "Escape" || (mod && e.key === "Enter")) {
+        e.preventDefault();
+        commitEditing();
       }
+      return;
+    }
 
-      if (e.key === "Escape") {
-        e.preventDefault();
-        void closeOverlay(true);
-        return;
-      }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      void closeOverlay(true);
+      return;
+    }
 
-      if (activeMode === "color") {
-        if (e.key === "Enter" || (!mod && k === "c")) {
-          e.preventDefault();
-          void copyPointerColor({ asRgb: e.shiftKey, dismiss: true });
-        }
-        return;
+    if (activeMode === "color") {
+      if (e.key === "Enter" || (!mod && k === "c")) {
+        e.preventDefault();
+        void copyPointerColor({ asRgb: e.shiftKey, dismiss: true });
       }
+      return;
+    }
 
-      if (!selection) {
-        if (e.key === " ") {
-          e.preventDefault();
-          selectRegion({ x: 0, y: 0, w: viewport.w, h: viewport.h });
-        } else if (k === "r" && !mod && !e.altKey && lastRegion) {
-          e.preventDefault();
-          selectRegion(lastRegion);
-        } else if (k === "c" && !mod && !e.altKey) {
-          e.preventDefault();
-          void copyPointerColor({ asRgb: e.shiftKey, dismiss: false });
-        } else if (e.key === "Enter" && activeSnapRect) {
-          e.preventDefault();
-          selectRegion(activeSnapRect);
-        }
-        return;
+    if (!selection) {
+      if (e.key === " ") {
+        e.preventDefault();
+        selectRegion({ x: 0, y: 0, w: viewport.w, h: viewport.h });
+      } else if (k === "r" && !mod && !e.altKey && lastRegion) {
+        e.preventDefault();
+        selectRegion(lastRegion);
+      } else if (k === "c" && !mod && !e.altKey) {
+        e.preventDefault();
+        void copyPointerColor({ asRgb: e.shiftKey, dismiss: false });
+      } else if (e.key === "Enter" && activeSnapRect) {
+        e.preventDefault();
+        selectRegion(activeSnapRect);
       }
+      return;
+    }
 
-      if (mod && k === "z") {
-        e.preventDefault();
-        if (e.shiftKey) redo();
-        else undo();
+    if (mod && k === "z") {
+      e.preventDefault();
+      if (e.shiftKey) redo();
+      else undo();
+      return;
+    }
+    if (mod && k === "y") {
+      e.preventDefault();
+      redo();
+      return;
+    }
+    if (e.key === "Enter" || (mod && k === "c")) {
+      e.preventDefault();
+      void runAction("copy");
+      return;
+    }
+    if (mod && k === "s") {
+      e.preventDefault();
+      void runAction("save");
+      return;
+    }
+    if (mod && k === "t") {
+      e.preventDefault();
+      void runAction("pin");
+      return;
+    }
+    if (!mod && !e.altKey && !e.shiftKey && k === "o") {
+      e.preventDefault();
+      void runAction("ocr");
+      return;
+    }
+    if (!mod && !e.altKey && !e.shiftKey && k === "q") {
+      e.preventDefault();
+      void runAction("qr");
+      return;
+    }
+    if ((e.key === "Delete" || e.key === "Backspace") && selectedAnnotation) {
+      e.preventDefault();
+      commitAnnotations(annotations.filter((a) => a.id !== selectedAnnotation.id));
+      setSelectedAnnId(null);
+      return;
+    }
+    if (ARROW_KEYS.has(e.key) && !mod) {
+      e.preventDefault();
+      const step = e.shiftKey ? 10 : 1 / (snapshot.scaleFactor || 1);
+      if (selectedAnnotation) {
+        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+        const moved = moveAnnotation(selectedAnnotation, dx, dy);
+        commitAnnotations(annotations.map((a) => (a.id === moved.id ? moved : a)));
         return;
       }
-      if (mod && k === "y") {
+      setSelection((cur) =>
+        cur ? nudgeSelectionRect(cur, e.key, step, viewport, e.altKey) : cur,
+      );
+      return;
+    }
+    if (!mod && !e.altKey && e.key.length === 1) {
+      const hit =
+        k === "h"
+          ? OVERLAY_TOOLS.find((t) => t.id === "highlighter")
+          : OVERLAY_TOOLS.find((t) => t.key.toLowerCase() === k);
+      if (hit) {
         e.preventDefault();
-        redo();
-        return;
-      }
-      if (e.key === "Enter" || (mod && k === "c")) {
-        e.preventDefault();
-        void runAction("copy");
-        return;
-      }
-      if (mod && k === "s") {
-        e.preventDefault();
-        void runAction("save");
-        return;
-      }
-      if (mod && k === "t") {
-        e.preventDefault();
-        void runAction("pin");
-        return;
-      }
-      if (!mod && !e.altKey && !e.shiftKey && k === "o") {
-        e.preventDefault();
-        void runAction("ocr");
-        return;
-      }
-      if (!mod && !e.altKey && !e.shiftKey && k === "q") {
-        e.preventDefault();
-        void runAction("qr");
-        return;
-      }
-      if ((e.key === "Delete" || e.key === "Backspace") && selectedAnnotation) {
-        e.preventDefault();
-        commitAnnotations(annotations.filter((a) => a.id !== selectedAnnotation.id));
+        setTool((cur) => (cur === hit.id ? null : hit.id));
         setSelectedAnnId(null);
         return;
       }
-      if (ARROW_KEYS.has(e.key) && !mod) {
+      if (k === "c") {
         e.preventDefault();
-        const step = e.shiftKey ? 10 : 1 / (snapshot.scaleFactor || 1);
-        if (selectedAnnotation) {
-          const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
-          const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
-          const moved = moveAnnotation(selectedAnnotation, dx, dy);
-          commitAnnotations(annotations.map((a) => (a.id === moved.id ? moved : a)));
-          return;
-        }
-        setSelection((cur) =>
-          cur ? nudgeSelectionRect(cur, e.key, step, viewport, e.altKey) : cur,
-        );
-        return;
+        void copyPointerColor({ asRgb: e.shiftKey, dismiss: false });
       }
-      if (!mod && !e.altKey && e.key.length === 1) {
-        const hit =
-          k === "h"
-            ? OVERLAY_TOOLS.find((t) => t.id === "highlighter")
-            : OVERLAY_TOOLS.find((t) => t.key.toLowerCase() === k);
-        if (hit) {
-          e.preventDefault();
-          setTool((cur) => (cur === hit.id ? null : hit.id));
-          setSelectedAnnId(null);
-          return;
-        }
-        if (k === "c") {
-          e.preventDefault();
-          void copyPointerColor({ asRgb: e.shiftKey, dismiss: false });
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    activeMode,
-    activeSnapRect,
-    annotations,
-    busy,
-    closeOverlay,
-    commitAnnotations,
-    commitEditing,
-    copyPointerColor,
-    editing,
-    isMac,
-    lastRegion,
-    redo,
-    runAction,
-    selectRegion,
-    selectedAnnotation,
-    selection,
-    snapshot,
-    undo,
-    viewport,
-  ]);
+    }
+  };
+
+  useEffect(() => {
+    const listener = (e: KeyboardEvent) => onKeyDownRef.current(e);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (activeMode === "color" || selection || drag || altPressed) return;
@@ -1698,6 +1892,7 @@ export default function CaptureOverlayWindow({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || busy || !snapshot) return;
+    cancelDragRaf();
     const pt = { x: e.clientX, y: e.clientY };
     setActiveDisplay(true);
     pointerRef.current = pt;
@@ -1715,11 +1910,21 @@ export default function CaptureOverlayWindow({
 
     if (!selection) {
       e.currentTarget.setPointerCapture(e.pointerId);
+      let snapTarget: Rect | null = null;
+      if (!e.altKey) {
+        if (activeSnapRect) {
+          snapTarget = activeSnapRect;
+        } else {
+          const win = findTopWindowAt(snapshot.windows ?? [], pt);
+          const candidates = mergeSnapCandidates(pt, [], win, viewport.w, viewport.h);
+          snapTarget = candidates[0] ?? null;
+        }
+      }
       setDrag({
         kind: "create",
         anchor: pt,
         moved: false,
-        snapTarget: !e.altKey ? activeSnapRect : null,
+        snapTarget,
       });
       return;
     }
@@ -1743,6 +1948,7 @@ export default function CaptureOverlayWindow({
     const hit = annotationAt(annotations, pt);
     if (hit && (!tool || hit.id === selectedAnnId)) {
       setSelectedAnnId(hit.id);
+      setMovingAnn(hit);
       e.currentTarget.setPointerCapture(e.pointerId);
       setDrag({ kind: "move-annotation", original: hit, origin: pt, moved: false });
       return;
@@ -1789,6 +1995,63 @@ export default function CaptureOverlayWindow({
     setDrag({ kind: "move", start: selection, origin: pt });
   };
 
+  const flushPendingDragMove = useCallback(() => {
+    const curDrag = dragRef.current;
+    const payload = pendingDragRef.current;
+    pendingDragRef.current = null;
+    if (!curDrag || !payload) return;
+    const vp = viewportRef.current;
+    const { pt, shiftKey, strokePts } = payload;
+
+    if (curDrag.kind === "create") {
+      const moved =
+        curDrag.moved || Math.hypot(pt.x - curDrag.anchor.x, pt.y - curDrag.anchor.y) > DRAG_THRESHOLD;
+      if (!moved) return;
+      if (!curDrag.moved) {
+        notifySelectionStarted();
+        const nextDrag: DragMode = { ...curDrag, moved: true };
+        dragRef.current = nextDrag;
+        setDrag(nextDrag);
+        setHoverSnap(null);
+      }
+      setSelection(rectFromDrag(curDrag.anchor, pt, vp, shiftKey));
+    } else if (curDrag.kind === "move") {
+      const dx = pt.x - curDrag.origin.x;
+      const dy = pt.y - curDrag.origin.y;
+      setSelection({
+        x: Math.max(0, Math.min(vp.w - curDrag.start.w, curDrag.start.x + dx)),
+        y: Math.max(0, Math.min(vp.h - curDrag.start.h, curDrag.start.y + dy)),
+        w: curDrag.start.w,
+        h: curDrag.start.h,
+      });
+    } else if (curDrag.kind === "resize") {
+      setSelection(resizeRectByHandle(curDrag.start, curDrag.handle, pt, vp, shiftKey));
+    } else if (curDrag.kind === "draw") {
+      setDraft((cur) => {
+        if (!cur) return cur;
+        if ("points" in cur) {
+          if (strokePts.length === 0) return cur;
+          return { ...cur, points: [...cur.points, ...strokePts] };
+        }
+        if ("from" in cur) {
+          const to = shiftKey ? constrainShape(cur.kind, cur.from, pt) : pt;
+          return { ...cur, to };
+        }
+        return cur;
+      });
+    } else if (curDrag.kind === "move-annotation") {
+      const dx = pt.x - curDrag.origin.x;
+      const dy = pt.y - curDrag.origin.y;
+      if (!curDrag.moved && Math.hypot(dx, dy) < 2) return;
+      if (!curDrag.moved) {
+        const nextDrag: DragMode = { ...curDrag, moved: true };
+        dragRef.current = nextDrag;
+        setDrag(nextDrag);
+      }
+      setMovingAnn(moveAnnotation(curDrag.original, dx, dy));
+    }
+  }, [notifySelectionStarted]);
+
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!snapshot) return;
     const pt = {
@@ -1814,42 +2077,18 @@ export default function CaptureOverlayWindow({
       return;
     }
 
-    if (drag.kind === "create") {
-      const moved = drag.moved || Math.hypot(pt.x - drag.anchor.x, pt.y - drag.anchor.y) > DRAG_THRESHOLD;
-      if (!moved) return;
-      if (!drag.moved) {
-        notifySelectionStarted();
-        setDrag({ ...drag, moved: true });
-        setHoverSnap(null);
-      }
-      setSelection(rectFromDrag(drag.anchor, pt, viewport, e.shiftKey));
-    } else if (drag.kind === "move") {
-      const dx = pt.x - drag.origin.x;
-      const dy = pt.y - drag.origin.y;
-      setSelection({
-        x: Math.max(0, Math.min(viewport.w - drag.start.w, drag.start.x + dx)),
-        y: Math.max(0, Math.min(viewport.h - drag.start.h, drag.start.y + dy)),
-        w: drag.start.w,
-        h: drag.start.h,
+    const prev = pendingDragRef.current;
+    const strokePts = prev ? prev.strokePts : [];
+    const last = strokePts[strokePts.length - 1];
+    if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 1.5) {
+      strokePts.push(pt);
+    }
+    pendingDragRef.current = { pt, shiftKey: e.shiftKey, strokePts };
+    if (dragRafRef.current === null) {
+      dragRafRef.current = requestAnimationFrame(() => {
+        dragRafRef.current = null;
+        flushPendingDragMove();
       });
-    } else if (drag.kind === "resize") {
-      setSelection(resizeRectByHandle(drag.start, drag.handle, pt, viewport, e.shiftKey));
-    } else if (drag.kind === "draw" && draft) {
-      if ("points" in draft) {
-        const last = draft.points[draft.points.length - 1];
-        if (Math.hypot(pt.x - last.x, pt.y - last.y) < 1.5) return;
-        setDraft({ ...draft, points: [...draft.points, pt] });
-      } else if ("from" in draft) {
-        const to = e.shiftKey ? constrainShape(draft.kind, draft.from, pt) : pt;
-        setDraft({ ...draft, to });
-      }
-    } else if (drag.kind === "move-annotation") {
-      const dx = pt.x - drag.origin.x;
-      const dy = pt.y - drag.origin.y;
-      if (!drag.moved && Math.hypot(dx, dy) < 2) return;
-      if (!drag.moved) setDrag({ ...drag, moved: true });
-      const moved = moveAnnotation(drag.original, dx, dy);
-      setAnnotations((list) => list.map((a) => (a.id === moved.id ? moved : a)));
     }
   };
 
@@ -1857,39 +2096,92 @@ export default function CaptureOverlayWindow({
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
+    if (dragRafRef.current !== null) {
+      cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
+    const pending = pendingDragRef.current;
+    pendingDragRef.current = null;
+
     if (!drag) return;
     const current = drag;
+    dragRef.current = null;
     setDrag(null);
     const scale = snapshot?.scaleFactor || 1;
 
     if (current.kind === "create") {
-      if (!current.moved) {
+      let moved = current.moved;
+      let finalSel = selection;
+      if (pending) {
+        moved = moved || Math.hypot(pending.pt.x - current.anchor.x, pending.pt.y - current.anchor.y) > DRAG_THRESHOLD;
+        if (moved) {
+          finalSel = rectFromDrag(current.anchor, pending.pt, viewport, pending.shiftKey);
+        }
+      }
+      if (!moved) {
         if (current.snapTarget) selectRegion(current.snapTarget);
         return;
       }
-      if (!selection || selection.w < MIN_SELECTION || selection.h < MIN_SELECTION) {
+      if (!finalSel || finalSel.w < MIN_SELECTION || finalSel.h < MIN_SELECTION) {
         setSelection(null);
         updateHoverSnap({ x: e.clientX, y: e.clientY });
         return;
       }
-      const norm = normalizeSelectionToPixelGrid(selection, viewport, scale) ?? selection;
+      const norm = normalizeSelectionToPixelGrid(finalSel, viewport, scale) ?? finalSel;
       setSelection(norm);
       if (activeMode === "ocr") void runAction("ocr", norm);
       else if (activeMode === "qr") void runAction("qr", norm);
     } else if (current.kind === "move" || current.kind === "resize") {
-      if (selection) {
-        const norm = normalizeSelectionToPixelGrid(selection, viewport, scale);
+      let finalSel = selection;
+      if (pending) {
+        if (current.kind === "move") {
+          const dx = pending.pt.x - current.origin.x;
+          const dy = pending.pt.y - current.origin.y;
+          finalSel = {
+            x: Math.max(0, Math.min(viewport.w - current.start.w, current.start.x + dx)),
+            y: Math.max(0, Math.min(viewport.h - current.start.h, current.start.y + dy)),
+            w: current.start.w,
+            h: current.start.h,
+          };
+        } else {
+          finalSel = resizeRectByHandle(current.start, current.handle, pending.pt, viewport, pending.shiftKey);
+        }
+      }
+      if (finalSel) {
+        const norm = normalizeSelectionToPixelGrid(finalSel, viewport, scale);
         setSelection(norm && norm.w >= 1 && norm.h >= 1 ? norm : current.start);
       }
     } else if (current.kind === "draw" && draft) {
-      if (isMeaningfulAnnotation(draft)) {
-        commitAnnotations([...annotations, draft]);
+      let finalDraft = draft;
+      if (pending) {
+        if ("points" in finalDraft && pending.strokePts.length > 0) {
+          finalDraft = { ...finalDraft, points: [...finalDraft.points, ...pending.strokePts] };
+        } else if ("from" in finalDraft) {
+          const to = pending.shiftKey
+            ? constrainShape(finalDraft.kind, finalDraft.from, pending.pt)
+            : pending.pt;
+          finalDraft = { ...finalDraft, to };
+        }
+      }
+      if (isMeaningfulAnnotation(finalDraft)) {
+        commitAnnotations([...annotations, finalDraft]);
       }
       setDraft(null);
-    } else if (current.kind === "move-annotation" && current.moved) {
-      const before = annotations.map((a) => (a.id === current.original.id ? current.original : a));
-      setUndoStack((u) => [...u.slice(-49), before]);
-      setRedoStack([]);
+    } else if (current.kind === "move-annotation") {
+      let finalMoved = movingAnn;
+      let didMove = current.moved;
+      if (pending) {
+        const dx = pending.pt.x - current.origin.x;
+        const dy = pending.pt.y - current.origin.y;
+        if (didMove || Math.hypot(dx, dy) >= 2) {
+          didMove = true;
+          finalMoved = moveAnnotation(current.original, dx, dy);
+        }
+      }
+      setMovingAnn(null);
+      if (didMove && finalMoved) {
+        commitAnnotations(annotations.map((a) => (a.id === finalMoved.id ? finalMoved : a)));
+      }
     }
   };
 
@@ -1999,12 +2291,12 @@ export default function CaptureOverlayWindow({
   const surfaceClass =
     "border-white/10 bg-[#181818]/94 text-white/90 shadow-[0_18px_44px_-10px_rgba(0,0,0,0.68)] backdrop-blur-xl";
   const pillSurfaceClass =
-    "border-white/10 bg-[#181818]/92 text-white/90 shadow-[0_10px_28px_-6px_rgba(0,0,0,0.58)] backdrop-blur-md";
+    "border-white/10 bg-[#181818]/94 text-white/90 shadow-[0_8px_22px_-6px_rgba(0,0,0,0.56)]";
 
-  const frameReady = Boolean(snapshot && (!snapshot.dataUrl || frameReadyUrl === snapshot.dataUrl));
+  const frameReady = Boolean(snapshot && (!snapshotSrc || frameReadyId === snapshot.id));
 
   // Reveal the native NSWindow only after the frozen frame canvas has been committed by WebKit.
-  // Race double-rAF with a 60ms timer because hidden macOS WKWebViews can pause rAF while occluded.
+  // Race double-rAF with a 32ms timer because hidden macOS WKWebViews can pause rAF while occluded.
   useEffect(() => {
     if (!isTauri() || !frameReady) return;
     let done = false;
@@ -2017,7 +2309,7 @@ export default function CaptureOverlayWindow({
       if (raf2) cancelAnimationFrame(raf2);
       void api.revealCaptureWindow(resolvedLabel).catch(() => {});
     };
-    const timer = window.setTimeout(reveal, 60);
+    const timer = window.setTimeout(reveal, 32);
     const raf1 = requestAnimationFrame(() => {
       raf2 = requestAnimationFrame(reveal);
     });
@@ -2027,7 +2319,9 @@ export default function CaptureOverlayWindow({
       cancelAnimationFrame(raf1);
       if (raf2) cancelAnimationFrame(raf2);
     };
-  }, [frameReady, frameVersion, resolvedLabel, snapshot?.dataUrl]);
+  }, [frameReady, frameReadyId, resolvedLabel]);
+
+  const activeSelectedAnn = movingAnn ?? selectedAnnotation;
 
   return (
     <div
@@ -2035,13 +2329,23 @@ export default function CaptureOverlayWindow({
       className="fixed inset-0 overflow-hidden select-none"
       style={{
         cursor: "crosshair",
-        visibility: frameReady ? "visible" : "hidden",
+        visibility: frameReady || forceVisible ? "visible" : "hidden",
         background: "transparent",
       }}
-      onPointerEnter={() => {
-        if (!snapshot) return;
+      onPointerEnter={(e) => {
+        if (!snapshot || busy) return;
         setActiveDisplay(true);
         window.focus();
+        const pt = {
+          x: Math.max(0, Math.min(viewport.w, e.clientX)),
+          y: Math.max(0, Math.min(viewport.h, e.clientY)),
+        };
+        pointerRef.current = pt;
+        magnifierRef.current?.updatePoint(pt);
+        if (activeMode !== "color" && !drag) {
+          syncCursor(pt);
+          if (!selection) updateHoverSnap(pt);
+        }
       }}
       onPointerLeave={() => {
         cancelHoverRaf();
@@ -2072,21 +2376,46 @@ export default function CaptureOverlayWindow({
         className="pointer-events-none absolute inset-0 block h-full w-full"
       />
 
-      {/* Devoo single-element cutout mask + crisp white outline & dark outer ring */}
+      {/* Fallback loading indicator if forced visible before snapshot finishes decoding */}
+      {forceVisible && !frameReady && (
+        <div
+          className="pointer-events-none absolute inset-0 flex items-start justify-center pt-6"
+          style={{ background: SCREENSHOT_OVERLAY.shade }}
+        >
+          <div className={`rounded-full border px-4 py-1.5 text-[12px] ${pillSurfaceClass}`}>
+            正在加载截图画面… 按 Esc 或右键退出
+          </div>
+        </div>
+      )}
+
+      {/* Lightweight evenodd SVG cutout shade + crisp white outline & 1px dark outer ring */}
       {snapshot &&
         activeMode !== "color" &&
         (highlight ? (
-          <div
-            className="pointer-events-none absolute"
-            style={{
-              left: highlight.x,
-              top: highlight.y,
-              width: highlight.w,
-              height: highlight.h,
-              outline: `${selection ? 1 : 2}px solid ${SCREENSHOT_OVERLAY.edge}`,
-              boxShadow: `0 0 0 1px ${SCREENSHOT_OVERLAY.edgeOuter}, 0 0 0 100000px ${SCREENSHOT_OVERLAY.shade}`,
-            }}
-          />
+          <>
+            <svg
+              className="pointer-events-none absolute inset-0 h-full w-full"
+              viewBox={`0 0 ${Math.max(1, viewport.w)} ${Math.max(1, viewport.h)}`}
+              preserveAspectRatio="none"
+            >
+              <path
+                fill={SCREENSHOT_OVERLAY.shade}
+                fillRule="evenodd"
+                d={`M0 0H${viewport.w}V${viewport.h}H0ZM${highlight.x} ${highlight.y}H${highlight.x + highlight.w}V${highlight.y + highlight.h}H${highlight.x}Z`}
+              />
+            </svg>
+            <div
+              className="pointer-events-none absolute"
+              style={{
+                left: highlight.x,
+                top: highlight.y,
+                width: highlight.w,
+                height: highlight.h,
+                outline: `${selection ? 1 : 2}px solid ${SCREENSHOT_OVERLAY.edge}`,
+                boxShadow: `0 0 0 1px ${SCREENSHOT_OVERLAY.edgeOuter}`,
+              }}
+            />
+          </>
         ) : (
           <div
             className="pointer-events-none absolute inset-0"
@@ -2116,9 +2445,9 @@ export default function CaptureOverlayWindow({
         })}
 
       {/* Dashed selection box for selected existing annotation */}
-      {selectedAnnotation &&
+      {activeSelectedAnn &&
         (() => {
-          const b = annotationBounds(selectedAnnotation);
+          const b = annotationBounds(activeSelectedAnn);
           return (
             <div
               className="pointer-events-none absolute"
@@ -2134,13 +2463,13 @@ export default function CaptureOverlayWindow({
           );
         })()}
 
-      {/* Compact Deep Graphite physical dimension badge */}
+      {/* Compact Deep Graphite physical dimension badge (GPU-translated, no backdrop-blur) */}
       {snapshot && sizeLabel && highlight && (
         <div
-          className={`pointer-events-none absolute rounded-lg border px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums ${pillSurfaceClass}`}
+          className={`pointer-events-none absolute top-0 left-0 rounded-lg border px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums ${pillSurfaceClass}`}
           style={{
-            left: Math.max(8, Math.min(highlight.x, viewport.w - 120)),
-            top: sizeLabelTop,
+            transform: `translate3d(${Math.max(8, Math.min(highlight.x, viewport.w - 120))}px, ${sizeLabelTop}px, 0)`,
+            willChange: "transform",
           }}
         >
           {sizeLabel}
@@ -2151,7 +2480,7 @@ export default function CaptureOverlayWindow({
       {snapshot && activeDisplay && (!selection || activeMode === "color") && !drag && (
         <div
           style={{ left: viewport.w / 2, top: 24 }}
-          className="pointer-events-none absolute -translate-x-1/2 rounded-full border border-white/10 bg-[#181818]/92 px-4 py-1.5 text-[12px] whitespace-nowrap text-white/65 shadow-[0_12px_30px_-6px_rgba(0,0,0,0.55)] backdrop-blur-xl"
+          className="pointer-events-none absolute -translate-x-1/2 rounded-full border border-white/10 bg-[#181818]/94 px-4 py-1.5 text-[12px] whitespace-nowrap text-white/65 shadow-[0_10px_26px_-6px_rgba(0,0,0,0.55)]"
         >
           {activeMode === "color"
             ? "移动放大镜取色 · 点击复制 HEX · Shift+点击复制 RGB · Esc 退出"
@@ -2386,7 +2715,6 @@ export default function CaptureOverlayWindow({
         active={showMagnifier}
         colorMode={activeMode === "color"}
         frame={frameCanvasRef.current}
-        frameData={frameDataRef.current}
         frameVersion={frameVersion}
         viewport={viewport}
         scaleFactor={scale}

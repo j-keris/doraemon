@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Braces,
   Check,
@@ -34,6 +34,7 @@ import {
   ToolShell,
 } from "@/components/ui";
 import {
+  CLIP_CARD_HEIGHT,
   DEVELOPER_TRANSFORMS,
   KIND_BADGE_STYLES,
   estimateItemByteSize,
@@ -45,7 +46,8 @@ import {
   previewTextTransform,
   splitFilePaths,
 } from "@/lib/clipboardUtils";
-import { api, copyImageDataUrl, copyText, isTauri } from "@/lib/tauri";
+import { api, copyImageDataUrl, copyText, isTauri, toAssetUrl } from "@/lib/tauri";
+import { registerTauriListeners } from "@/lib/useTauriEvents";
 import { useAppStore } from "@/store/useAppStore";
 import type { ClipboardItem } from "@/types/tools";
 
@@ -59,6 +61,19 @@ const FILTER_TABS: readonly { id: FilterTab; label: string }[] = [
   { id: "file", label: "文件" },
   { id: "pinned", label: "收藏" },
 ];
+
+const CARD_GAP = 6;
+const ROW_STRIDE = CLIP_CARD_HEIGHT + CARD_GAP;
+const VIRTUALIZE_THRESHOLD = 36;
+const OVERSCAN_COUNT = 8;
+const DEFAULT_LIST_VIEWPORT_HEIGHT = 600;
+const MAX_IMAGE_CACHE = 24;
+const MAX_FULL_CONTENT_CACHE = 16;
+const CARD_PREVIEW_CHAR_LIMIT = 400;
+
+function needsFullContent(item: ClipboardItem): boolean {
+  return item.kind !== "image" && (item.charCount > 2048 || item.content.length < item.charCount);
+}
 
 function makeDemoImageSvgDataUrl(): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#2563EB"/><stop offset="100%" stop-color="#0EA5E9"/></linearGradient></defs><rect width="640" height="360" rx="16" fill="url(#g)"/><text x="48" y="164" fill="white" font-family="-apple-system,sans-serif" font-size="30" font-weight="600">Doraemon Preview Capture</text><text x="48" y="210" fill="rgba(255,255,255,0.8)" font-family="monospace" font-size="18">640 × 360 · 浏览器预览示例图片</text></svg>`;
@@ -157,6 +172,211 @@ function createDemoItems(): ClipboardItem[] {
   ];
 }
 
+interface ClipboardListCardProps {
+  item: ClipboardItem;
+  index: number;
+  selected: boolean;
+  copied: boolean;
+  isDark: boolean;
+  thumbUrl?: string | null;
+  iconUrl?: string | null;
+  onSelect: (id: string) => void;
+  onCopy: (item: ClipboardItem, plainText?: boolean) => void;
+  onTogglePin: (item: ClipboardItem) => void;
+  onDelete: (item: ClipboardItem) => void;
+}
+
+const ClipboardListCard = memo<ClipboardListCardProps>(function ClipboardListCard({
+  item,
+  index,
+  selected,
+  copied,
+  isDark,
+  thumbUrl,
+  iconUrl,
+  onSelect,
+  onCopy,
+  onTogglePin,
+  onDelete,
+}) {
+  const displayKind = inferDisplayKind(item);
+  const itemColor =
+    displayKind === "color" ? parseColorString(item.content || item.preview) : null;
+  const metricLabel = formatItemMetric(item, displayKind);
+  const timeLabel = formatCardTimestamp(item.updatedAt || item.createdAt);
+  const cardSnippet = (item.preview || item.content).slice(0, CARD_PREVIEW_CHAR_LIMIT);
+
+  return (
+    <div
+      data-clip-row={item.id}
+      role="button"
+      tabIndex={0}
+      aria-pressed={selected}
+      onClick={() => onSelect(item.id)}
+      onDoubleClick={() => onCopy(item)}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          e.stopPropagation();
+          onCopy(item, e.shiftKey);
+        }
+      }}
+      className={`group flex h-[82px] min-h-[82px] max-h-[82px] shrink-0 cursor-pointer items-start gap-2 overflow-hidden rounded-lg border px-2.5 py-2 transition-colors duration-120 select-none ${
+        selected
+          ? "border-[var(--accent-border)] bg-[var(--bg-selected)] text-[var(--text-primary)]"
+          : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:var(--card-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover-soft)]"
+      }`}
+    >
+      <div className="flex h-[18px] w-5.5 shrink-0 items-center justify-center">
+        {index < 9 ? (
+          <span className="font-mono text-[12px] leading-none font-semibold tracking-tight text-[var(--accent-text)] tabular-nums">
+            {index + 1}
+          </span>
+        ) : (
+          <span className="h-1.5 w-1.5 rounded-full bg-[var(--border-strong)]" />
+        )}
+      </div>
+
+      <div className="flex h-full min-w-0 flex-1 flex-col gap-1 overflow-hidden">
+        <div className="flex h-[18px] shrink-0 items-center justify-between gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
+            {iconUrl ? (
+              <img
+                src={iconUrl}
+                alt=""
+                draggable={false}
+                decoding="async"
+                className="h-3.5 w-3.5 shrink-0 rounded-[4px] object-contain"
+              />
+            ) : (
+              <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] bg-[var(--bg-chip)] text-[8.5px] font-bold text-[var(--text-secondary)]">
+                {(item.sourceApp || "App").slice(0, 1).toUpperCase()}
+              </span>
+            )}
+            <span
+              className="inline-flex h-[16px] shrink-0 items-center rounded-full px-1.5 text-[10px] leading-none font-semibold"
+              style={{
+                backgroundColor: isDark
+                  ? KIND_BADGE_STYLES[displayKind].bgDark
+                  : KIND_BADGE_STYLES[displayKind].bgLight,
+                color: isDark
+                  ? KIND_BADGE_STYLES[displayKind].textDark
+                  : KIND_BADGE_STYLES[displayKind].textLight,
+              }}
+            >
+              {KIND_BADGE_STYLES[displayKind].label}
+            </span>
+            <span className="truncate text-[10.5px] leading-none text-[var(--text-muted)] tabular-nums">
+              {metricLabel} · {timeLabel}
+            </span>
+            {item.pinned && (
+              <Star className="h-2.5 w-2.5 shrink-0 fill-amber-400 text-amber-400" />
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              title="复制"
+              aria-label="复制"
+              onClick={(e) => {
+                e.stopPropagation();
+                onCopy(item);
+              }}
+              className={`inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-full border-none bg-transparent transition-colors ${
+                copied
+                  ? "text-emerald-500"
+                  : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {copied ? (
+                <Check className="h-2.5 w-2.5" strokeWidth={2.5} />
+              ) : (
+                <Copy className="h-[10.5px] w-[10.5px]" />
+              )}
+            </button>
+            <button
+              type="button"
+              title={item.pinned ? "取消收藏 (⌘D)" : "收藏 (⌘D)"}
+              aria-label={item.pinned ? "取消收藏" : "收藏"}
+              onClick={(e) => {
+                e.stopPropagation();
+                onTogglePin(item);
+              }}
+              className={`hidden h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-full border-none bg-transparent transition-colors group-hover:inline-flex group-focus-within:inline-flex ${
+                item.pinned
+                  ? "text-amber-500 hover:bg-[var(--bg-hover)] dark:text-amber-400"
+                  : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-amber-500 dark:hover:text-amber-400"
+              }`}
+            >
+              <Star className={`h-[10.5px] w-[10.5px] ${item.pinned ? "fill-amber-400" : ""}`} />
+            </button>
+            <button
+              type="button"
+              title="删除 (⌘⌫)"
+              aria-label="删除"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDelete(item);
+              }}
+              className="hidden h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-full border-none bg-transparent text-[var(--text-muted)] transition-colors group-hover:inline-flex group-focus-within:inline-flex hover:bg-rose-500/10 hover:text-rose-500"
+            >
+              <Trash2 className="h-[10.5px] w-[10.5px]" />
+            </button>
+          </div>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-hidden">
+          {displayKind === "image" ? (
+            <div className="flex h-full items-center justify-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]">
+              {thumbUrl ? (
+                <img
+                  src={thumbUrl}
+                  alt="剪贴板图片"
+                  loading="lazy"
+                  decoding="async"
+                  draggable={false}
+                  className="max-h-full max-w-full object-contain"
+                />
+              ) : (
+                <span className="text-[10.5px] text-[var(--text-muted)]">
+                  图片缩略图加载中…
+                </span>
+              )}
+            </div>
+          ) : displayKind === "color" && itemColor ? (
+            <div className="flex h-full items-center gap-2">
+              <span
+                className="h-5 w-5 shrink-0 rounded-[5px] border border-[var(--border-color)] shadow-2xs"
+                style={{ backgroundColor: itemColor.colorCss }}
+              />
+              <span className="truncate font-mono text-[11.5px] font-semibold text-[var(--text-primary)] tabular-nums">
+                {itemColor.colorHex}
+              </span>
+            </div>
+          ) : displayKind === "file" ? (
+            <div className="flex h-full items-center gap-1.5 truncate text-[11.5px] text-[var(--text-primary)]">
+              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-violet-600 dark:text-violet-400" />
+              <span className="truncate font-medium">{cardSnippet}</span>
+            </div>
+          ) : displayKind === "code" ? (
+            <div className="flex h-full items-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 text-[var(--text-primary)]">
+              <pre className="m-0 w-full min-w-0 line-clamp-2 overflow-hidden font-mono text-[11px] leading-[1.38] break-words whitespace-pre-wrap">
+                {cardSnippet}
+              </pre>
+            </div>
+          ) : (
+            <div className="line-clamp-2 text-[12px] leading-[1.42] break-words whitespace-pre-wrap text-[var(--text-secondary)]">
+              {cardSnippet}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
 export default function ClipboardTool() {
   const sendHandoff = useAppStore((s) => s.sendHandoff);
   const toast = useAppStore((s) => s.toast);
@@ -169,30 +389,42 @@ export default function ClipboardTool() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [imageCache, setImageCache] = useState<Record<string, string>>({});
+  const [fullContentCache, setFullContentCache] = useState<Record<string, string>>({});
+  const [loadingFullId, setLoadingFullId] = useState<string | null>(null);
   const [iconCache, setIconCache] = useState<Record<string, string>>({});
   const [imgZoom, setImgZoom] = useState(1);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("preview");
   const [selectedTransform, setSelectedTransform] = useState<string>("json-pretty");
   const [draftText, setDraftText] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(DEFAULT_LIST_VIEWPORT_HEIGHT);
 
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
   const imageCacheRef = useRef(imageCache);
   imageCacheRef.current = imageCache;
+  const fullContentCacheRef = useRef(fullContentCache);
+  fullContentCacheRef.current = fullContentCache;
   const iconCacheRef = useRef(iconCache);
   iconCacheRef.current = iconCache;
   const fetchSeqRef = useRef(0);
   const pendingImagesRef = useRef<Set<string>>(new Set());
+  const loadingFullRef = useRef<Set<string>>(new Set());
   const requestedBundlesRef = useRef<Set<string>>(new Set());
   const fetchItemsRef = useRef<() => Promise<void>>(async () => {});
+  const onKeyDownRef = useRef<(e: KeyboardEvent) => void>(() => {});
   const demoMode = !isTauri();
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
     };
   }, []);
 
@@ -237,23 +469,11 @@ export default function ClipboardTool() {
 
   useEffect(() => {
     if (demoMode) return;
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    void import("@tauri-apps/api/event")
-      .then(({ listen }) =>
-        listen("doraemon://clipboard-updated", () => {
-          if (!disposed) void fetchItemsRef.current();
-        }),
-      )
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
+    return registerTauriListeners(async (bind) => {
+      await bind("doraemon://clipboard-updated", () => {
+        void fetchItemsRef.current();
+      });
+    });
   }, [demoMode]);
 
   const visibleItems = useMemo(() => {
@@ -274,6 +494,77 @@ export default function ClipboardTool() {
     });
   }, [demoMode, filter, items, query]);
 
+  // Measure left list viewport for windowed virtual scrolling
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const updateHeight = () => {
+      if (el.clientHeight > 0) {
+        setViewportHeight((prev) => (prev === el.clientHeight ? prev : el.clientHeight));
+      }
+    };
+    updateHeight();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateHeight);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const isVirtualized = visibleItems.length > VIRTUALIZE_THRESHOLD;
+
+  const virtualRange = useMemo(() => {
+    if (!isVirtualized || visibleItems.length === 0) {
+      return { start: 0, end: visibleItems.length, topSpacer: 0, bottomSpacer: 0 };
+    }
+    const firstVisible = Math.max(0, Math.floor(Math.max(0, scrollTop) / ROW_STRIDE));
+    const lastVisible = Math.min(
+      visibleItems.length - 1,
+      Math.floor(Math.max(0, scrollTop + viewportHeight) / ROW_STRIDE),
+    );
+    const start = Math.max(0, firstVisible - OVERSCAN_COUNT);
+    const end = Math.min(visibleItems.length, lastVisible + OVERSCAN_COUNT + 1);
+    const topSpacer = start > 0 ? Math.max(0, start * ROW_STRIDE - CARD_GAP) : 0;
+    const bottomSpacer =
+      end < visibleItems.length
+        ? Math.max(0, (visibleItems.length - end) * ROW_STRIDE - CARD_GAP)
+        : 0;
+    return { start, end, topSpacer, bottomSpacer };
+  }, [isVirtualized, scrollTop, viewportHeight, visibleItems.length]);
+
+  const renderedItems = useMemo(
+    () => (isVirtualized ? visibleItems.slice(virtualRange.start, virtualRange.end) : visibleItems),
+    [isVirtualized, virtualRange.end, virtualRange.start, visibleItems],
+  );
+
+  const handleListScroll = useCallback(() => {
+    if (!isVirtualized || !listRef.current) return;
+    const nextTop = listRef.current.scrollTop;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const latest = listRef.current?.scrollTop ?? nextTop;
+      setScrollTop((prev) => (prev === latest ? prev : latest));
+    });
+  }, [isVirtualized]);
+
+  const ensureRowVisible = useCallback(
+    (index: number) => {
+      const container = listRef.current;
+      if (!container || index < 0 || index >= visibleItems.length) return;
+      const targetTop = index * ROW_STRIDE;
+      const targetBottom = targetTop + CLIP_CARD_HEIGHT;
+      if (targetTop < container.scrollTop) {
+        container.scrollTop = targetTop;
+        setScrollTop(targetTop);
+      } else if (targetBottom > container.scrollTop + container.clientHeight) {
+        const nextTop = Math.max(0, targetBottom - container.clientHeight);
+        container.scrollTop = nextTop;
+        setScrollTop(nextTop);
+      }
+    },
+    [visibleItems.length],
+  );
+
   useEffect(() => {
     if (visibleItems.length === 0) {
       setSelectedId(null);
@@ -284,10 +575,38 @@ export default function ClipboardTool() {
     }
   }, [selectedId, visibleItems]);
 
+  // Prune fallback image & full-content caches when items disappear
+  useEffect(() => {
+    const validIds = new Set(items.map((item) => item.id));
+    setImageCache((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((id) => validIds.has(id))) return prev;
+      const next: Record<string, string> = {};
+      for (const id of keys) {
+        if (validIds.has(id)) next[id] = prev[id];
+      }
+      return next;
+    });
+    setFullContentCache((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((id) => validIds.has(id))) return prev;
+      const next: Record<string, string> = {};
+      for (const id of keys) {
+        if (validIds.has(id)) next[id] = prev[id];
+      }
+      return next;
+    });
+  }, [items]);
+
   const selectedItem = useMemo(
     () => visibleItems.find((i) => i.id === selectedId) ?? null,
     [selectedId, visibleItems],
   );
+
+  const selectedFullContent = useMemo(() => {
+    if (!selectedItem) return "";
+    return fullContentCache[selectedItem.id] ?? selectedItem.content;
+  }, [fullContentCache, selectedItem]);
 
   const isTextCapable = Boolean(
     selectedItem && selectedItem.kind !== "image" && selectedItem.kind !== "file",
@@ -296,23 +615,84 @@ export default function ClipboardTool() {
   useEffect(() => {
     setImgZoom(1);
     if (selectedItem) {
-      setDraftText(selectedItem.content);
+      setDraftText(selectedFullContent);
       if (selectedItem.kind === "image" || selectedItem.kind === "file") {
         setInspectorTab("preview");
       }
     }
-  }, [selectedItem]);
+  }, [selectedFullContent, selectedItem]);
+
+  // Lazy-load full text on demand when selecting a truncated item (>2048 chars)
+  useEffect(() => {
+    if (demoMode || !selectedItem || !needsFullContent(selectedItem)) {
+      setLoadingFullId(null);
+      return;
+    }
+    const id = selectedItem.id;
+    if (Object.hasOwn(fullContentCacheRef.current, id)) {
+      setLoadingFullId(null);
+      return;
+    }
+    if (loadingFullRef.current.has(id)) {
+      setLoadingFullId(id);
+      return;
+    }
+    loadingFullRef.current.add(id);
+    setLoadingFullId(id);
+    void api
+      .getClipboardItem(id)
+      .then((full) => {
+        if (!mountedRef.current || !full) return;
+        setFullContentCache((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          next[id] = full.content;
+          const keys = Object.keys(next);
+          if (keys.length > MAX_FULL_CONTENT_CACHE) {
+            for (const oldKey of keys.slice(0, keys.length - MAX_FULL_CONTENT_CACHE)) {
+              delete next[oldKey];
+            }
+          }
+          return next;
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        loadingFullRef.current.delete(id);
+        if (mountedRef.current) {
+          setLoadingFullId((cur) => (cur === id ? null : cur));
+        }
+      });
+  }, [demoMode, selectedItem]);
 
   const ensureImageLoaded = useCallback(
-    (id: string) => {
-      if (demoMode || imageCacheRef.current[id] || pendingImagesRef.current.has(id)) return;
+    (item: ClipboardItem) => {
+      if (
+        demoMode ||
+        item.imagePath ||
+        imageCacheRef.current[item.id] ||
+        pendingImagesRef.current.has(item.id)
+      ) {
+        return;
+      }
+      const id = item.id;
       pendingImagesRef.current.add(id);
       void api
         .getClipboardImageDataUrl(id)
         .then((url) => {
-          if (mountedRef.current && url) {
-            setImageCache((prev) => ({ ...prev, [id]: url }));
-          }
+          if (!mountedRef.current || !url) return;
+          setImageCache((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            next[id] = url;
+            const keys = Object.keys(next);
+            if (keys.length > MAX_IMAGE_CACHE) {
+              for (const oldKey of keys.slice(0, keys.length - MAX_IMAGE_CACHE)) {
+                delete next[oldKey];
+              }
+            }
+            return next;
+          });
         })
         .catch(() => {})
         .finally(() => {
@@ -322,40 +702,34 @@ export default function ClipboardTool() {
     [demoMode],
   );
 
+  // Only fall back to Base64 IPC when imagePath is missing
   useEffect(() => {
-    for (const item of visibleItems.slice(0, 24)) {
-      if (item.kind === "image") ensureImageLoaded(item.id);
+    for (const item of renderedItems) {
+      if (item.kind === "image" && !item.imagePath) ensureImageLoaded(item);
     }
-  }, [ensureImageLoaded, visibleItems]);
+  }, [ensureImageLoaded, renderedItems]);
 
   useEffect(() => {
-    if (selectedItem?.kind === "image") ensureImageLoaded(selectedItem.id);
+    if (selectedItem?.kind === "image" && !selectedItem.imagePath) {
+      ensureImageLoaded(selectedItem);
+    }
   }, [ensureImageLoaded, selectedItem]);
 
+  // Batch-load native macOS source app icons for rendered window with stable per-bundleId dedup
   useEffect(() => {
     if (demoMode) return;
     const missing: string[] = [];
-    for (const item of visibleItems.slice(0, 64)) {
+    for (const item of renderedItems) {
       const bid = item.sourceBundle?.trim();
       if (!bid || iconCacheRef.current[bid] || requestedBundlesRef.current.has(bid)) continue;
       requestedBundlesRef.current.add(bid);
       missing.push(bid);
     }
     if (missing.length === 0) return;
-    let cancelled = false;
-    let settled = false;
-    const releaseMissing = () => {
-      for (const bid of missing) requestedBundlesRef.current.delete(bid);
-    };
     void api
       .getClipboardAppIcons(missing)
       .then((fetched) => {
-        settled = true;
-        if (cancelled) {
-          releaseMissing();
-          return;
-        }
-        if (!fetched) return;
+        if (!mountedRef.current || !fetched) return;
         const entries = Object.entries(fetched).filter(([, u]) => Boolean(u));
         if (entries.length === 0) return;
         setIconCache((prev) => {
@@ -365,36 +739,51 @@ export default function ClipboardTool() {
         });
       })
       .catch(() => {
-        settled = true;
-        releaseMissing();
+        for (const bid of missing) requestedBundlesRef.current.delete(bid);
       });
-    return () => {
-      cancelled = true;
-      if (!settled) releaseMissing();
-    };
-  }, [demoMode, visibleItems]);
+  }, [demoMode, renderedItems]);
+
+  const resolveItemImageDataUrl = useCallback(
+    async (item: ClipboardItem): Promise<string | null> => {
+      const cached = imageCacheRef.current[item.id];
+      if (cached) return cached;
+      if (demoMode) return null;
+      try {
+        const url = await api.getClipboardImageDataUrl(item.id);
+        return url || null;
+      } catch (e) {
+        toast(`读取原图失败: ${String(e)}`, "error");
+        return null;
+      }
+    },
+    [demoMode, toast],
+  );
 
   const handleCopyItem = useCallback(
     async (item: ClipboardItem, plainText = false) => {
       try {
         if (demoMode) {
           if (item.kind === "image") {
-            const url = imageCache[item.id];
+            const url = imageCacheRef.current[item.id];
             if (url) await copyImageDataUrl(url);
           } else {
-            await copyText(item.content);
+            await copyText(fullContentCacheRef.current[item.id] ?? item.content);
           }
         } else {
           await api.copyClipboardItem(item.id, plainText);
         }
         setCopiedId(item.id);
         toast(plainText ? "已复制纯文本" : "已复制到剪贴板", "success");
-        setTimeout(() => setCopiedId((cur) => (cur === item.id ? null : cur)), 1200);
+        if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = setTimeout(() => {
+          copiedTimerRef.current = null;
+          setCopiedId((cur) => (cur === item.id ? null : cur));
+        }, 1200);
       } catch (e) {
         toast(`复制失败: ${String(e)}`, "error");
       }
     },
-    [demoMode, imageCache, toast],
+    [demoMode, toast],
   );
 
   const handleTogglePin = useCallback(
@@ -423,14 +812,30 @@ export default function ClipboardTool() {
 
   const handleDelete = useCallback(
     async (item: ClipboardItem) => {
+      const cleanupLocalCaches = () => {
+        setImageCache((prev) => {
+          if (!Object.hasOwn(prev, item.id)) return prev;
+          const next = { ...prev };
+          delete next[item.id];
+          return next;
+        });
+        setFullContentCache((prev) => {
+          if (!Object.hasOwn(prev, item.id)) return prev;
+          const next = { ...prev };
+          delete next[item.id];
+          return next;
+        });
+      };
       if (demoMode) {
         setItems((prev) => prev.filter((x) => x.id !== item.id));
+        cleanupLocalCaches();
         toast("已删除演示记录", "info");
         return;
       }
       try {
         await api.deleteClipboardItem(item.id);
         setItems((prev) => prev.filter((x) => x.id !== item.id));
+        cleanupLocalCaches();
         toast("已删除记录", "info");
       } catch (e) {
         toast(`删除失败: ${String(e)}`, "error");
@@ -441,7 +846,7 @@ export default function ClipboardTool() {
 
   const handleSaveEdit = useCallback(
     async (copyAfter = false) => {
-      if (!selectedItem || savingEdit) return;
+      if (!selectedItem || savingEdit || loadingFullId === selectedItem.id) return;
       setSavingEdit(true);
       try {
         if (demoMode) {
@@ -458,9 +863,10 @@ export default function ClipboardTool() {
                 : x,
             ),
           );
-        } else if (draftText !== selectedItem.content) {
+        } else if (draftText !== selectedFullContent) {
           const updated = await api.updateClipboardItemText(selectedItem.id, draftText);
           setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+          setFullContentCache((prev) => ({ ...prev, [updated.id]: draftText }));
         }
         if (copyAfter) {
           await copyText(draftText);
@@ -474,10 +880,12 @@ export default function ClipboardTool() {
         setSavingEdit(false);
       }
     },
-    [demoMode, draftText, savingEdit, selectedItem, toast],
+    [demoMode, draftText, loadingFullId, savingEdit, selectedFullContent, selectedItem, toast],
   );
 
-  const handlePinImage = async (dataUrl: string) => {
+  const handlePinImage = async (item: ClipboardItem) => {
+    const dataUrl = await resolveItemImageDataUrl(item);
+    if (!dataUrl) return;
     if (isTauri()) {
       try {
         await api.createPinWindow({ imageDataUrl: dataUrl, title: "剪贴板贴图" });
@@ -490,85 +898,123 @@ export default function ClipboardTool() {
     }
   };
 
+  const handleImageHandoff = async (
+    item: ClipboardItem,
+    target: "screenshot" | "ocr" | "qrcode",
+  ) => {
+    const dataUrl = await resolveItemImageDataUrl(item);
+    if (!dataUrl) return;
+    sendHandoff({ target, imageDataUrl: dataUrl });
+  };
+
+  onKeyDownRef.current = (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    const target = e.target as HTMLElement | null;
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      searchRef.current?.focus();
+      searchRef.current?.select();
+      return;
+    }
+    if (
+      target?.tagName === "TEXTAREA" ||
+      (target?.tagName === "INPUT" && target !== searchRef.current)
+    ) {
+      return;
+    }
+    if (visibleItems.length === 0) return;
+
+    if (mod && !e.altKey && /^[1-9]$/.test(e.key)) {
+      const hit = visibleItems[Number(e.key) - 1];
+      if (hit) {
+        e.preventDefault();
+        void handleCopyItem(hit, e.shiftKey);
+      }
+      return;
+    }
+
+    const curIdx = visibleItems.findIndex((x) => x.id === selectedId);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      const nextIdx = Math.min(visibleItems.length - 1, curIdx + 1);
+      const next = visibleItems[nextIdx];
+      if (next) {
+        setSelectedId(next.id);
+        ensureRowVisible(nextIdx);
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      const prevIdx = Math.max(0, curIdx <= 0 ? 0 : curIdx - 1);
+      const prev = visibleItems[prevIdx];
+      if (prev) {
+        setSelectedId(prev.id);
+        ensureRowVisible(prevIdx);
+      }
+    } else if (e.key === "Enter" && selectedItem) {
+      e.preventDefault();
+      void handleCopyItem(selectedItem, e.shiftKey);
+    } else if (mod && (e.key.toLowerCase() === "d" || e.key.toLowerCase() === "s") && selectedItem) {
+      e.preventDefault();
+      void handleTogglePin(selectedItem);
+    } else if (
+      target !== searchRef.current &&
+      mod &&
+      (e.key === "Backspace" || e.key === "Delete") &&
+      selectedItem
+    ) {
+      e.preventDefault();
+      void handleDelete(selectedItem);
+    }
+  };
+
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      const target = e.target as HTMLElement | null;
-      const mod = e.metaKey || e.ctrlKey;
-      if (mod && e.key.toLowerCase() === "f") {
-        e.preventDefault();
-        searchRef.current?.focus();
-        searchRef.current?.select();
-        return;
-      }
-      if (
-        target?.tagName === "TEXTAREA" ||
-        (target?.tagName === "INPUT" && target !== searchRef.current)
-      ) {
-        return;
-      }
-      if (visibleItems.length === 0) return;
+    const listener = (e: KeyboardEvent) => onKeyDownRef.current(e);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
 
-      if (mod && !e.altKey && /^[1-9]$/.test(e.key)) {
-        const hit = visibleItems[Number(e.key) - 1];
-        if (hit) {
-          e.preventDefault();
-          void handleCopyItem(hit, e.shiftKey);
-        }
-        return;
-      }
-
-      const curIdx = visibleItems.findIndex((x) => x.id === selectedId);
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        const next = visibleItems[Math.min(visibleItems.length - 1, curIdx + 1)];
-        if (next) {
-          setSelectedId(next.id);
-          listRef.current
-            ?.querySelector<HTMLElement>(`[data-clip-row="${CSS.escape(next.id)}"]`)
-            ?.scrollIntoView({ block: "nearest" });
-        }
-      } else if (e.key === "ArrowUp") {
-        e.preventDefault();
-        const prev = visibleItems[Math.max(0, curIdx <= 0 ? 0 : curIdx - 1)];
-        if (prev) {
-          setSelectedId(prev.id);
-          listRef.current
-            ?.querySelector<HTMLElement>(`[data-clip-row="${CSS.escape(prev.id)}"]`)
-            ?.scrollIntoView({ block: "nearest" });
-        }
-      } else if (e.key === "Enter" && selectedItem) {
-        e.preventDefault();
-        void handleCopyItem(selectedItem, e.shiftKey);
-      } else if (mod && (e.key.toLowerCase() === "d" || e.key.toLowerCase() === "s") && selectedItem) {
-        e.preventDefault();
-        void handleTogglePin(selectedItem);
-      } else if (
-        target !== searchRef.current &&
-        mod &&
-        (e.key === "Backspace" || e.key === "Delete") &&
-        selectedItem
-      ) {
-        e.preventDefault();
-        void handleDelete(selectedItem);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleCopyItem, handleDelete, handleTogglePin, selectedId, selectedItem, visibleItems]);
-
-  const selectedImageUrl = selectedItem?.kind === "image" ? imageCache[selectedItem.id] : undefined;
+  const selectedImageUrl =
+    selectedItem?.kind === "image"
+      ? (toAssetUrl(selectedItem.imagePath) ?? imageCache[selectedItem.id])
+      : undefined;
+  const isLoadingSelectedFull = Boolean(selectedItem && loadingFullId === selectedItem.id);
   const detectedColor =
     selectedItem && selectedItem.kind !== "image" && selectedItem.kind !== "file"
-      ? parseColorString(selectedItem.content)
+      ? parseColorString(selectedFullContent)
       : null;
   const transformResult = useMemo(() => {
     if (!selectedItem || !isTextCapable || inspectorTab !== "transform") return null;
-    return previewTextTransform(selectedItem.content, selectedTransform);
-  }, [inspectorTab, isTextCapable, selectedItem, selectedTransform]);
+    return previewTextTransform(selectedFullContent, selectedTransform);
+  }, [inspectorTab, isTextCapable, selectedFullContent, selectedItem, selectedTransform]);
   const selectedFilePaths = useMemo(
-    () => (selectedItem?.kind === "file" ? splitFilePaths(selectedItem.content) : []),
-    [selectedItem],
+    () => (selectedItem?.kind === "file" ? splitFilePaths(selectedFullContent) : []),
+    [selectedFullContent, selectedItem?.kind],
+  );
+
+  const handleSelectRow = useCallback((id: string) => {
+    setSelectedId(id);
+  }, []);
+
+  const handleCopyRow = useCallback(
+    (item: ClipboardItem, plainText?: boolean) => {
+      void handleCopyItem(item, plainText);
+    },
+    [handleCopyItem],
+  );
+
+  const handleTogglePinRow = useCallback(
+    (item: ClipboardItem) => {
+      void handleTogglePin(item);
+    },
+    [handleTogglePin],
+  );
+
+  const handleDeleteRow = useCallback(
+    (item: ClipboardItem) => {
+      void handleDelete(item);
+    },
+    [handleDelete],
   );
 
   return (
@@ -647,12 +1093,13 @@ export default function ClipboardTool() {
           />
         </div>
 
-        {/* Master-detail split: left fixed-height ClipCard list, right PreviewPane */}
+        {/* Master-detail split: left virtualized fixed-height ClipCard list, right PreviewPane */}
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
           {/* Left column: vertical fixed-height ClipCard list */}
           <div className="flex min-h-0 flex-col border-b border-[var(--border-color)] bg-[var(--bg-app)] md:w-[320px] md:shrink-0 md:border-r md:border-b-0 lg:w-[380px] xl:w-[420px]">
             <div
               ref={listRef}
+              onScroll={handleListScroll}
               className="clip-list-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-2.5"
             >
               {visibleItems.length === 0 ? (
@@ -672,187 +1119,46 @@ export default function ClipboardTool() {
                   className="my-auto border-none bg-transparent"
                 />
               ) : (
-                visibleItems.map((item, idx) => {
-                  const selected = item.id === selectedId;
-                  const displayKind = inferDisplayKind(item);
-                  const thumbUrl = displayKind === "image" ? imageCache[item.id] : undefined;
-                  const itemColor =
-                    displayKind === "color" ? parseColorString(item.content || item.preview) : null;
-                  const iconUrl = item.sourceBundle ? iconCache[item.sourceBundle] : undefined;
-                  const metricLabel = formatItemMetric(item, displayKind);
-                  const timeLabel = formatCardTimestamp(item.updatedAt || item.createdAt);
-
-                  return (
+                <>
+                  {virtualRange.topSpacer > 0 && (
                     <div
-                      key={item.id}
-                      data-clip-row={item.id}
-                      role="button"
-                      tabIndex={0}
-                      aria-pressed={selected}
-                      onClick={() => setSelectedId(item.id)}
-                      onDoubleClick={() => void handleCopyItem(item)}
-                      onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          void handleCopyItem(item, e.shiftKey);
-                        }
-                      }}
-                      className={`group flex h-[82px] min-h-[82px] max-h-[82px] shrink-0 cursor-pointer items-start gap-2 overflow-hidden rounded-lg border px-2.5 py-2 transition-colors duration-120 select-none ${
-                        selected
-                          ? "border-[var(--accent-border)] bg-[var(--bg-selected)] text-[var(--text-primary)]"
-                          : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] [box-shadow:var(--card-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover-soft)]"
-                      }`}
-                    >
-                      <div className="flex h-[18px] w-5.5 shrink-0 items-center justify-center">
-                        {idx < 9 ? (
-                          <span className="font-mono text-[12px] leading-none font-semibold tracking-tight text-[var(--accent-text)] tabular-nums">
-                            {idx + 1}
-                          </span>
-                        ) : (
-                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--border-strong)]" />
-                        )}
-                      </div>
-
-                      <div className="flex h-full min-w-0 flex-1 flex-col gap-1 overflow-hidden">
-                        <div className="flex h-[18px] shrink-0 items-center justify-between gap-1.5">
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            {iconUrl ? (
-                              <img
-                                src={iconUrl}
-                                alt=""
-                                draggable={false}
-                                className="h-3.5 w-3.5 shrink-0 rounded-[4px] object-contain"
-                              />
-                            ) : (
-                              <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] bg-[var(--bg-chip)] text-[8.5px] font-bold text-[var(--text-secondary)]">
-                                {(item.sourceApp || "App").slice(0, 1).toUpperCase()}
-                              </span>
-                            )}
-                            <span
-                              className="inline-flex h-[16px] shrink-0 items-center rounded-full px-1.5 text-[10px] leading-none font-semibold"
-                              style={{
-                                backgroundColor: isDark
-                                  ? KIND_BADGE_STYLES[displayKind].bgDark
-                                  : KIND_BADGE_STYLES[displayKind].bgLight,
-                                color: isDark
-                                  ? KIND_BADGE_STYLES[displayKind].textDark
-                                  : KIND_BADGE_STYLES[displayKind].textLight,
-                              }}
-                            >
-                              {KIND_BADGE_STYLES[displayKind].label}
-                            </span>
-                            <span className="truncate text-[10.5px] leading-none text-[var(--text-muted)] tabular-nums">
-                              {metricLabel} · {timeLabel}
-                            </span>
-                            {item.pinned && (
-                              <Star className="h-2.5 w-2.5 shrink-0 fill-amber-400 text-amber-400" />
-                            )}
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-0.5">
-                            <button
-                              type="button"
-                              title="复制"
-                              aria-label="复制"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleCopyItem(item);
-                              }}
-                              className={`inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-[6px] border-none bg-transparent transition-colors ${
-                                copiedId === item.id
-                                  ? "text-emerald-500"
-                                  : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                              }`}
-                            >
-                              {copiedId === item.id ? (
-                                <Check className="h-2.5 w-2.5" strokeWidth={2.5} />
-                              ) : (
-                                <Copy className="h-[10.5px] w-[10.5px]" />
-                              )}
-                            </button>
-                            <button
-                              type="button"
-                              title={item.pinned ? "取消收藏 (⌘D)" : "收藏 (⌘D)"}
-                              aria-label={item.pinned ? "取消收藏" : "收藏"}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleTogglePin(item);
-                              }}
-                              className={`hidden h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-[6px] border-none bg-transparent transition-colors group-hover:inline-flex group-focus-within:inline-flex ${
-                                item.pinned
-                                  ? "text-amber-500 hover:bg-[var(--bg-hover)] dark:text-amber-400"
-                                  : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-amber-500 dark:hover:text-amber-400"
-                              }`}
-                            >
-                              <Star
-                                className={`h-[10.5px] w-[10.5px] ${item.pinned ? "fill-amber-400" : ""}`}
-                              />
-                            </button>
-                            <button
-                              type="button"
-                              title="删除 (⌘⌫)"
-                              aria-label="删除"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleDelete(item);
-                              }}
-                              className="hidden h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-[6px] border-none bg-transparent text-[var(--text-muted)] transition-colors group-hover:inline-flex group-focus-within:inline-flex hover:bg-rose-500/10 hover:text-rose-500"
-                            >
-                              <Trash2 className="h-[10.5px] w-[10.5px]" />
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="min-h-0 flex-1 overflow-hidden">
-                          {displayKind === "image" ? (
-                            <div className="flex h-full items-center justify-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]">
-                              {thumbUrl ? (
-                                <img
-                                  src={thumbUrl}
-                                  alt="剪贴板图片"
-                                  className="max-h-full max-w-full object-contain"
-                                />
-                              ) : (
-                                <span className="text-[10.5px] text-[var(--text-muted)]">
-                                  图片缩略图加载中…
-                                </span>
-                              )}
-                            </div>
-                          ) : displayKind === "color" && itemColor ? (
-                            <div className="flex h-full items-center gap-2">
-                              <span
-                                className="h-5 w-5 shrink-0 rounded-[5px] border border-[var(--border-color)] shadow-2xs"
-                                style={{ backgroundColor: itemColor.colorCss }}
-                              />
-                              <span className="truncate font-mono text-[11.5px] font-semibold text-[var(--text-primary)] tabular-nums">
-                                {itemColor.colorHex}
-                              </span>
-                            </div>
-                          ) : displayKind === "file" ? (
-                            <div className="flex h-full items-center gap-1.5 truncate text-[11.5px] text-[var(--text-primary)]">
-                              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-violet-600 dark:text-violet-400" />
-                              <span className="truncate font-medium">
-                                {item.preview || item.content}
-                              </span>
-                            </div>
-                          ) : displayKind === "code" ? (
-                            <div className="flex h-full items-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 text-[var(--text-primary)]">
-                              <pre className="m-0 w-full min-w-0 line-clamp-2 overflow-hidden font-mono text-[11px] leading-[1.38] break-words whitespace-pre-wrap">
-                                {item.content || item.preview}
-                              </pre>
-                            </div>
-                          ) : (
-                            <div className="line-clamp-2 text-[12px] leading-[1.42] break-words whitespace-pre-wrap text-[var(--text-secondary)]">
-                              {item.preview || item.content}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })
+                      aria-hidden="true"
+                      style={{ height: virtualRange.topSpacer, flexShrink: 0 }}
+                    />
+                  )}
+                  {renderedItems.map((item, localIdx) => {
+                    const absoluteIdx = virtualRange.start + localIdx;
+                    const thumbUrl =
+                      item.kind === "image"
+                        ? (toAssetUrl(item.imagePath) ?? imageCache[item.id] ?? null)
+                        : null;
+                    const iconUrl = item.sourceBundle
+                      ? (iconCache[item.sourceBundle] ?? null)
+                      : null;
+                    return (
+                      <ClipboardListCard
+                        key={item.id}
+                        item={item}
+                        index={absoluteIdx}
+                        selected={item.id === selectedId}
+                        copied={copiedId === item.id}
+                        isDark={isDark}
+                        thumbUrl={thumbUrl}
+                        iconUrl={iconUrl}
+                        onSelect={handleSelectRow}
+                        onCopy={handleCopyRow}
+                        onTogglePin={handleTogglePinRow}
+                        onDelete={handleDeleteRow}
+                      />
+                    );
+                  })}
+                  {virtualRange.bottomSpacer > 0 && (
+                    <div
+                      aria-hidden="true"
+                      style={{ height: virtualRange.bottomSpacer, flexShrink: 0 }}
+                    />
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -912,7 +1218,7 @@ export default function ClipboardTool() {
                         aria-label={selectedItem.pinned ? "取消收藏" : "收藏"}
                         aria-pressed={selectedItem.pinned}
                         onClick={() => void handleTogglePin(selectedItem)}
-                        className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition-colors ${
+                        className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
                           selectedItem.pinned
                             ? "text-amber-500 hover:bg-[var(--bg-hover)] dark:text-amber-400"
                             : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-amber-500 dark:hover:text-amber-400"
@@ -927,7 +1233,7 @@ export default function ClipboardTool() {
                         title="删除记录 (⌘⌫)"
                         aria-label="删除记录"
                         onClick={() => void handleDelete(selectedItem)}
-                        className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-rose-500/10 hover:text-rose-500"
+                        className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-rose-500/10 hover:text-rose-500"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -964,7 +1270,7 @@ export default function ClipboardTool() {
                                 <Button
                                   size="xs"
                                   variant="secondary"
-                                  onClick={() => void handlePinImage(selectedImageUrl)}
+                                  onClick={() => void handlePinImage(selectedItem)}
                                 >
                                   <Pin className="h-3 w-3" />
                                   贴图
@@ -972,18 +1278,14 @@ export default function ClipboardTool() {
                                 <Button
                                   size="xs"
                                   variant="secondary"
-                                  onClick={() =>
-                                    sendHandoff({ target: "screenshot", imageDataUrl: selectedImageUrl })
-                                  }
+                                  onClick={() => void handleImageHandoff(selectedItem, "screenshot")}
                                 >
                                   标注
                                 </Button>
                                 <Button
                                   size="xs"
                                   variant="secondary"
-                                  onClick={() =>
-                                    sendHandoff({ target: "ocr", imageDataUrl: selectedImageUrl })
-                                  }
+                                  onClick={() => void handleImageHandoff(selectedItem, "ocr")}
                                 >
                                   <ScanText className="h-3 w-3" />
                                   OCR
@@ -991,9 +1293,7 @@ export default function ClipboardTool() {
                                 <Button
                                   size="xs"
                                   variant="secondary"
-                                  onClick={() =>
-                                    sendHandoff({ target: "qrcode", imageDataUrl: selectedImageUrl })
-                                  }
+                                  onClick={() => void handleImageHandoff(selectedItem, "qrcode")}
                                 >
                                   <QrCode className="h-3 w-3" />
                                   扫码
@@ -1006,6 +1306,8 @@ export default function ClipboardTool() {
                               <img
                                 src={selectedImageUrl}
                                 alt="剪贴板图片详情"
+                                loading="lazy"
+                                decoding="async"
                                 style={{ transform: `scale(${imgZoom})`, transformOrigin: "center" }}
                                 className="max-h-full max-w-full rounded-lg shadow-sm transition-transform"
                               />
@@ -1066,7 +1368,7 @@ export default function ClipboardTool() {
                             </div>
                           )}
                           <pre className="m-0 flex-1 font-mono text-[12px] leading-[1.6] break-words whitespace-pre-wrap text-[var(--text-primary)]">
-                            {selectedItem.content}
+                            {isLoadingSelectedFull ? "正在加载完整内容…" : selectedFullContent}
                           </pre>
                         </>
                       )}
@@ -1084,7 +1386,7 @@ export default function ClipboardTool() {
                               type="button"
                               aria-pressed={active}
                               onClick={() => setSelectedTransform(opt.id)}
-                              className={`cursor-pointer rounded-lg border px-2.5 py-1 text-[11.5px] transition-colors ${
+                              className={`cursor-pointer rounded-full border px-3 py-1 text-[11.5px] transition-colors ${
                                 active
                                   ? "border-[var(--accent-border)] bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
                                   : "border-[var(--border-color)] bg-[var(--bg-subtle)]/70 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -1098,7 +1400,9 @@ export default function ClipboardTool() {
 
                       <div className="flex min-w-0 flex-1 flex-col gap-2.5">
                         <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 select-text">
-                          {transformResult?.ok ? (
+                          {isLoadingSelectedFull ? (
+                            <div className="text-[12px] text-[var(--text-muted)]">正在加载完整内容…</div>
+                          ) : transformResult?.ok ? (
                             <pre className="m-0 font-mono text-[11.5px] leading-[1.55] break-words whitespace-pre-wrap text-emerald-700 dark:text-emerald-300">
                               {transformResult.output}
                             </pre>
@@ -1112,7 +1416,7 @@ export default function ClipboardTool() {
                           <Button
                             size="xs"
                             variant="primary"
-                            disabled={!transformResult?.ok}
+                            disabled={!transformResult?.ok || isLoadingSelectedFull}
                             onClick={() => {
                               if (!transformResult?.ok) return;
                               void copyText(transformResult.output)
@@ -1133,6 +1437,7 @@ export default function ClipboardTool() {
                       <textarea
                         autoFocus
                         value={draftText}
+                        disabled={isLoadingSelectedFull}
                         onChange={(e) => setDraftText(e.target.value)}
                         onKeyDown={(e) => {
                           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -1141,8 +1446,8 @@ export default function ClipboardTool() {
                             void handleSaveEdit(true);
                           }
                         }}
-                        placeholder="输入文本内容"
-                        className="w-full flex-1 resize-none rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12px] leading-[1.55] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                        placeholder={isLoadingSelectedFull ? "正在加载完整内容…" : "输入文本内容"}
+                        className="w-full flex-1 resize-none rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12px] leading-[1.55] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-60"
                       />
                       <div className="flex shrink-0 items-center justify-between gap-2">
                         <span className="text-[11px] text-[var(--text-muted)]">
@@ -1152,7 +1457,7 @@ export default function ClipboardTool() {
                           <Button
                             size="xs"
                             variant="secondary"
-                            disabled={savingEdit}
+                            disabled={savingEdit || isLoadingSelectedFull}
                             onClick={() => void handleSaveEdit(false)}
                           >
                             <Save className="h-3 w-3" />
@@ -1161,7 +1466,7 @@ export default function ClipboardTool() {
                           <Button
                             size="xs"
                             variant="primary"
-                            disabled={savingEdit}
+                            disabled={savingEdit || isLoadingSelectedFull}
                             onClick={() => void handleSaveEdit(true)}
                           >
                             <Copy className="h-3 w-3" />
@@ -1182,8 +1487,9 @@ export default function ClipboardTool() {
                         <Button
                           size="xs"
                           variant="ghost"
+                          disabled={isLoadingSelectedFull}
                           onClick={() =>
-                            sendHandoff({ target: "json-tool", text: selectedItem.content })
+                            sendHandoff({ target: "json-tool", text: selectedFullContent })
                           }
                         >
                           <Braces className="h-3 w-3" />
@@ -1192,8 +1498,9 @@ export default function ClipboardTool() {
                         <Button
                           size="xs"
                           variant="ghost"
+                          disabled={isLoadingSelectedFull}
                           onClick={() =>
-                            sendHandoff({ target: "text-diff", text: selectedItem.content })
+                            sendHandoff({ target: "text-diff", text: selectedFullContent })
                           }
                         >
                           <GitCompareArrows className="h-3 w-3" />
@@ -1202,8 +1509,9 @@ export default function ClipboardTool() {
                         <Button
                           size="xs"
                           variant="ghost"
+                          disabled={isLoadingSelectedFull}
                           onClick={() =>
-                            sendHandoff({ target: "translator", text: selectedItem.content })
+                            sendHandoff({ target: "translator", text: selectedFullContent })
                           }
                         >
                           <Languages className="h-3 w-3" />
@@ -1212,8 +1520,9 @@ export default function ClipboardTool() {
                         <Button
                           size="xs"
                           variant="ghost"
+                          disabled={isLoadingSelectedFull}
                           onClick={() =>
-                            sendHandoff({ target: "sticky-notes", text: selectedItem.content })
+                            sendHandoff({ target: "sticky-notes", text: selectedFullContent })
                           }
                         >
                           <StickyNote className="h-3 w-3" />
@@ -1223,7 +1532,7 @@ export default function ClipboardTool() {
                       <span className="font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
                         {selectedItem.sourceApp || "系统剪贴板"} ·{" "}
                         {formatByteMetric(estimateItemByteSize(selectedItem))} ·{" "}
-                        {selectedItem.charCount || selectedItem.content.length} 字符 · 已粘贴{" "}
+                        {selectedItem.charCount || selectedFullContent.length} 字符 · 已粘贴{" "}
                         {selectedItem.useCount ?? 0} 次
                       </span>
                     </div>

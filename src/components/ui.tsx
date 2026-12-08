@@ -935,6 +935,7 @@ export function Popover({
       setCoords(null);
       return;
     }
+    let scheduledRaf: number | null = null;
     const updatePosition = () => {
       const anchor = triggerRef.current;
       const panel = panelRef.current;
@@ -954,17 +955,28 @@ export function Popover({
       } else {
         top = Math.max(margin, Math.min(top, window.innerHeight - panelH - margin));
       }
-      setCoords({ top, left });
+      setCoords((prev) =>
+        prev && prev.top === top && prev.left === left ? prev : { top, left },
+      );
+    };
+
+    const scheduleUpdate = () => {
+      if (scheduledRaf !== null) return;
+      scheduledRaf = window.requestAnimationFrame(() => {
+        scheduledRaf = null;
+        updatePosition();
+      });
     };
 
     updatePosition();
     const raf = window.requestAnimationFrame(updatePosition);
-    window.addEventListener("resize", updatePosition);
-    window.addEventListener("scroll", updatePosition, true);
+    window.addEventListener("resize", scheduleUpdate, { passive: true });
+    window.addEventListener("scroll", scheduleUpdate, { capture: true, passive: true });
     return () => {
       window.cancelAnimationFrame(raf);
-      window.removeEventListener("resize", updatePosition);
-      window.removeEventListener("scroll", updatePosition, true);
+      if (scheduledRaf !== null) window.cancelAnimationFrame(scheduledRaf);
+      window.removeEventListener("resize", scheduleUpdate);
+      window.removeEventListener("scroll", scheduleUpdate, true);
     };
   }, [open, align]);
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowDownAZ,
@@ -42,6 +42,10 @@ type RowFilter = "all" | "changed" | "issues";
 
 const REGEX_TIMEOUT_MS = 250;
 const REGEX_DEBOUNCE_MS = 80;
+const RENAME_VIRTUALIZE_THRESHOLD = 100;
+const RENAME_OVERSCAN = 12;
+const RENAME_ROW_HEIGHT_SINGLE = 42;
+const RENAME_ROW_HEIGHT_MULTI = 56;
 
 const RENAME_REGEX_WORKER_SOURCE = `
 self.onmessage = function (e) {
@@ -90,6 +94,12 @@ export default function BatchRenameTool() {
   const [canUndo, setCanUndo] = useState(false);
   const [lastPairs, setLastPairs] = useState<RenamePair[] | null>(null);
   const [lastFolder, setLastFolder] = useState<{ folder: string; recursive: boolean } | null>(null);
+  const [listScrollTop, setListScrollTop] = useState(0);
+  const [listViewportHeight, setListViewportHeight] = useState(460);
+  const tableContainerRef = useRef<HTMLDivElement>(null);
+  const tableScrollRafRef = useRef<number | null>(null);
+
+  const deferredRule = useDeferredValue(rule);
 
   useEffect(() => {
     if (!native) return;
@@ -291,10 +301,11 @@ export default function BatchRenameTool() {
   }, [needsRegexWorker, regexSyntaxError, workerReq]);
 
   const isWorkerStale = needsRegexWorker && !regexSyntaxError && workerResult.req !== workerReq;
+  const isDeferredStale = !needsRegexWorker && deferredRule !== rule;
 
   const preview = useMemo<RenamePreviewResult>(() => {
     if (!needsRegexWorker || regexSyntaxError) {
-      return computeRenamePreview(entries, rule);
+      return computeRenamePreview(entries, deferredRule);
     }
     if (workerResult.req === workerReq && workerResult.stems) {
       return computeRenamePreview(entries, rule, workerResult.stems);
@@ -331,7 +342,7 @@ export default function BatchRenameTool() {
       conflictCount: 0,
       errorCount: 0,
     };
-  }, [entries, needsRegexWorker, regexSyntaxError, rule, workerReq, workerResult]);
+  }, [deferredRule, entries, needsRegexWorker, regexSyntaxError, rule, workerReq, workerResult]);
 
   const visibleRows = useMemo(() => {
     if (filter === "changed") return preview.rows.filter((r) => r.changed);
@@ -344,9 +355,74 @@ export default function BatchRenameTool() {
     return dirs.size > 1;
   }, [entries]);
 
+  const rowHeight = multiDir ? RENAME_ROW_HEIGHT_MULTI : RENAME_ROW_HEIGHT_SINGLE;
+  const isVirtualized = visibleRows.length > RENAME_VIRTUALIZE_THRESHOLD;
+
+  useEffect(() => {
+    const el = tableContainerRef.current;
+    if (!el) return;
+    const update = () => {
+      if (el.clientHeight > 0) {
+        setListViewportHeight((prev) => (prev === el.clientHeight ? prev : el.clientHeight));
+      }
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [visibleRows.length]);
+
+  useEffect(() => {
+    return () => {
+      if (tableScrollRafRef.current !== null) cancelAnimationFrame(tableScrollRafRef.current);
+    };
+  }, []);
+
+  const handleTableScroll = useCallback(() => {
+    if (!isVirtualized || !tableContainerRef.current) return;
+    const nextTop = tableContainerRef.current.scrollTop;
+    if (tableScrollRafRef.current !== null) return;
+    tableScrollRafRef.current = requestAnimationFrame(() => {
+      tableScrollRafRef.current = null;
+      const latest = tableContainerRef.current?.scrollTop ?? nextTop;
+      setListScrollTop((prev) => (prev === latest ? prev : latest));
+    });
+  }, [isVirtualized]);
+
+  const virtualSlice = useMemo(() => {
+    if (!isVirtualized || visibleRows.length === 0) {
+      return { start: 0, end: visibleRows.length, topSpacer: 0, bottomSpacer: 0 };
+    }
+    const first = Math.max(0, Math.floor(Math.max(0, listScrollTop) / rowHeight));
+    const last = Math.min(
+      visibleRows.length - 1,
+      Math.floor(Math.max(0, listScrollTop + listViewportHeight) / rowHeight),
+    );
+    const start = Math.max(0, first - RENAME_OVERSCAN);
+    const end = Math.min(visibleRows.length, last + RENAME_OVERSCAN + 1);
+    return {
+      start,
+      end,
+      topSpacer: start * rowHeight,
+      bottomSpacer: Math.max(0, (visibleRows.length - end) * rowHeight),
+    };
+  }, [isVirtualized, listScrollTop, listViewportHeight, rowHeight, visibleRows.length]);
+
+  const renderedRows = useMemo(
+    () => (isVirtualized ? visibleRows.slice(virtualSlice.start, virtualSlice.end) : visibleRows),
+    [isVirtualized, virtualSlice.end, virtualSlice.start, visibleRows],
+  );
+
   const hasIssues = preview.conflictCount > 0 || preview.errorCount > 0 || Boolean(preview.regexError);
   const canExecute =
-    native && !running && !regexPending && !isWorkerStale && preview.changedCount > 0 && !hasIssues;
+    native &&
+    !running &&
+    !regexPending &&
+    !isWorkerStale &&
+    !isDeferredStale &&
+    preview.changedCount > 0 &&
+    !hasIssues;
 
   const handleExecute = async () => {
     if (!canExecute) return;
@@ -790,85 +866,95 @@ export default function BatchRenameTool() {
               description="尝试切换上方筛选条件或调整左侧重命名规则"
             />
           ) : (
-            <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
-              <table className="w-full text-left text-[12px]">
-                <thead className="sticky top-0 z-10 border-b border-[var(--border-color)] bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-muted)]">
-                  <tr>
-                    <th className="w-10 px-3 py-2 font-medium">#</th>
-                    <th className="px-3 py-2 font-medium">原文件名</th>
-                    <th className="w-6 py-2" />
-                    <th className="px-3 py-2 font-medium">新文件名</th>
-                    <th className="w-10 px-2 py-2" />
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--border-subtle)]">
-                  {visibleRows.map((row, idx) => {
-                    const isBad = row.conflict || Boolean(row.error);
-                    return (
-                      <tr
-                        key={row.entry.path}
-                        className={`transition-colors ${
-                          isBad
-                            ? "bg-rose-500/8 hover:bg-rose-500/12"
-                            : row.changed
-                              ? "bg-[var(--accent-soft)]/45 hover:bg-[var(--accent-soft)]/65"
-                              : "hover:bg-[var(--bg-hover-soft)]"
-                        }`}
-                      >
-                        <td className="px-3 py-2.5 font-mono text-[11px] text-[var(--text-muted)]">
-                          {idx + 1}
-                        </td>
-                        <td className="max-w-[240px] px-3 py-2.5">
-                          <p className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
-                            {row.entry.name}
+            <div
+              ref={tableContainerRef}
+              onScroll={handleTableScroll}
+              className="min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]"
+            >
+              {/* Sticky fixed-grid header */}
+              <div className="sticky top-0 z-10 grid grid-cols-[44px_minmax(0,1fr)_28px_minmax(0,1fr)_40px] items-center border-b border-[var(--border-color)] bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-muted)]">
+                <div className="px-3 py-2">#</div>
+                <div className="px-3 py-2">原文件名</div>
+                <div className="py-2" />
+                <div className="px-3 py-2">新文件名</div>
+                <div className="px-2 py-2" />
+              </div>
+
+              <div className="divide-y divide-[var(--border-subtle)] text-[12px]">
+                {virtualSlice.topSpacer > 0 && (
+                  <div aria-hidden="true" style={{ height: virtualSlice.topSpacer }} />
+                )}
+                {renderedRows.map((row, localIdx) => {
+                  const idx = virtualSlice.start + localIdx;
+                  const isBad = row.conflict || Boolean(row.error);
+                  return (
+                    <div
+                      key={row.entry.path}
+                      style={{ height: rowHeight }}
+                      className={`grid grid-cols-[44px_minmax(0,1fr)_28px_minmax(0,1fr)_40px] items-center transition-colors ${
+                        isBad
+                          ? "bg-rose-500/8 hover:bg-rose-500/12"
+                          : row.changed
+                            ? "bg-[var(--accent-soft)]/45 hover:bg-[var(--accent-soft)]/65"
+                            : "hover:bg-[var(--bg-hover-soft)]"
+                      }`}
+                    >
+                      <div className="truncate px-3 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                        {idx + 1}
+                      </div>
+                      <div className="min-w-0 px-3">
+                        <p className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
+                          {row.entry.name}
+                        </p>
+                        {multiDir && (
+                          <p className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                            {row.entry.dir}
                           </p>
-                          {multiDir && (
-                            <p className="truncate font-mono text-[10px] text-[var(--text-muted)]">
-                              {row.entry.dir}
-                            </p>
-                          )}
-                        </td>
-                        <td className="py-2.5 text-center text-[var(--text-muted)]">
-                          <ArrowRight className="inline h-3.5 w-3.5 opacity-60" />
-                        </td>
-                        <td className="max-w-[260px] px-3 py-2.5">
-                          <p
-                            className={`truncate font-mono text-[11.5px] ${
-                              isBad
-                                ? "font-semibold text-rose-600 dark:text-rose-400"
-                                : row.changed
-                                  ? "font-semibold text-[var(--accent-text)]"
-                                  : "text-[var(--text-muted)]"
-                            }`}
-                            title={row.newName}
-                          >
-                            {row.newName || "(空)"}
+                        )}
+                      </div>
+                      <div className="text-center text-[var(--text-muted)]">
+                        <ArrowRight className="inline h-3.5 w-3.5 opacity-60" />
+                      </div>
+                      <div className="min-w-0 px-3">
+                        <p
+                          className={`truncate font-mono text-[11.5px] ${
+                            isBad
+                              ? "font-semibold text-rose-600 dark:text-rose-400"
+                              : row.changed
+                                ? "font-semibold text-[var(--accent-text)]"
+                                : "text-[var(--text-muted)]"
+                          }`}
+                          title={row.newName}
+                        >
+                          {row.newName || "(空)"}
+                        </p>
+                        {row.error && (
+                          <p className="mt-0.5 flex items-center gap-1 truncate text-[10.5px] text-rose-600 dark:text-rose-400">
+                            <AlertCircle className="h-3 w-3 shrink-0" />
+                            <span className="truncate">{row.error}</span>
                           </p>
-                          {row.error && (
-                            <p className="mt-0.5 flex items-center gap-1 text-[10.5px] text-rose-600 dark:text-rose-400">
-                              <AlertCircle className="h-3 w-3 shrink-0" />
-                              {row.error}
-                            </p>
-                          )}
-                        </td>
-                        <td className="px-2 py-2.5 text-right">
-                          <button
-                            type="button"
-                            title="移除"
-                            aria-label="移除文件"
-                            onClick={() =>
-                              setEntries((prev) => prev.filter((e) => e.path !== row.entry.path))
-                            }
-                            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-500"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                        )}
+                      </div>
+                      <div className="px-2 text-right">
+                        <button
+                          type="button"
+                          title="移除"
+                          aria-label="移除文件"
+                          onClick={() =>
+                            setEntries((prev) => prev.filter((e) => e.path !== row.entry.path))
+                          }
+                          className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-500"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+                {virtualSlice.bottomSpacer > 0 && (
+                  <div aria-hidden="true" style={{ height: virtualSlice.bottomSpacer }} />
+                )}
+              </div>
             </div>
           )}
         </SectionCard>

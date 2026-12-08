@@ -308,7 +308,7 @@ export default function OcrTool() {
                   type="button"
                   aria-pressed={active}
                   onClick={() => toggleLanguage(lang.code)}
-                  className={`cursor-pointer rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                  className={`cursor-pointer rounded-full border px-3 py-1 text-[11.5px] font-medium transition-colors ${
                     active
                       ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                       : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"

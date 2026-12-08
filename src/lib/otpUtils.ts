@@ -678,17 +678,26 @@ function toWebCryptoHash(algorithm: OtpAlgorithm): "SHA-1" | "SHA-256" | "SHA-51
   }
 }
 
-export async function generateHotp(
+async function importOtpHmacKey(
   secret: Uint8Array,
-  counter: bigint | number,
-  opts: { algorithm?: OtpAlgorithm; digits?: number } = {},
+  algorithm: OtpAlgorithm,
+): Promise<CryptoKey> {
+  const keyBytes = new Uint8Array(secret.length);
+  keyBytes.set(secret);
+  return globalThis.crypto.subtle.importKey(
+    "raw",
+    keyBytes.buffer,
+    { name: "HMAC", hash: toWebCryptoHash(algorithm) },
+    false,
+    ["sign"],
+  );
+}
+
+async function signHotpWithKey(
+  cryptoKey: CryptoKey,
+  counterBig: bigint,
+  digits: number,
 ): Promise<string> {
-  const algorithm = opts.algorithm ?? "SHA1";
-  const digits = opts.digits ?? 6;
-  if (digits !== 6 && digits !== 7 && digits !== 8) {
-    throw new Error(`不支持的位数 ${digits}`);
-  }
-  const counterBig = typeof counter === "bigint" ? counter : BigInt(counter);
   if (counterBig < 0n || counterBig > MAX_UINT64) {
     throw new Error("counter 超出 64 位无符号整数范围");
   }
@@ -696,16 +705,6 @@ export async function generateHotp(
   const counterBuf = new ArrayBuffer(8);
   new DataView(counterBuf).setBigUint64(0, counterBig, false);
 
-  const keyBytes = new Uint8Array(secret.length);
-  keyBytes.set(secret);
-
-  const cryptoKey = await globalThis.crypto.subtle.importKey(
-    "raw",
-    keyBytes.buffer,
-    { name: "HMAC", hash: toWebCryptoHash(algorithm) },
-    false,
-    ["sign"],
-  );
   const sig = new Uint8Array(
     await globalThis.crypto.subtle.sign("HMAC", cryptoKey, counterBuf),
   );
@@ -721,6 +720,25 @@ export async function generateHotp(
   return String(binary % mod).padStart(digits, "0");
 }
 
+export async function generateHotp(
+  secret: Uint8Array,
+  counter: bigint | number,
+  opts: { algorithm?: OtpAlgorithm; digits?: number } = {},
+): Promise<string> {
+  const algorithm = opts.algorithm ?? "SHA1";
+  const digits = opts.digits ?? 6;
+  if (digits !== 6 && digits !== 7 && digits !== 8) {
+    throw new Error(`不支持的位数 ${digits}`);
+  }
+  const counterBig = typeof counter === "bigint" ? counter : BigInt(counter);
+  if (counterBig < 0n || counterBig > MAX_UINT64) {
+    throw new Error("counter 超出 64 位无符号整数范围");
+  }
+
+  const cryptoKey = await importOtpHmacKey(secret, algorithm);
+  return signHotpWithKey(cryptoKey, counterBig, digits);
+}
+
 export async function generateTotp(
   secret: Uint8Array,
   timestampMs: number = Date.now(),
@@ -729,6 +747,9 @@ export async function generateTotp(
   const algorithm = opts.algorithm ?? "SHA1";
   const digits = opts.digits ?? 6;
   const period = opts.period ?? 30;
+  if (digits !== 6 && digits !== 7 && digits !== 8) {
+    throw new Error(`不支持的位数 ${digits}`);
+  }
   if (!Number.isInteger(period) || period < 1 || period > MAX_PERIOD) {
     throw new Error(`period 需在 1-${MAX_PERIOD} 秒之间`);
   }
@@ -738,9 +759,10 @@ export async function generateTotp(
   const elapsed = ((epochSec % period) + period) % period;
   const remaining = period - elapsed;
 
+  const cryptoKey = await importOtpHmacKey(secret, algorithm);
   const [code, nextCode] = await Promise.all([
-    generateHotp(secret, BigInt(step), { algorithm, digits }),
-    generateHotp(secret, BigInt(step + 1), { algorithm, digits }),
+    signHotpWithKey(cryptoKey, BigInt(step), digits),
+    signHotpWithKey(cryptoKey, BigInt(step + 1), digits),
   ]);
 
   return { code, nextCode, remaining, period, step };

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { memo, useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   Circle,
@@ -78,6 +78,32 @@ function normalizeEpochMs(ts?: number | null): number | null {
   return ts > 1e12 ? ts : ts * 1000;
 }
 
+const ElapsedTimerText = memo(function ElapsedTimerText({
+  recording,
+  startedAtMs,
+}: {
+  recording: boolean;
+  startedAtMs: number | null;
+}) {
+  const [elapsedMs, setElapsedMs] = useState(() =>
+    recording && startedAtMs ? Math.max(0, Date.now() - startedAtMs) : 0,
+  );
+
+  useEffect(() => {
+    if (!recording || !startedAtMs) {
+      setElapsedMs(0);
+      return;
+    }
+    setElapsedMs(Math.max(0, Date.now() - startedAtMs));
+    const timer = window.setInterval(() => {
+      setElapsedMs(Math.max(0, Date.now() - startedAtMs));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [recording, startedAtMs]);
+
+  return <>{recording ? formatTimer(elapsedMs) : "00:00"}</>;
+});
+
 export default function ScreenRecorderTool() {
   const native = isTauri();
   const toast = useAppStore((s) => s.toast);
@@ -107,7 +133,6 @@ export default function ScreenRecorderTool() {
   });
   const [busy, setBusy] = useState(false);
   const [startedAtMs, setStartedAtMs] = useState<number | null>(null);
-  const [elapsedMs, setElapsedMs] = useState(0);
   const [lastResult, setLastResult] = useState<RecordingResult | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewFailed, setPreviewFailed] = useState(false);
@@ -148,6 +173,7 @@ export default function ScreenRecorderTool() {
     void api
       .getRecorderStatus()
       .then((s) => {
+        if (!mountedRef.current) return;
         setStatus(s);
         if (s.recording) {
           const startMs = normalizeEpochMs(s.startedAt) ?? Date.now();
@@ -167,94 +193,94 @@ export default function ScreenRecorderTool() {
       });
   }, [native]);
 
-  // Poll recorder status every 500ms while recording
+  // Serialized recorder status polling while recording (never stacks concurrent IPC calls)
   useEffect(() => {
     if (!native || !status.recording) return;
     let active = true;
-    const poll = setInterval(() => {
-      if (stoppingRef.current) return;
-      void api
-        .getRecorderStatus()
-        .then((next) => {
-          if (!active || stoppingRef.current) return;
-          if (next.recording) {
-            setStatus(next);
-            if (activeRecRef.current) {
-              activeRecRef.current.frameCount = next.frameCount;
-              if (next.outputPath) activeRecRef.current.outputPath = next.outputPath;
-            }
-            return;
-          }
+    let timerId: ReturnType<typeof setTimeout> | null = null;
 
-          // Real auto-stop (e.g. maxSeconds reached)
-          stoppingRef.current = true;
-          setBusy(true);
-          const prevRec = activeRecRef.current;
-          const savedPath = next.outputPath || prevRec?.outputPath || "";
-          const savedFormat = next.format || prevRec?.format || format;
-          const savedStarted = normalizeEpochMs(next.startedAt) ?? prevRec?.startedAtMs ?? null;
-          const savedFrames = next.frameCount || prevRec?.frameCount || 0;
+    const scheduleNext = () => {
+      if (!active) return;
+      timerId = setTimeout(() => {
+        timerId = null;
+        void runPoll();
+      }, 500);
+    };
 
+    const runPoll = async () => {
+      if (!active) return;
+      if (stoppingRef.current) {
+        scheduleNext();
+        return;
+      }
+      try {
+        const next = await api.getRecorderStatus();
+        if (!active || !mountedRef.current || stoppingRef.current) return;
+        if (next.recording) {
           setStatus(next);
-          setStartedAtMs(null);
+          if (activeRecRef.current) {
+            activeRecRef.current.frameCount = next.frameCount;
+            if (next.outputPath) activeRecRef.current.outputPath = next.outputPath;
+          }
+          scheduleNext();
+          return;
+        }
 
-          void api
-            .stopScreenRecording()
-            .then((res) => {
-              if (!mountedRef.current) return;
-              activeRecRef.current = null;
-              setLastResult(res);
-              setStatus((prev) => ({ ...prev, recording: false, frameCount: res.frameCount }));
-              setPreviewFailed(false);
-              setPreviewUrl(`${convertFileSrc(res.outputPath)}?t=${Date.now()}`);
-              if (!userEditedPathRef.current) {
-                setOutputPath(buildDefaultPath(format, platformInfo?.dataDir));
-              }
-              toast(`录制已自动停止并保存 (${formatBytes(res.bytes)})`, "info");
-            })
-            .catch(() => {
-              if (!mountedRef.current) return;
-              activeRecRef.current = null;
-              if (savedPath) {
-                setLastResult({
-                  outputPath: savedPath,
-                  format: savedFormat,
-                  bytes: 0,
-                  durationMs: savedStarted ? Math.max(0, Date.now() - savedStarted) : 0,
-                  frameCount: savedFrames,
-                });
-                setPreviewFailed(false);
-                setPreviewUrl(`${convertFileSrc(savedPath)}?t=${Date.now()}`);
-              }
-              toast("录制已自动停止", "info");
-            })
-            .finally(() => {
-              stoppingRef.current = false;
-              if (mountedRef.current) setBusy(false);
+        // Real auto-stop (e.g. maxSeconds reached)
+        stoppingRef.current = true;
+        setBusy(true);
+        const prevRec = activeRecRef.current;
+        const savedPath = next.outputPath || prevRec?.outputPath || "";
+        const savedFormat = next.format || prevRec?.format || format;
+        const savedStarted = normalizeEpochMs(next.startedAt) ?? prevRec?.startedAtMs ?? null;
+        const savedFrames = next.frameCount || prevRec?.frameCount || 0;
+
+        setStatus(next);
+        setStartedAtMs(null);
+
+        try {
+          const res = await api.stopScreenRecording();
+          if (!mountedRef.current) return;
+          activeRecRef.current = null;
+          setLastResult(res);
+          setStatus((prev) => ({ ...prev, recording: false, frameCount: res.frameCount }));
+          setPreviewFailed(false);
+          setPreviewUrl(`${convertFileSrc(res.outputPath)}?t=${Date.now()}`);
+          if (!userEditedPathRef.current) {
+            setOutputPath(buildDefaultPath(format, platformInfo?.dataDir));
+          }
+          toast(`录制已自动停止并保存 (${formatBytes(res.bytes)})`, "info");
+        } catch {
+          if (!mountedRef.current) return;
+          activeRecRef.current = null;
+          if (savedPath) {
+            setLastResult({
+              outputPath: savedPath,
+              format: savedFormat,
+              bytes: 0,
+              durationMs: savedStarted ? Math.max(0, Date.now() - savedStarted) : 0,
+              frameCount: savedFrames,
             });
-        })
-        .catch(() => {
-          // ignore transient poll error
-        });
-    }, 500);
+            setPreviewFailed(false);
+            setPreviewUrl(`${convertFileSrc(savedPath)}?t=${Date.now()}`);
+          }
+          toast("录制已自动停止", "info");
+        } finally {
+          stoppingRef.current = false;
+          if (mountedRef.current) setBusy(false);
+        }
+      } catch {
+        // ignore transient poll error and retry after backoff
+        scheduleNext();
+      }
+    };
+
+    scheduleNext();
     return () => {
       active = false;
-      clearInterval(poll);
+      if (timerId !== null) clearTimeout(timerId);
     };
   }, [native, status.recording, format, platformInfo?.dataDir, toast]);
-
-  // Smooth elapsed timer tick
-  useEffect(() => {
-    if (!status.recording || !startedAtMs) {
-      setElapsedMs(0);
-      return;
-    }
-    setElapsedMs(Date.now() - startedAtMs);
-    const tick = setInterval(() => {
-      setElapsedMs(Date.now() - startedAtMs);
-    }, 250);
-    return () => clearInterval(tick);
-  }, [status.recording, startedAtMs]);
 
   const handleFormatChange = (next: RecordFormat) => {
     setFormat(next);
@@ -504,9 +530,9 @@ export default function ScreenRecorderTool() {
                   )}
                 </div>
 
-                {/* Elapsed Timer */}
+                {/* Elapsed Timer (isolated 1s tick subcomponent) */}
                 <div className="font-mono text-[52px] leading-none font-semibold tracking-tight tabular-nums text-[var(--text-primary)]">
-                  {status.recording ? formatTimer(elapsedMs) : "00:00"}
+                  <ElapsedTimerText recording={status.recording} startedAtMs={startedAtMs} />
                 </div>
 
                 {/* Live frame count / cap */}
@@ -543,7 +569,10 @@ export default function ScreenRecorderTool() {
                   {status.recording ? (
                     <>
                       <span className="h-2 w-2 rounded-full bg-rose-500" />
-                      <span>录制进行中 · {formatTimer(elapsedMs)}</span>
+                      <span>
+                        录制进行中 ·{" "}
+                        <ElapsedTimerText recording={status.recording} startedAtMs={startedAtMs} />
+                      </span>
                     </>
                   ) : (
                     <>
@@ -562,7 +591,7 @@ export default function ScreenRecorderTool() {
                     type="button"
                     disabled={busy}
                     onClick={() => void handleStop()}
-                    className="inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-rose-600 px-4 text-[13px] font-semibold text-white shadow-sm transition-all hover:bg-rose-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+                    className="inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-rose-600 px-4 text-[13px] font-semibold text-white shadow-sm transition-all hover:bg-rose-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {busy ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
@@ -576,7 +605,7 @@ export default function ScreenRecorderTool() {
                     type="button"
                     disabled={!native || busy}
                     onClick={() => void handleStart()}
-                    className="inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-[var(--cta-bg)] px-4 text-[13px] font-semibold text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] transition-all hover:bg-[var(--cta-bg-hover)] active:scale-[0.98] active:bg-[var(--cta-bg-active)] disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100"
+                    className="inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-[var(--cta-bg)] px-4 text-[13px] font-semibold text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)] transition-all hover:bg-[var(--cta-bg-hover)] active:scale-[0.98] active:bg-[var(--cta-bg-active)] disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100"
                   >
                     {busy ? (
                       <Loader2 className="h-4 w-4 animate-spin" />

@@ -15,6 +15,7 @@ fn compile_macos_native() {
         "native/macos_hidden_bar.m",
         "native/macos_clipboard.m",
         "native/macos_selection.m",
+        "native/macos_capture.m",
     ];
     for src in sources {
         println!("cargo:rerun-if-changed={src}");

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   Columns2,
   ExternalLink,
@@ -149,6 +149,57 @@ const MARKDOWN_PROSE_CLASS =
   "[&_table]:my-2 [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-[var(--border-color)] [&_th]:bg-[var(--bg-subtle)] [&_th]:px-2 [&_th]:py-1 [&_th]:text-left " +
   "[&_td]:border [&_td]:border-[var(--border-color)] [&_td]:px-2 [&_td]:py-1 [&_hr]:my-3 [&_hr]:border-[var(--border-subtle)]";
 
+const StickyNoteSidebarCard = React.memo(function StickyNoteSidebarCard({
+  note,
+  isActive,
+  layout,
+  onSelect,
+}: {
+  note: StickyNote;
+  isActive: boolean;
+  layout: ListLayout;
+  onSelect: (note: StickyNote) => void;
+}) {
+  const style = getColorStyle(note.color);
+  const snippet = useMemo(
+    () =>
+      note.content
+        .slice(0, 240)
+        .replace(/[#*_`>\-[\]]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim(),
+    [note.content],
+  );
+
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(note)}
+      className={`group flex cursor-pointer flex-col rounded-xl border p-2.5 text-left transition ${style.card} ${
+        isActive ? style.activeRing : "hover:brightness-97 dark:hover:brightness-110"
+      }`}
+    >
+      <div className="flex items-start justify-between gap-1.5">
+        <span className="line-clamp-1 text-[12.5px] font-semibold text-[var(--text-primary)]">
+          {note.title || "未命名便签"}
+        </span>
+        {note.pinned && <Pin className="mt-0.5 h-3 w-3 shrink-0 text-[var(--accent)]" />}
+      </div>
+      <p
+        className={`mt-1 text-[11.5px] text-[var(--text-secondary)] ${
+          layout === "grid" ? "line-clamp-3 min-h-[3em]" : "line-clamp-2"
+        }`}
+      >
+        {snippet || "空白便签"}
+      </p>
+      <div className="mt-2 flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
+        <span>{formatRelativeTime(note.updatedAt)}</span>
+        {note.opacity < 0.99 && <span>{Math.round(note.opacity * 100)}%</span>}
+      </div>
+    </button>
+  );
+});
+
 export default function StickyNotesTool() {
   const toast = useAppStore((s) => s.toast);
   const handoff = useAppStore((s) => s.handoff);
@@ -172,6 +223,7 @@ export default function StickyNotesTool() {
 
   const dirtyRef = useRef(false);
   const saveTimerRef = useRef<number | null>(null);
+  const sidebarSyncTimerRef = useRef<number | null>(null);
   const latestDraftRef = useRef<StickyNoteInput | null>(null);
   const lastSavedNoteRef = useRef<StickyNote | null>(null);
   const selectedIdRef = useRef<string | null>(null);
@@ -267,6 +319,10 @@ export default function StickyNotesTool() {
   );
 
   const flushPendingSave = useCallback(async () => {
+    if (sidebarSyncTimerRef.current !== null) {
+      window.clearTimeout(sidebarSyncTimerRef.current);
+      sidebarSyncTimerRef.current = null;
+    }
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
@@ -319,6 +375,9 @@ export default function StickyNotesTool() {
     })();
     return () => {
       active = false;
+      if (sidebarSyncTimerRef.current !== null) {
+        window.clearTimeout(sidebarSyncTimerRef.current);
+      }
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
       }
@@ -420,14 +479,24 @@ export default function StickyNotesTool() {
     });
   }, [handoff, consumeHandoff, createNote, toast]);
 
-  const handleSelectNote = async (note: StickyNote) => {
-    if (note.id === selectedId) return;
-    await flushPendingSave();
-    setSelectedId(note.id);
-    hydrateDraft(note);
-    setConfirmDeleteId(null);
-    setSaveState("idle");
-  };
+  const handleSelectNote = useCallback(
+    async (note: StickyNote) => {
+      if (note.id === selectedIdRef.current) return;
+      await flushPendingSave();
+      setSelectedId(note.id);
+      hydrateDraft(note);
+      setConfirmDeleteId(null);
+      setSaveState("idle");
+    },
+    [flushPendingSave, hydrateDraft],
+  );
+
+  const handleSelectNoteSync = useCallback(
+    (note: StickyNote) => {
+      void handleSelectNote(note);
+    },
+    [handleSelectNote],
+  );
 
   const updateDraft = (
     patch: Partial<{
@@ -452,21 +521,37 @@ export default function StickyNotesTool() {
     if (patch.pinned !== undefined) setDraftPinned(nextPinned);
     if (patch.opacity !== undefined) setDraftOpacity(nextOpacity);
 
-    // Keep sidebar card visually in sync while typing
-    setNotes((prev) =>
-      prev.map((n) =>
-        n.id === selectedId
-          ? {
-              ...n,
-              title: nextTitle,
-              content: nextContent,
-              color: nextColor,
-              pinned: nextPinned,
-              opacity: nextOpacity,
-            }
-          : n,
-      ),
-    );
+    const targetId = selectedId;
+    const applySidebarSync = () => {
+      setNotes((prev) =>
+        prev.map((n) =>
+          n.id === targetId
+            ? {
+                ...n,
+                title: nextTitle,
+                content: nextContent,
+                color: nextColor,
+                pinned: nextPinned,
+                opacity: nextOpacity,
+              }
+            : n,
+        ),
+      );
+    };
+
+    if (sidebarSyncTimerRef.current !== null) {
+      window.clearTimeout(sidebarSyncTimerRef.current);
+      sidebarSyncTimerRef.current = null;
+    }
+    // Immediate visual sync for color/pin/opacity toggles; debounced sync while typing text
+    if (immediate || patch.color !== undefined || patch.pinned !== undefined || patch.opacity !== undefined) {
+      applySidebarSync();
+    } else {
+      sidebarSyncTimerRef.current = window.setTimeout(() => {
+        sidebarSyncTimerRef.current = null;
+        applySidebarSync();
+      }, 200);
+    }
 
     scheduleSave(
       {
@@ -482,6 +567,10 @@ export default function StickyNotesTool() {
   };
 
   const handleDeleteNote = async (id: string) => {
+    if (sidebarSyncTimerRef.current !== null && selectedId === id) {
+      window.clearTimeout(sidebarSyncTimerRef.current);
+      sidebarSyncTimerRef.current = null;
+    }
     if (saveTimerRef.current !== null && selectedId === id) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
@@ -537,10 +626,12 @@ export default function StickyNotesTool() {
     [notes, selectedId],
   );
 
-  const previewHtml = useMemo(
-    () => renderSafeMarkdown(draftContent, { blockRemoteImages: true }),
-    [draftContent],
-  );
+  const deferredDraftContent = useDeferredValue(draftContent);
+
+  const previewHtml = useMemo(() => {
+    if (editorMode === "edit" || !deferredDraftContent.trim()) return "";
+    return renderSafeMarkdown(deferredDraftContent, { blockRemoteImages: true });
+  }, [editorMode, deferredDraftContent]);
 
   const handlePreviewClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const anchor = (e.target as HTMLElement | null)?.closest("a");
@@ -604,46 +695,15 @@ export default function StickyNotesTool() {
               </div>
             ) : (
               <div className={layout === "grid" ? "grid grid-cols-2 gap-2" : "flex flex-col gap-2"}>
-                {filteredNotes.map((note) => {
-                  const style = getColorStyle(note.color);
-                  const isActive = note.id === selectedId;
-                  const snippet = note.content
-                    .replace(/[#*_`>\-[\]]+/g, " ")
-                    .replace(/\s+/g, " ")
-                    .trim();
-                  return (
-                    <button
-                      key={note.id}
-                      type="button"
-                      onClick={() => void handleSelectNote(note)}
-                      className={`group flex cursor-pointer flex-col rounded-xl border p-2.5 text-left transition ${style.card} ${
-                        isActive ? style.activeRing : "hover:brightness-97 dark:hover:brightness-110"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-1.5">
-                        <span className="line-clamp-1 text-[12.5px] font-semibold text-[var(--text-primary)]">
-                          {note.title || "未命名便签"}
-                        </span>
-                        {note.pinned && (
-                          <Pin className="mt-0.5 h-3 w-3 shrink-0 text-[var(--accent)]" />
-                        )}
-                      </div>
-                      <p
-                        className={`mt-1 text-[11.5px] text-[var(--text-secondary)] ${
-                          layout === "grid" ? "line-clamp-3 min-h-[3em]" : "line-clamp-2"
-                        }`}
-                      >
-                        {snippet || "空白便签"}
-                      </p>
-                      <div className="mt-2 flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
-                        <span>{formatRelativeTime(note.updatedAt)}</span>
-                        {note.opacity < 0.99 && (
-                          <span>{Math.round(note.opacity * 100)}%</span>
-                        )}
-                      </div>
-                    </button>
-                  );
-                })}
+                {filteredNotes.map((note) => (
+                  <StickyNoteSidebarCard
+                    key={note.id}
+                    note={note}
+                    isActive={note.id === selectedId}
+                    layout={layout}
+                    onSelect={handleSelectNoteSync}
+                  />
+                ))}
               </div>
             )}
           </div>

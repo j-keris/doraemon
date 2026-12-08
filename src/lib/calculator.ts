@@ -402,13 +402,28 @@ function isPrimaryStart(tok: Token): boolean {
   return tok.type === "number" || tok.type === "ident" || tok.type === "lparen";
 }
 
+const MAX_PARSE_DEPTH = 128;
+
 class Parser {
   private pos = 0;
+  private depth = 0;
 
   constructor(
     private readonly tokens: Token[],
     private readonly vars: Record<string, number>,
   ) {}
+
+  private withDepth<T>(fn: () => T): T {
+    this.depth += 1;
+    if (this.depth > MAX_PARSE_DEPTH) {
+      throw new Error("表达式嵌套层级过深");
+    }
+    try {
+      return fn();
+    } finally {
+      this.depth -= 1;
+    }
+  }
 
   private peek(offset = 0): Token {
     return this.tokens[Math.min(this.pos + offset, this.tokens.length - 1)];
@@ -510,7 +525,7 @@ class Parser {
     const tok = this.peek();
     if (tok.type === "op" && (tok.op === "+" || tok.op === "-")) {
       this.consume();
-      const operand = this.parseUnary();
+      const operand = this.withDepth(() => this.parseUnary());
       return {
         value: tok.op === "-" ? -operand.value : operand.value,
         isPercent: operand.isPercent,
@@ -525,7 +540,7 @@ class Parser {
     if (tok.type === "op" && tok.op === "^") {
       this.consume();
       // Right-associative; unary allowed on exponent (e.g. 2^-3, 2^3^2)
-      const exp = this.parseUnary();
+      const exp = this.withDepth(() => this.parseUnary());
       return { value: base.value ** exp.value, isPercent: false };
     }
     return base;
@@ -580,7 +595,7 @@ class Parser {
       if (this.peek().type === "rparen") {
         throw new Error("括号内缺少表达式");
       }
-      const inner = this.parseAddSub();
+      const inner = this.withDepth(() => this.parseAddSub());
       if (this.peek().type !== "rparen") {
         throw new Error("缺少右括号 )");
       }
@@ -599,7 +614,7 @@ class Parser {
           const args: number[] = [];
           if (this.peek().type !== "rparen") {
             while (true) {
-              args.push(this.parseAddSub().value);
+              args.push(this.withDepth(() => this.parseAddSub().value));
               if (this.peek().type === "comma") {
                 this.consume();
                 if (this.peek().type === "rparen") {
@@ -664,7 +679,64 @@ export function formatCalcNumber(value: number): string {
 }
 
 const ASSIGNMENT_RE = /^([a-zA-Z_][a-zA-Z0-9_]*)\s*=(?!=)\s*(.+)$/;
-const UNIT_CONVERSION_RE = /^(.+?(?:\d|\)|!|\s))\s*([°a-zA-Z]+)\s+(to|in)\s+([°a-zA-Z]+)$/i;
+
+function isUnitChar(code: number): boolean {
+  return (
+    code === 0x00b0 || // '°'
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) // a-z
+  );
+}
+
+/**
+ * Linear-time right-to-left parser for `<expr> <fromUnit> (to|in) <toUnit>`
+ * avoiding quadratic regex backtracking on arbitrary inputs.
+ */
+function parseUnitConversion(
+  exprBody: string,
+): { leftExpr: string; fromUnit: string; keyword: string; toUnit: string } | null {
+  let i = exprBody.length;
+
+  const toEnd = i;
+  while (i > 0 && isUnitChar(exprBody.charCodeAt(i - 1))) i -= 1;
+  if (i === toEnd) return null;
+  const toUnit = exprBody.slice(i, toEnd);
+
+  const ws2End = i;
+  while (i > 0 && /\s/.test(exprBody[i - 1])) i -= 1;
+  if (i === ws2End) return null;
+
+  const kwEnd = i;
+  while (i > 0 && isUnitChar(exprBody.charCodeAt(i - 1))) i -= 1;
+  if (kwEnd - i !== 2) return null;
+  const keyword = exprBody.slice(i, kwEnd);
+  const kwLow = keyword.toLowerCase();
+  if (kwLow !== "to" && kwLow !== "in") return null;
+
+  const ws1End = i;
+  while (i > 0 && /\s/.test(exprBody[i - 1])) i -= 1;
+  if (i === ws1End) return null;
+
+  const fromEnd = i;
+  while (i > 0 && isUnitChar(exprBody.charCodeAt(i - 1))) i -= 1;
+  if (i === fromEnd) return null;
+  const fromUnit = exprBody.slice(i, fromEnd);
+
+  if (i === 0) return null;
+  const prevChar = exprBody[i - 1];
+  const prevCode = prevChar.charCodeAt(0);
+  const validBoundary =
+    /\s/.test(prevChar) ||
+    (prevCode >= 48 && prevCode <= 57) || // 0-9
+    prevCode === 41 || // ')'
+    prevCode === 33; // '!'
+  if (!validBoundary) return null;
+
+  const leftExpr = exprBody.slice(0, i).trim();
+  if (!leftExpr) return null;
+
+  return { leftExpr, fromUnit, keyword, toUnit };
+}
 
 export function evaluateExpression(
   input: string,
@@ -697,14 +769,14 @@ export function evaluateExpression(
     let targetUnitLabel: string | undefined;
     let rawValue: number;
 
-    const unitMatch = exprBody.match(UNIT_CONVERSION_RE);
+    const unitMatch = parseUnitConversion(exprBody);
     if (unitMatch) {
-      const [, leftExpr, fromUnit, keyword, toUnit] = unitMatch;
+      const { leftExpr, fromUnit, keyword, toUnit } = unitMatch;
       const fromKnown = isKnownUnit(fromUnit);
       const toKnown = isKnownUnit(toUnit);
 
       if (fromKnown || toKnown || keyword.toLowerCase() === "to") {
-        const tokens = tokenize(leftExpr.trim());
+        const tokens = tokenize(leftExpr);
         const parser = new Parser(tokens, vars);
         const baseVal = parser.parse();
         if (!Number.isFinite(baseVal)) {

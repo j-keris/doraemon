@@ -92,12 +92,7 @@ fn list_folder_files_blocking(folder: &str, recursive: bool) -> Result<Vec<FileE
         }
     }
 
-    entries.sort_by(|a, b| {
-        a.path
-            .to_lowercase()
-            .cmp(&b.path.to_lowercase())
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    entries.sort_by_cached_key(|e| (e.path.to_lowercase(), e.path.clone()));
 
     Ok(entries)
 }
@@ -352,28 +347,40 @@ fn perform_two_phase_rename(items: &[RenamePair]) -> RenameOutcome {
         candidates.push((from_path, to_path, from_key, to_key));
     }
 
-    // Iteratively drop any entry whose target already exists on disk and is NOT
-    // an active source in the remaining set (protects chains/swaps cleanly).
+    // Pre-compute disk existence for each target once and prune colliding entries with O(N) retain
+    // instead of repeating stat() syscalls and O(N^2) Vec::remove.
+    let mut candidates: Vec<(PathBuf, PathBuf, String, String, bool)> = candidates
+        .into_iter()
+        .map(|(from_path, to_path, from_key, to_key)| {
+            let exists_on_disk = fs::symlink_metadata(&to_path).is_ok();
+            (from_path, to_path, from_key, to_key, exists_on_disk)
+        })
+        .collect();
+    let mut active_sources: HashSet<String> = candidates
+        .iter()
+        .map(|(_, _, fk, _, _)| fk.clone())
+        .collect();
+
     loop {
-        let active_sources: HashSet<&str> =
-            candidates.iter().map(|(_, _, fk, _)| fk.as_str()).collect();
-        let mut collided = Vec::new();
-        for (idx, (_, to_path, _, to_key)) in candidates.iter().enumerate() {
-            let exists_on_disk = fs::symlink_metadata(to_path).is_ok();
-            if exists_on_disk && !active_sources.contains(to_key.as_str()) {
-                collided.push(idx);
+        let mut removed_keys: Vec<String> = Vec::new();
+        candidates.retain(|(from_path, to_path, from_key, to_key, exists_on_disk)| {
+            if *exists_on_disk && !active_sources.contains(to_key) {
+                removed_keys.push(from_key.clone());
+                errors.push(format!("目标文件已存在: {}", to_path.display()));
+                failed_pairs.push(RenamePair {
+                    from: from_path.to_string_lossy().to_string(),
+                    to: to_path.to_string_lossy().to_string(),
+                });
+                false
+            } else {
+                true
             }
-        }
-        if collided.is_empty() {
+        });
+        if removed_keys.is_empty() {
             break;
         }
-        for idx in collided.into_iter().rev() {
-            let (from_path, to_path, _, _) = candidates.remove(idx);
-            errors.push(format!("目标文件已存在: {}", to_path.display()));
-            failed_pairs.push(RenamePair {
-                from: from_path.to_string_lossy().to_string(),
-                to: to_path.to_string_lossy().to_string(),
-            });
+        for key in removed_keys {
+            active_sources.remove(&key);
         }
     }
 
@@ -396,7 +403,7 @@ fn perform_two_phase_rename(items: &[RenamePair]) -> RenameOutcome {
     let mut remaining_after_fail: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut phase1_failed = false;
 
-    for (idx, (from_path, to_path, _, _)) in candidates.into_iter().enumerate() {
+    for (idx, (from_path, to_path, _, _, _)) in candidates.into_iter().enumerate() {
         if phase1_failed {
             remaining_after_fail.push((from_path, to_path));
             continue;
@@ -582,17 +589,23 @@ pub async fn compute_file_hashes(paths: Vec<String>) -> Result<Vec<FileHashResul
     .map_err(|e| format!("哈希计算任务异常: {e}"))
 }
 
-#[tauri::command]
-pub fn compute_text_hashes(text: String) -> Result<FileHashResult, String> {
+fn compute_text_hashes_blocking(text: String) -> FileHashResult {
     let start = Instant::now();
     let bytes = text.as_bytes();
     let mut hasher = MultiHasher::new();
     hasher.update(bytes);
-    Ok(hasher.finalize(
+    hasher.finalize(
         "Text".to_string(),
         bytes.len() as u64,
         start.elapsed().as_millis() as u64,
-    ))
+    )
+}
+
+#[tauri::command]
+pub async fn compute_text_hashes(text: String) -> Result<FileHashResult, String> {
+    tokio::task::spawn_blocking(move || compute_text_hashes_blocking(text))
+        .await
+        .map_err(|e| format!("文本哈希计算任务异常: {e}"))
 }
 
 #[cfg(test)]
@@ -601,7 +614,7 @@ mod tests {
 
     #[test]
     fn test_compute_text_hashes_hello() {
-        let res = compute_text_hashes("hello".to_string()).unwrap();
+        let res = compute_text_hashes_blocking("hello".to_string());
         assert_eq!(res.size, 5);
         assert_eq!(res.md5, "5d41402abc4b2a76b9719d911017c592");
         assert_eq!(res.sha1, "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");

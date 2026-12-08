@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useMemo } from "react";
 import { Badge, SectionCard, SegmentedControl, Toggle } from "@/components/ui";
 import { detectIsMac, formatShortcutDisplay } from "@/lib/shortcut";
 import { useAppStore } from "@/store/useAppStore";
@@ -25,10 +25,11 @@ const AUTO_COLLAPSE_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
 ];
 
 export function IBarSettingsSection() {
-  const settings = useAppStore((s) => s.settings);
+  const mb = useAppStore((s) => s.settings.menubar);
+  const hiddenBarShortcut = useAppStore((s) => s.settings.shortcuts.hidden_bar);
   const updateSettings = useAppStore((s) => s.updateSettings);
+  const isMac = useMemo(() => detectIsMac(), []);
 
-  const mb = settings.menubar;
   const patchMenubar = (partial: Partial<typeof mb>) =>
     void updateSettings({ menubar: { ...mb, ...partial } });
 
@@ -41,8 +42,8 @@ export function IBarSettingsSection() {
     ? (mb.hiddenBarTriggerStyle as TriggerStyleValue)
     : "chevron";
   const shortcutLabel = formatShortcutDisplay(
-    settings.shortcuts.hidden_bar || "CmdOrCtrl+Alt+H",
-    detectIsMac(),
+    hiddenBarShortcut || "CmdOrCtrl+Alt+H",
+    isMac,
   );
 
   return (

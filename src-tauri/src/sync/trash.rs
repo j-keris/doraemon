@@ -2,10 +2,24 @@ use crate::db::Database;
 use crate::models::SyncTrashItem;
 use crate::sync::diff::resolve_safe_path;
 use rusqlite::params;
+#[cfg(unix)]
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 #[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
+use std::sync::{Mutex, OnceLock};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+const DISK_FREE_CACHE_TTL: Duration = Duration::from_secs(5);
+#[cfg(unix)]
+static DISK_FREE_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Option<u64>)>>> =
+    OnceLock::new();
 
 /// Move an existing local file into `$APPDATA/sync_trash/<folder_id>/<YYYY-MM-DD>/` before delete/overwrite.
 pub fn move_to_trash(
@@ -89,7 +103,7 @@ pub fn move_to_trash(
 
 pub fn restore_trash_item(db: &Database, trash_id: &str) -> Result<String, String> {
     let (item, local_root): (SyncTrashItem, String) = {
-        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let conn = db.read_conn()?;
         let item = conn
             .query_row(
                 "SELECT id, folder_id, folder_name, rel_path, trash_path, size, deleted_at, reason
@@ -153,40 +167,60 @@ pub fn prune_trash(db: &Database, retention_days: u32, max_mb: u32) -> u32 {
     let cutoff = chrono::Utc::now().timestamp_millis()
         - (retention_days.max(1) as i64) * 86_400_000;
     let max_bytes = (max_mb.max(1) as u64) * 1024 * 1024;
-    let mut to_remove: Vec<(String, String)> = Vec::new();
 
-    if let Ok(conn) = db.conn.lock() {
-        if let Ok(mut stmt) = conn.prepare(
+    // 1. Read candidate rows using the WAL reader pool and immediately release the DB lock.
+    let rows: Vec<(String, String, u64, i64)> = {
+        let Ok(conn) = db.read_conn() else {
+            return 0;
+        };
+        let Ok(mut stmt) = conn.prepare(
             "SELECT id, trash_path, size, deleted_at FROM sync_trash ORDER BY deleted_at DESC",
-        ) {
-            let rows: Vec<(String, String, u64, i64)> = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get::<_, i64>(2)?.max(0) as u64,
-                        r.get(3)?,
-                    ))
-                })
-                .ok()
-                .map(|it| it.filter_map(Result::ok).collect())
-                .unwrap_or_default();
+        ) else {
+            return 0;
+        };
+        stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get(3)?,
+            ))
+        })
+        .ok()
+        .map(|it| it.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    };
 
-            let mut acc_bytes = 0u64;
-            for (id, path, size, deleted_at) in rows {
-                let expired = deleted_at < cutoff;
-                let missing = !Path::new(&path).exists();
-                let over_quota = !expired && !missing && acc_bytes.saturating_add(size) > max_bytes;
-                if expired || missing || over_quota {
-                    to_remove.push((id, path));
-                } else {
-                    acc_bytes = acc_bytes.saturating_add(size);
+    // 2. Perform all filesystem stat (`exists()`) and unlink (`remove_file()`) I/O lock-free.
+    let mut to_remove: Vec<String> = Vec::new();
+    let mut acc_bytes = 0u64;
+    for (id, path, size, deleted_at) in rows {
+        let expired = deleted_at < cutoff;
+        let missing = !Path::new(&path).exists();
+        let over_quota = !expired && !missing && acc_bytes.saturating_add(size) > max_bytes;
+        if expired || missing || over_quota {
+            if !missing {
+                let _ = fs::remove_file(&path);
+            }
+            to_remove.push(id);
+        } else {
+            acc_bytes = acc_bytes.saturating_add(size);
+        }
+    }
+
+    if to_remove.is_empty() {
+        return 0;
+    }
+
+    // 3. Batch-delete removed rows in a single short SQLite transaction.
+    if let Ok(mut conn) = db.conn.lock() {
+        if let Ok(tx) = conn.transaction() {
+            if let Ok(mut del_stmt) = tx.prepare("DELETE FROM sync_trash WHERE id = ?1") {
+                for id in &to_remove {
+                    let _ = del_stmt.execute(params![id]);
                 }
             }
-        }
-        for (id, path) in &to_remove {
-            let _ = fs::remove_file(path);
-            let _ = conn.execute("DELETE FROM sync_trash WHERE id = ?1", params![id]);
+            let _ = tx.commit();
         }
     }
     to_remove.len() as u32
@@ -194,7 +228,7 @@ pub fn prune_trash(db: &Database, retention_days: u32, max_mb: u32) -> u32 {
 
 pub fn purge_trash(db: &Database, folder_id: Option<&str>) -> Result<u32, String> {
     let rows: Vec<(String, String)> = {
-        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let conn = db.read_conn()?;
         match folder_id {
             Some(fid) => {
                 let mut stmt = conn
@@ -225,28 +259,59 @@ pub fn purge_trash(db: &Database, folder_id: Option<&str>) -> Result<u32, String
         let _ = fs::remove_file(path);
     }
     if !rows.is_empty() {
-        let conn = db.conn.lock().map_err(|e| e.to_string())?;
-        for (id, _) in &rows {
-            let _ = conn.execute("DELETE FROM sync_trash WHERE id = ?1", params![id]);
+        let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut del_stmt = tx
+                .prepare("DELETE FROM sync_trash WHERE id = ?1")
+                .map_err(|e| e.to_string())?;
+            for (id, _) in &rows {
+                let _ = del_stmt.execute(params![id]);
+            }
         }
+        tx.commit().map_err(|e| e.to_string())?;
     }
     Ok(count)
 }
 
-/// Best-effort free disk space probe via `df -k` (avoids unsafe statvfs FFI).
+#[cfg(unix)]
+fn probe_disk_free_bytes_uncached(dir: &Path) -> Option<u64> {
+    let out = Command::new("/bin/df").args(["-Pk"]).arg(dir).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout.lines().nth(1)?;
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    // macOS & POSIX `df -k`: Filesystem 1024-blocks Used Available Capacity ...
+    let avail_kb: u64 = cols.get(3)?.parse().ok()?;
+    Some(avail_kb.saturating_mul(1024))
+}
+
+/// Best-effort free disk space probe via `df -Pk` with a 5-second per-path TTL cache
+/// to avoid spawning `/bin/df` on every chunk or small file upload.
 pub fn check_disk_free_bytes(dir: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
-        let out = Command::new("/bin/df").args(["-Pk"]).arg(dir).output().ok()?;
-        if !out.status.success() {
-            return None;
+        let key = dir.to_path_buf();
+        let cache = DISK_FREE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some((checked_at, val)) = guard.get(&key) {
+                if checked_at.elapsed() < DISK_FREE_CACHE_TTL {
+                    return *val;
+                }
+            }
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let line = stdout.lines().nth(1)?;
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        // macOS & POSIX `df -k`: Filesystem 1024-blocks Used Available Capacity ...
-        let avail_kb: u64 = cols.get(3)?.parse().ok()?;
-        Some(avail_kb.saturating_mul(1024))
+        let fresh = probe_disk_free_bytes_uncached(dir);
+        if let Ok(mut guard) = cache.lock() {
+            let now = Instant::now();
+            guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < DISK_FREE_CACHE_TTL);
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(key, (now, fresh));
+        }
+        fresh
     }
     #[cfg(not(unix))]
     {
@@ -257,8 +322,21 @@ pub fn check_disk_free_bytes(dir: &Path) -> Option<u64> {
 
 pub fn ensure_disk_space(dir: &Path, required_bytes: u64) -> Result<(), String> {
     const HEADROOM_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB safety margin
-    if let Some(avail) = check_disk_free_bytes(dir) {
-        let need = required_bytes.saturating_add(HEADROOM_BYTES);
+    const FRESH_PROBE_THRESHOLD: u64 = 64 * 1024 * 1024;
+    let need = required_bytes.saturating_add(HEADROOM_BYTES);
+    let avail = if required_bytes >= FRESH_PROBE_THRESHOLD {
+        #[cfg(unix)]
+        {
+            probe_disk_free_bytes_uncached(dir)
+        }
+        #[cfg(not(unix))]
+        {
+            check_disk_free_bytes(dir)
+        }
+    } else {
+        check_disk_free_bytes(dir)
+    };
+    if let Some(avail) = avail {
         if avail < need {
             return Err(format!(
                 "磁盘剩余空间不足（可用 {:.1} MB，需要至少 {:.1} MB）",

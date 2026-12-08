@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   AlertCircle,
@@ -54,6 +54,9 @@ const FORMATS: { value: OutputFormat; label: string; browserSupported: boolean }
 ];
 
 const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "bmp", "gif"];
+const QUEUE_VIRTUALIZE_THRESHOLD = 40;
+const QUEUE_ROW_HEIGHT = 50;
+const QUEUE_OVERSCAN = 10;
 
 function basename(filePath: string): string {
   const idx = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
@@ -142,24 +145,33 @@ async function convertBrowserFile(
     const canvas = document.createElement("canvas");
     canvas.width = targetW;
     canvas.height = targetH;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("浏览器 Canvas 上下文不可用");
-    if (opts.format === "jpeg") {
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, targetW, targetH);
-    }
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(img, 0, 0, targetW, targetH);
+    let blob: Blob;
+    try {
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("浏览器 Canvas 上下文不可用");
+      if (opts.format === "jpeg") {
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, targetW, targetH);
+      }
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(img, 0, 0, targetW, targetH);
 
-    const mime = `image/${opts.format}`;
-    const blob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
-        (b) => (b ? resolve(b) : reject(new Error(`当前浏览器不支持导出 ${opts.format.toUpperCase()}`))),
-        mime,
-        opts.format === "png" ? undefined : opts.quality / 100,
-      );
-    });
+      const mime = `image/${opts.format}`;
+      blob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(
+          (b) =>
+            b
+              ? resolve(b)
+              : reject(new Error(`当前浏览器不支持导出 ${opts.format.toUpperCase()}`)),
+          mime,
+          opts.format === "png" ? undefined : opts.quality / 100,
+        );
+      });
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
     const downloadUrl = URL.createObjectURL(blob);
     return {
       id: item.id,
@@ -211,8 +223,12 @@ export default function ImageConverterTool() {
   const [suffix, setSuffix] = useState("");
   const [running, setRunning] = useState(false);
 
-  // Clean up object URLs on unmount
+  // Clean up object URLs & queue virtual scrolling
   const mountedRef = useRef(true);
+  const queueListRef = useRef<HTMLDivElement>(null);
+  const queueScrollRafRef = useRef<number | null>(null);
+  const [queueScrollTop, setQueueScrollTop] = useState(0);
+  const [queueViewportHeight, setQueueViewportHeight] = useState(320);
   const browserFilesRef = useRef(browserFiles);
   browserFilesRef.current = browserFiles;
   const browserResultsRef = useRef(browserResults);
@@ -222,6 +238,7 @@ export default function ImageConverterTool() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (queueScrollRafRef.current !== null) cancelAnimationFrame(queueScrollRafRef.current);
       for (const f of browserFilesRef.current) URL.revokeObjectURL(f.previewUrl);
       for (const r of browserResultsRef.current) {
         if (r.downloadUrl) URL.revokeObjectURL(r.downloadUrl);
@@ -230,6 +247,62 @@ export default function ImageConverterTool() {
   }, []);
 
   const inputCount = native ? nativePaths.length : browserFiles.length;
+  const isQueueVirtualized = inputCount > QUEUE_VIRTUALIZE_THRESHOLD;
+
+  useEffect(() => {
+    const el = queueListRef.current;
+    if (!el) return;
+    const update = () => {
+      if (el.clientHeight > 0) {
+        setQueueViewportHeight((prev) => (prev === el.clientHeight ? prev : el.clientHeight));
+      }
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [inputCount, nativeResults.length, browserResults.length]);
+
+  const handleQueueScroll = useCallback(() => {
+    if (!isQueueVirtualized || !queueListRef.current) return;
+    const nextTop = queueListRef.current.scrollTop;
+    if (queueScrollRafRef.current !== null) return;
+    queueScrollRafRef.current = requestAnimationFrame(() => {
+      queueScrollRafRef.current = null;
+      const latest = queueListRef.current?.scrollTop ?? nextTop;
+      setQueueScrollTop((prev) => (prev === latest ? prev : latest));
+    });
+  }, [isQueueVirtualized]);
+
+  const queueSlice = useMemo(() => {
+    if (!isQueueVirtualized || inputCount === 0) {
+      return { start: 0, end: inputCount, topSpacer: 0, bottomSpacer: 0 };
+    }
+    const first = Math.max(0, Math.floor(Math.max(0, queueScrollTop) / QUEUE_ROW_HEIGHT));
+    const last = Math.min(
+      inputCount - 1,
+      Math.floor(Math.max(0, queueScrollTop + queueViewportHeight) / QUEUE_ROW_HEIGHT),
+    );
+    const start = Math.max(0, first - QUEUE_OVERSCAN);
+    const end = Math.min(inputCount, last + QUEUE_OVERSCAN + 1);
+    return {
+      start,
+      end,
+      topSpacer: start * QUEUE_ROW_HEIGHT,
+      bottomSpacer: Math.max(0, (inputCount - end) * QUEUE_ROW_HEIGHT),
+    };
+  }, [inputCount, isQueueVirtualized, queueScrollTop, queueViewportHeight]);
+
+  const visibleNativePaths = useMemo(
+    () => (isQueueVirtualized ? nativePaths.slice(queueSlice.start, queueSlice.end) : nativePaths),
+    [isQueueVirtualized, nativePaths, queueSlice.end, queueSlice.start],
+  );
+  const visibleBrowserFiles = useMemo(
+    () =>
+      isQueueVirtualized ? browserFiles.slice(queueSlice.start, queueSlice.end) : browserFiles,
+    [browserFiles, isQueueVirtualized, queueSlice.end, queueSlice.start],
+  );
 
   const handlePickNativeImages = async () => {
     const picked = await pickFiles({
@@ -467,7 +540,7 @@ export default function ImageConverterTool() {
                         disabled={disabled}
                         onClick={() => setFormat(item.value)}
                         title={disabled ? "浏览器模式暂不支持，请在桌面端使用" : item.label}
-                        className={`h-8 cursor-pointer rounded-lg border px-1 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                        className={`h-8 cursor-pointer rounded-full border px-1 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                           active
                             ? "border-transparent bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)]"
                             : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -581,7 +654,7 @@ export default function ImageConverterTool() {
                         key={p}
                         type="button"
                         onClick={() => setScalePercent(p)}
-                        className={`cursor-pointer rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium transition-colors ${
+                        className={`cursor-pointer rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-medium transition-colors ${
                           scalePercent === p
                             ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                             : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -730,17 +803,27 @@ export default function ImageConverterTool() {
                   <span>图片队列</span>
                   <span>操作</span>
                 </div>
-                <div className="min-h-0 flex-1 divide-y divide-[var(--border-subtle)] overflow-y-auto">
+                <div
+                  ref={queueListRef}
+                  onScroll={handleQueueScroll}
+                  className="min-h-0 flex-1 divide-y divide-[var(--border-subtle)] overflow-y-auto"
+                >
+                  {queueSlice.topSpacer > 0 && (
+                    <div aria-hidden="true" style={{ height: queueSlice.topSpacer }} />
+                  )}
                   {native
-                    ? nativePaths.map((p) => (
+                    ? visibleNativePaths.map((p) => (
                         <div
                           key={p}
+                          style={isQueueVirtualized ? { height: QUEUE_ROW_HEIGHT } : undefined}
                           className="flex items-center justify-between gap-3 px-3 py-2 text-[12px] transition-colors hover:bg-[var(--bg-hover-soft)]"
                         >
                           <div className="flex min-w-0 items-center gap-2.5">
                             <img
                               src={convertFileSrc(p)}
                               alt={basename(p)}
+                              loading="lazy"
+                              decoding="async"
                               className="bg-checkerboard h-8 w-8 shrink-0 rounded-lg border border-[var(--border-color)] object-cover"
                               onError={(e) => {
                                 e.currentTarget.style.display = "none";
@@ -754,7 +837,7 @@ export default function ImageConverterTool() {
                           <button
                             type="button"
                             onClick={() => setNativePaths((prev) => prev.filter((item) => item !== p))}
-                            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-500"
+                            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-500"
                             title="移除"
                             aria-label="移除图片"
                           >
@@ -762,15 +845,18 @@ export default function ImageConverterTool() {
                           </button>
                         </div>
                       ))
-                    : browserFiles.map((item) => (
+                    : visibleBrowserFiles.map((item) => (
                         <div
                           key={item.id}
+                          style={isQueueVirtualized ? { height: QUEUE_ROW_HEIGHT } : undefined}
                           className="flex items-center justify-between gap-3 px-3 py-2 text-[12px] transition-colors hover:bg-[var(--bg-hover-soft)]"
                         >
                           <div className="flex min-w-0 items-center gap-2.5">
                             <img
                               src={item.previewUrl}
                               alt={item.file.name}
+                              loading="lazy"
+                              decoding="async"
                               className="bg-checkerboard h-8 w-8 shrink-0 rounded-lg border border-[var(--border-color)] object-cover"
                             />
                             <div className="min-w-0">
@@ -788,7 +874,7 @@ export default function ImageConverterTool() {
                               URL.revokeObjectURL(item.previewUrl);
                               setBrowserFiles((prev) => prev.filter((f) => f.id !== item.id));
                             }}
-                            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-500"
+                            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-rose-500"
                             title="移除"
                             aria-label="移除图片"
                           >
@@ -796,6 +882,9 @@ export default function ImageConverterTool() {
                           </button>
                         </div>
                       ))}
+                  {queueSlice.bottomSpacer > 0 && (
+                    <div aria-hidden="true" style={{ height: queueSlice.bottomSpacer }} />
+                  )}
                 </div>
               </div>
             )}

@@ -118,6 +118,20 @@ static NSArray<NSString *> *layoutReadingOrder(NSArray<DoraOcrBlock *> *rawBlock
     return out;
 }
 
+static NSSet<NSString *> *dora_ocr_supported_languages(VNRecognizeTextRequest *request) {
+    static NSSet<NSString *> *cached = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        if (@available(macOS 12.0, *)) {
+            NSArray<NSString *> *supported = [request supportedRecognitionLanguagesAndReturnError:nil];
+            if (supported.count > 0) {
+                cached = [NSSet setWithArray:supported];
+            }
+        }
+    });
+    return cached;
+}
+
 static char *encodeJson(NSDictionary *dict) {
     NSError *err = nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:dict options:0 error:&err];
@@ -147,7 +161,14 @@ char *doraemon_macos_vision_ocr(const char *image_path_utf8, const char *languag
             return encodeJson(@{@"ok": @NO, @"error": @"failed-to-open-image", @"lines": @[]});
         }
 
-        CGImageRef cgImage = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+        NSDictionary *decodeOpts = @{
+            (__bridge id)kCGImageSourceShouldCache : @NO,
+        };
+        CGImageRef cgImage = CGImageSourceCreateImageAtIndex(
+            source,
+            0,
+            (__bridge CFDictionaryRef)decodeOpts
+        );
         if (!cgImage || CGImageGetWidth(cgImage) == 0 || CGImageGetHeight(cgImage) == 0) {
             if (cgImage) CGImageRelease(cgImage);
             CFRelease(source);
@@ -182,55 +203,58 @@ char *doraemon_macos_vision_ocr(const char *image_path_utf8, const char *languag
 
         NSMutableArray<DoraOcrBlock *> *captured = [NSMutableArray array];
         __block NSError *recError = nil;
+        BOOL ok = NO;
+        NSError *performError = nil;
 
-        VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *req, NSError *err) {
-            if (err) {
-                recError = err;
-                return;
-            }
-            for (VNRecognizedTextObservation *item in req.results) {
-                if (![item isKindOfClass:[VNRecognizedTextObservation class]]) continue;
-                VNRecognizedText *top = [[item topCandidates:1] firstObject];
-                if (!top) continue;
-                NSString *text = [top.string stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                if (text.length == 0) continue;
-                CGRect bb = item.boundingBox;
-                double x = fmax(0.0, fmin(1.0, (double)bb.origin.x));
-                double y = fmax(0.0, fmin(1.0, (double)(1.0 - bb.origin.y - bb.size.height)));
-                double w = fmax(0.0, fmin(1.0 - x, (double)bb.size.width));
-                double h = fmax(0.0, fmin(1.0 - y, (double)bb.size.height));
-                DoraOcrBlock *blk = [[DoraOcrBlock alloc] init];
-                blk.text = text;
-                blk.x = x;
-                blk.y = y;
-                blk.width = w;
-                blk.height = h;
-                [captured addObject:blk];
-            }
-        }];
+        @autoreleasepool {
+            VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *req, NSError *err) {
+                if (err) {
+                    recError = err;
+                    return;
+                }
+                for (VNRecognizedTextObservation *item in req.results) {
+                    if (![item isKindOfClass:[VNRecognizedTextObservation class]]) continue;
+                    VNRecognizedText *top = [[item topCandidates:1] firstObject];
+                    if (!top) continue;
+                    NSString *text = [top.string stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (text.length == 0) continue;
+                    CGRect bb = item.boundingBox;
+                    double x = fmax(0.0, fmin(1.0, (double)bb.origin.x));
+                    double y = fmax(0.0, fmin(1.0, (double)(1.0 - bb.origin.y - bb.size.height)));
+                    double w = fmax(0.0, fmin(1.0 - x, (double)bb.size.width));
+                    double h = fmax(0.0, fmin(1.0 - y, (double)bb.size.height));
+                    DoraOcrBlock *blk = [[DoraOcrBlock alloc] init];
+                    blk.text = text;
+                    blk.x = x;
+                    blk.y = y;
+                    blk.width = w;
+                    blk.height = h;
+                    [captured addObject:blk];
+                }
+            }];
 
-        request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-        request.usesLanguageCorrection = YES;
-        if (@available(macOS 13.0, *)) {
-            request.revision = VNRecognizeTextRequestRevision3;
-        }
-        if (@available(macOS 12.0, *)) {
-            NSArray<NSString *> *supported = [request supportedRecognitionLanguagesAndReturnError:nil];
-            if (supported.count > 0) {
-                NSSet<NSString *> *supportedSet = [NSSet setWithArray:supported];
+            request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+            request.usesLanguageCorrection = YES;
+            if (@available(macOS 13.0, *)) {
+                request.revision = VNRecognizeTextRequestRevision3;
+            }
+            NSSet<NSString *> *supportedSet = dora_ocr_supported_languages(request);
+            if (supportedSet.count > 0) {
                 NSMutableArray<NSString *> *filtered = [NSMutableArray array];
                 for (NSString *lang in languages) {
                     if ([supportedSet containsObject:lang]) [filtered addObject:lang];
                 }
                 if (filtered.count > 0) languages = filtered;
             }
-        }
-        request.recognitionLanguages = languages;
+            request.recognitionLanguages = languages;
 
-        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImage orientation:orientation options:@{}];
-        NSError *performError = nil;
-        BOOL ok = [handler performRequests:@[request] error:&performError];
-        CGImageRelease(cgImage);
+            VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImage orientation:orientation options:@{}];
+            NSError *innerPerformError = nil;
+            ok = [handler performRequests:@[request] error:&innerPerformError];
+            performError = innerPerformError;
+            CGImageRelease(cgImage);
+            cgImage = NULL;
+        }
 
         if (!ok || performError) {
             NSString *msg = performError ? performError.localizedDescription : @"vision-perform-failed";

@@ -26,9 +26,10 @@ const THEME_LABELS: Record<AppSettings["theme"], string> = {
 export function Sidebar() {
   const activeTool = useAppStore((s) => s.activeTool);
   const setActiveTool = useAppStore((s) => s.setActiveTool);
-  const settings = useAppStore((s) => s.settings);
+  const disabledTools = useAppStore((s) => s.settings.disabledTools);
+  const theme = useAppStore((s) => s.settings.theme);
   const setThemeWithTransition = useAppStore((s) => s.setThemeWithTransition);
-  const platformInfo = useAppStore((s) => s.platformInfo);
+  const platformOs = useAppStore((s) => s.platformInfo?.os);
   const setPaletteOpen = useAppStore((s) => s.setPaletteOpen);
   const collapsed = useAppStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
@@ -36,32 +37,31 @@ export function Sidebar() {
   const [collapsedCats, setCollapsedCats] = useState<Partial<Record<ToolCategory, boolean>>>({});
 
   const isMac =
-    platformInfo?.os === "macos" ||
+    platformOs === "macos" ||
     (typeof navigator !== "undefined" && navigator.platform.toLowerCase().includes("mac"));
   const isMacTauri = isTauri() && isMac;
   const modSymbol = isMac ? "⌘" : "Ctrl+";
 
   const groupedTools = useMemo(() => {
-    const disabled = new Set(settings.disabledTools);
+    const disabled = new Set(disabledTools);
     return CATEGORY_ORDER.map((category) => ({
       category,
       label: CATEGORY_LABELS[category].label,
       items: TOOL_REGISTRY.filter((t) => t.category === category && !disabled.has(t.id)),
     })).filter((g) => g.items.length > 0);
-  }, [settings.disabledTools]);
+  }, [disabledTools]);
 
   const toggleCategory = (category: ToolCategory) => {
     setCollapsedCats((prev) => ({ ...prev, [category]: !prev[category] }));
   };
 
   const cycleTheme = (e: React.MouseEvent<HTMLButtonElement>) => {
-    const idx = THEME_CYCLE.indexOf(settings.theme);
+    const idx = THEME_CYCLE.indexOf(theme);
     const next = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length];
     void setThemeWithTransition(next, { clientX: e.clientX, clientY: e.clientY });
   };
 
-  const ThemeIcon =
-    settings.theme === "light" ? Sun : settings.theme === "dark" ? Moon : Monitor;
+  const ThemeIcon = theme === "light" ? Sun : theme === "dark" ? Moon : Monitor;
 
   return (
     <aside
@@ -228,8 +228,8 @@ export function Sidebar() {
         <button
           type="button"
           onClick={cycleTheme}
-          title={`切换主题：当前「${THEME_LABELS[settings.theme]}」`}
-          aria-label={`切换主题，当前${THEME_LABELS[settings.theme]}`}
+          title={`切换主题：当前「${THEME_LABELS[theme]}」`}
+          aria-label={`切换主题，当前${THEME_LABELS[theme]}`}
           className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           <ThemeIcon className="h-[15px] w-[15px]" />

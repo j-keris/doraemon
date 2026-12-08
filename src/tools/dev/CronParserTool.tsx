@@ -1,7 +1,13 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, RefreshCw } from "lucide-react";
 import { AlertBanner, Badge, Button, CopyButton, SectionCard, SegmentedControl, ToolShell } from "@/components/ui";
-import { CRON_PRESETS, describeCronZh, getNextCronRuns, parseCron } from "@/lib/cronUtils";
+import {
+  CRON_PRESETS,
+  describeParsedCronZh,
+  getNextCronRunsFromParsed,
+  parseCron,
+  type CronParseResult,
+} from "@/lib/cronUtils";
 
 interface FieldMeta {
   key: string;
@@ -113,17 +119,151 @@ function formatRunDate(date: Date, hasSeconds: boolean): string {
   return `${hasSeconds ? `${base}:${pad(date.getSeconds())}` : base} (${dow})`;
 }
 
+const CronRunsSection = React.memo(function CronRunsSection({
+  parsed,
+  runCount,
+  onChangeRunCount,
+}: {
+  parsed: CronParseResult;
+  runCount: 10 | 20 | 50;
+  onChangeRunCount: (next: 10 | 20 | 50) => void;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [refreshSeed, setRefreshSeed] = useState(0);
+  const runsCacheRef = useRef<{
+    parsed: CronParseResult;
+    runCount: number;
+    refreshSeed: number;
+    runs: Date[];
+  } | null>(null);
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const start = () => {
+      if (timer !== null) return;
+      setNowMs(Date.now());
+      timer = setInterval(() => setNowMs(Date.now()), 1000);
+    };
+    const stop = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const handleVisibility = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    if (!document.hidden) start();
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, []);
+
+  // Recompute next runs only when parsed expr / runCount / manual refresh changes,
+  // or when the earliest scheduled run has elapsed (nowMs >= firstRunMs).
+  const nextRuns = useMemo(() => {
+    if (!parsed.valid) {
+      runsCacheRef.current = null;
+      return [];
+    }
+    const cached = runsCacheRef.current;
+    if (
+      cached &&
+      cached.parsed === parsed &&
+      cached.runCount === runCount &&
+      cached.refreshSeed === refreshSeed
+    ) {
+      if (cached.runs.length === 0 || nowMs < cached.runs[0].getTime()) {
+        return cached.runs;
+      }
+    }
+    const computed = getNextCronRunsFromParsed(parsed, runCount, new Date(nowMs));
+    runsCacheRef.current = { parsed, runCount, refreshSeed, runs: computed };
+    return computed;
+  }, [parsed, runCount, refreshSeed, nowMs]);
+
+  const allRunsText = useMemo(
+    () => nextRuns.map((d) => formatRunDate(d, parsed.hasSeconds)).join("\n"),
+    [nextRuns, parsed.hasSeconds],
+  );
+
+  return (
+    <SectionCard
+      title={`未来 ${runCount} 次执行时间`}
+      className="flex h-full min-h-0 flex-col"
+      bodyClassName="min-h-0 flex-1 overflow-y-auto"
+      extra={
+        <>
+          <SegmentedControl<"10" | "20" | "50">
+            size="xs"
+            value={String(runCount) as "10" | "20" | "50"}
+            onChange={(v) => onChangeRunCount(Number(v) as 10 | 20 | 50)}
+            ariaLabel="预测次数"
+            options={[
+              { value: "10", label: <span className="font-mono">10</span> },
+              { value: "20", label: <span className="font-mono">20</span> },
+              { value: "50", label: <span className="font-mono">50</span> },
+            ]}
+          />
+          <Button
+            size="xs"
+            variant="ghost"
+            onClick={() => {
+              setNowMs(Date.now());
+              setRefreshSeed((s) => s + 1);
+            }}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+          </Button>
+          <CopyButton
+            text={allRunsText}
+            label="复制全部"
+            size="xs"
+            disabled={nextRuns.length === 0}
+          />
+        </>
+      }
+    >
+      {!parsed.valid ? (
+        <p className="text-[12px] text-[var(--text-muted)]">请先修正 Cron 表达式语法错误。</p>
+      ) : nextRuns.length === 0 ? (
+        <AlertBanner tone="warning">
+          未来 12 年内没有符合条件的日期（例如 2 月 31 日不会出现）。
+        </AlertBanner>
+      ) : (
+        <div className="space-y-1.5">
+          {nextRuns.map((date, idx) => (
+            <div
+              key={date.getTime()}
+              className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-[12.5px]"
+            >
+              <div className="flex items-center gap-2.5">
+                <span className="w-6 font-mono text-[11px] text-[var(--text-muted)]">
+                  #{idx + 1}
+                </span>
+                <span className="font-mono tabular-nums text-[var(--text-primary)]">
+                  {formatRunDate(date, parsed.hasSeconds)}
+                </span>
+              </div>
+              <Badge tone={idx === 0 ? "blue" : "neutral"}>
+                {formatCountdown(date, nowMs)}
+              </Badge>
+            </div>
+          ))}
+        </div>
+      )}
+    </SectionCard>
+  );
+});
+
 export default function CronParserTool() {
   const [hasSeconds, setHasSeconds] = useState(false);
   const [expr, setExpr] = useState("30 9 * * 1-5");
   const [activeFieldIdx, setActiveFieldIdx] = useState(0);
   const [runCount, setRunCount] = useState<10 | 20 | 50>(10);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, []);
 
   const fieldMetas = useMemo(
     () => (hasSeconds ? [SECOND_FIELD, ...FIVE_FIELDS] : FIVE_FIELDS),
@@ -137,14 +277,7 @@ export default function CronParserTool() {
   }, [expr, hasSeconds]);
 
   const parsed = useMemo(() => parseCron(expr), [expr]);
-  const description = useMemo(() => describeCronZh(expr), [expr]);
-
-  // Anchor next runs calculation to the current second/minute tick cleanly
-  const anchorTick = hasSeconds ? Math.floor(nowMs / 1000) * 1000 : Math.floor(nowMs / 60000) * 60000;
-  const nextRuns = useMemo(
-    () => (parsed.valid ? getNextCronRuns(expr, runCount, new Date(anchorTick)) : []),
-    [parsed.valid, expr, runCount, anchorTick],
-  );
+  const description = useMemo(() => describeParsedCronZh(parsed), [parsed]);
 
   const switchMode = (nextSix: boolean) => {
     if (nextSix === hasSeconds) return;
@@ -166,11 +299,6 @@ export default function CronParserTool() {
 
   const safeActiveIdx = Math.min(activeFieldIdx, fieldMetas.length - 1);
   const activeMeta = fieldMetas[safeActiveIdx];
-
-  const allRunsText = useMemo(
-    () => nextRuns.map((d) => formatRunDate(d, parsed.hasSeconds)).join("\n"),
-    [nextRuns, parsed.hasSeconds],
-  );
 
   return (
     <ToolShell
@@ -279,7 +407,7 @@ export default function CronParserTool() {
                       key={q.value}
                       type="button"
                       onClick={() => updateFieldAt(safeActiveIdx, q.value)}
-                      className={`cursor-pointer rounded-lg border px-2.5 py-0.5 font-mono text-[11px] font-medium transition ${
+                      className={`cursor-pointer rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-medium transition ${
                         tokens[safeActiveIdx] === q.value
                           ? "border-transparent bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)]"
                           : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
@@ -327,65 +455,12 @@ export default function CronParserTool() {
             </SectionCard>
           </div>
 
-          {/* Right: Full-height Next N execution runs */}
-          <SectionCard
-            title={`未来 ${runCount} 次执行时间`}
-            className="flex h-full min-h-0 flex-col"
-            bodyClassName="min-h-0 flex-1 overflow-y-auto"
-            extra={
-              <>
-                <SegmentedControl<"10" | "20" | "50">
-                  size="xs"
-                  value={String(runCount) as "10" | "20" | "50"}
-                  onChange={(v) => setRunCount(Number(v) as 10 | 20 | 50)}
-                  ariaLabel="预测次数"
-                  options={[
-                    { value: "10", label: <span className="font-mono">10</span> },
-                    { value: "20", label: <span className="font-mono">20</span> },
-                    { value: "50", label: <span className="font-mono">50</span> },
-                  ]}
-                />
-                <Button size="xs" variant="ghost" onClick={() => setNowMs(Date.now())}>
-                  <RefreshCw className="h-3.5 w-3.5" />
-                </Button>
-                <CopyButton
-                  text={allRunsText}
-                  label="复制全部"
-                  size="xs"
-                  disabled={nextRuns.length === 0}
-                />
-              </>
-            }
-          >
-            {!parsed.valid ? (
-              <p className="text-[12px] text-[var(--text-muted)]">请先修正 Cron 表达式语法错误。</p>
-            ) : nextRuns.length === 0 ? (
-              <AlertBanner tone="warning">
-                未来 12 年内没有符合条件的日期（例如 2 月 31 日不会出现）。
-              </AlertBanner>
-            ) : (
-              <div className="space-y-1.5">
-                {nextRuns.map((date, idx) => (
-                  <div
-                    key={date.getTime()}
-                    className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-[12.5px]"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <span className="w-6 font-mono text-[11px] text-[var(--text-muted)]">
-                        #{idx + 1}
-                      </span>
-                      <span className="font-mono tabular-nums text-[var(--text-primary)]">
-                        {formatRunDate(date, parsed.hasSeconds)}
-                      </span>
-                    </div>
-                    <Badge tone={idx === 0 ? "blue" : "neutral"}>
-                      {formatCountdown(date, nowMs)}
-                    </Badge>
-                  </div>
-                ))}
-              </div>
-            )}
-          </SectionCard>
+          {/* Right: Full-height Next N execution runs (isolated 1s tick & visibility pause) */}
+          <CronRunsSection
+            parsed={parsed}
+            runCount={runCount}
+            onChangeRunCount={setRunCount}
+          />
         </div>
       </div>
     </ToolShell>

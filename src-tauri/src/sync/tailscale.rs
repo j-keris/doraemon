@@ -5,15 +5,20 @@ use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const WHOIS_CACHE_TTL: Duration = Duration::from_secs(60);
 const WHOIS_TIMEOUT: Duration = Duration::from_secs(5);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(8);
+const CLI_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_CLI_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
-static TAILSCALE_CLI_CACHE: OnceLock<String> = OnceLock::new();
+type WhoisSlot = Arc<(Mutex<Option<Result<String, String>>>, Condvar)>;
+
+static TAILSCALE_CLI_CACHE: OnceLock<Mutex<Option<(Instant, Option<String>)>>> = OnceLock::new();
 static WHOIS_CACHE: OnceLock<Mutex<HashMap<IpAddr, (String, Instant)>>> = OnceLock::new();
+static WHOIS_INFLIGHT: OnceLock<Mutex<HashMap<IpAddr, WhoisSlot>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Default)]
 pub struct TailscaleCliSnapshot {
@@ -196,14 +201,41 @@ fn probe_tailscale_cli() -> Option<String> {
 }
 
 pub fn find_tailscale_cli() -> Option<String> {
-    if let Some(cached) = TAILSCALE_CLI_CACHE.get() {
-        if Path::new(cached).is_file() {
-            return Some(cached.clone());
+    let cache = TAILSCALE_CLI_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((checked_at, cached)) = guard.as_ref() {
+            if checked_at.elapsed() < CLI_CACHE_TTL {
+                match cached {
+                    Some(path) if Path::new(path).is_file() => return Some(path.clone()),
+                    None => return None,
+                    Some(_) => {}
+                }
+            }
         }
     }
-    let found = probe_tailscale_cli()?;
-    let _ = TAILSCALE_CLI_CACHE.set(found.clone());
-    Some(found)
+    let found = probe_tailscale_cli();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), found.clone()));
+    }
+    found
+}
+
+fn read_pipe_capped<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let take = n.min(max_bytes - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    out
 }
 
 fn run_command_with_timeout(
@@ -220,18 +252,16 @@ fn run_command_with_timeout(
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
     let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = out_pipe.take() {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
+        out_pipe
+            .take()
+            .map(|r| read_pipe_capped(r, MAX_CLI_OUTPUT_BYTES))
+            .unwrap_or_default()
     });
     let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = err_pipe.take() {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
+        err_pipe
+            .take()
+            .map(|r| read_pipe_capped(r, MAX_CLI_OUTPUT_BYTES))
+            .unwrap_or_default()
     });
 
     let deadline = Instant::now() + timeout;
@@ -246,7 +276,7 @@ fn run_command_with_timeout(
                     let _ = err_handle.join();
                     return Err(format!("命令执行超时（>{}s）", timeout.as_secs()));
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
                 let _ = child.kill();
@@ -466,7 +496,8 @@ fn extract_string_array(v: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Defense-in-depth identity check via `tailscale whois --json` with 60s TTL cache and 5s timeout.
+/// Defense-in-depth identity check via `tailscale whois --json` with 60s TTL cache,
+/// per-IP singleflight coalescing (anti-thundering-herd), and 5s timeout.
 /// Returns `Err(reason)` when Tailscale CLI is unavailable, times out, or returns an invalid payload
 /// so callers can enforce fail-closed authentication.
 pub fn whois_peer_node_id_checked(remote: SocketAddr) -> Result<String, String> {
@@ -482,36 +513,115 @@ pub fn whois_peer_node_id_checked(remote: SocketAddr) -> Result<String, String> 
         guard.remove(&ip);
     }
 
-    let cli = find_tailscale_cli().ok_or_else(|| "未检测到 Tailscale CLI".to_string())?;
-    let mut cmd = hidden_command(cli);
-    cmd.args(["whois", "--json", &remote.to_string()]);
-    let out = run_command_with_timeout(&mut cmd, WHOIS_TIMEOUT)
-        .map_err(|e| format!("tailscale whois 执行失败: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("tailscale whois 返回错误状态 {}", out.status)
+    // Coalesce concurrent cold-cache whois lookups for the same peer IP so a burst of requests
+    // only spawns one `tailscale whois` subprocess.
+    let inflight = WHOIS_INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
+    let (slot, is_leader) = {
+        let mut map = inflight
+            .lock()
+            .map_err(|e| format!("whois 并发锁异常: {e}"))?;
+        if let Some(existing) = map.get(&ip) {
+            (Arc::clone(existing), false)
         } else {
-            format!("tailscale whois 失败: {stderr}")
-        });
-    }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("解析 tailscale whois JSON 失败: {e}"))?;
-    let node_id = val["Node"]["StableID"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .ok_or_else(|| "tailscale whois 缺少 Node.StableID".to_string())?;
-
-    if let Ok(mut guard) = cache.lock() {
-        guard.retain(|_, (_, exp)| *exp > now);
-        if guard.len() >= 256 {
-            guard.clear();
+            let created: WhoisSlot = Arc::new((Mutex::new(None), Condvar::new()));
+            map.insert(ip, Arc::clone(&created));
+            (created, true)
         }
-        guard.insert(ip, (node_id.clone(), now + WHOIS_CACHE_TTL));
+    };
+
+    if !is_leader {
+        let (lock, cvar) = &*slot;
+        let mut guard = lock
+            .lock()
+            .map_err(|e| format!("等待 whois 合并结果锁异常: {e}"))?;
+        let wait_deadline = Instant::now() + WHOIS_TIMEOUT + Duration::from_secs(2);
+        while guard.is_none() {
+            let rem = wait_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("等待 tailscale whois 合并结果超时".to_string());
+            }
+            let (g, _) = cvar
+                .wait_timeout(guard, rem)
+                .map_err(|e| format!("等待 whois 条件变量异常: {e}"))?;
+            guard = g;
+        }
+        return guard
+            .clone()
+            .unwrap_or_else(|| Err("tailscale whois 合并结果缺失".to_string()));
     }
-    Ok(node_id)
+
+    struct InflightGuard<'a> {
+        inflight: &'a Mutex<HashMap<IpAddr, WhoisSlot>>,
+        ip: IpAddr,
+        slot: WhoisSlot,
+        finished: bool,
+    }
+    impl Drop for InflightGuard<'_> {
+        fn drop(&mut self) {
+            if !self.finished {
+                if let Ok(mut map) = self.inflight.lock() {
+                    map.remove(&self.ip);
+                }
+                if let Ok(mut g) = self.slot.0.lock() {
+                    if g.is_none() {
+                        *g = Some(Err("tailscale whois 校验意外中断".to_string()));
+                    }
+                }
+                self.slot.1.notify_all();
+            }
+        }
+    }
+
+    let mut guard = InflightGuard {
+        inflight,
+        ip,
+        slot: Arc::clone(&slot),
+        finished: false,
+    };
+
+    let result: Result<String, String> = (|| {
+        let cli = find_tailscale_cli().ok_or_else(|| "未检测到 Tailscale CLI".to_string())?;
+        let mut cmd = hidden_command(cli);
+        cmd.args(["whois", "--json", &remote.to_string()]);
+        let out = run_command_with_timeout(&mut cmd, WHOIS_TIMEOUT)
+            .map_err(|e| format!("tailscale whois 执行失败: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                format!("tailscale whois 返回错误状态 {}", out.status)
+            } else {
+                format!("tailscale whois 失败: {stderr}")
+            });
+        }
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .map_err(|e| format!("解析 tailscale whois JSON 失败: {e}"))?;
+        let node_id = val["Node"]["StableID"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .ok_or_else(|| "tailscale whois 缺少 Node.StableID".to_string())?;
+
+        let done_now = Instant::now();
+        if let Ok(mut cguard) = cache.lock() {
+            cguard.retain(|_, (_, exp)| *exp > done_now);
+            if cguard.len() >= 256 {
+                cguard.clear();
+            }
+            cguard.insert(ip, (node_id.clone(), done_now + WHOIS_CACHE_TTL));
+        }
+        Ok(node_id)
+    })();
+
+    if let Ok(mut map) = inflight.lock() {
+        map.remove(&ip);
+    }
+    if let Ok(mut g) = slot.0.lock() {
+        *g = Some(result.clone());
+    }
+    slot.1.notify_all();
+    guard.finished = true;
+    result
 }
 
 /// Convenience wrapper returning `Option<String>` (e.g. best-effort pairing lookup).

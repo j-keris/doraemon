@@ -2,6 +2,7 @@ use crate::db::AppState;
 use crate::models::{
     VpnConnection, VpnDiagnostics, VpnEditPayload, VpnHelperStatus, VpnInput,
 };
+use std::sync::Arc;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 fn ensure_main_window(window: &WebviewWindow) -> Result<(), String> {
@@ -33,15 +34,18 @@ pub fn init_vpn_auto_connect(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn vpn_list(
+pub async fn vpn_list(
     window: WebviewWindow,
     state: State<'_, AppState>,
     include_logs: Option<bool>,
 ) -> Result<Vec<VpnConnection>, String> {
     ensure_main_window(&window)?;
-    Ok(state
-        .vpn_runtime
-        .list_vpns(&state.db, include_logs.unwrap_or(false)))
+    let rt = Arc::clone(&state.vpn_runtime);
+    let db = Arc::clone(&state.db);
+    let with_logs = include_logs.unwrap_or(false);
+    tokio::task::spawn_blocking(move || rt.list_vpns(&db, with_logs))
+        .await
+        .map_err(|e| format!("查询 VPN 列表任务异常: {e}"))
 }
 
 #[tauri::command]
@@ -75,18 +79,22 @@ pub fn vpn_logs_unsubscribe(
 }
 
 #[tauri::command]
-pub fn vpn_save(
+pub async fn vpn_save(
     window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     input: VpnInput,
 ) -> Result<VpnConnection, String> {
     ensure_main_window(&window)?;
-    state.vpn_runtime.save_vpn(&app, &state.db, input)
+    let rt = Arc::clone(&state.vpn_runtime);
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || rt.save_vpn(&app, &db, input))
+        .await
+        .map_err(|e| format!("保存 VPN 配置任务异常: {e}"))?
 }
 
 #[tauri::command]
-pub fn vpn_set_auto_connect(
+pub async fn vpn_set_auto_connect(
     window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
@@ -94,19 +102,25 @@ pub fn vpn_set_auto_connect(
     auto_connect: bool,
 ) -> Result<VpnConnection, String> {
     ensure_main_window(&window)?;
-    state
-        .vpn_runtime
-        .set_auto_connect(&app, &state.db, &id, auto_connect)
+    let rt = Arc::clone(&state.vpn_runtime);
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || rt.set_auto_connect(&app, &db, &id, auto_connect))
+        .await
+        .map_err(|e| format!("更新 VPN 自动连接任务异常: {e}"))?
 }
 
 #[tauri::command]
-pub fn vpn_edit(
+pub async fn vpn_edit(
     window: WebviewWindow,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Option<VpnEditPayload>, String> {
     ensure_main_window(&window)?;
-    state.vpn_runtime.get_edit_payload(&state.db, &id)
+    let rt = Arc::clone(&state.vpn_runtime);
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || rt.get_edit_payload(&db, &id))
+        .await
+        .map_err(|e| format!("读取 VPN 编辑数据任务异常: {e}"))?
 }
 
 #[tauri::command]

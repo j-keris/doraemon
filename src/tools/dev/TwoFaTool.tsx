@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import QRCode from "qrcode";
 import {
   AlertTriangle,
@@ -156,39 +156,95 @@ function SensitiveCopyButton({
   );
 }
 
-function OtpAccountCard({
+// Shared 250ms clock with visibilitychange pause across all active TOTP countdown panels
+const totpClockListeners = new Set<() => void>();
+let totpClockNowMs = Date.now();
+let totpClockTimer: number | null = null;
+let totpVisibilityBound = false;
+
+function stopTotpClockTimer() {
+  if (totpClockTimer !== null) {
+    window.clearInterval(totpClockTimer);
+    totpClockTimer = null;
+  }
+}
+
+function tickTotpClock() {
+  totpClockNowMs = Date.now();
+  for (const listener of totpClockListeners) listener();
+}
+
+function startTotpClockTimerIfNeeded() {
+  if (totpClockListeners.size === 0 || (typeof document !== "undefined" && document.hidden)) {
+    stopTotpClockTimer();
+    return;
+  }
+  if (totpClockTimer === null) {
+    totpClockNowMs = Date.now();
+    totpClockTimer = window.setInterval(tickTotpClock, 250);
+  }
+}
+
+function handleTotpClockVisibility() {
+  if (typeof document !== "undefined" && document.hidden) {
+    stopTotpClockTimer();
+  } else if (totpClockListeners.size > 0) {
+    tickTotpClock();
+    startTotpClockTimerIfNeeded();
+  }
+}
+
+function subscribeTotpClock(listener: () => void): () => void {
+  totpClockListeners.add(listener);
+  if (!totpVisibilityBound && typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", handleTotpClockVisibility);
+    totpVisibilityBound = true;
+  }
+  startTotpClockTimerIfNeeded();
+  return () => {
+    totpClockListeners.delete(listener);
+    if (totpClockListeners.size === 0) {
+      stopTotpClockTimer();
+      if (totpVisibilityBound && typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleTotpClockVisibility);
+        totpVisibilityBound = false;
+      }
+    }
+  };
+}
+
+function getTotpClockSnapshot(): number {
+  return totpClockNowMs;
+}
+
+function useSharedTotpClock(): number {
+  return useSyncExternalStore(subscribeTotpClock, getTotpClockSnapshot, getTotpClockSnapshot);
+}
+
+const TotpLivePanel = React.memo(function TotpLivePanel({
   account,
-  nowMs,
-  defaultExpanded,
   onCopyCode,
 }: {
   account: OtpAccount;
-  nowMs: number;
-  defaultExpanded: boolean;
   onCopyCode: (value: string, label: string) => Promise<boolean>;
 }) {
-  const [expanded, setExpanded] = useState(defaultExpanded);
-  const [showSecret, setShowSecret] = useState(false);
-  const [showQr, setShowQr] = useState(false);
-  const [qrDataUrl, setQrDataUrl] = useState("");
+  const nowMs = useSharedTotpClock();
   const [copiedKey, setCopiedKey] = useState<"code" | "next" | null>(null);
-  const [hotpCounter, setHotpCounter] = useState<bigint>(account.counter);
+  const copyTimerRef = useRef<number | null>(null);
   const [codeState, setCodeState] = useState<{
     code: string;
     nextCode: string;
     error?: string;
   }>({ code: "", nextCode: "" });
 
-  // Reset per-account HOTP counter when the underlying account changes.
   useEffect(() => {
-    setHotpCounter(account.counter);
-  }, [account.counter, account.secretBase32, account.type]);
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
-  const totpTiming = useMemo(
-    () => (account.type === "totp" ? getTotpProgress(nowMs, account.period) : null),
-    [account.type, account.period, nowMs],
-  );
-  const totpStep = totpTiming?.step ?? 0;
+  const totpTiming = getTotpProgress(nowMs, account.period);
+  const totpStep = totpTiming.step;
 
   useEffect(() => {
     let cancelled = false;
@@ -200,23 +256,13 @@ function OtpAccountCard({
     const algorithm = account.algorithm;
     void (async () => {
       try {
-        if (account.type === "totp") {
-          const res = await generateTotp(
-            account.secretBytes,
-            totpStep * account.period * 1000,
-            { algorithm, digits: account.digits, period: account.period },
-          );
-          if (!cancelled) {
-            setCodeState({ code: res.code, nextCode: res.nextCode });
-          }
-        } else {
-          const code = await generateHotp(account.secretBytes, hotpCounter, {
-            algorithm,
-            digits: account.digits,
-          });
-          if (!cancelled) {
-            setCodeState({ code, nextCode: "" });
-          }
+        const res = await generateTotp(
+          account.secretBytes,
+          totpStep * account.period * 1000,
+          { algorithm, digits: account.digits, period: account.period },
+        );
+        if (!cancelled) {
+          setCodeState({ code: res.code, nextCode: res.nextCode });
         }
       } catch (err) {
         if (!cancelled) {
@@ -237,10 +283,176 @@ function OtpAccountCard({
     account.digits,
     account.period,
     account.secretBytes,
+    account.unsupportedReason,
+    totpStep,
+  ]);
+
+  const handleQuickCopy = (value: string, key: "code" | "next", label: string) => {
+    if (!value) return;
+    void onCopyCode(value, label).then((ok) => {
+      if (!ok) return;
+      setCopiedKey(key);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 1200);
+    });
+  };
+
+  if (codeState.error) {
+    return (
+      <AlertBanner tone="warning" className="mt-3">
+        {codeState.error}
+      </AlertBanner>
+    );
+  }
+
+  const expiringSoon = totpTiming.remaining <= 5;
+
+  return (
+    <div className="mt-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={() => handleQuickCopy(codeState.code, "code", "验证码")}
+          title="点击复制纯数字验证码"
+          className="group inline-flex cursor-pointer items-center gap-2.5 rounded-full text-left transition active:scale-[0.99]"
+        >
+          <span
+            className={`font-mono text-[30px] leading-none font-bold tracking-[0.06em] tabular-nums ${
+              expiringSoon
+                ? "text-rose-600 dark:text-rose-400"
+                : "text-[var(--text-primary)]"
+            }`}
+          >
+            {codeState.code ? formatOtpCode(codeState.code) : "••••••"}
+          </span>
+          <span className="inline-flex items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition group-hover:text-[var(--text-primary)]">
+            {copiedKey === "code" ? (
+              <>
+                <Check className="h-3 w-3 text-emerald-500" />
+                已复制
+              </>
+            ) : (
+              <>
+                <Copy className="h-3 w-3 opacity-80" />
+                复制
+              </>
+            )}
+          </span>
+        </button>
+
+        <div className="flex items-center gap-3">
+          {codeState.nextCode && (
+            <button
+              type="button"
+              onClick={() => handleQuickCopy(codeState.nextCode, "next", "下一周期验证码")}
+              title="点击复制下一周期验证码"
+              className="cursor-pointer rounded-full border border-transparent px-3 py-1 text-right transition hover:border-[var(--border-color)] hover:bg-[var(--bg-surface)]"
+            >
+              <div className="text-[10px] text-[var(--text-muted)]">
+                {copiedKey === "next" ? "已复制下一码" : "下一周期"}
+              </div>
+              <div className="font-mono text-[12px] font-medium text-[var(--text-secondary)] tabular-nums">
+                {formatOtpCode(codeState.nextCode)}
+              </div>
+            </button>
+          )}
+          <div className="min-w-[44px] text-right">
+            <div className="text-[10px] text-[var(--text-muted)]">剩余</div>
+            <div
+              className={`font-mono text-[15px] font-semibold tabular-nums ${
+                expiringSoon
+                  ? "text-rose-600 dark:text-rose-400"
+                  : "text-[var(--accent)]"
+              }`}
+            >
+              {totpTiming.remaining}s
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--border-color)]">
+        <div
+          className={`h-full rounded-full transition-[width] duration-200 ease-linear ${
+            expiringSoon ? "bg-rose-500" : "bg-[var(--accent)]"
+          }`}
+          style={{ width: `${(totpTiming.ratio * 100).toFixed(1)}%` }}
+        />
+      </div>
+    </div>
+  );
+});
+
+const OtpAccountCard = React.memo(function OtpAccountCard({
+  account,
+  defaultExpanded,
+  onCopyCode,
+}: {
+  account: OtpAccount;
+  defaultExpanded: boolean;
+  onCopyCode: (value: string, label: string) => Promise<boolean>;
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [showSecret, setShowSecret] = useState(false);
+  const [showQr, setShowQr] = useState(false);
+  const [qrDataUrl, setQrDataUrl] = useState("");
+  const [copiedHotp, setCopiedHotp] = useState(false);
+  const hotpCopyTimerRef = useRef<number | null>(null);
+  const [hotpCounter, setHotpCounter] = useState<bigint>(account.counter);
+  const [hotpState, setHotpState] = useState<{ code: string; error?: string }>({ code: "" });
+
+  useEffect(() => {
+    return () => {
+      if (hotpCopyTimerRef.current !== null) window.clearTimeout(hotpCopyTimerRef.current);
+    };
+  }, []);
+
+  // Reset per-account HOTP counter when the underlying account changes.
+  useEffect(() => {
+    setHotpCounter(account.counter);
+  }, [account.counter, account.secretBase32, account.type]);
+
+  useEffect(() => {
+    if (account.type !== "hotp") return;
+    let cancelled = false;
+    if (account.unsupportedReason || account.algorithm === "MD5") {
+      setHotpState({ code: "", error: account.unsupportedReason });
+      return;
+    }
+
+    const algorithm = account.algorithm;
+    void (async () => {
+      try {
+        const code = await generateHotp(account.secretBytes, hotpCounter, {
+          algorithm,
+          digits: account.digits,
+        });
+        if (!cancelled) {
+          setHotpState({ code });
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setHotpState({
+            code: "",
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    account.algorithm,
+    account.digits,
+    account.secretBytes,
     account.type,
     account.unsupportedReason,
     hotpCounter,
-    totpStep,
   ]);
 
   const canonicalUri = useMemo(
@@ -275,13 +487,15 @@ function OtpAccountCard({
     };
   }, [showQr, canonicalUri]);
 
-  const handleQuickCopy = (value: string, key: "code" | "next", label: string) => {
+  const handleQuickCopyHotp = (value: string) => {
     if (!value) return;
-    void onCopyCode(value, label).then((ok) => {
+    void onCopyCode(value, "验证码").then((ok) => {
       if (!ok) return;
-      setCopiedKey(key);
-      window.setTimeout(() => {
-        setCopiedKey((prev) => (prev === key ? null : prev));
+      setCopiedHotp(true);
+      if (hotpCopyTimerRef.current !== null) window.clearTimeout(hotpCopyTimerRef.current);
+      hotpCopyTimerRef.current = window.setTimeout(() => {
+        hotpCopyTimerRef.current = null;
+        setCopiedHotp(false);
       }, 1200);
     });
   };
@@ -296,7 +510,7 @@ function OtpAccountCard({
     }
   };
 
-  const expiringSoon = totpTiming !== null && totpTiming.remaining <= 5;
+  const hasUnsupportedError = Boolean(account.unsupportedReason || account.algorithm === "MD5");
   const titleText = account.issuer || account.account;
   const subtitleText = account.issuer && account.account !== account.issuer ? account.account : "";
 
@@ -331,30 +545,32 @@ function OtpAccountCard({
         </div>
 
         {/* Live OTP code area */}
-        {codeState.error ? (
+        {account.type === "totp" ? (
+          hasUnsupportedError ? (
+            <AlertBanner tone="warning" className="mt-3">
+              {account.unsupportedReason}
+            </AlertBanner>
+          ) : (
+            <TotpLivePanel account={account} onCopyCode={onCopyCode} />
+          )
+        ) : hotpState.error ? (
           <AlertBanner tone="warning" className="mt-3">
-            {codeState.error}
+            {hotpState.error}
           </AlertBanner>
         ) : (
           <div className="mt-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-4 py-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <button
                 type="button"
-                onClick={() => handleQuickCopy(codeState.code, "code", "验证码")}
+                onClick={() => handleQuickCopyHotp(hotpState.code)}
                 title="点击复制纯数字验证码"
-                className="group inline-flex cursor-pointer items-center gap-2.5 rounded-lg text-left transition active:scale-[0.99]"
+                className="group inline-flex cursor-pointer items-center gap-2.5 rounded-full text-left transition active:scale-[0.99]"
               >
-                <span
-                  className={`font-mono text-[30px] leading-none font-bold tracking-[0.06em] tabular-nums ${
-                    expiringSoon
-                      ? "text-rose-600 dark:text-rose-400"
-                      : "text-[var(--text-primary)]"
-                  }`}
-                >
-                  {codeState.code ? formatOtpCode(codeState.code) : "••••••"}
+                <span className="font-mono text-[30px] leading-none font-bold tracking-[0.06em] tabular-nums text-[var(--text-primary)]">
+                  {hotpState.code ? formatOtpCode(hotpState.code) : "••••••"}
                 </span>
-                <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition group-hover:text-[var(--text-primary)]">
-                  {copiedKey === "code" ? (
+                <span className="inline-flex items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition group-hover:text-[var(--text-primary)]">
+                  {copiedHotp ? (
                     <>
                       <Check className="h-3 w-3 text-emerald-500" />
                       已复制
@@ -368,78 +584,35 @@ function OtpAccountCard({
                 </span>
               </button>
 
-              {account.type === "totp" && totpTiming ? (
-                <div className="flex items-center gap-3">
-                  {codeState.nextCode && (
-                    <button
-                      type="button"
-                      onClick={() => handleQuickCopy(codeState.nextCode, "next", "下一周期验证码")}
-                      title="点击复制下一周期验证码"
-                      className="cursor-pointer rounded-lg border border-transparent px-2 py-1 text-right transition hover:border-[var(--border-color)] hover:bg-[var(--bg-surface)]"
-                    >
-                      <div className="text-[10px] text-[var(--text-muted)]">
-                        {copiedKey === "next" ? "已复制下一码" : "下一周期"}
-                      </div>
-                      <div className="font-mono text-[12px] font-medium text-[var(--text-secondary)] tabular-nums">
-                        {formatOtpCode(codeState.nextCode)}
-                      </div>
-                    </button>
-                  )}
-                  <div className="min-w-[44px] text-right">
-                    <div className="text-[10px] text-[var(--text-muted)]">剩余</div>
-                    <div
-                      className={`font-mono text-[15px] font-semibold tabular-nums ${
-                        expiringSoon
-                          ? "text-rose-600 dark:text-rose-400"
-                          : "text-[var(--accent)]"
-                      }`}
-                    >
-                      {totpTiming.remaining}s
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <div className="flex items-center gap-1.5">
-                  <span className="mr-1 font-mono text-[12px] text-[var(--text-secondary)] tabular-nums">
-                    计数: {hotpCounter.toString()}
-                  </span>
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    disabled={hotpCounter === 0n}
-                    onClick={() => setHotpCounter((c) => (c > 0n ? c - 1n : 0n))}
-                    title="计数器减 1"
-                  >
-                    <Minus className="h-3 w-3" />
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="primary"
-                    onClick={() => setHotpCounter((c) => c + 1n)}
-                    title="计数器加 1 生成下一口令"
-                  >
-                    <Plus className="h-3 w-3" />
-                    +1
-                  </Button>
-                </div>
-              )}
-            </div>
-
-            {account.type === "totp" && totpTiming && (
-              <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--border-color)]">
-                <div
-                  className={`h-full rounded-full transition-[width] duration-200 ease-linear ${
-                    expiringSoon ? "bg-rose-500" : "bg-[var(--accent)]"
-                  }`}
-                  style={{ width: `${(totpTiming.ratio * 100).toFixed(1)}%` }}
-                />
+              <div className="flex items-center gap-1.5">
+                <span className="mr-1 font-mono text-[12px] text-[var(--text-secondary)] tabular-nums">
+                  计数: {hotpCounter.toString()}
+                </span>
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  disabled={hotpCounter === 0n}
+                  onClick={() => setHotpCounter((c) => (c > 0n ? c - 1n : 0n))}
+                  title="计数器减 1"
+                >
+                  <Minus className="h-3 w-3" />
+                </Button>
+                <Button
+                  size="xs"
+                  variant="primary"
+                  onClick={() => setHotpCounter((c) => c + 1n)}
+                  title="计数器加 1 生成下一口令"
+                >
+                  <Plus className="h-3 w-3" />
+                  +1
+                </Button>
               </div>
-            )}
+            </div>
           </div>
         )}
 
         {/* Warnings */}
-        {account.warnings.length > 0 && !codeState.error && (
+        {account.warnings.length > 0 && !hasUnsupportedError && !hotpState.error && (
           <div className="mt-2.5 space-y-1">
             {account.warnings.map((msg) => (
               <div
@@ -610,7 +783,7 @@ function OtpAccountCard({
       )}
     </div>
   );
-}
+});
 
 export default function TwoFaTool() {
   const native = isTauri();
@@ -630,7 +803,6 @@ export default function TwoFaTool() {
 
   const [decodingQr, setDecodingQr] = useState(false);
   const [dragOver, setDragOver] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const parsed = useMemo(() => {
     const parsedCounter = /^\d+$/.test(rawCounter.trim()) ? BigInt(rawCounter.trim()) : 0n;
@@ -643,24 +815,10 @@ export default function TwoFaTool() {
     });
   }, [rawInput, rawType, rawAlgorithm, rawDigits, rawPeriod, rawCounter]);
 
-  const hasTotp = useMemo(
-    () => parsed.accounts.some((item) => item.type === "totp" && !item.unsupportedReason),
-    [parsed.accounts],
-  );
   const hasRawAccount = useMemo(
     () => parsed.accounts.some((item) => item.source === "raw"),
     [parsed.accounts],
   );
-
-  // Only tick when there is at least one active TOTP card.
-  useEffect(() => {
-    if (!hasTotp) return;
-    setNowMs(Date.now());
-    const timer = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 250);
-    return () => window.clearInterval(timer);
-  }, [hasTotp]);
 
   const appendDecodedLines = useCallback(
     (values: string[]) => {
@@ -1058,7 +1216,6 @@ export default function TwoFaTool() {
                 <OtpAccountCard
                   key={`${account.id}-${account.secretBase32}`}
                   account={account}
-                  nowMs={nowMs}
                   defaultExpanded={parsed.accounts.length === 1}
                   onCopyCode={handleCopyCode}
                 />

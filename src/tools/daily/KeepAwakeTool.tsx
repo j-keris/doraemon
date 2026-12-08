@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Coffee, Cpu, Monitor, Moon, Power, RefreshCw, Timer } from "lucide-react";
 import {
   Badge,
@@ -37,6 +37,179 @@ function backendLabel(backend: string): string {
   return backend || "native";
 }
 
+const KeepAwakeHeroCard = React.memo(function KeepAwakeHeroCard({
+  status,
+  busy,
+  onToggle,
+  onExpiredPoll,
+}: {
+  status: KeepAwakeStatus;
+  busy: boolean;
+  onToggle: () => void;
+  onExpiredPoll: () => void;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!status.active) return;
+    let timer: number | null = null;
+
+    const tick = () => {
+      const t = Date.now();
+      setNowMs(t);
+      if (status.expiresAt && t >= status.expiresAt && isTauri()) {
+        onExpiredPoll();
+      }
+    };
+
+    const start = () => {
+      if (timer !== null) return;
+      tick();
+      timer = window.setInterval(tick, 1000);
+    };
+
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+
+    if (!document.hidden) start();
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [status.active, status.expiresAt, status.startedAt, onExpiredPoll]);
+
+  const remainingMs =
+    status.active && status.expiresAt ? Math.max(0, status.expiresAt - nowMs) : null;
+  const elapsedMs =
+    status.active && status.startedAt ? Math.max(0, nowMs - status.startedAt) : null;
+
+  const progressRatio =
+    status.active && status.startedAt && status.expiresAt && status.expiresAt > status.startedAt
+      ? Math.max(
+          0,
+          Math.min(1, (status.expiresAt - nowMs) / (status.expiresAt - status.startedAt)),
+        )
+      : status.active
+        ? 1
+        : 0;
+
+  const ringRadius = 74;
+  const ringCircumference = 2 * Math.PI * ringRadius;
+  const ringOffset = ringCircumference * (1 - progressRatio);
+
+  return (
+    <div
+      className={`flex flex-col items-center justify-between gap-6 rounded-xl border p-6 [box-shadow:var(--card-shadow)] transition sm:flex-row sm:p-7 ${
+        status.active
+          ? "border-emerald-500/35 bg-gradient-to-br from-emerald-500/[0.07] via-[var(--bg-surface)] to-[var(--bg-surface)]"
+          : "border-[var(--border-color)] bg-[var(--bg-surface)]"
+      }`}
+    >
+      <div className="relative flex h-44 w-44 shrink-0 items-center justify-center">
+        <svg className="h-full w-full -rotate-90" viewBox="0 0 180 180">
+          <circle
+            cx="90"
+            cy="90"
+            r={ringRadius}
+            fill="none"
+            stroke="var(--border-color)"
+            strokeWidth="10"
+          />
+          <circle
+            cx="90"
+            cy="90"
+            r={ringRadius}
+            fill="none"
+            stroke={status.active ? "#10b981" : "transparent"}
+            strokeWidth="10"
+            strokeLinecap="round"
+            strokeDasharray={ringCircumference}
+            strokeDashoffset={ringOffset}
+            className="transition-[stroke-dashoffset] duration-500"
+          />
+        </svg>
+        <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
+          {status.active ? (
+            <Coffee className="mb-1 h-8 w-8 text-emerald-500" />
+          ) : (
+            <Moon className="mb-1 h-8 w-8 text-[var(--text-muted)]" />
+          )}
+          <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+            {status.active ? "保持唤醒中" : "未开启"}
+          </span>
+          {remainingMs !== null ? (
+            <span className="mt-0.5 font-mono text-[14px] font-semibold text-emerald-600 tabular-nums dark:text-emerald-400">
+              {formatDurationMs(remainingMs)}
+            </span>
+          ) : status.active ? (
+            <span className="mt-0.5 text-[11px] text-emerald-600 dark:text-emerald-400">
+              持续保持
+            </span>
+          ) : (
+            <span className="mt-0.5 text-[11px] text-[var(--text-muted)]">正常休眠</span>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-1 flex-col items-center text-center sm:items-start sm:text-left">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge tone={status.active ? "green" : "neutral"}>
+            {status.active ? "ACTIVE" : "IDLE"}
+          </Badge>
+          <Badge tone="blue">
+            {status.preventDisplay ? "阻止显示器与系统休眠" : "仅阻止系统休眠"}
+          </Badge>
+        </div>
+
+        <h2 className="mt-3 text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
+          {status.active ? "系统正在保持清醒" : "一键开启系统防休眠"}
+        </h2>
+        <p className="mt-1 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+          {status.active
+            ? remainingMs !== null
+              ? `将于 ${new Date(status.expiresAt!).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })} 自动恢复正常休眠。`
+              : elapsedMs !== null
+                ? `已持续保持 ${formatDurationMs(elapsedMs)}，关闭应用时会自动释放。`
+                : "已持续抑制系统休眠，关闭应用时会自动释放。"
+            : "选择下方唤醒模式与持续时长后点击开关即可生效，退出 Doraemon 时会自动清理进程。"}
+        </p>
+
+        <div className="mt-5 flex items-center gap-3">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={status.active}
+            disabled={busy}
+            onClick={onToggle}
+            className={`inline-flex h-9 cursor-pointer items-center gap-2 rounded-full border border-transparent px-5 text-[13px] font-medium text-white transition-[background-color,transform,box-shadow] duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 disabled:active:scale-100 ${
+              status.active
+                ? "bg-emerald-600 [box-shadow:inset_0_1px_0_rgba(255,255,255,0.18),0_1px_2px_rgba(16,185,129,0.28)] hover:bg-emerald-700"
+                : "bg-[var(--cta-bg)] [box-shadow:var(--cta-shadow)] hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)]"
+            }`}
+          >
+            <Power className="h-4 w-4" />
+            {busy
+              ? "切换中..."
+              : status.active
+                ? "停止防休眠"
+                : "开启防休眠"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
+
 export default function KeepAwakeTool() {
   const toast = useAppStore((s) => s.toast);
   const platformOs = useAppStore(
@@ -55,18 +228,45 @@ export default function KeepAwakeTool() {
   const [useCustom, setUseCustom] = useState(false);
   const [preventDisplay, setPreventDisplay] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const refreshStatus = useCallback(async () => {
-    if (!isTauri()) return;
-    try {
-      const next = await api.getKeepAwakeStatus();
-      setStatus(next);
-      setPreventDisplay(next.preventDisplay);
-    } catch (e) {
-      toast(`获取防休眠状态失败: ${String(e)}`, "error");
-    }
-  }, [toast]);
+  const refreshInFlightRef = useRef(false);
+  const expiryFailCountRef = useRef(0);
+  const expiryBackoffUntilRef = useRef(0);
+
+  const refreshStatus = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!isTauri() || refreshInFlightRef.current) return;
+      refreshInFlightRef.current = true;
+      try {
+        const next = await api.getKeepAwakeStatus();
+        expiryFailCountRef.current = 0;
+        expiryBackoffUntilRef.current = 0;
+        setStatus(next);
+        setPreventDisplay(next.preventDisplay);
+      } catch (e) {
+        if (opts?.silent) {
+          expiryFailCountRef.current += 1;
+          const delayMs = Math.min(30_000, 2000 * 2 ** (expiryFailCountRef.current - 1));
+          expiryBackoffUntilRef.current = Date.now() + delayMs;
+        } else {
+          toast(`获取防休眠状态失败: ${String(e)}`, "error");
+        }
+      } finally {
+        refreshInFlightRef.current = false;
+      }
+    },
+    [toast],
+  );
+
+  const handleExpiredPoll = useCallback(() => {
+    if (refreshInFlightRef.current || Date.now() < expiryBackoffUntilRef.current) return;
+    void refreshStatus({ silent: true });
+  }, [refreshStatus]);
+
+  useEffect(() => {
+    expiryFailCountRef.current = 0;
+    expiryBackoffUntilRef.current = 0;
+  }, [status.active, status.expiresAt]);
 
   useEffect(() => {
     void refreshStatus();
@@ -98,20 +298,6 @@ export default function KeepAwakeTool() {
       unlisten?.();
     };
   }, []);
-
-  // Tick every second while active for live countdown / elapsed timer
-  useEffect(() => {
-    if (!status.active) return;
-    setNowMs(Date.now());
-    const id = window.setInterval(() => {
-      const t = Date.now();
-      setNowMs(t);
-      if (status.expiresAt && t >= status.expiresAt && isTauri()) {
-        void refreshStatus();
-      }
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [status.active, status.expiresAt, refreshStatus]);
 
   const resolveDurationMinutes = (): number | null | "invalid" => {
     if (!useCustom) return selectedMinutes;
@@ -149,7 +335,6 @@ export default function KeepAwakeTool() {
       );
       setStatus(next);
       setPreventDisplay(next.preventDisplay);
-      setNowMs(Date.now());
       toast(enabled ? "已开启防休眠" : "已关闭防休眠", "success");
     } catch (e) {
       toast(`设置防休眠失败: ${String(e)}`, "error");
@@ -158,9 +343,10 @@ export default function KeepAwakeTool() {
     }
   };
 
-  const handleToggle = () => {
+  const handleToggle = useCallback(() => {
     void applyKeepAwake(!status.active);
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status.active, useCustom, selectedMinutes, customMinutes, preventDisplay]);
 
   const handleSelectPreset = (minutes: number | null) => {
     setUseCustom(false);
@@ -190,25 +376,6 @@ export default function KeepAwakeTool() {
     }
   };
 
-  const remainingMs =
-    status.active && status.expiresAt ? Math.max(0, status.expiresAt - nowMs) : null;
-  const elapsedMs =
-    status.active && status.startedAt ? Math.max(0, nowMs - status.startedAt) : null;
-
-  const progressRatio =
-    status.active && status.startedAt && status.expiresAt && status.expiresAt > status.startedAt
-      ? Math.max(
-          0,
-          Math.min(1, (status.expiresAt - nowMs) / (status.expiresAt - status.startedAt)),
-        )
-      : status.active
-        ? 1
-        : 0;
-
-  const ringRadius = 74;
-  const ringCircumference = 2 * Math.PI * ringRadius;
-  const ringOffset = ringCircumference * (1 - progressRatio);
-
   return (
     <ToolShell
       title="防休眠 (Keep Awake)"
@@ -235,106 +402,13 @@ export default function KeepAwakeTool() {
           </div>
         )}
 
-        {/* Top: Wide Centered Hero Status & Toggle Card */}
-        <div
-          className={`flex flex-col items-center justify-between gap-6 rounded-xl border p-6 [box-shadow:var(--card-shadow)] transition sm:flex-row sm:p-7 ${
-            status.active
-              ? "border-emerald-500/35 bg-gradient-to-br from-emerald-500/[0.07] via-[var(--bg-surface)] to-[var(--bg-surface)]"
-              : "border-[var(--border-color)] bg-[var(--bg-surface)]"
-          }`}
-        >
-          <div className="relative flex h-44 w-44 shrink-0 items-center justify-center">
-            <svg className="h-full w-full -rotate-90" viewBox="0 0 180 180">
-              <circle
-                cx="90"
-                cy="90"
-                r={ringRadius}
-                fill="none"
-                stroke="var(--border-color)"
-                strokeWidth="10"
-              />
-              <circle
-                cx="90"
-                cy="90"
-                r={ringRadius}
-                fill="none"
-                stroke={status.active ? "#10b981" : "transparent"}
-                strokeWidth="10"
-                strokeLinecap="round"
-                strokeDasharray={ringCircumference}
-                strokeDashoffset={ringOffset}
-                className="transition-[stroke-dashoffset] duration-500"
-              />
-            </svg>
-            <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-              {status.active ? (
-                <Coffee className="mb-1 h-8 w-8 text-emerald-500" />
-              ) : (
-                <Moon className="mb-1 h-8 w-8 text-[var(--text-muted)]" />
-              )}
-              <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-                {status.active ? "保持唤醒中" : "未开启"}
-              </span>
-              {remainingMs !== null ? (
-                <span className="mt-0.5 font-mono text-[14px] font-semibold text-emerald-600 tabular-nums dark:text-emerald-400">
-                  {formatDurationMs(remainingMs)}
-                </span>
-              ) : status.active ? (
-                <span className="mt-0.5 text-[11px] text-emerald-600 dark:text-emerald-400">
-                  持续保持
-                </span>
-              ) : (
-                <span className="mt-0.5 text-[11px] text-[var(--text-muted)]">正常休眠</span>
-              )}
-            </div>
-          </div>
-
-          <div className="flex flex-1 flex-col items-center text-center sm:items-start sm:text-left">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge tone={status.active ? "green" : "neutral"}>
-                {status.active ? "ACTIVE" : "IDLE"}
-              </Badge>
-              <Badge tone="blue">
-                {status.preventDisplay ? "阻止显示器与系统休眠" : "仅阻止系统休眠"}
-              </Badge>
-            </div>
-
-            <h2 className="mt-3 text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
-              {status.active ? "系统正在保持清醒" : "一键开启系统防休眠"}
-            </h2>
-            <p className="mt-1 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-              {status.active
-                ? remainingMs !== null
-                  ? `将于 ${new Date(status.expiresAt!).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })} 自动恢复正常休眠。`
-                  : elapsedMs !== null
-                    ? `已持续保持 ${formatDurationMs(elapsedMs)}，关闭应用时会自动释放。`
-                    : "已持续抑制系统休眠，关闭应用时会自动释放。"
-                : "选择下方唤醒模式与持续时长后点击开关即可生效，退出 Doraemon 时会自动清理进程。"}
-            </p>
-
-            <div className="mt-5 flex items-center gap-3">
-              <button
-                type="button"
-                role="switch"
-                aria-checked={status.active}
-                disabled={busy}
-                onClick={handleToggle}
-                className={`inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-transparent px-5 text-[13px] font-medium text-white transition-[background-color,transform,box-shadow] duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 disabled:active:scale-100 ${
-                  status.active
-                    ? "bg-emerald-600 [box-shadow:inset_0_1px_0_rgba(255,255,255,0.18),0_1px_2px_rgba(16,185,129,0.28)] hover:bg-emerald-700"
-                    : "bg-[var(--cta-bg)] [box-shadow:var(--cta-shadow)] hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)]"
-                }`}
-              >
-                <Power className="h-4 w-4" />
-                {busy
-                  ? "切换中..."
-                  : status.active
-                    ? "停止防休眠"
-                    : "开启防休眠"}
-              </button>
-            </div>
-          </div>
-        </div>
+        {/* Top: Wide Centered Hero Status & Toggle Card (isolated 1s timer & visibility pause) */}
+        <KeepAwakeHeroCard
+          status={status}
+          busy={busy}
+          onToggle={handleToggle}
+          onExpiredPoll={handleExpiredPoll}
+        />
 
         {/* Sleep prevention mode */}
         <SectionCard title="唤醒模式">
@@ -415,7 +489,7 @@ export default function KeepAwakeTool() {
                   key={preset.label}
                   type="button"
                   onClick={() => handleSelectPreset(preset.minutes)}
-                  className={`cursor-pointer rounded-lg border px-3 py-2.5 text-[12.5px] font-medium transition ${
+                  className={`cursor-pointer rounded-full border px-3 py-2 text-[12.5px] font-medium transition ${
                     active
                       ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                       : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"

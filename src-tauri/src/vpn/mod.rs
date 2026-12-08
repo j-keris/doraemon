@@ -12,7 +12,7 @@ use bundle::VpnBundle;
 use profile::{cidr, overlaps, prepare_profile, TunnelMetricsState};
 use regex::Regex;
 use rusqlite::params;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, Manager};
@@ -58,7 +58,11 @@ pub struct VpnProfileRecord {
 #[cfg(target_os = "macos")]
 extern "C" {
     fn getuid() -> u32;
+    fn kill(pid: i32, sig: i32) -> i32;
 }
+
+#[cfg(target_os = "macos")]
+const SIGTERM_NUM: i32 = 15;
 
 async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow_and_update() {
@@ -122,7 +126,7 @@ struct VpnSession {
     published_log_count: usize,
     error: String,
     disconnected_at: Option<i64>,
-    logs: Vec<String>,
+    logs: VecDeque<String>,
     config_routes: Vec<String>,
     discovered_routes: Vec<String>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -311,7 +315,7 @@ impl VpnRuntime {
                     }
                     break;
                 }
-                if !is_main_window_visible(&handle) {
+                if !state.main_window_visible.load(Ordering::Relaxed) {
                     state
                         .vpn_runtime
                         .pending_visibility_sync
@@ -372,7 +376,7 @@ impl VpnRuntime {
         self.sessions
             .lock()
             .ok()
-            .and_then(|map| map.get(id).map(|s| s.logs.clone()))
+            .and_then(|map| map.get(id).map(|s| s.logs.iter().cloned().collect()))
             .unwrap_or_default()
     }
 
@@ -391,11 +395,10 @@ impl VpnRuntime {
             if session.generation != generation {
                 return;
             }
-            session.logs.push(entry.clone());
-            if session.logs.len() > MAX_LOG_LINES {
-                let drop_n = session.logs.len() - MAX_LOG_LINES;
-                session.logs.drain(..drop_n);
+            while session.logs.len() >= MAX_LOG_LINES {
+                session.logs.pop_front();
             }
+            session.logs.push_back(entry.clone());
             session.logs.len()
         };
         let subscribed = self
@@ -453,7 +456,11 @@ impl VpnRuntime {
                     connected_at: s.metrics.connected_at,
                     disconnected_at: s.disconnected_at,
                     warnings: p.warnings,
-                    logs: if include_logs { Some(s.logs.clone()) } else { None },
+                    logs: if include_logs {
+                        Some(s.logs.iter().cloned().collect())
+                    } else {
+                        None
+                    },
                     log_count: s.logs.len(),
                     discovered_routes: s.discovered_routes.clone(),
                     traffic_session: s.generation,
@@ -608,18 +615,23 @@ impl VpnRuntime {
     pub async fn delete_vpn(
         self: &Arc<Self>,
         app: &AppHandle,
-        db: &Database,
+        db: &Arc<Database>,
         id: &str,
     ) -> Result<(), String> {
         self.stop_vpn(app, db, id, false).await;
         if self.is_active(id) {
             return Err("VPN 仍在停止中".to_string());
         }
-        {
-            let conn = db.conn.lock().map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM vpn_profiles WHERE id = ?1", params![id])
+        let db_del = Arc::clone(db);
+        let id_del = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = db_del.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM vpn_profiles WHERE id = ?1", params![id_del])
                 .map_err(|e| format!("删除 VPN 配置失败: {e}"))?;
-        }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| format!("删除 VPN 配置任务异常: {e}"))??;
         if let Ok(mut map) = self.sessions.lock() {
             map.remove(id);
         }
@@ -668,7 +680,11 @@ impl VpnRuntime {
         use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::UnixListener;
 
-        let profile_rec = load_profile_by_id(db, id)?
+        let db_for_rec = Arc::clone(db);
+        let id_for_rec = id.to_string();
+        let profile_rec = tokio::task::spawn_blocking(move || load_profile_by_id(&db_for_rec, &id_for_rec))
+            .await
+            .map_err(|e| format!("读取 VPN 配置任务异常: {e}"))??
             .ok_or_else(|| "VPN 不存在".to_string())?;
 
         let session_gen = self.next_generation.fetch_add(1, Ordering::Relaxed);
@@ -753,9 +769,16 @@ impl VpnRuntime {
         };
 
         let setup_res: Result<(), String> = async {
-            let bundle = load_decrypted_bundle(db, id)?;
-            let prepared = prepare_profile(&bundle)?;
-            let helper_st = helper::helper_status();
+            let db_for_prep = Arc::clone(db);
+            let id_for_prep = id.to_string();
+            let (bundle, prepared, helper_st) = tokio::task::spawn_blocking(move || {
+                let bundle = load_decrypted_bundle(&db_for_prep, &id_for_prep)?;
+                let prepared = prepare_profile(&bundle)?;
+                let helper_st = helper::helper_status();
+                Ok::<_, String>((bundle, prepared, helper_st))
+            })
+            .await
+            .map_err(|e| format!("准备 VPN 配置任务异常: {e}"))??;
             let candidates: &[&str] = if helper_st.installed {
                 &[helper::HELPER_OPENVPN]
             } else {
@@ -795,20 +818,25 @@ impl VpnRuntime {
                 self.append_log_gen(app, id, session_gen, w);
             }
 
-            let short_id = uuid::Uuid::new_v4().simple().to_string();
-            let dir_name = format!("dvpn-{}", &short_id[..12]);
-            let base_tmp = std::fs::canonicalize(std::env::temp_dir())
-                .unwrap_or_else(|_| std::env::temp_dir());
-            let candidate_dir = base_tmp.join(&dir_name);
-            let dir = if candidate_dir.join("m").to_string_lossy().len() < 104 {
-                candidate_dir
-            } else {
-                std::path::PathBuf::from("/private/tmp").join(&dir_name)
-            };
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&dir)
-                .map_err(|e| format!("创建临时目录失败: {e}"))?;
+            let dir = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
+                let short_id = uuid::Uuid::new_v4().simple().to_string();
+                let dir_name = format!("dvpn-{}", &short_id[..12]);
+                let base_tmp = std::fs::canonicalize(std::env::temp_dir())
+                    .unwrap_or_else(|_| std::env::temp_dir());
+                let candidate_dir = base_tmp.join(&dir_name);
+                let dir = if candidate_dir.join("m").to_string_lossy().len() < 104 {
+                    candidate_dir
+                } else {
+                    std::path::PathBuf::from("/private/tmp").join(&dir_name)
+                };
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&dir)
+                    .map_err(|e| format!("创建临时目录失败: {e}"))?;
+                Ok(dir)
+            })
+            .await
+            .map_err(|e| format!("创建临时目录任务异常: {e}"))??;
             guard.temp_dir = Some(dir.clone());
 
             let socket_path = dir.join("m");
@@ -1106,29 +1134,37 @@ impl VpnRuntime {
             let privileged_fallback_cmd = if use_helper {
                 None
             } else {
-                let resolved_bin = helper::resolve_allowed_source_binary(&bin_info.binary)?;
-                let bin_sha = helper::sha256_file(&resolved_bin)?;
-                let cfg_path = dir.join("c.ovpn");
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&cfg_path)
-                    .map_err(|e| format!("创建临时配置文件失败: {e}"))?;
-                f.write_all(config.as_bytes())
-                    .map_err(|e| format!("写入临时配置文件失败: {e}"))?;
-                f.sync_all()
-                    .map_err(|e| format!("刷新临时配置文件失败: {e}"))?;
-                drop(f);
-                let cfg_sha = helper::sha256_bytes(config.as_bytes());
-                let uid = unsafe { getuid() };
-                Some(build_privileged_openvpn_command(
-                    &cfg_path,
-                    &cfg_sha,
-                    uid,
-                    &resolved_bin,
-                    &bin_sha,
-                ))
+                let bin_str = bin_info.binary.clone();
+                let dir_clone = dir.clone();
+                let cfg_clone = config.clone();
+                let cmd = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                    let resolved_bin = helper::resolve_allowed_source_binary(&bin_str)?;
+                    let bin_sha = helper::sha256_file(&resolved_bin)?;
+                    let cfg_path = dir_clone.join("c.ovpn");
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&cfg_path)
+                        .map_err(|e| format!("创建临时配置文件失败: {e}"))?;
+                    f.write_all(cfg_clone.as_bytes())
+                        .map_err(|e| format!("写入临时配置文件失败: {e}"))?;
+                    f.sync_all()
+                        .map_err(|e| format!("刷新临时配置文件失败: {e}"))?;
+                    drop(f);
+                    let cfg_sha = helper::sha256_bytes(cfg_clone.as_bytes());
+                    let uid = unsafe { getuid() };
+                    Ok(build_privileged_openvpn_command(
+                        &cfg_path,
+                        &cfg_sha,
+                        uid,
+                        &resolved_bin,
+                        &bin_sha,
+                    ))
+                })
+                .await
+                .map_err(|e| format!("准备临时配置任务异常: {e}"))??;
+                Some(cmd)
             };
 
             // Spawn privileged OpenVPN runner (installed helper daemon or macOS osascript prompt).
@@ -1158,10 +1194,12 @@ impl VpnRuntime {
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
+                        .kill_on_drop(true)
                         .spawn()
                     {
                         Ok(mut child) => {
-                            if let Some(pid) = child.id() {
+                            let child_pid_opt = child.id();
+                            if let Some(pid) = child_pid_opt {
                                 if let Ok(mut map) = run_rt.sessions.lock() {
                                     if let Some(s) = map.get_mut(&run_id) {
                                         if s.generation == session_gen {
@@ -1206,11 +1244,19 @@ impl VpnRuntime {
                                 })
                             });
 
+                            // Send graceful SIGTERM on `run_kill_rx` (after management-socket
+                            // `signal SIGTERM` grace period) instead of immediate SIGKILL, so the
+                            // privileged shell trap can cleanly terminate root `openvpn` without
+                            // leaving orphan processes. Escalate to SIGKILL only on force_kill.
                             let mut run_force_kill_inner = run_force_kill_rx.clone();
                             let status = tokio::select! {
                                 res = child.wait() => res,
                                 _ = wait_watch_true(&mut run_kill_rx) => {
-                                    let _ = child.start_kill();
+                                    if let Some(pid) = child_pid_opt {
+                                        unsafe {
+                                            let _ = kill(pid as i32, SIGTERM_NUM);
+                                        }
+                                    }
                                     tokio::select! {
                                         res = child.wait() => res,
                                         _ = wait_watch_true(&mut run_force_kill_inner) => {
@@ -1440,15 +1486,27 @@ impl VpnRuntime {
         }
     }
 
-    pub async fn stop_all_vpns(self: &Arc<Self>, app: &AppHandle, db: &Database) {
+    pub async fn stop_all_vpns(self: &Arc<Self>, app: &AppHandle, db: &Arc<Database>) {
         let ids: Vec<String> = self
             .sessions
             .lock()
-            .map(|m| m.keys().cloned().collect())
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, s)| s.active)
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
             .unwrap_or_default();
+        let mut join_set = tokio::task::JoinSet::new();
         for id in ids {
-            self.stop_vpn(app, db, &id, false).await;
+            let rt = Arc::clone(self);
+            let app_c = app.clone();
+            let db_c = Arc::clone(db);
+            join_set.spawn(async move {
+                rt.stop_vpn(&app_c, &db_c, &id, false).await;
+            });
         }
+        while join_set.join_next().await.is_some() {}
     }
 
     pub async fn start_all_vpns(
@@ -1458,10 +1516,25 @@ impl VpnRuntime {
         silent: bool,
         auto_connect_only: bool,
     ) -> Vec<String> {
-        if silent && !helper::helper_status().installed {
+        let db_c = Arc::clone(db);
+        let (installed, records) = tokio::task::spawn_blocking(move || {
+            let installed = if silent {
+                helper::helper_status().installed
+            } else {
+                true
+            };
+            let records = if installed {
+                load_profiles(&db_c).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (installed, records)
+        })
+        .await
+        .unwrap_or((false, Vec::new()));
+        if silent && !installed {
             return Vec::new();
         }
-        let records = load_profiles(db).unwrap_or_default();
         let targets: Vec<VpnProfileRecord> = if auto_connect_only {
             records.into_iter().filter(|p| p.auto_connect).collect()
         } else {
@@ -1479,11 +1552,13 @@ impl VpnRuntime {
     pub async fn handle_helper(
         self: &Arc<Self>,
         app: &AppHandle,
-        db: &Database,
+        db: &Arc<Database>,
         action: &str,
     ) -> Result<VpnHelperStatus, String> {
         if action == "status" {
-            return Ok(helper::helper_status());
+            return tokio::task::spawn_blocking(helper::helper_status)
+                .await
+                .map_err(|e| format!("读取 VPN 服务状态异常: {e}"));
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1506,7 +1581,13 @@ impl VpnRuntime {
     }
 
     pub async fn diagnostics(&self) -> VpnDiagnostics {
-        let helper_st = helper::helper_status();
+        let helper_st = tokio::task::spawn_blocking(helper::helper_status)
+            .await
+            .unwrap_or(VpnHelperStatus {
+                installed: false,
+                version: None,
+                outdated: false,
+            });
         #[cfg(target_os = "macos")]
         {
             let (bin_res, def_res, tbl_res) = tokio::join!(
@@ -1924,17 +2005,13 @@ fn assert_routes_with_policy(
 }
 
 fn is_main_window_visible(app: &AppHandle) -> bool {
-    let Some(win) = app.get_webview_window("main") else {
-        return false;
-    };
-    if win.is_minimized().unwrap_or(false) {
-        return false;
-    }
-    win.is_visible().unwrap_or(false)
+    app.try_state::<crate::db::AppState>()
+        .map(|s| s.main_window_visible.load(Ordering::Relaxed))
+        .unwrap_or(false)
 }
 
 fn load_profiles(db: &Database) -> Result<Vec<VpnProfileRecord>, String> {
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let conn = db.read_conn()?;
     let mut stmt = conn
         .prepare(
             "SELECT id, name, routes_json, auto_reconnect, auto_connect, warnings_json, updated_at
@@ -1961,7 +2038,7 @@ fn load_profiles(db: &Database) -> Result<Vec<VpnProfileRecord>, String> {
 }
 
 fn load_profile_by_id(db: &Database, id: &str) -> Result<Option<VpnProfileRecord>, String> {
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let conn = db.read_conn()?;
     let mut stmt = conn
         .prepare(
             "SELECT id, name, routes_json, auto_reconnect, auto_connect, warnings_json, updated_at
@@ -1989,7 +2066,7 @@ fn load_profile_by_id(db: &Database, id: &str) -> Result<Option<VpnProfileRecord
 
 fn load_decrypted_bundle(db: &Database, id: &str) -> Result<VpnBundle, String> {
     let encrypted: String = {
-        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let conn = db.read_conn()?;
         conn.query_row(
             "SELECT encrypted_bundle FROM vpn_profiles WHERE id = ?1",
             params![id],
@@ -2466,7 +2543,7 @@ mod tests {
         assert_eq!(next.samples.len(), 1);
         assert_eq!(next.samples[0].time, 121_000);
 
-        session.logs.push("connected".into());
+        session.logs.push_back("connected".into());
         let logs_only = session.take_traffic_update("vpn").unwrap();
         assert_eq!(logs_only.log_count, 1);
         assert!(logs_only.samples.is_empty());

@@ -1,13 +1,15 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import yaml from "js-yaml";
 import * as toml from "smol-toml";
 import {
   AlertCircle,
   ArrowDownUp,
   ArrowLeftRight,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   Minimize2,
   Search,
   Sparkles,
@@ -21,6 +23,7 @@ import {
   queryJsonPath,
   sortJsonKeysDeep,
 } from "@/lib/devUtils";
+import { copyText } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 
 type InputFormat = "json" | "yaml" | "toml";
@@ -53,7 +56,9 @@ function getIndent(style: IndentStyle): number | string {
   return "\t";
 }
 
-function TreeNode({
+const TREE_PAGE_SIZE = 100;
+
+const TreeNode = React.memo(function TreeNode({
   label,
   value,
   path,
@@ -69,10 +74,52 @@ function TreeNode({
   onSelectPath: (p: string) => void;
 }) {
   const [expanded, setExpanded] = useState(depth < 2);
+  const [visibleLimit, setVisibleLimit] = useState(TREE_PAGE_SIZE);
   const isArr = Array.isArray(value);
   const isObj = typeof value === "object" && value !== null && !isArr;
+  const isContainer = isArr || isObj;
+  const isCircular = isContainer && ancestors.has(value as object);
 
-  if ((isArr || isObj) && ancestors.has(value as object)) {
+  useEffect(() => {
+    setVisibleLimit(TREE_PAGE_SIZE);
+  }, [value]);
+
+  const totalCount = useMemo(() => {
+    if (!isContainer || isCircular) return 0;
+    return isArr ? value.length : Object.keys(value as Record<string, unknown>).length;
+  }, [isArr, isContainer, isCircular, value]);
+
+  const visibleEntries = useMemo<[string, unknown, string][]>(() => {
+    if (!expanded || !isContainer || isCircular || totalCount === 0) return [];
+    const limit = Math.min(totalCount, visibleLimit);
+    if (isArr) {
+      const out: [string, unknown, string][] = new Array(limit);
+      for (let idx = 0; idx < limit; idx += 1) {
+        out[idx] = [`[${idx}]`, value[idx], `${path}[${idx}]`];
+      }
+      return out;
+    }
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj);
+    const out: [string, unknown, string][] = new Array(limit);
+    for (let idx = 0; idx < limit; idx += 1) {
+      const k = keys[idx];
+      const nextPath = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)
+        ? `${path}.${k}`
+        : `${path}[${JSON.stringify(k)}]`;
+      out[idx] = [k, obj[k], nextPath];
+    }
+    return out;
+  }, [expanded, isArr, isCircular, isContainer, path, totalCount, value, visibleLimit]);
+
+  const nextAncestors = useMemo(() => {
+    if (!expanded || !isContainer || isCircular || totalCount === 0) return null;
+    const next = new Set(ancestors);
+    next.add(value as object);
+    return next;
+  }, [ancestors, expanded, isCircular, isContainer, totalCount, value]);
+
+  if (isCircular) {
     return (
       <div
         className="group flex items-center gap-1.5 rounded-md px-1.5 py-0.5 font-mono text-[12px] hover:bg-[var(--bg-hover)]"
@@ -95,7 +142,7 @@ function TreeNode({
     );
   }
 
-  if (!isArr && !isObj) {
+  if (!isContainer) {
     let valClass = "text-[var(--text-primary)]";
     let display = String(value);
     if (typeof value === "string") {
@@ -130,21 +177,8 @@ function TreeNode({
     );
   }
 
-  const entries: [string, unknown, string][] = isArr
-    ? value.map((item, idx) => [`[${idx}]`, item, `${path}[${idx}]`])
-    : Object.entries(value as Record<string, unknown>).map(([k, v]) => {
-        const nextPath = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)
-          ? `${path}.${k}`
-          : `${path}[${JSON.stringify(k)}]`;
-        return [k, v, nextPath];
-      });
-
-  const summary = isArr ? `Array(${entries.length})` : `Object{${entries.length}}`;
-  let nextAncestors: Set<object> | null = null;
-  if (expanded && entries.length > 0) {
-    nextAncestors = new Set(ancestors);
-    nextAncestors.add(value as object);
-  }
+  const summary = isArr ? `Array(${totalCount})` : `Object{${totalCount}}`;
+  const remaining = totalCount - visibleEntries.length;
 
   return (
     <div>
@@ -175,7 +209,7 @@ function TreeNode({
       </div>
       {expanded && (
         <div>
-          {entries.length === 0 ? (
+          {totalCount === 0 ? (
             <div
               className="py-0.5 font-mono text-[11px] italic text-[var(--text-muted)]"
               style={{ paddingLeft: `${(depth + 1) * 14 + 18}px` }}
@@ -183,17 +217,33 @@ function TreeNode({
               空
             </div>
           ) : (
-            entries.map(([k, v, childPath]) => (
-              <TreeNode
-                key={childPath}
-                label={k}
-                value={v}
-                path={childPath}
-                depth={depth + 1}
-                ancestors={nextAncestors!}
-                onSelectPath={onSelectPath}
-              />
-            ))
+            <>
+              {visibleEntries.map(([k, v, childPath]) => (
+                <TreeNode
+                  key={childPath}
+                  label={k}
+                  value={v}
+                  path={childPath}
+                  depth={depth + 1}
+                  ancestors={nextAncestors!}
+                  onSelectPath={onSelectPath}
+                />
+              ))}
+              {remaining > 0 && (
+                <div
+                  className="py-1"
+                  style={{ paddingLeft: `${(depth + 1) * 14 + 18}px` }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setVisibleLimit((n) => n + TREE_PAGE_SIZE)}
+                    className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--accent)] transition hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                  >
+                    展开更多 (+{Math.min(TREE_PAGE_SIZE, remaining)} / 剩余 {remaining} 项)
+                  </button>
+                </div>
+              )}
+            </>
           )}
           <div
             className="font-mono text-[12px] text-[var(--text-muted)]"
@@ -205,7 +255,7 @@ function TreeNode({
       )}
     </div>
   );
-}
+});
 
 export default function JsonTool() {
   const [input, setInput] = useState(SAMPLE_JSON);
@@ -215,10 +265,21 @@ export default function JsonTool() {
   const [rootTypeName, setRootTypeName] = useState("Root");
   const [jsonPath, setJsonPath] = useState("");
   const [minified, setMinified] = useState(false);
+  const [treeCopied, setTreeCopied] = useState(false);
+  const treeCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const deferredInput = useDeferredValue(input);
+  const deferredJsonPath = useDeferredValue(jsonPath);
 
   const handoff = useAppStore((s) => s.handoff);
   const consumeHandoff = useAppStore((s) => s.consumeHandoff);
   const toast = useAppStore((s) => s.toast);
+
+  useEffect(() => {
+    return () => {
+      if (treeCopyTimerRef.current !== null) clearTimeout(treeCopyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     const item = consumeHandoff("json-tool");
@@ -230,16 +291,16 @@ export default function JsonTool() {
   }, [handoff, consumeHandoff, toast]);
 
   const parsed = useMemo(() => {
-    if (!input.trim()) {
+    if (!deferredInput.trim()) {
       return { ok: false as const, error: "请输入内容", empty: true };
     }
     if (inputFormat === "json") {
-      const res = parseJsonWithLocation(input);
+      const res = parseJsonWithLocation(deferredInput);
       return res.ok ? { ok: true as const, value: res.value } : { ...res, empty: false };
     }
     if (inputFormat === "yaml") {
       try {
-        const value = yaml.load(input);
+        const value = yaml.load(deferredInput);
         return { ok: true as const, value };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -247,46 +308,48 @@ export default function JsonTool() {
       }
     }
     try {
-      const value = toml.parse(input);
+      const value = toml.parse(deferredInput);
       return { ok: true as const, value };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return { ok: false as const, error: `TOML 解析错误: ${msg}`, empty: false };
     }
-  }, [input, inputFormat]);
+  }, [deferredInput, inputFormat]);
 
   const pathResult = useMemo(() => {
-    if (!jsonPath.trim() || !parsed.ok) return null;
-    return queryJsonPath(parsed.value, jsonPath);
-  }, [jsonPath, parsed]);
+    if (!deferredJsonPath.trim() || !parsed.ok) return null;
+    try {
+      return queryJsonPath(parsed.value, deferredJsonPath);
+    } catch (err) {
+      return {
+        ok: false as const,
+        error: `JSONPath 查询失败: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }, [deferredJsonPath, parsed]);
 
   const activeValue = useMemo(() => {
     if (!parsed.ok) return undefined;
-    if (pathResult && pathResult.ok && jsonPath.trim()) {
+    if (pathResult && pathResult.ok && deferredJsonPath.trim()) {
       return pathResult.found ? pathResult.value : undefined;
     }
     return parsed.value;
-  }, [parsed, pathResult, jsonPath]);
+  }, [parsed, pathResult, deferredJsonPath]);
 
   const rootAncestors = useMemo(() => new Set<object>(), []);
+  const handleSelectPath = useCallback((p: string) => setJsonPath(p), []);
 
   const output = useMemo<{ text: string; error?: string; warning?: string }>(() => {
     if (!parsed.ok) return { text: "" };
-    if (jsonPath.trim() && pathResult) {
+    if (deferredJsonPath.trim() && pathResult) {
       if (!pathResult.ok) return { text: "", error: pathResult.error };
-      if (!pathResult.found) return { text: "", error: `路径 "${jsonPath}" 未匹配到任何节点` };
+      if (!pathResult.found)
+        return { text: "", error: `路径 "${deferredJsonPath}" 未匹配到任何节点` };
     }
 
+    // Tree mode renders nodes directly; serialize on demand only when clicking copy.
     if (outputMode === "tree") {
-      try {
-        return { text: JSON.stringify(activeValue, null, getIndent(indent)) ?? "" };
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        return {
-          text: "",
-          warning: `检测到循环引用或无法序列化为 JSON 的节点，已标记为 [Circular]（暂不支持复制 JSON）: ${msg}`,
-        };
-      }
+      return { text: "" };
     }
     if (outputMode === "json") {
       try {
@@ -329,7 +392,27 @@ export default function JsonTool() {
     } catch (e) {
       return { text: "", error: String(e) };
     }
-  }, [parsed, pathResult, jsonPath, activeValue, outputMode, indent, minified, rootTypeName]);
+  }, [parsed, pathResult, deferredJsonPath, activeValue, outputMode, indent, minified, rootTypeName]);
+
+  const handleCopyTreeJson = useCallback(async () => {
+    if (!parsed.ok || output.error) return;
+    try {
+      const serialized = JSON.stringify(activeValue, null, getIndent(indent));
+      if (serialized === undefined) {
+        toast("当前节点无法序列化为 JSON", "error");
+        return;
+      }
+      await copyText(serialized);
+      setTreeCopied(true);
+      if (treeCopyTimerRef.current !== null) clearTimeout(treeCopyTimerRef.current);
+      treeCopyTimerRef.current = setTimeout(() => {
+        treeCopyTimerRef.current = null;
+        setTreeCopied(false);
+      }, 1400);
+    } catch (e) {
+      toast(`复制失败（可能存在循环引用）: ${e instanceof Error ? e.message : String(e)}`, "error");
+    }
+  }, [activeValue, indent, output.error, parsed.ok, toast]);
 
   const handleFormatInput = () => {
     if (!parsed.ok) return;
@@ -465,7 +548,7 @@ export default function JsonTool() {
               <button
                 type="button"
                 onClick={() => setJsonPath("")}
-                className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="cursor-pointer rounded-full px-2 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 清除
               </button>
@@ -578,7 +661,22 @@ export default function JsonTool() {
                     交换
                   </Button>
                 )}
-                <CopyButton text={output.text} size="xs" />
+                {outputMode === "tree" ? (
+                  <Button
+                    size="xs"
+                    disabled={!parsed.ok || Boolean(output.error)}
+                    onClick={() => void handleCopyTreeJson()}
+                  >
+                    {treeCopied ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5 opacity-80" />
+                    )}
+                    <span>{treeCopied ? "已复制" : "复制"}</span>
+                  </Button>
+                ) : (
+                  <CopyButton text={output.text} size="xs" />
+                )}
               </div>
             </div>
 
@@ -603,7 +701,7 @@ export default function JsonTool() {
                   path="$"
                   depth={0}
                   ancestors={rootAncestors}
-                  onSelectPath={(p) => setJsonPath(p)}
+                  onSelectPath={handleSelectPath}
                 />
               </div>
             ) : (

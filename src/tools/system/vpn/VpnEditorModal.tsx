@@ -220,7 +220,7 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
                           type="button"
                           aria-label={`移除 ${f.name}`}
                           onClick={() => setFiles((prev) => prev.filter((v) => v.name !== f.name))}
-                          className="ml-0.5 inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded-[5px] opacity-65 transition hover:bg-[var(--bg-hover)] hover:opacity-100"
+                          className="ml-0.5 inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded-full opacity-65 transition hover:bg-[var(--bg-hover)] hover:opacity-100"
                         >
                           <X className="h-3 w-3" />
                         </button>
@@ -272,7 +272,7 @@ export const VpnEditorModal = React.memo(function VpnEditorModal({
                     type="button"
                     aria-label={showPassword ? "隐藏密码" : "显示密码"}
                     onClick={() => setShowPassword((v) => !v)}
-                    className="absolute right-2 flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    className="absolute right-2 flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
                     {showPassword ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
                   </button>

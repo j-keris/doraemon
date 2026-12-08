@@ -52,6 +52,8 @@ interface BarcodeDetectorCtor {
   new (options?: { formats?: string[] }): BarcodeDetectorLike;
 }
 
+const UTF8_ENCODER = new TextEncoder();
+
 const EC_LEVELS: { value: EcLevel; label: string; hint: string }[] = [
   { value: "L", label: "L", hint: "7%" },
   { value: "M", label: "M", hint: "15%" },
@@ -159,7 +161,6 @@ export default function QrCodeTool() {
   const [size, setSize] = useState(384);
   const [margin, setMargin] = useState(2);
 
-  const [pngDataUrl, setPngDataUrl] = useState("");
   const [svgMarkup, setSvgMarkup] = useState("");
   const [genError, setGenError] = useState<string | null>(null);
 
@@ -179,45 +180,44 @@ export default function QrCodeTool() {
     [contentMode, text, wifiSsid, wifiPass, wifiEnc, wifiHidden],
   );
 
-  // Live QR preview generation
+  const textByteLength = useMemo(() => UTF8_ENCODER.encode(text).length, [text]);
+
+  const svgPreviewDataUrl = useMemo(
+    () => (svgMarkup ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}` : ""),
+    [svgMarkup],
+  );
+
+  // Debounced live QR preview generation (SVG only; PNG is rasterized on demand when copying/saving)
   useEffect(() => {
     let cancelled = false;
     if (!payload.trim()) {
-      setPngDataUrl("");
       setSvgMarkup("");
       setGenError(null);
       return;
     }
-    void (async () => {
-      try {
-        const [dataUrl, clientSvg] = await Promise.all([
-          QRCode.toDataURL(payload, {
-            width: size,
-            margin,
-            errorCorrectionLevel: ecLevel,
-            color: { dark: fgColor, light: bgColor },
-          }),
-          QRCode.toString(payload, {
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const clientSvg = await QRCode.toString(payload, {
             type: "svg",
             width: size,
             margin,
             errorCorrectionLevel: ecLevel,
             color: { dark: fgColor, light: bgColor },
-          }),
-        ]);
-        if (cancelled) return;
-        setPngDataUrl(dataUrl);
-        setSvgMarkup(clientSvg);
-        setGenError(null);
-      } catch (err) {
-        if (cancelled) return;
-        setPngDataUrl("");
-        setSvgMarkup("");
-        setGenError(err instanceof Error ? err.message : String(err));
-      }
-    })();
+          });
+          if (cancelled) return;
+          setSvgMarkup(clientSvg);
+          setGenError(null);
+        } catch (err) {
+          if (cancelled) return;
+          setSvgMarkup("");
+          setGenError(err instanceof Error ? err.message : String(err));
+        }
+      })();
+    }, 100);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [payload, size, margin, ecLevel, fgColor, bgColor]);
 
@@ -305,9 +305,19 @@ export default function QrCodeTool() {
     return () => window.removeEventListener("paste", onPaste);
   }, [tab, runDecodeDataUrl]);
 
+  const renderTargetPngDataUrl = useCallback(async () => {
+    return QRCode.toDataURL(payload, {
+      width: size,
+      margin,
+      errorCorrectionLevel: ecLevel,
+      color: { dark: fgColor, light: bgColor },
+    });
+  }, [bgColor, ecLevel, fgColor, margin, payload, size]);
+
   const handleCopyPng = async () => {
-    if (!pngDataUrl) return;
+    if (!payload.trim() || !svgMarkup) return;
     try {
+      const pngDataUrl = await renderTargetPngDataUrl();
       await copyImageDataUrl(pngDataUrl);
       toast("已复制二维码 PNG 到剪贴板", "success");
     } catch (err) {
@@ -316,8 +326,9 @@ export default function QrCodeTool() {
   };
 
   const handleSavePng = async () => {
-    if (!pngDataUrl) return;
+    if (!payload.trim() || !svgMarkup) return;
     try {
+      const pngDataUrl = await renderTargetPngDataUrl();
       if (native) {
         const path = await pickSavePath({
           title: "保存二维码 PNG",
@@ -430,7 +441,7 @@ export default function QrCodeTool() {
                     className="w-full resize-y rounded-xl border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                   />
                   <div className="mt-2 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-                    <span>{new TextEncoder().encode(text).length} 字节 · {text.length} 字符</span>
+                    <span>{textByteLength} 字节 · {text.length} 字符</span>
                     {text && (
                       <Button size="xs" variant="ghost" onClick={() => setText("")}>
                         清空
@@ -569,7 +580,7 @@ export default function QrCodeTool() {
                           setFgColor(preset.fg);
                           setBgColor(preset.bg);
                         }}
-                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] font-medium transition-colors ${
                           isActive
                             ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                             : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -654,10 +665,11 @@ export default function QrCodeTool() {
             <div className="bg-checkerboard flex min-h-[240px] flex-1 items-center justify-center rounded-xl border border-[var(--border-color)] p-6">
               {genError ? (
                 <p className="text-center text-[12px] text-rose-500">{genError}</p>
-              ) : pngDataUrl ? (
+              ) : svgPreviewDataUrl ? (
                 <img
-                  src={pngDataUrl}
+                  src={svgPreviewDataUrl}
                   alt="QR Code Preview"
+                  decoding="async"
                   className="h-56 w-56 rounded-lg shadow-sm"
                   style={{ imageRendering: "pixelated" }}
                 />
@@ -669,11 +681,11 @@ export default function QrCodeTool() {
             </div>
 
             <div className="grid shrink-0 grid-cols-2 gap-2">
-              <Button size="sm" variant="primary" onClick={() => void handleCopyPng()} disabled={!pngDataUrl}>
+              <Button size="sm" variant="primary" onClick={() => void handleCopyPng()} disabled={!svgMarkup}>
                 <Copy className="h-3.5 w-3.5" />
                 复制 PNG
               </Button>
-              <Button size="sm" variant="secondary" onClick={() => void handleSavePng()} disabled={!pngDataUrl}>
+              <Button size="sm" variant="secondary" onClick={() => void handleSavePng()} disabled={!svgMarkup}>
                 <Download className="h-3.5 w-3.5" />
                 保存 PNG
               </Button>

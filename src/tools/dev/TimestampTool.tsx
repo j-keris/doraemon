@@ -15,6 +15,36 @@ const TIMEZONES = [
   { label: "洛杉矶", tz: "America/Los_Angeles" },
 ];
 
+const TZ_FORMATTER_CACHE = new Map<
+  string,
+  { full: Intl.DateTimeFormat; offset: Intl.DateTimeFormat }
+>();
+
+function getTimezoneFormatters(timeZone: string) {
+  let cached = TZ_FORMATTER_CACHE.get(timeZone);
+  if (!cached) {
+    cached = {
+      full: new Intl.DateTimeFormat("zh-CN", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+        weekday: "short",
+      }),
+      offset: new Intl.DateTimeFormat("en-US", {
+        timeZone,
+        timeZoneName: "shortOffset",
+      }),
+    };
+    TZ_FORMATTER_CACHE.set(timeZone, cached);
+  }
+  return cached;
+}
+
 function toDateTimeLocalValue(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
@@ -57,28 +87,143 @@ function parseFlexibleTime(input: string): Date | null {
 
 function formatInTimezone(date: Date, timeZone: string): { formatted: string; offset: string } {
   try {
-    const formatted = new Intl.DateTimeFormat("zh-CN", {
-      timeZone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hour12: false,
-      weekday: "short",
-    }).format(date);
-
-    const offsetParts = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      timeZoneName: "shortOffset",
-    }).formatToParts(date);
+    const { full, offset: offsetFmt } = getTimezoneFormatters(timeZone);
+    const formatted = full.format(date);
+    const offsetParts = offsetFmt.formatToParts(date);
     const offset = offsetParts.find((p) => p.type === "timeZoneName")?.value ?? "";
     return { formatted, offset };
   } catch {
     return { formatted: date.toISOString(), offset: "UTC" };
   }
 }
+
+function useVisibleClock(intervalMs: number, paused: boolean): number {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (paused) return;
+    let timer: ReturnType<typeof setInterval> | null = null;
+
+    const start = () => {
+      if (timer !== null) return;
+      setNowMs(Date.now());
+      timer = setInterval(() => setNowMs(Date.now()), intervalMs);
+    };
+
+    const stop = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+
+    if (!document.hidden) start();
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [intervalMs, paused]);
+
+  return nowMs;
+}
+
+const LiveClockStrip = React.memo(function LiveClockStrip({ paused }: { paused: boolean }) {
+  const nowMs = useVisibleClock(200, paused);
+  const nowSec = Math.floor(nowMs / 1000);
+  const isoStr = new Date(nowMs).toISOString();
+
+  return (
+    <div className="shrink-0 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2.5 [box-shadow:var(--card-shadow)]">
+      <div className="grid grid-cols-1 gap-2.5 md:grid-cols-[1fr_1fr_1.35fr]">
+        {[
+          { label: "Unix 秒 (s)", value: String(nowSec) },
+          { label: "Unix 毫秒 (ms)", value: String(nowMs) },
+          { label: "ISO 8601 (UTC)", value: isoStr },
+        ].map((item) => (
+          <div
+            key={item.label}
+            className="flex flex-col justify-between gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[11px] font-medium text-[var(--text-muted)]">{item.label}</p>
+              <CopyButton text={item.value} size="xs" />
+            </div>
+            <p className="whitespace-nowrap font-mono text-[13.5px] font-semibold tabular-nums text-[var(--text-primary)]">
+              {item.value}
+            </p>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+});
+
+const RelativeDiffBadge = React.memo(function RelativeDiffBadge({
+  targetMs,
+  paused,
+}: {
+  targetMs: number;
+  paused: boolean;
+}) {
+  const nowMs = useVisibleClock(1000, paused);
+  return <Badge tone="neutral">{formatRelativeDiff(targetMs, nowMs)}</Badge>;
+});
+
+const StaticTimezoneTableBody = React.memo(function StaticTimezoneTableBody({
+  date,
+}: {
+  date: Date;
+}) {
+  const timestamp = date.getTime();
+  const rows = useMemo(() => {
+    const d = new Date(timestamp);
+    return TIMEZONES.map((item) => ({
+      ...item,
+      ...formatInTimezone(d, item.tz),
+    }));
+  }, [timestamp]);
+
+  return (
+    <tbody className="divide-y divide-[var(--border-subtle)]">
+      {rows.map((row, idx) => (
+        <tr key={`${row.label}-${idx}`} className="transition-colors hover:bg-[var(--bg-hover-soft)]">
+          <td className="py-2.5 pr-2.5 font-medium whitespace-nowrap text-[var(--text-primary)]">
+            {row.label}
+          </td>
+          <td className="py-2.5 pr-2.5 font-mono text-[11.5px] text-[var(--text-secondary)]">
+            {row.tz}
+          </td>
+          <td className="py-2.5 pr-2.5">
+            <Badge tone="neutral">{row.offset}</Badge>
+          </td>
+          <td className="py-2.5 pr-2.5 font-mono whitespace-nowrap tabular-nums text-[var(--text-primary)]">
+            {row.formatted}
+          </td>
+          <td className="py-2.5 text-right">
+            <CopyButton text={row.formatted} size="xs" />
+          </td>
+        </tr>
+      ))}
+    </tbody>
+  );
+});
+
+const LiveTimezoneTableBody = React.memo(function LiveTimezoneTableBody({
+  paused,
+}: {
+  paused: boolean;
+}) {
+  const nowMs = useVisibleClock(1000, paused);
+  const nowSecMs = Math.floor(nowMs / 1000) * 1000;
+  const date = useMemo(() => new Date(nowSecMs), [nowSecMs]);
+  return <StaticTimezoneTableBody date={date} />;
+});
 
 function formatRelativeDiff(targetMs: number, nowMs: number): string {
   const diffSec = Math.round((targetMs - nowMs) / 1000);
@@ -97,7 +242,6 @@ function formatRelativeDiff(targetMs: number, nowMs: number): string {
 }
 
 export default function TimestampTool() {
-  const [nowMs, setNowMs] = useState(() => Date.now());
   const [paused, setPaused] = useState(false);
 
   // Unix -> Date
@@ -117,15 +261,6 @@ export default function TimestampTool() {
     toDateTimeLocalValue(new Date(Date.now() + 86400 * 1000 * 7 + 3661 * 1000)),
   );
 
-  useEffect(() => {
-    if (paused) return;
-    const timer = setInterval(() => setNowMs(Date.now()), 200);
-    return () => clearInterval(timer);
-  }, [paused]);
-
-  const nowDate = useMemo(() => new Date(nowMs), [nowMs]);
-  const nowSec = Math.floor(nowMs / 1000);
-
   const unixResult = useMemo(() => {
     const parsed = detectUnixMs(unixInput, unixUnit);
     if (!parsed) return null;
@@ -144,8 +279,6 @@ export default function TimestampTool() {
       us: d.getTime() * 1000,
     };
   }, [isoInput]);
-
-  const tzDate = tzSource === "converted" && unixResult ? unixResult.date : nowDate;
 
   const diffResult = useMemo(() => {
     const a = parseFlexibleTime(diffA);
@@ -189,29 +322,8 @@ export default function TimestampTool() {
       }
     >
       <div className="flex h-full min-h-0 flex-col gap-3.5 overflow-hidden">
-        {/* Compact live clock strip */}
-        <div className="shrink-0 rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-2.5 [box-shadow:var(--card-shadow)]">
-          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-[1fr_1fr_1.35fr]">
-            {[
-              { label: "Unix 秒 (s)", value: String(nowSec) },
-              { label: "Unix 毫秒 (ms)", value: String(nowMs) },
-              { label: "ISO 8601 (UTC)", value: nowDate.toISOString() },
-            ].map((item) => (
-              <div
-                key={item.label}
-                className="flex flex-col justify-between gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-[11px] font-medium text-[var(--text-muted)]">{item.label}</p>
-                  <CopyButton text={item.value} size="xs" />
-                </div>
-                <p className="whitespace-nowrap font-mono text-[13.5px] font-semibold tabular-nums text-[var(--text-primary)]">
-                  {item.value}
-                </p>
-              </div>
-            ))}
-          </div>
-        </div>
+        {/* Compact live clock strip (isolated timer state) */}
+        <LiveClockStrip paused={paused} />
 
         {/* Full-height Left converters/diff + Right timezone table */}
         <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)]">
@@ -261,7 +373,7 @@ export default function TimestampTool() {
                           ? "毫秒 (13位)"
                           : "微秒 (16位)"}
                     </Badge>
-                    <Badge tone="neutral">{formatRelativeDiff(unixResult.ms, nowMs)}</Badge>
+                    <RelativeDiffBadge targetMs={unixResult.ms} paused={paused} />
                   </div>
                   {[
                     {
@@ -468,30 +580,11 @@ export default function TimestampTool() {
                     <th className="py-2 text-right font-medium">操作</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[var(--border-subtle)]">
-                  {TIMEZONES.map((item, idx) => {
-                    const { formatted, offset } = formatInTimezone(tzDate, item.tz);
-                    return (
-                      <tr key={`${item.label}-${idx}`} className="transition-colors hover:bg-[var(--bg-hover-soft)]">
-                        <td className="py-2.5 pr-2.5 font-medium whitespace-nowrap text-[var(--text-primary)]">
-                          {item.label}
-                        </td>
-                        <td className="py-2.5 pr-2.5 font-mono text-[11.5px] text-[var(--text-secondary)]">
-                          {item.tz}
-                        </td>
-                        <td className="py-2.5 pr-2.5">
-                          <Badge tone="neutral">{offset}</Badge>
-                        </td>
-                        <td className="py-2.5 pr-2.5 font-mono whitespace-nowrap tabular-nums text-[var(--text-primary)]">
-                          {formatted}
-                        </td>
-                        <td className="py-2.5 text-right">
-                          <CopyButton text={formatted} size="xs" />
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
+                {tzSource === "converted" && unixResult ? (
+                  <StaticTimezoneTableBody date={unixResult.date} />
+                ) : (
+                  <LiveTimezoneTableBody paused={paused} />
+                )}
               </table>
             </div>
           </SectionCard>

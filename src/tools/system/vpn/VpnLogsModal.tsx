@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Code2, Copy, RefreshCw, X } from "lucide-react";
 import { Badge, Button, SearchInput, SegmentedControl } from "@/components/ui";
 import { api, copyText, isTauri } from "@/lib/tauri";
+import { registerTauriListeners } from "@/lib/useTauriEvents";
 import { MAX_VPN_LOG_LINES } from "@/lib/vpnUtils";
 import { useAppStore } from "@/store/useAppStore";
 import type { VpnConnection, VpnLogLinePayload } from "@/types/tools";
@@ -14,6 +15,55 @@ interface VpnLogsModalProps {
 
 type LogLevelFilter = "all" | "route" | "warn" | "error";
 
+interface IndexedLogLine {
+  id: number;
+  text: string;
+  lower: string;
+  isError: boolean;
+  isWarn: boolean;
+  isRoute: boolean;
+  lineStyle: string;
+}
+
+const LOG_FLUSH_INTERVAL_MS = 80;
+
+function buildIndexedLine(text: string, id: number): IndexedLogLine {
+  const lower = text.toLowerCase();
+  const isError = lower.includes("err") || lower.includes("fatal") || lower.includes("fail");
+  const isWarn = lower.includes("warn");
+  const isRoute = lower.includes("route") || lower.includes("push_reply");
+  let lineStyle = "text-[var(--text-primary)]";
+  if (isError) {
+    lineStyle = "text-rose-600 dark:text-rose-400 font-medium";
+  } else if (isWarn) {
+    lineStyle = "text-amber-700 dark:text-amber-300";
+  } else if (lower.includes("connected") || lower.includes("success")) {
+    lineStyle = "text-emerald-600 dark:text-emerald-400 font-medium";
+  } else if (isRoute) {
+    lineStyle = "text-[var(--accent-text)]";
+  } else if (lower.includes("auth") || lower.includes("peer")) {
+    lineStyle = "text-violet-700 dark:text-violet-300";
+  }
+  return { id, text, lower, isError, isWarn, isRoute, lineStyle };
+}
+
+const VpnLogRow = memo(function VpnLogRow({
+  entry,
+  lineNumber,
+}: {
+  entry: IndexedLogLine;
+  lineNumber: number;
+}) {
+  return (
+    <div className="flex items-start gap-3 rounded-md px-1.5 [content-visibility:auto] [contain-intrinsic-size:auto_22px] hover:bg-[var(--bg-hover)]">
+      <span className="w-8 shrink-0 text-right text-[11px] text-[var(--text-muted)] tabular-nums select-none">
+        {lineNumber}
+      </span>
+      <span className={`break-all ${entry.lineStyle}`}>{entry.text}</span>
+    </div>
+  );
+});
+
 export const VpnLogsModal = memo(function VpnLogsModal({
   vpn,
   open,
@@ -23,32 +73,42 @@ export const VpnLogsModal = memo(function VpnLogsModal({
   const [filter, setFilter] = useState("");
   const [levelFilter, setLevelFilter] = useState<LogLevelFilter>("all");
   const [copied, setCopied] = useState(false);
-  const [fetchedLogs, setFetchedLogs] = useState<string[] | null>(null);
+  const [fetchedLogs, setFetchedLogs] = useState<IndexedLogLine[] | null>(null);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const logContainerRef = useRef<HTMLDivElement>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
   const stickToBottomRef = useRef(true);
   const fetchSeqRef = useRef(0);
+  const lineIdSeqRef = useRef(0);
 
   const vpnId = vpn?.id;
 
-  const fetchLogsOnDemand = useCallback(async (targetId: string) => {
-    if (!isTauri()) return;
-    const seq = ++fetchSeqRef.current;
-    setLoadingLogs(true);
-    try {
-      const list = await api.vpnLogs(targetId);
-      if (fetchSeqRef.current === seq && Array.isArray(list)) {
-        setFetchedLogs(list.slice(-MAX_VPN_LOG_LINES));
-      }
-    } catch {
-      // Best-effort refresh; keep existing displayed logs.
-    } finally {
-      if (fetchSeqRef.current === seq) {
-        setLoadingLogs(false);
-      }
-    }
+  const indexBatch = useCallback((lines: string[]): IndexedLogLine[] => {
+    const sliced = lines.slice(-MAX_VPN_LOG_LINES);
+    return sliced.map((line) => buildIndexedLine(line, ++lineIdSeqRef.current));
   }, []);
+
+  const fetchLogsOnDemand = useCallback(
+    async (targetId: string) => {
+      if (!isTauri()) return;
+      const seq = ++fetchSeqRef.current;
+      setLoadingLogs(true);
+      try {
+        const list = await api.vpnLogs(targetId);
+        if (fetchSeqRef.current === seq && Array.isArray(list)) {
+          setFetchedLogs(indexBatch(list));
+        }
+      } catch {
+        // Best-effort refresh; keep existing displayed logs.
+      } finally {
+        if (fetchSeqRef.current === seq) {
+          setLoadingLogs(false);
+        }
+      }
+    },
+    [indexBatch],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -73,36 +133,55 @@ export const VpnLogsModal = memo(function VpnLogsModal({
     const seq = ++fetchSeqRef.current;
     let disposed = false;
     let snapshotLoaded = false;
-    let unlisten: (() => void) | null = null;
     const bufferedLines: string[] = [];
+    const liveQueue: string[] = [];
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const setup = async () => {
-      setLoadingLogs(true);
-      try {
-        const { listen } = await import("@tauri-apps/api/event");
-        const off = await listen<VpnLogLinePayload>("doraemon://vpn-log-line", (event) => {
-          const payload = event.payload;
-          if (
-            disposed ||
-            fetchSeqRef.current !== seq ||
-            !payload ||
-            payload.id !== vpnId ||
-            typeof payload.line !== "string"
-          ) {
-            return;
-          }
-          if (!snapshotLoaded) {
-            bufferedLines.push(payload.line);
-            return;
-          }
-          setFetchedLogs((prev) => [...(prev ?? []), payload.line].slice(-MAX_VPN_LOG_LINES));
-        });
-        if (disposed) {
-          off();
+    const flushLiveQueue = () => {
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (disposed || fetchSeqRef.current !== seq || liveQueue.length === 0) return;
+      const incoming = liveQueue.splice(0, liveQueue.length);
+      const indexed = incoming.map((line) => buildIndexedLine(line, ++lineIdSeqRef.current));
+      setFetchedLogs((prev) => {
+        const base = prev ?? [];
+        const combined = [...base, ...indexed];
+        return combined.length > MAX_VPN_LOG_LINES
+          ? combined.slice(combined.length - MAX_VPN_LOG_LINES)
+          : combined;
+      });
+    };
+
+    const scheduleFlush = () => {
+      if (flushTimer !== null) return;
+      flushTimer = setTimeout(flushLiveQueue, LOG_FLUSH_INTERVAL_MS);
+    };
+
+    const stopListening = registerTauriListeners(async (bind) => {
+      await bind<VpnLogLinePayload>("doraemon://vpn-log-line", (payload) => {
+        if (
+          disposed ||
+          fetchSeqRef.current !== seq ||
+          !payload ||
+          payload.id !== vpnId ||
+          typeof payload.line !== "string"
+        ) {
           return;
         }
-        unlisten = off;
+        if (!snapshotLoaded) {
+          bufferedLines.push(payload.line);
+          return;
+        }
+        liveQueue.push(payload.line);
+        scheduleFlush();
+      });
+    });
 
+    const loadSnapshot = async () => {
+      setLoadingLogs(true);
+      try {
         const snapshot = await api.vpnLogsSubscribe(vpnId);
         if (disposed || fetchSeqRef.current !== seq) return;
         snapshotLoaded = true;
@@ -112,7 +191,7 @@ export const VpnLogsModal = memo(function VpnLogsModal({
           tail !== null && bufferedLines.length > 0 && bufferedLines[0] === tail
             ? bufferedLines.slice(1)
             : bufferedLines;
-        setFetchedLogs([...base, ...dedupedBuffered].slice(-MAX_VPN_LOG_LINES));
+        setFetchedLogs(indexBatch([...base, ...dedupedBuffered]));
       } catch {
         if (!disposed && fetchSeqRef.current === seq) {
           snapshotLoaded = true;
@@ -125,23 +204,30 @@ export const VpnLogsModal = memo(function VpnLogsModal({
       }
     };
 
-    void setup();
+    void loadSnapshot();
 
     return () => {
       disposed = true;
       fetchSeqRef.current += 1;
-      unlisten?.();
+      if (flushTimer !== null) clearTimeout(flushTimer);
+      stopListening();
       void api.vpnLogsUnsubscribe(vpnId).catch(() => {});
     };
-  }, [open, vpnId, fetchLogsOnDemand]);
+  }, [open, vpnId, fetchLogsOnDemand, indexBatch]);
+
+  const propIndexedLogs = useMemo(() => {
+    const propLogs = Array.isArray(vpn?.logs) ? vpn.logs : [];
+    return propLogs.map((line, i) => buildIndexedLine(line, -(i + 1)));
+  }, [vpn?.logs]);
 
   const logs = useMemo(() => {
-    const propLogs = Array.isArray(vpn?.logs) ? vpn.logs : [];
     if (fetchedLogs !== null) {
-      return fetchedLogs.length > 0 || propLogs.length === 0 ? fetchedLogs : propLogs;
+      return fetchedLogs.length > 0 || propIndexedLogs.length === 0
+        ? fetchedLogs
+        : propIndexedLogs;
     }
-    return propLogs;
-  }, [fetchedLogs, vpn?.logs]);
+    return propIndexedLogs;
+  }, [fetchedLogs, propIndexedLogs]);
 
   useEffect(() => {
     setFilter("");
@@ -161,35 +247,33 @@ export const VpnLogsModal = memo(function VpnLogsModal({
   useEffect(
     () => () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
     },
     [],
   );
 
   const filteredLogs = useMemo(() => {
     const needle = filter.trim().toLowerCase();
-    return logs.filter((line) => {
-      const lower = line.toLowerCase();
-      if (needle && !lower.includes(needle)) return false;
-      if (
-        levelFilter === "error" &&
-        !lower.includes("err") &&
-        !lower.includes("fatal") &&
-        !lower.includes("fail")
-      ) {
-        return false;
-      }
-      if (levelFilter === "warn" && !lower.includes("warn")) return false;
-      if (levelFilter === "route" && !lower.includes("route") && !lower.includes("push_reply")) {
-        return false;
-      }
+    if (!needle && levelFilter === "all") return logs;
+    return logs.filter((entry) => {
+      if (needle && !entry.lower.includes(needle)) return false;
+      if (levelFilter === "error" && !entry.isError) return false;
+      if (levelFilter === "warn" && !entry.isWarn) return false;
+      if (levelFilter === "route" && !entry.isRoute) return false;
       return true;
     });
   }, [logs, filter, levelFilter]);
 
   useEffect(() => {
-    if (open && stickToBottomRef.current && logContainerRef.current) {
-      logContainerRef.current.scrollTop = logContainerRef.current.scrollHeight;
-    }
+    if (!open || !stickToBottomRef.current || !logContainerRef.current) return;
+    if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = logContainerRef.current;
+      if (el && stickToBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
   }, [filteredLogs, open]);
 
   const handleLogScroll = () => {
@@ -201,7 +285,7 @@ export const VpnLogsModal = memo(function VpnLogsModal({
   const copyAll = async () => {
     if (!logs.length) return;
     try {
-      await copyText(logs.join("\n"));
+      await copyText(logs.map((entry) => entry.text).join("\n"));
       setCopied(true);
       toast("日志已复制到剪贴板", "success");
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
@@ -323,32 +407,9 @@ export const VpnLogsModal = memo(function VpnLogsModal({
                 </span>
               </div>
             ) : (
-              filteredLogs.map((line, index) => {
-                const lower = line.toLowerCase();
-                let lineStyle = "text-[var(--text-primary)]";
-                if (lower.includes("err") || lower.includes("fatal") || lower.includes("fail")) {
-                  lineStyle = "text-rose-600 dark:text-rose-400 font-medium";
-                } else if (lower.includes("warn")) {
-                  lineStyle = "text-amber-700 dark:text-amber-300";
-                } else if (lower.includes("connected") || lower.includes("success")) {
-                  lineStyle = "text-emerald-600 dark:text-emerald-400 font-medium";
-                } else if (lower.includes("route") || lower.includes("push_reply")) {
-                  lineStyle = "text-[var(--accent-text)]";
-                } else if (lower.includes("auth") || lower.includes("peer")) {
-                  lineStyle = "text-violet-700 dark:text-violet-300";
-                }
-                return (
-                  <div
-                    key={`${index}-${line.slice(0, 24)}`}
-                    className="flex items-start gap-3 rounded-md px-1.5 hover:bg-[var(--bg-hover)]"
-                  >
-                    <span className="w-8 shrink-0 text-right text-[11px] text-[var(--text-muted)] tabular-nums select-none">
-                      {index + 1}
-                    </span>
-                    <span className={`break-all ${lineStyle}`}>{line}</span>
-                  </div>
-                );
-              })
+              filteredLogs.map((entry, index) => (
+                <VpnLogRow key={entry.id} entry={entry} lineNumber={index + 1} />
+              ))
             )}
           </div>
         </div>

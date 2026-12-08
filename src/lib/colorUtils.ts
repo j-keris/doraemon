@@ -487,8 +487,13 @@ export function evaluateWcagContrast(color1: string, color2: string): WcagRating
   return { ratio: round(ratio, 2), aaNormal, aaaNormal, aaLarge, aaaLarge, label };
 }
 
+// Contrast against white equals contrast against black when (L + 0.05)^2 = 1.05 * 0.05.
+const BEST_TEXT_LUMINANCE_THRESHOLD = Math.sqrt(1.05 * 0.05) - 0.05;
+
 export function bestTextColor(bgHex: string): "#000000" | "#FFFFFF" {
-  return contrastRatio(bgHex, "#FFFFFF") >= contrastRatio(bgHex, "#000000")
+  const c = parseColor(bgHex);
+  if (!c) return "#FFFFFF";
+  return relativeLuminance(c.r, c.g, c.b) <= BEST_TEXT_LUMINANCE_THRESHOLD
     ? "#FFFFFF"
     : "#000000";
 }

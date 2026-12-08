@@ -15,11 +15,23 @@ pub fn init_sync_background(app: AppHandle) {
         let state = app.state::<AppState>();
         let db = Arc::clone(&state.db);
         let rt = Arc::clone(&state.sync_runtime);
-        if db.load_settings().sync.enabled {
+        let db_cfg = Arc::clone(&db);
+        let enabled = tokio::task::spawn_blocking(move || db_cfg.load_settings().sync.enabled)
+            .await
+            .unwrap_or(false);
+        if enabled {
             let _ = crate::sync::start_or_reconfigure_server(db, rt, Some(app.clone())).await;
-            crate::sync::rebuild_watchers(&app);
+            let app_w = app.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::sync::rebuild_watchers(&app_w);
+            })
+            .await;
         }
-        crate::sync::refresh_sync_tray_badge(&app);
+        let app_b = app.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::sync::refresh_sync_tray_badge(&app_b);
+        })
+        .await;
     });
 }
 
@@ -29,8 +41,12 @@ pub fn reconfigure_sync_service_background(app: AppHandle) {
         let db = Arc::clone(&state.db);
         let rt = Arc::clone(&state.sync_runtime);
         let _ = crate::sync::start_or_reconfigure_server(db, rt, Some(app.clone())).await;
-        crate::sync::rebuild_watchers(&app);
-        crate::sync::refresh_sync_tray_badge(&app);
+        let app_bg = app.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::sync::rebuild_watchers(&app_bg);
+            crate::sync::refresh_sync_tray_badge(&app_bg);
+        })
+        .await;
     });
 }
 
@@ -39,7 +55,12 @@ pub fn trigger_sync_all_background(app: AppHandle) {
         let state = app.state::<AppState>();
         let db = Arc::clone(&state.db);
         let rt = Arc::clone(&state.sync_runtime);
-        let folders = crate::sync::load_all_folder_rows(&db).unwrap_or_default();
+        let db_load = Arc::clone(&db);
+        let folders = tokio::task::spawn_blocking(move || {
+            crate::sync::load_all_folder_rows(&db_load).unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
         for f in folders {
             if f.paused {
                 continue;
@@ -67,8 +88,17 @@ pub async fn get_tailscale_status(state: State<'_, AppState>) -> Result<Tailscal
 }
 
 #[tauri::command]
-pub fn get_sync_overview(state: State<'_, AppState>) -> SyncOverviewStatus {
-    crate::sync::build_overview_status(&state)
+pub async fn get_sync_overview(app: AppHandle) -> SyncOverviewStatus {
+    let app_for_task = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let state = app_for_task.state::<AppState>();
+        crate::sync::build_overview_status(&state)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let state = app.state::<AppState>();
+        crate::sync::build_overview_status(&state)
+    })
 }
 
 #[tauri::command]
@@ -84,18 +114,26 @@ pub async fn restart_sync_server(
         Some(app.clone()),
     )
     .await;
-    crate::sync::rebuild_watchers(&app);
-    crate::sync::refresh_sync_tray_badge(&app);
+    let app_bg = app.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::sync::rebuild_watchers(&app_bg);
+        crate::sync::refresh_sync_tray_badge(&app_bg);
+    })
+    .await;
     res
 }
 
 #[tauri::command]
-pub fn start_sync_pairing(
+pub async fn start_sync_pairing(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<SyncPairingCode, String> {
     crate::commands::system::ensure_main_window(&window)?;
-    crate::sync::create_pairing_code(&state.db, &state.sync_runtime)
+    let db = Arc::clone(&state.db);
+    let rt = Arc::clone(&state.sync_runtime);
+    tokio::task::spawn_blocking(move || crate::sync::create_pairing_code(&db, &rt))
+        .await
+        .map_err(|e| format!("生成配对码失败: {e}"))?
 }
 
 #[tauri::command]
@@ -122,49 +160,68 @@ pub async fn pair_with_peer(
         "doraemon://sync-peers-changed",
         chrono::Utc::now().timestamp_millis(),
     );
-    crate::sync::refresh_sync_tray_badge(&app);
+    let app_bg = app.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::sync::refresh_sync_tray_badge(&app_bg);
+    })
+    .await;
     Ok(peer)
 }
 
 #[tauri::command]
-pub fn list_sync_peers(state: State<'_, AppState>) -> Result<Vec<SyncPeer>, String> {
-    crate::sync::list_peers(&state.db)
+pub async fn list_sync_peers(state: State<'_, AppState>) -> Result<Vec<SyncPeer>, String> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || crate::sync::list_peers(&db))
+        .await
+        .map_err(|e| format!("查询配对设备列表失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn remove_sync_peer(
+pub async fn remove_sync_peer(
     window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     peer_id: String,
 ) -> Result<(), String> {
     crate::commands::system::ensure_main_window(&window)?;
-    let folder_ids: Vec<String> = {
-        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare("SELECT id FROM sync_folders WHERE peer_id = ?1")
-            .map_err(|e| format!("查询设备关联同步目录失败: {e}"))?;
-        let rows = stmt
-            .query_map(params![&peer_id], |r| r.get::<_, String>(0))
-            .map_err(|e| format!("读取设备关联同步目录失败: {e}"))?;
-        rows.filter_map(Result::ok).collect()
-    };
-    if !folder_ids.is_empty() {
-        if let Ok(map) = state.sync_runtime.active_syncs.lock() {
-            for fid in &folder_ids {
-                if let Some(flag) = map.get(fid) {
-                    flag.store(true, Ordering::SeqCst);
+    let db = Arc::clone(&state.db);
+    let rt = Arc::clone(&state.sync_runtime);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let folder_ids: Vec<String> = {
+            let conn = db.read_conn()?;
+            let mut stmt = conn
+                .prepare("SELECT id FROM sync_folders WHERE peer_id = ?1")
+                .map_err(|e| format!("查询设备关联同步目录失败: {e}"))?;
+            let rows = stmt
+                .query_map(params![&peer_id], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("读取设备关联同步目录失败: {e}"))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        if !folder_ids.is_empty() {
+            if let Ok(map) = rt.active_syncs.lock() {
+                for fid in &folder_ids {
+                    if let Some(flag) = map.get(fid) {
+                        flag.store(true, Ordering::SeqCst);
+                    }
                 }
             }
+            for fid in &folder_ids {
+                rt.clear_case_conflicts_for_folder(fid);
+                rt.invalidate_ignore_cache(fid);
+            }
         }
-    }
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM sync_peers WHERE id = ?1", params![peer_id])
-        .map_err(|e| format!("移除配对设备失败: {e}"))?;
-    drop(conn);
-    crate::sync::rebuild_watchers(&app);
-    crate::sync::refresh_sync_tray_badge(&app);
-    Ok(())
+        {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM sync_peers WHERE id = ?1", params![peer_id])
+                .map_err(|e| format!("移除配对设备失败: {e}"))?;
+        }
+        rt.invalidate_peer_auth_cache();
+        crate::sync::rebuild_watchers(&app);
+        crate::sync::refresh_sync_tray_badge(&app);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("移除配对设备失败: {e}"))?
 }
 
 #[tauri::command]
@@ -184,63 +241,88 @@ pub async fn list_remote_folders(
 }
 
 #[tauri::command]
-pub fn list_sync_folders(state: State<'_, AppState>) -> Result<Vec<SyncFolder>, String> {
-    crate::sync::list_folders(&state.db)
+pub async fn list_sync_folders(state: State<'_, AppState>) -> Result<Vec<SyncFolder>, String> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || crate::sync::list_folders(&db))
+        .await
+        .map_err(|e| format!("查询同步目录列表失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn upsert_sync_folder(
+pub async fn upsert_sync_folder(
     window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     input: SyncFolderInput,
 ) -> Result<SyncFolder, String> {
     crate::commands::system::ensure_main_window(&window)?;
-    let folder = crate::sync::upsert_folder(&state.db, input)?;
-    crate::sync::rebuild_watchers(&app);
-    crate::sync::refresh_sync_tray_badge(&app);
-    Ok(folder)
+    let db = Arc::clone(&state.db);
+    let rt = Arc::clone(&state.sync_runtime);
+    tokio::task::spawn_blocking(move || -> Result<SyncFolder, String> {
+        let folder = crate::sync::upsert_folder(&db, input)?;
+        rt.invalidate_ignore_cache(&folder.id);
+        crate::sync::rebuild_watchers(&app);
+        crate::sync::refresh_sync_tray_badge(&app);
+        Ok(folder)
+    })
+    .await
+    .map_err(|e| format!("保存同步目录失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn delete_sync_folder(
+pub async fn delete_sync_folder(
     window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     folder_id: String,
 ) -> Result<(), String> {
     crate::commands::system::ensure_main_window(&window)?;
-    if let Ok(map) = state.sync_runtime.active_syncs.lock() {
-        if let Some(flag) = map.get(&folder_id) {
-            flag.store(true, Ordering::SeqCst);
+    let db = Arc::clone(&state.db);
+    let rt = Arc::clone(&state.sync_runtime);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if let Ok(map) = rt.active_syncs.lock() {
+            if let Some(flag) = map.get(&folder_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
         }
-    }
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM sync_folders WHERE id = ?1", params![folder_id])
-        .map_err(|e| format!("删除同步目录配置失败: {e}"))?;
-    drop(conn);
-    crate::sync::rebuild_watchers(&app);
-    crate::sync::refresh_sync_tray_badge(&app);
-    Ok(())
+        {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM sync_folders WHERE id = ?1", params![&folder_id])
+                .map_err(|e| format!("删除同步目录配置失败: {e}"))?;
+        }
+        rt.clear_case_conflicts_for_folder(&folder_id);
+        rt.invalidate_ignore_cache(&folder_id);
+        crate::sync::rebuild_watchers(&app);
+        crate::sync::refresh_sync_tray_badge(&app);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("删除同步目录配置失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn set_sync_folder_paused(
+pub async fn set_sync_folder_paused(
     app: AppHandle,
     state: State<'_, AppState>,
     folder_id: String,
     paused: bool,
 ) -> Result<(), String> {
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-    conn.execute(
-        "UPDATE sync_folders SET paused = ?1 WHERE id = ?2",
-        params![if paused { 1 } else { 0 }, folder_id],
-    )
-    .map_err(|e| format!("更新暂停状态失败: {e}"))?;
-    drop(conn);
-    crate::sync::rebuild_watchers(&app);
-    crate::sync::refresh_sync_tray_badge(&app);
-    Ok(())
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE sync_folders SET paused = ?1 WHERE id = ?2",
+                params![if paused { 1 } else { 0 }, folder_id],
+            )
+            .map_err(|e| format!("更新暂停状态失败: {e}"))?;
+        }
+        crate::sync::rebuild_watchers(&app);
+        crate::sync::refresh_sync_tray_badge(&app);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("更新暂停状态失败: {e}"))?
 }
 
 #[tauri::command]
@@ -275,7 +357,10 @@ pub async fn run_sync_all(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<SyncRunResult>, String> {
-    let folders = crate::sync::load_all_folder_rows(&state.db)?;
+    let db_load = Arc::clone(&state.db);
+    let folders = tokio::task::spawn_blocking(move || crate::sync::load_all_folder_rows(&db_load))
+        .await
+        .map_err(|e| format!("读取同步目录失败: {e}"))??;
     let mut results = Vec::new();
     for f in folders {
         if f.paused {
@@ -323,23 +408,29 @@ pub fn cancel_sync_folder(state: State<'_, AppState>, folder_id: String) -> bool
 }
 
 #[tauri::command]
-pub fn list_sync_conflicts(
+pub async fn list_sync_conflicts(
     state: State<'_, AppState>,
     folder_id: Option<String>,
 ) -> Result<Vec<SyncConflictItem>, String> {
-    crate::sync::list_conflicts(&state.db, folder_id.as_deref())
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || crate::sync::list_conflicts(&db, folder_id.as_deref()))
+        .await
+        .map_err(|e| format!("读取冲突列表失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn get_sync_conflict_diff(
+pub async fn get_sync_conflict_diff(
     state: State<'_, AppState>,
     conflict_id: String,
 ) -> Result<SyncConflictDiffPayload, String> {
-    crate::sync::get_conflict_diff(&state.db, &conflict_id)
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || crate::sync::get_conflict_diff(&db, &conflict_id))
+        .await
+        .map_err(|e| format!("读取冲突差异失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn resolve_sync_conflict(
+pub async fn resolve_sync_conflict(
     window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
@@ -347,45 +438,65 @@ pub fn resolve_sync_conflict(
     choice: String,
 ) -> Result<String, String> {
     crate::commands::system::ensure_main_window(&window)?;
-    let fid = crate::sync::resolve_conflict(&state.db, &conflict_id, &choice)?;
-    crate::sync::refresh_sync_tray_badge(&app);
-    Ok(fid)
+    let db = Arc::clone(&state.db);
+    let rt = Arc::clone(&state.sync_runtime);
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let fid = crate::sync::resolve_conflict_with_runtime(&db, Some(&rt), &conflict_id, &choice)?;
+        crate::sync::refresh_sync_tray_badge(&app);
+        Ok(fid)
+    })
+    .await
+    .map_err(|e| format!("处理冲突失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn list_sync_trash(
+pub async fn list_sync_trash(
     state: State<'_, AppState>,
     folder_id: Option<String>,
     limit: Option<u32>,
 ) -> Result<Vec<SyncTrashItem>, String> {
-    crate::sync::list_trash(&state.db, folder_id.as_deref(), limit.unwrap_or(100))
+    let db = Arc::clone(&state.db);
+    let lim = limit.unwrap_or(100);
+    tokio::task::spawn_blocking(move || crate::sync::list_trash(&db, folder_id.as_deref(), lim))
+        .await
+        .map_err(|e| format!("读取回收站失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn restore_sync_trash_item(
+pub async fn restore_sync_trash_item(
     window: WebviewWindow,
     state: State<'_, AppState>,
     trash_id: String,
 ) -> Result<String, String> {
     crate::commands::system::ensure_main_window(&window)?;
-    crate::sync::trash::restore_trash_item(&state.db, &trash_id)
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || crate::sync::trash::restore_trash_item(&db, &trash_id))
+        .await
+        .map_err(|e| format!("恢复回收站文件失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn purge_sync_trash(
+pub async fn purge_sync_trash(
     window: WebviewWindow,
     state: State<'_, AppState>,
     folder_id: Option<String>,
 ) -> Result<u32, String> {
     crate::commands::system::ensure_main_window(&window)?;
-    crate::sync::trash::purge_trash(&state.db, folder_id.as_deref())
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || crate::sync::trash::purge_trash(&db, folder_id.as_deref()))
+        .await
+        .map_err(|e| format!("清空回收站失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn list_sync_logs(
+pub async fn list_sync_logs(
     state: State<'_, AppState>,
     folder_id: Option<String>,
     limit: Option<u32>,
 ) -> Result<Vec<SyncLogItem>, String> {
-    crate::sync::list_logs(&state.db, folder_id.as_deref(), limit.unwrap_or(150))
+    let db = Arc::clone(&state.db);
+    let lim = limit.unwrap_or(150);
+    tokio::task::spawn_blocking(move || crate::sync::list_logs(&db, folder_id.as_deref(), lim))
+        .await
+        .map_err(|e| format!("读取同步日志失败: {e}"))?
 }

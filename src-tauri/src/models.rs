@@ -429,6 +429,10 @@ pub struct CaptureSnapshot {
     #[serde(default = "default_scale_factor")]
     pub scale_factor: f64,
     #[serde(default)]
+    pub initial_cursor_x: Option<f64>,
+    #[serde(default)]
+    pub initial_cursor_y: Option<f64>,
+    #[serde(default)]
     pub windows: Vec<DetectedWindow>,
 }
 
@@ -439,6 +443,8 @@ pub struct PinItem {
     pub window_label: String,
     pub title: String,
     pub data_url: String,
+    #[serde(default)]
+    pub image_path: Option<String>,
     pub width: u32,
     pub height: u32,
     pub click_through: bool,

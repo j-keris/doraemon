@@ -141,14 +141,16 @@ enum KeyLookup {
     Error(i32),
 }
 
-fn load_or_create_key_with<G, S>(
+fn load_or_create_key_with<E, G, S>(
     data_dir: &Path,
     create_if_missing: bool,
     use_keychain: bool,
+    kc_exists: E,
     kc_get: G,
     kc_add: S,
 ) -> Result<ZeroizingKey, String>
 where
+    E: Fn() -> bool,
     G: Fn() -> KeyLookup,
     S: Fn(&str) -> Result<(), i32>,
 {
@@ -220,6 +222,29 @@ where
         Err(e) => return Err(format!("读取本地 VPN 密钥信息失败: {e}")),
     }
 
+    // In local mode (self-signed/ad-hoc macOS builds without Apple TeamIdentifier),
+    // rescue a legacy Keychain master key once into the `0600` local file if one exists.
+    // Metadata-only `kc_exists()` never prompts when no legacy item is present.
+    if !use_keychain && kc_exists() {
+        match kc_get() {
+            KeyLookup::Found(mut raw) => {
+                let parsed = parse_key_material(raw.as_bytes());
+                zeroize_string(&mut raw);
+                let key = parsed
+                    .ok_or_else(|| "系统钥匙串中的 VPN 密钥格式损坏，无法解密凭据".to_string())?;
+                write_key_file_atomic(data_dir, &key)?;
+                return Ok(ZeroizingKey(key));
+            }
+            KeyLookup::NotFound => {}
+            KeyLookup::Error(status) => {
+                // Fail closed so existing encrypted VPN profiles are never orphaned by generating a different key.
+                return Err(format!(
+                    "检测到旧版钥匙串中的 VPN 主密钥但无法读取 (OSStatus {status})，请允许一次访问以自动迁移到本地，或在「钥匙串访问」中删除 com.doraemon.toolbox/vpn_master_key 后重新导入 VPN 配置"
+                ));
+            }
+        }
+    }
+
     if !create_if_missing {
         return Err("本地密钥不存在，无法解密凭据".to_string());
     }
@@ -264,10 +289,12 @@ where
 fn load_or_create_key(data_dir: &Path, create_if_missing: bool) -> Result<ZeroizingKey, String> {
     #[cfg(target_os = "macos")]
     {
+        let use_keychain = crate::db::should_use_keychain();
         load_or_create_key_with(
             data_dir,
             create_if_missing,
-            true,
+            use_keychain,
+            || crate::db::keychain_exists(crate::db::KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT),
             || match crate::db::keychain_get_checked(crate::db::KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
             {
                 crate::db::KeychainLookup::Found(v) => KeyLookup::Found(v),
@@ -285,6 +312,7 @@ fn load_or_create_key(data_dir: &Path, create_if_missing: bool) -> Result<Zeroiz
             data_dir,
             create_if_missing,
             false,
+            || false,
             || KeyLookup::NotFound,
             |_| Err(-1),
         )
@@ -306,6 +334,7 @@ fn encrypt_local_inner(
             data_dir,
             true,
             false,
+            || false,
             || KeyLookup::NotFound,
             |_| Err(-1),
         )?
@@ -353,6 +382,7 @@ fn decrypt_local_inner(
             data_dir,
             false,
             false,
+            || false,
             || KeyLookup::NotFound,
             |_| Err(-1),
         )?
@@ -429,6 +459,7 @@ mod tests {
             &dir,
             false,
             true,
+            || store.borrow().is_some(),
             || match store.borrow().clone() {
                 Some(v) => KeyLookup::Found(v),
                 None => KeyLookup::NotFound,
@@ -451,6 +482,7 @@ mod tests {
             &dir,
             false,
             true,
+            || store.borrow().is_some(),
             || match store.borrow().clone() {
                 Some(v) => KeyLookup::Found(v),
                 None => KeyLookup::NotFound,
@@ -471,6 +503,7 @@ mod tests {
             &dir,
             true,
             true,
+            || false,
             || KeyLookup::NotFound,
             |_| Err(-25308),
         )
@@ -494,7 +527,8 @@ mod tests {
             &dir,
             false,
             false,
-            || KeyLookup::NotFound,
+            || panic!("must not query keychain when local file exists"),
+            || panic!("must not read keychain when local file exists"),
             |_| Err(-1),
         )
         .unwrap();
@@ -513,6 +547,7 @@ mod tests {
             &dir,
             true,
             true,
+            || true,
             || KeyLookup::Error(-25293),
             |_| panic!("must not write keychain when lookup errored"),
         );
@@ -524,11 +559,71 @@ mod tests {
             &dir,
             true,
             true,
+            || false,
             || KeyLookup::NotFound,
             |_| Err(ERR_SEC_DUPLICATE_ITEM),
         );
         assert!(dup_err.is_err());
         assert!(!key_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_mode_migrates_legacy_keychain_key_once_and_never_touches_keychain_again() {
+        let dir = std::env::temp_dir().join(format!("doraemon-vpn-loc-mig-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_hex = "22".repeat(32);
+
+        let loaded = load_or_create_key_with(
+            &dir,
+            false,
+            false,
+            || true,
+            || KeyLookup::Found(legacy_hex.clone()),
+            |_| panic!("must not write to keychain in local mode"),
+        )
+        .unwrap();
+        assert_eq!(loaded.0, [0x22u8; 32]);
+
+        let key_path = dir.join(KEY_FILENAME);
+        assert!(key_path.exists(), "migrated key should be written to local 0600 file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Subsequent reads serve directly from `.doraemon-vpn.key` without touching Keychain.
+        let reloaded = load_or_create_key_with(
+            &dir,
+            false,
+            false,
+            || panic!("kc_exists must not be called once local file exists"),
+            || panic!("kc_get must not be called once local file exists"),
+            |_| panic!("kc_add must not be called in local mode"),
+        )
+        .unwrap();
+        assert_eq!(reloaded.0, [0x22u8; 32]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_mode_fails_closed_if_legacy_keychain_key_exists_but_read_is_denied() {
+        let dir = std::env::temp_dir().join(format!("doraemon-vpn-loc-deny-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join(KEY_FILENAME);
+
+        let res = load_or_create_key_with(
+            &dir,
+            true,
+            false,
+            || true,
+            || KeyLookup::Error(-128),
+            |_| panic!("kc_add must not be called in local mode"),
+        );
+        assert!(res.is_err());
+        assert!(!key_path.exists(), "must not generate a conflicting local key when legacy Keychain key cannot be read");
         let _ = fs::remove_dir_all(&dir);
     }
 

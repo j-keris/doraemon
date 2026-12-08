@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <ImageIO/ImageIO.h>
 #import <stdbool.h>
 #import <stdint.h>
 #import <stdlib.h>
@@ -142,6 +143,97 @@ char *doraemon_cb_pasteboard_meta_json(void) {
     return result;
 }
 
+@interface DoraemonPngPasteboardProvider : NSObject <NSPasteboardItemDataProvider>
+@property (nonatomic, strong) NSData *pngData;
+@end
+
+static DoraemonPngPasteboardProvider *g_pngProvider = nil;
+
+@implementation DoraemonPngPasteboardProvider
+
+- (void)pasteboard:(NSPasteboard *)pasteboard
+              item:(NSPasteboardItem *)item
+provideDataForType:(NSPasteboardType)type {
+    (void)pasteboard;
+    @autoreleasepool {
+        if ([type isEqualToString:NSPasteboardTypeTIFF] && self.pngData.length > 0) {
+            NSImage *img = [[NSImage alloc] initWithData:self.pngData];
+            NSData *tiff = [img TIFFRepresentation];
+            if (tiff && tiff.length > 0) {
+                [item setData:tiff forType:NSPasteboardTypeTIFF];
+            }
+        }
+    }
+}
+
+- (void)pasteboardFinishedWithDataProvider:(NSPasteboard *)pasteboard {
+    (void)pasteboard;
+    self.pngData = nil;
+    if (g_pngProvider == self) {
+        g_pngProvider = nil;
+    }
+}
+
+@end
+
+bool doraemon_cb_write_png_image(
+    const uint8_t *bytes,
+    size_t len,
+    intptr_t *out_change_count
+) {
+    if (out_change_count) *out_change_count = -1;
+    if (!bytes || len == 0) return false;
+    NSData *pngData = [NSData dataWithBytes:bytes length:len];
+    if (!pngData || pngData.length == 0) return false;
+
+    __block bool ok = false;
+    __block NSInteger changeCount = -1;
+    cb_run_on_main_sync(^{
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            if (!pb) return;
+            DoraemonPngPasteboardProvider *provider = [[DoraemonPngPasteboardProvider alloc] init];
+            provider.pngData = pngData;
+            NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+            if (!item) return;
+            if (![item setData:pngData forType:NSPasteboardTypePNG]) {
+                return;
+            }
+            [item setDataProvider:provider forTypes:@[NSPasteboardTypeTIFF]];
+            [pb clearContents];
+            if ([pb writeObjects:@[item]]) {
+                g_pngProvider = provider;
+                changeCount = pb.changeCount;
+                ok = true;
+            }
+        }
+    });
+    if (out_change_count) *out_change_count = (intptr_t)changeCount;
+    return ok;
+}
+
+uint8_t *doraemon_cb_read_png_image(size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!out_len) return NULL;
+    __block uint8_t *buf = NULL;
+    __block size_t len = 0;
+    cb_run_on_main_sync(^{
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            if (!pb) return;
+            NSData *pngData = [pb dataForType:NSPasteboardTypePNG];
+            if (!pngData || pngData.length == 0) return;
+            uint8_t *copy = (uint8_t *)malloc(pngData.length);
+            if (!copy) return;
+            memcpy(copy, pngData.bytes, pngData.length);
+            buf = copy;
+            len = pngData.length;
+        }
+    });
+    *out_len = len;
+    return buf;
+}
+
 bool doraemon_cb_write_concealed_text(const char *utf8) {
     if (!utf8) return false;
     @autoreleasepool {
@@ -168,57 +260,116 @@ bool doraemon_cb_write_concealed_text(const char *utf8) {
 uint8_t *doraemon_cb_app_icon_png(const char *bundle_id, size_t *out_len) {
     if (out_len) *out_len = 0;
     if (!bundle_id || bundle_id[0] == '\0' || !out_len) return NULL;
-    __block uint8_t *buf = NULL;
-    __block size_t len = 0;
-    cb_run_on_main_sync(^{
-        @autoreleasepool {
-            NSString *bid = [NSString stringWithUTF8String:bundle_id];
-            if (bid.length == 0) return;
-            NSURL *appUrl = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:bid];
-            if (!appUrl || !appUrl.path) return;
 
-            NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:appUrl.path];
-            if (!icon) return;
+    @autoreleasepool {
+        NSString *bid = [NSString stringWithUTF8String:bundle_id];
+        if (bid.length == 0) return NULL;
 
-            const NSInteger px = 64;
-            NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc]
-                initWithBitmapDataPlanes:NULL
-                              pixelsWide:px
-                              pixelsHigh:px
-                           bitsPerSample:8
-                         samplesPerPixel:4
-                                hasAlpha:YES
-                                isPlanar:NO
-                          colorSpaceName:NSDeviceRGBColorSpace
-                             bytesPerRow:0
-                            bitsPerPixel:0];
-            if (!bitmap) return;
-            bitmap.size = NSMakeSize(px, px);
+        static const size_t kIconPx = 64;
+        __block CGImageRef iconCg = NULL;
 
-            [NSGraphicsContext saveGraphicsState];
-            NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
-            if (ctx) {
-                [NSGraphicsContext setCurrentContext:ctx];
-                ctx.imageInterpolation = NSImageInterpolationHigh;
-                [icon drawInRect:NSMakeRect(0, 0, px, px)
-                        fromRect:NSZeroRect
-                       operation:NSCompositingOperationCopy
-                        fraction:1.0];
+        // Only query NSWorkspace / NSImage on the main thread; move scaling & PNG compression off-main.
+        cb_run_on_main_sync(^{
+            @autoreleasepool {
+                NSURL *appUrl = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:bid];
+                if (!appUrl || !appUrl.path) return;
+
+                NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:appUrl.path];
+                if (!icon) return;
+
+                NSRect proposedRect = NSMakeRect(0, 0, (CGFloat)kIconPx, (CGFloat)kIconPx);
+                CGImageRef cg = [icon CGImageForProposedRect:&proposedRect context:nil hints:nil];
+                if (cg) {
+                    iconCg = CGImageRetain(cg);
+                    return;
+                }
+
+                // Fallback for unusual NSImage reps that cannot vend a CGImage directly.
+                NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc]
+                    initWithBitmapDataPlanes:NULL
+                                  pixelsWide:(NSInteger)kIconPx
+                                  pixelsHigh:(NSInteger)kIconPx
+                               bitsPerSample:8
+                             samplesPerPixel:4
+                                    hasAlpha:YES
+                                    isPlanar:NO
+                              colorSpaceName:NSDeviceRGBColorSpace
+                                 bytesPerRow:0
+                                bitsPerPixel:0];
+                if (!bitmap) return;
+                bitmap.size = NSMakeSize((CGFloat)kIconPx, (CGFloat)kIconPx);
+
+                [NSGraphicsContext saveGraphicsState];
+                NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
+                if (ctx) {
+                    [NSGraphicsContext setCurrentContext:ctx];
+                    ctx.imageInterpolation = NSImageInterpolationHigh;
+                    [icon drawInRect:NSMakeRect(0, 0, (CGFloat)kIconPx, (CGFloat)kIconPx)
+                            fromRect:NSZeroRect
+                           operation:NSCompositingOperationCopy
+                            fraction:1.0];
+                }
+                [NSGraphicsContext restoreGraphicsState];
+
+                CGImageRef fallbackCg = bitmap.CGImage;
+                if (fallbackCg) {
+                    iconCg = CGImageRetain(fallbackCg);
+                }
             }
-            [NSGraphicsContext restoreGraphicsState];
+        });
 
-            NSData *pngData = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-            if (!pngData || pngData.length == 0) return;
+        if (!iconCg) return NULL;
 
-            uint8_t *copy = (uint8_t *)malloc(pngData.length);
-            if (!copy) return;
-            memcpy(copy, pngData.bytes, pngData.length);
-            buf = copy;
-            len = pngData.length;
+        CGImageRef encodeCg = NULL;
+        if (CGImageGetWidth(iconCg) == kIconPx && CGImageGetHeight(iconCg) == kIconPx) {
+            encodeCg = CGImageRetain(iconCg);
+        } else {
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(
+                NULL,
+                kIconPx,
+                kIconPx,
+                8,
+                kIconPx * 4,
+                cs,
+                (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big)
+            );
+            CGColorSpaceRelease(cs);
+            if (ctx) {
+                CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+                CGContextClearRect(ctx, CGRectMake(0, 0, (CGFloat)kIconPx, (CGFloat)kIconPx));
+                CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)kIconPx, (CGFloat)kIconPx), iconCg);
+                encodeCg = CGBitmapContextCreateImage(ctx);
+                CGContextRelease(ctx);
+            }
         }
-    });
-    *out_len = len;
-    return buf;
+        CGImageRelease(iconCg);
+        iconCg = NULL;
+        if (!encodeCg) return NULL;
+
+        NSMutableData *pngData = [NSMutableData data];
+        CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+            (__bridge CFMutableDataRef)pngData,
+            CFSTR("public.png"),
+            1,
+            NULL
+        );
+        bool finalized = false;
+        if (dest) {
+            CGImageDestinationAddImage(dest, encodeCg, NULL);
+            finalized = CGImageDestinationFinalize(dest);
+            CFRelease(dest);
+        }
+        CGImageRelease(encodeCg);
+
+        if (!finalized || pngData.length == 0) return NULL;
+
+        uint8_t *copy = (uint8_t *)malloc(pngData.length);
+        if (!copy) return NULL;
+        memcpy(copy, pngData.bytes, pngData.length);
+        *out_len = pngData.length;
+        return copy;
+    }
 }
 
 bool doraemon_cb_display_work_area(

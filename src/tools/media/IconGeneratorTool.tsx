@@ -261,21 +261,6 @@ export default function IconGeneratorTool() {
           }}
         />
 
-        {/* Hidden probe image to read natural dimensions reliably */}
-        {previewUrl && (
-          <img
-            src={previewUrl}
-            alt=""
-            className="hidden"
-            onLoad={(e) =>
-              setDimensions({
-                w: e.currentTarget.naturalWidth,
-                h: e.currentTarget.naturalHeight,
-              })
-            }
-          />
-        )}
-
         <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto md:grid-cols-[340px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:overflow-hidden">
           {/* Left: Source Dropzone & Export Options */}
           <SectionCard
@@ -348,6 +333,13 @@ export default function IconGeneratorTool() {
                       <img
                         src={previewUrl}
                         alt={sourceName || "源图"}
+                        decoding="async"
+                        onLoad={(e) =>
+                          setDimensions({
+                            w: e.currentTarget.naturalWidth,
+                            h: e.currentTarget.naturalHeight,
+                          })
+                        }
                         className="bg-checkerboard h-11 w-11 shrink-0 rounded-lg border border-[var(--border-color)] object-cover"
                       />
                       <div className="min-w-0 flex-1">
@@ -416,7 +408,7 @@ export default function IconGeneratorTool() {
                         key={size}
                         type="button"
                         onClick={() => toggleSize(size)}
-                        className={`inline-flex h-8 cursor-pointer items-center justify-center gap-1 rounded-lg border px-2 font-mono text-[11.5px] transition-colors ${
+                        className={`inline-flex h-8 cursor-pointer items-center justify-center gap-1 rounded-full border px-2 font-mono text-[11.5px] transition-colors ${
                           checked
                             ? "border-[var(--accent-border)] bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]"
                             : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -566,6 +558,7 @@ export default function IconGeneratorTool() {
                           <img
                             src={previewUrl}
                             alt="macOS icon preview"
+                            decoding="async"
                             className="h-full w-full object-cover"
                           />
                         </div>
@@ -580,6 +573,7 @@ export default function IconGeneratorTool() {
                           <img
                             src={previewUrl}
                             alt="iOS icon preview"
+                            decoding="async"
                             className="h-full w-full object-cover"
                           />
                         </div>
@@ -594,6 +588,7 @@ export default function IconGeneratorTool() {
                           <img
                             src={previewUrl}
                             alt="Circle icon preview"
+                            decoding="async"
                             className="h-full w-full object-cover"
                           />
                         </div>
@@ -609,6 +604,7 @@ export default function IconGeneratorTool() {
                             <img
                               src={previewUrl}
                               alt="Favicon 16"
+                              decoding="async"
                               className="h-4 w-4 rounded-sm object-cover"
                             />
                             <span className="text-[10px] text-[var(--text-secondary)]">My App</span>
@@ -617,11 +613,13 @@ export default function IconGeneratorTool() {
                             <img
                               src={previewUrl}
                               alt="Favicon 32"
+                              decoding="async"
                               className="h-8 w-8 rounded-md object-cover shadow-xs"
                             />
                             <img
                               src={previewUrl}
                               alt="Favicon 24"
+                              decoding="async"
                               className="h-6 w-6 rounded-md object-cover shadow-xs"
                             />
                           </div>

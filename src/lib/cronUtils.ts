@@ -297,8 +297,7 @@ function describeDow(field: CronField): string {
   return `每${vals.map((v) => DOW_ZH[v]).join("、")}`;
 }
 
-export function describeCronZh(expr: string): string {
-  const parsed = parseCron(expr);
+export function describeParsedCronZh(parsed: CronParseResult): string {
   if (!parsed.valid) return `无效表达式：${parsed.error}`;
 
   const { second, minute, hour, dayOfMonth, month, dayOfWeek } = parsed.fields;
@@ -377,6 +376,10 @@ export function describeCronZh(expr: string): string {
   return `${prefix}${timeParts.join(" ")} 执行`.replace(/\s+/g, " ").trim();
 }
 
+export function describeCronZh(expr: string): string {
+  return describeParsedCronZh(parseCron(expr));
+}
+
 function nextValue(sorted: number[], target: number): number | null {
   for (let i = 0; i < sorted.length; i += 1) {
     if (sorted[i] >= target) return sorted[i];
@@ -401,12 +404,11 @@ function matchesDay(date: Date, dom: CronField, dow: CronField): boolean {
   return domMatch || dowMatch;
 }
 
-export function getNextCronRuns(
-  expr: string,
+export function getNextCronRunsFromParsed(
+  parsed: CronParseResult,
   count = 10,
   fromDate: Date = new Date(),
 ): Date[] {
-  const parsed = parseCron(expr);
   if (!parsed.valid || count <= 0) return [];
 
   const safeCount = Math.min(200, Math.floor(count));
@@ -513,4 +515,12 @@ export function getNextCronRuns(
   }
 
   return results;
+}
+
+export function getNextCronRuns(
+  expr: string,
+  count = 10,
+  fromDate: Date = new Date(),
+): Date[] {
+  return getNextCronRunsFromParsed(parseCron(expr), count, fromDate);
 }

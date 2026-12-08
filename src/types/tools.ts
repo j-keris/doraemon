@@ -327,6 +327,8 @@ export interface CaptureSnapshot {
   displayWidth?: number;
   displayHeight?: number;
   scaleFactor?: number;
+  initialCursorX?: number | null;
+  initialCursorY?: number | null;
   windows?: DetectedWindow[];
 }
 
@@ -335,6 +337,7 @@ export interface PinItem {
   windowLabel: string;
   title: string;
   dataUrl: string;
+  imagePath?: string | null;
   width: number;
   height: number;
   clickThrough: boolean;

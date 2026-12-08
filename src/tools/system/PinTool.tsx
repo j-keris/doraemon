@@ -19,9 +19,28 @@ import {
   ToolShell,
   formatRelativeTime,
 } from "@/components/ui";
-import { api, copyImageDataUrl, isTauri, pickSavePath } from "@/lib/tauri";
+import { api, copyImageDataUrl, isTauri, pickSavePath, toAssetUrl } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type { PinItem } from "@/types/tools";
+
+function getPinImageSrc(pin: PinItem): string {
+  return toAssetUrl(pin.imagePath) || pin.dataUrl || "";
+}
+
+async function resolvePinDataUrl(pin: PinItem): Promise<string | null> {
+  if (pin.dataUrl) return pin.dataUrl;
+  const src = getPinImageSrc(pin);
+  if (!src) return null;
+  const res = await fetch(src);
+  if (!res.ok) return null;
+  const blob = await res.blob();
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error ?? new Error("读取图片失败"));
+    reader.readAsDataURL(blob);
+  });
+}
 
 function fileToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -220,6 +239,11 @@ export default function PinTool() {
   };
 
   const savePinPng = async (pin: PinItem) => {
+    const dataUrl = await resolvePinDataUrl(pin).catch(() => null);
+    if (!dataUrl) {
+      toast("无法读取贴图数据", "error");
+      return;
+    }
     if (isTauri()) {
       const path = await pickSavePath({
         title: "保存贴图",
@@ -228,16 +252,27 @@ export default function PinTool() {
       });
       if (!path) return;
       try {
-        await api.saveDataUrlImage(pin.dataUrl, path);
+        await api.saveDataUrlImage(dataUrl, path);
         toast("已保存 PNG", "success");
       } catch (e) {
         toast(`保存失败: ${String(e)}`, "error");
       }
     } else {
       const a = document.createElement("a");
-      a.href = pin.dataUrl;
+      a.href = dataUrl;
       a.download = `pin-${pin.id}.png`;
       a.click();
+    }
+  };
+
+  const copyPinImage = async (pin: PinItem) => {
+    try {
+      const dataUrl = await resolvePinDataUrl(pin);
+      if (!dataUrl) throw new Error("无法读取贴图数据");
+      await copyImageDataUrl(dataUrl);
+      toast("已复制图片", "success");
+    } catch (e) {
+      toast(`复制失败: ${String(e)}`, "error");
     }
   };
 
@@ -393,8 +428,10 @@ export default function PinTool() {
                         }`}
                       >
                         <img
-                          src={pin.dataUrl}
+                          src={getPinImageSrc(pin)}
                           alt={pin.title}
+                          loading="lazy"
+                          decoding="async"
                           style={{ opacity: op }}
                           className="max-h-full max-w-full rounded-lg object-contain shadow-sm"
                         />
@@ -425,7 +462,7 @@ export default function PinTool() {
                             onClick={() => void closePin(pin.id)}
                             title="关闭贴图"
                             aria-label="关闭贴图"
-                            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-rose-500/10 hover:text-rose-500"
+                            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-rose-500/10 hover:text-rose-500"
                           >
                             <X className="h-3.5 w-3.5" />
                           </button>
@@ -468,11 +505,7 @@ export default function PinTool() {
                             size="xs"
                             variant="secondary"
                             title="复制图片"
-                            onClick={() =>
-                              void copyImageDataUrl(pin.dataUrl)
-                                .then(() => toast("已复制图片", "success"))
-                                .catch((e) => toast(`复制失败: ${String(e)}`, "error"))
-                            }
+                            onClick={() => void copyPinImage(pin)}
                           >
                             <Copy className="h-3 w-3" />
                           </Button>
@@ -506,8 +539,9 @@ export default function PinTool() {
             className="quick-runner-animate relative max-h-[85vh] max-w-[85vw] overflow-hidden rounded-[20px] border border-[var(--border-color)] bg-[#181818] [box-shadow:var(--panel-shadow)]"
           >
             <img
-              src={previewPin.dataUrl}
+              src={getPinImageSrc(previewPin)}
               alt={previewPin.title}
+              decoding="async"
               style={{ opacity: simOpacities[previewPin.id] ?? 1 }}
               className="block max-h-[80vh] max-w-[80vw] object-contain"
             />
@@ -515,7 +549,7 @@ export default function PinTool() {
               type="button"
               aria-label="关闭预览"
               onClick={() => setPreviewPin(null)}
-              className="absolute top-2.5 right-2.5 inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg bg-black/65 text-white transition-colors hover:bg-black/85"
+              className="absolute top-2.5 right-2.5 inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-black/65 text-white transition-colors hover:bg-black/85"
             >
               <X className="h-4 w-4" />
             </button>

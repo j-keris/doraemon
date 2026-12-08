@@ -249,7 +249,74 @@ fn run_macos_vision_ocr(
     Ok((text, lines, blocks, "Apple Vision".to_string()))
 }
 
+const OCR_SUBPROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_OCR_SUBPROCESS_OUTPUT: usize = 8 * 1024 * 1024;
+
+fn run_ocr_cmd_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+    label: &str,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("调用 {label} 失败: {e}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(MAX_OCR_SUBPROCESS_OUTPUT as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(1024 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!("{label} 执行超时（超过 {} 秒）", timeout.as_secs()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("等待 {label} 失败: {e}"));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn run_tesseract_ocr(
+    tesseract_bin: &Path,
     img_path: &Path,
     languages: &[String],
     allow_eng_fallback: bool,
@@ -257,22 +324,15 @@ fn run_tesseract_ocr(
     if img_path.as_os_str().to_string_lossy().starts_with('-') {
         return Err("图片路径不能以 `-` 开头".to_string());
     }
-    let Some(tesseract_bin) = resolve_command_path("tesseract") else {
-        return Err("未安装 tesseract".to_string());
-    };
     let tess_langs = map_tesseract_languages(languages);
-    let mut out = hidden_command(&tesseract_bin)
-        .arg(img_path)
-        .args(["stdout", "-l", &tess_langs])
-        .output()
-        .map_err(|e| format!("调用 tesseract 失败: {e}"))?;
+    let mut cmd = hidden_command(tesseract_bin);
+    cmd.arg(img_path).args(["stdout", "-l", &tess_langs]);
+    let mut out = run_ocr_cmd_with_timeout(&mut cmd, OCR_SUBPROCESS_TIMEOUT, "tesseract")?;
 
     if !out.status.success() && allow_eng_fallback && tess_langs != "eng" {
-        out = hidden_command(&tesseract_bin)
-            .arg(img_path)
-            .args(["stdout", "-l", "eng"])
-            .output()
-            .map_err(|e| format!("调用 tesseract 失败: {e}"))?;
+        let mut fb_cmd = hidden_command(tesseract_bin);
+        fb_cmd.arg(img_path).args(["stdout", "-l", "eng"]);
+        out = run_ocr_cmd_with_timeout(&mut fb_cmd, OCR_SUBPROCESS_TIMEOUT, "tesseract")?;
     }
 
     if !out.status.success() {
@@ -446,12 +506,18 @@ try {
   if ($stream) { $stream.Dispose() }
 }
 "#;
-    let out = hidden_command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
-        .env("DORAEMON_OCR_IMG", winrt_friendly_path(img_path))
-        .env("DORAEMON_OCR_LANGS", languages.join(","))
-        .output()
-        .map_err(|e| format!("调用 Windows.Media.Ocr 失败: {e}"))?;
+    let mut cmd = hidden_command("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ])
+    .env("DORAEMON_OCR_IMG", winrt_friendly_path(img_path))
+    .env("DORAEMON_OCR_LANGS", languages.join(","));
+    let out = run_ocr_cmd_with_timeout(&mut cmd, OCR_SUBPROCESS_TIMEOUT, "Windows.Media.Ocr")?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
@@ -466,7 +532,7 @@ try {
 
 fn run_ocr_sync(
     data_dir: &Path,
-    image_data_url: Option<String>,
+    mut image_data_url: Option<String>,
     image_path: Option<String>,
     languages: Vec<String>,
 ) -> Result<OcrResult, String> {
@@ -474,17 +540,19 @@ fn run_ocr_sync(
     let mut _temp_guard = TempFileGuard(None);
 
     let resolved_path = if let Some(url) = image_data_url
-        .as_deref()
-        .map(str::trim)
+        .take()
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
-        let bytes = decode_data_url(url)?;
-        let ext = data_url_extension(url);
+        let bytes = decode_data_url(&url)?;
+        let ext = data_url_extension(&url);
+        drop(url);
         let tmp_dir = data_dir.join("tmp");
         std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时 OCR 目录失败: {e}"))?;
         let tmp_path = tmp_dir.join(format!("ocr-{}.{ext}", Uuid::new_v4()));
         _temp_guard = TempFileGuard(Some(tmp_path.clone()));
         std::fs::write(&tmp_path, &bytes).map_err(|e| format!("写入临时 OCR 图片失败: {e}"))?;
+        drop(bytes);
         tmp_path
     } else if let Some(p) = image_path
         .as_deref()
@@ -507,8 +575,8 @@ fn run_ocr_sync(
     let outcome = match run_macos_vision_ocr(&resolved_path, &languages) {
         Ok(res) => Ok(res),
         Err(vision_err) => {
-            if resolve_command_path("tesseract").is_some() {
-                run_tesseract_ocr(&resolved_path, &languages, true)
+            if let Some(tess_bin) = resolve_command_path("tesseract") {
+                run_tesseract_ocr(&tess_bin, &resolved_path, &languages, true)
             } else {
                 Err(format!(
                     "{vision_err}；也可通过 `brew install tesseract tesseract-lang` 安装 Tesseract 作为备用引擎"
@@ -518,14 +586,14 @@ fn run_ocr_sync(
     };
 
     #[cfg(target_os = "windows")]
-    let outcome = if resolve_command_path("tesseract").is_some() {
+    let outcome = if let Some(tess_bin) = resolve_command_path("tesseract") {
         // Try exact requested Tesseract languages first; before falling back to English-only,
         // prefer built-in Windows.Media.Ocr so CJK images don't degrade into garbled Latin.
-        match run_tesseract_ocr(&resolved_path, &languages, false) {
+        match run_tesseract_ocr(&tess_bin, &resolved_path, &languages, false) {
             Ok(res) => Ok(res),
             Err(tess_err) => match run_windows_media_ocr(&resolved_path, &languages) {
                 Ok(res) => Ok(res),
-                Err(_) => run_tesseract_ocr(&resolved_path, &languages, true)
+                Err(_) => run_tesseract_ocr(&tess_bin, &resolved_path, &languages, true)
                     .map_err(|_| tess_err),
             },
         }
@@ -536,9 +604,17 @@ fn run_ocr_sync(
     };
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let outcome = run_tesseract_ocr(&resolved_path, &languages, true).map_err(|e| {
-        format!("{e}。请安装 Tesseract（例如 `sudo apt install tesseract-ocr tesseract-ocr-chi-sim`）")
-    });
+    let outcome = match resolve_command_path("tesseract") {
+        Some(tess_bin) => run_tesseract_ocr(&tess_bin, &resolved_path, &languages, true).map_err(
+            |e| {
+                format!("{e}。请安装 Tesseract（例如 `sudo apt install tesseract-ocr tesseract-ocr-chi-sim`）")
+            },
+        ),
+        None => Err(
+            "未安装 tesseract。请安装 Tesseract（例如 `sudo apt install tesseract-ocr tesseract-ocr-chi-sim`）"
+                .to_string(),
+        ),
+    };
 
     let (text, lines, blocks, engine) = outcome?;
     Ok(OcrResult {
@@ -630,6 +706,6 @@ mod tests {
             r"C:\Users\demo\shot.png"
         );
         assert_eq!(strip_win_extended_prefix(r"C:\shot.png"), r"C:\shot.png");
-        assert!(run_tesseract_ocr(Path::new("-evil.png"), &[], false).is_err());
+        assert!(run_tesseract_ocr(Path::new("tesseract"), Path::new("-evil.png"), &[], false).is_err());
     }
 }

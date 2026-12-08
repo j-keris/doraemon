@@ -181,42 +181,91 @@ impl DoubleTapDetector {
     }
 }
 
+fn run_debounced_thread(flag: &'static std::sync::atomic::AtomicBool, f: impl FnOnce() + Send + 'static) {
+    if flag
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        struct FlagGuard(&'static std::sync::atomic::AtomicBool);
+        impl Drop for FlagGuard {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _guard = FlagGuard(flag);
+        f();
+    });
+}
+
 fn trigger_shortcut_action(app: &AppHandle, action: &str) {
+    static AI_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static HIDDEN_BAR_IN_FLIGHT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static WIN_PRESET_IN_FLIGHT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
     match action {
         "palette" => {
             let handle = app.clone();
-            tauri::async_runtime::spawn(async move {
+            tauri::async_runtime::spawn_blocking(move || {
                 let _ = commands::system::toggle_palette_window_internal(&handle);
             });
         }
         "clipboard" => {
             let handle = app.clone();
-            tauri::async_runtime::spawn(async move {
+            tauri::async_runtime::spawn_blocking(move || {
                 let _ = commands::system::toggle_clipboard_window_internal(&handle);
             });
         }
         "ai_analyze" => {
             let handle = app.clone();
-            std::thread::spawn(move || {
+            run_debounced_thread(&AI_IN_FLIGHT, move || {
                 let _ = commands::ai::trigger_ai_selection_shortcut_internal(&handle);
             });
         }
         "hidden_bar" => {
             let handle = app.clone();
-            std::thread::spawn(move || {
+            run_debounced_thread(&HIDDEN_BAR_IN_FLIGHT, move || {
                 let _ = crate::tray::toggle_hidden_bar(&handle);
             });
         }
         "screenshot" => {
-            let _ = app.emit("doraemon://trigger-action", "screenshot");
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) =
+                    commands::system::open_capture_window_internal(&handle, "screenshot").await
+                {
+                    eprintln!("[doraemon] screenshot shortcut error: {e}");
+                }
+            });
         }
         "color_picker" => {
-            let _ = app.emit("doraemon://navigate", "color-picker");
-            let _ = app.emit("doraemon://trigger-action", "color-picker");
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) =
+                    commands::system::open_capture_window_internal(&handle, "color").await
+                {
+                    eprintln!("[doraemon] color picker shortcut error: {e}");
+                }
+            });
         }
         "ocr" => {
-            let _ = app.emit("doraemon://navigate", "ocr");
-            let _ = app.emit("doraemon://trigger-action", "ocr");
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) =
+                    commands::system::open_capture_window_internal(&handle, "ocr").await
+                {
+                    eprintln!("[doraemon] ocr shortcut error: {e}");
+                }
+            });
         }
         "screen_translate" => {
             let state = app.state::<crate::db::AppState>();
@@ -233,7 +282,7 @@ fn trigger_shortcut_action(app: &AppHandle, action: &str) {
                 "win_max" => "maximize",
                 _ => "center",
             };
-            std::thread::spawn(move || {
+            run_debounced_thread(&WIN_PRESET_IN_FLIGHT, move || {
                 let _ = commands::system::apply_window_preset_internal(preset);
             });
         }
@@ -467,9 +516,10 @@ mod double_tap_platform {
                 let (bits, fn_down) = flags_to_mod_bits(flags);
                 let now_ms = ctx.started_at.elapsed().as_millis() as u64;
                 if let Some(modifier) = ctx.detector.on_flags_changed(bits, fn_down, now_ms) {
+                    // Use non-blocking try_lock in CGEventTap callback so active tap never stalls global input.
                     let action = ctx
                         .bindings
-                        .lock()
+                        .try_lock()
                         .ok()
                         .and_then(|map| map.get(&modifier).cloned());
                     if let Some(action) = action {
@@ -485,6 +535,33 @@ mod double_tap_platform {
         }
 
         event
+    }
+
+    pub(super) fn stop_listener() {
+        let _sync_guard = SYNC_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+        let mut to_join: Vec<JoinHandle<()>> = Vec::new();
+        if let Ok(mut guard) = manager().lock() {
+            if let Ok(mut map) = guard.bindings.lock() {
+                map.clear();
+            }
+            if let Some(prev) = guard.prev_join.take() {
+                to_join.push(prev);
+            }
+            if let Some(w) = guard.worker.take() {
+                if let Some(j) = stop_worker_handle(w) {
+                    to_join.push(j);
+                }
+            }
+        }
+        for handle in to_join {
+            let deadline = Instant::now() + std::time::Duration::from_millis(400);
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
     }
 
     pub(super) fn sync_bindings(
@@ -725,6 +802,8 @@ mod double_tap_platform {
     use tauri::AppHandle;
 
     // shortcut: global double-tap modifier hook is macOS-only (CGEventTap); add Win32 WH_KEYBOARD_LL / Linux listener when shipping those targets.
+    pub(super) fn stop_listener() {}
+
     pub(super) fn sync_bindings(
         _app: &AppHandle,
         next: HashMap<DoubleTapMod, String>,
@@ -735,6 +814,10 @@ mod double_tap_platform {
             Err("当前平台暂不支持全局双击修饰键快捷键（目前支持 macOS）".to_string())
         }
     }
+}
+
+pub fn stop_double_tap_listener() {
+    double_tap_platform::stop_listener();
 }
 
 pub fn apply_shortcuts(app: &AppHandle, shortcuts: &HashMap<String, String>) -> Vec<String> {

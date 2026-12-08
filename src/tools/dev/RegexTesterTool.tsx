@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, Trash2 } from "lucide-react";
 import { AlertBanner, Badge, Button, CopyButton, SegmentedControl, SideDrawer, ToolShell } from "@/components/ui";
 
@@ -101,12 +101,13 @@ interface MatchEntry {
 }
 
 const MAX_MATCHES = 1000;
+const MATCHES_PAGE_SIZE = 100;
 const REGEX_TIMEOUT_MS = 200;
 const REGEX_DEBOUNCE_MS = 80;
 
 const REGEX_WORKER_SOURCE = `
 self.onmessage = function (e) {
-  const { seq, pattern, flags, text, replaceExpr, maxMatches } = e.data;
+  const { seq, pattern, flags, text, replaceExpr, computeReplace, maxMatches } = e.data;
   try {
     const rx = new RegExp(pattern, flags);
     const matches = [];
@@ -147,11 +148,13 @@ self.onmessage = function (e) {
     }
 
     let replaced = text;
-    try {
-      const replaceRx = new RegExp(pattern, flags);
-      replaced = text.replace(replaceRx, replaceExpr);
-    } catch (_err) {
-      replaced = text;
+    if (computeReplace) {
+      try {
+        const replaceRx = new RegExp(pattern, flags);
+        replaced = text.replace(replaceRx, replaceExpr);
+      } catch (_err) {
+        replaced = text;
+      }
     }
 
     self.postMessage({ seq, ok: true, matches, truncated, replaced });
@@ -179,6 +182,7 @@ function runRegexSync(
   flagStr: string,
   text: string,
   replaceExpr: string,
+  computeReplace: boolean,
 ): WorkerRunResult {
   try {
     const rx = new RegExp(pattern, flagStr);
@@ -220,10 +224,12 @@ function runRegexSync(
     }
 
     let replacedText = text;
-    try {
-      replacedText = text.replace(new RegExp(pattern, flagStr), replaceExpr);
-    } catch {
-      replacedText = text;
+    if (computeReplace) {
+      try {
+        replacedText = text.replace(new RegExp(pattern, flagStr), replaceExpr);
+      } catch {
+        replacedText = text;
+      }
     }
 
     return {
@@ -263,8 +269,33 @@ export default function RegexTesterTool() {
     snapshotText: REGEX_PRESETS[0].sample,
   }));
   const [isRunning, setIsRunning] = useState(false);
+  const [visibleMatchCount, setVisibleMatchCount] = useState(MATCHES_PAGE_SIZE);
   const seqRef = useRef(0);
   const mountedRef = useRef(false);
+  const workerRef = useRef<Worker | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const disposeWorker = useCallback(() => {
+    if (timeoutRef.current !== null) {
+      clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
+    if (workerRef.current) {
+      workerRef.current.terminate();
+      workerRef.current = null;
+    }
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      disposeWorker();
+    };
+  }, [disposeWorker]);
 
   const flagStr = useMemo(() => flags.join(""), [flags]);
 
@@ -272,7 +303,7 @@ export default function RegexTesterTool() {
     setFlags((prev) => (prev.includes(f) ? prev.filter((x) => x !== f) : [...prev, f]));
   };
 
-  // Validate syntax cheaply on main thread before spawning worker
+  // Validate syntax cheaply on main thread before dispatching to worker
   const syntaxError = useMemo(() => {
     if (!pattern) return "";
     try {
@@ -284,10 +315,18 @@ export default function RegexTesterTool() {
     }
   }, [pattern, flagStr]);
 
+  const computeReplace = rightTab === "replace";
+  const effectiveReplaceExpr = computeReplace ? replaceExpr : "";
+
   useEffect(() => {
     const seq = ++seqRef.current;
     const isInitial = !mountedRef.current;
     mountedRef.current = true;
+
+    if (timeoutRef.current !== null) {
+      clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
 
     if (!pattern || syntaxError) {
       setIsRunning(false);
@@ -305,36 +344,23 @@ export default function RegexTesterTool() {
     // Graceful fallback when Web Worker is unavailable (SSR / non-worker test env)
     if (typeof Worker === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) {
       setIsRunning(false);
-      setRunState(runRegexSync(pattern, flagStr, testText, replaceExpr));
+      setRunState(runRegexSync(pattern, flagStr, testText, effectiveReplaceExpr, computeReplace));
       return;
     }
 
-    let worker: Worker | null = null;
-    let blobUrl: string | null = null;
-    let timeoutId: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
 
-    const cleanupWorker = () => {
-      if (timeoutId !== null) {
-        clearTimeout(timeoutId);
-        timeoutId = null;
-      }
-      if (worker) {
-        worker.terminate();
-        worker = null;
-      }
-      if (blobUrl) {
-        URL.revokeObjectURL(blobUrl);
-        blobUrl = null;
-      }
-    };
-
-    const startWorker = () => {
+    const dispatchToWorker = () => {
       if (disposed || seq !== seqRef.current) return;
       try {
-        const blob = new Blob([REGEX_WORKER_SOURCE], { type: "application/javascript" });
-        blobUrl = URL.createObjectURL(blob);
-        worker = new Worker(blobUrl);
+        if (!workerRef.current) {
+          const blob = new Blob([REGEX_WORKER_SOURCE], { type: "application/javascript" });
+          const url = URL.createObjectURL(blob);
+          blobUrlRef.current = url;
+          workerRef.current = new Worker(url);
+        }
+
+        const worker = workerRef.current;
         setIsRunning(true);
 
         worker.onmessage = (
@@ -351,7 +377,10 @@ export default function RegexTesterTool() {
         ) => {
           const data = ev.data;
           if (disposed || !data || data.seq !== seqRef.current) return;
-          cleanupWorker();
+          if (timeoutRef.current !== null) {
+            clearTimeout(timeoutRef.current);
+            timeoutRef.current = null;
+          }
           setIsRunning(false);
           if (data.ok) {
             setRunState({
@@ -375,8 +404,8 @@ export default function RegexTesterTool() {
         };
 
         worker.onerror = (ev) => {
+          disposeWorker();
           if (disposed || seq !== seqRef.current) return;
-          cleanupWorker();
           setIsRunning(false);
           setRunState({
             matches: [],
@@ -388,9 +417,11 @@ export default function RegexTesterTool() {
           });
         };
 
-        timeoutId = setTimeout(() => {
+        timeoutRef.current = setTimeout(() => {
+          timeoutRef.current = null;
           if (disposed || seq !== seqRef.current) return;
-          cleanupWorker();
+          // Terminate hung worker on catastrophic backtracking and recreate on next run
+          disposeWorker();
           setIsRunning(false);
           setRunState({
             matches: [],
@@ -407,27 +438,45 @@ export default function RegexTesterTool() {
           pattern,
           flags: flagStr,
           text: testText,
-          replaceExpr,
+          replaceExpr: effectiveReplaceExpr,
+          computeReplace,
           maxMatches: MAX_MATCHES,
         });
       } catch {
-        cleanupWorker();
+        disposeWorker();
         setIsRunning(false);
-        setRunState(runRegexSync(pattern, flagStr, testText, replaceExpr));
+        setRunState(runRegexSync(pattern, flagStr, testText, effectiveReplaceExpr, computeReplace));
       }
     };
 
-    const debounceId = setTimeout(startWorker, isInitial ? 0 : REGEX_DEBOUNCE_MS);
+    const debounceId = setTimeout(dispatchToWorker, isInitial ? 0 : REGEX_DEBOUNCE_MS);
 
     return () => {
       disposed = true;
       clearTimeout(debounceId);
-      cleanupWorker();
+      if (timeoutRef.current !== null) {
+        clearTimeout(timeoutRef.current);
+        timeoutRef.current = null;
+      }
     };
-  }, [pattern, flagStr, testText, replaceExpr, syntaxError]);
+  }, [pattern, flagStr, testText, effectiveReplaceExpr, computeReplace, syntaxError, disposeWorker]);
 
   const { matches, truncated, replacedText, timedOut, runtimeError, snapshotText } = runState;
   const displayError = syntaxError || runtimeError;
+
+  useEffect(() => {
+    setVisibleMatchCount(MATCHES_PAGE_SIZE);
+  }, [matches]);
+
+  const allMatchesText = useMemo(
+    () => matches.map((m) => m.full).join("\n"),
+    [matches],
+  );
+
+  const visibleMatches = useMemo(
+    () => (matches.length > visibleMatchCount ? matches.slice(0, visibleMatchCount) : matches),
+    [matches, visibleMatchCount],
+  );
 
   const highlightedNodes = useMemo(() => {
     if (matches.length === 0 || snapshotText !== testText) {
@@ -534,7 +583,7 @@ export default function RegexTesterTool() {
                     type="button"
                     title={title}
                     onClick={() => toggleFlag(flag)}
-                    className={`h-9 w-8 cursor-pointer rounded-lg border font-mono text-[12.5px] font-semibold transition ${
+                    className={`h-9 w-9 cursor-pointer rounded-full border font-mono text-[12.5px] font-semibold transition ${
                       active
                         ? "border-transparent bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)]"
                         : "border-[var(--border-color)] bg-[var(--btn-secondary-bg)] text-[var(--text-secondary)] [box-shadow:var(--btn-secondary-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] hover:text-[var(--text-primary)]"
@@ -571,7 +620,7 @@ export default function RegexTesterTool() {
                   setFlags(preset.flags);
                   setTestText(preset.sample);
                 }}
-                className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
               >
                 {preset.label}
               </button>
@@ -637,7 +686,7 @@ export default function RegexTesterTool() {
                         : `${matches.length} 处匹配${truncated ? "（已截断）" : ""}`}
                   </Badge>
                   <CopyButton
-                    text={matches.map((m) => m.full).join("\n")}
+                    text={allMatchesText}
                     label="复制全部匹配"
                     size="xs"
                     disabled={matches.length === 0}
@@ -673,7 +722,8 @@ export default function RegexTesterTool() {
                   {matches.length === 0 ? (
                     <p className="text-[12px] text-[var(--text-muted)]">暂无匹配结果</p>
                   ) : (
-                    <table className="w-full text-left text-[12px]">
+                    <>
+                      <table className="w-full text-left text-[12px]">
                       <thead>
                         <tr className="border-b border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
                           <th className="py-1.5 pr-2.5 font-medium">#</th>
@@ -684,7 +734,7 @@ export default function RegexTesterTool() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--border-subtle)] font-mono">
-                        {matches.map((m) => {
+                        {visibleMatches.map((m) => {
                           const namedEntries = Object.entries(m.named);
                           return (
                             <tr key={m.index} className="transition-colors hover:bg-[var(--bg-hover-soft)]">
@@ -730,6 +780,19 @@ export default function RegexTesterTool() {
                         })}
                       </tbody>
                     </table>
+                    {matches.length > visibleMatches.length && (
+                      <div className="mt-3 flex justify-center">
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          onClick={() => setVisibleMatchCount((n) => n + MATCHES_PAGE_SIZE)}
+                        >
+                          显示更多 (+{Math.min(MATCHES_PAGE_SIZE, matches.length - visibleMatches.length)} / 剩余{" "}
+                          {matches.length - visibleMatches.length} 条)
+                        </Button>
+                      </div>
+                    )}
+                    </>
                   )}
                 </div>
               ) : (
@@ -751,24 +814,26 @@ export default function RegexTesterTool() {
           width="sm"
           backdrop="none"
         >
-          <div className="space-y-1.5">
-            {CHEAT_SHEET.map((item) => (
-              <button
-                key={item.token}
-                type="button"
-                onClick={() => setPattern((prev) => `${prev}${item.token}`)}
-                title={`点击追加 ${item.token}`}
-                className="flex w-full cursor-pointer items-baseline justify-between gap-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-left text-[12px] transition hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)]"
-              >
-                <code className="shrink-0 font-mono font-semibold text-[var(--accent)]">
-                  {item.token}
-                </code>
-                <span className="text-right text-[11.5px] text-[var(--text-secondary)]">
-                  {item.desc}
-                </span>
-              </button>
-            ))}
-          </div>
+          {showCheat && (
+            <div className="space-y-1.5">
+              {CHEAT_SHEET.map((item) => (
+                <button
+                  key={item.token}
+                  type="button"
+                  onClick={() => setPattern((prev) => `${prev}${item.token}`)}
+                  title={`点击追加 ${item.token}`}
+                  className="flex w-full cursor-pointer items-baseline justify-between gap-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-left text-[12px] transition hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)]"
+                >
+                  <code className="shrink-0 font-mono font-semibold text-[var(--accent)]">
+                    {item.token}
+                  </code>
+                  <span className="text-right text-[11.5px] text-[var(--text-secondary)]">
+                    {item.desc}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
         </SideDrawer>
       </div>
     </ToolShell>

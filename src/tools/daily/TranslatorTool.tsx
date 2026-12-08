@@ -132,12 +132,15 @@ function toMyMemoryLang(code: string): string {
   return code;
 }
 
+const BROWSER_PREVIEW_TIMEOUT_MS = 15_000;
+
 // shortcut: browser preview only invokes MyMemory GET directly; authenticated providers run through Tauri backend to avoid CORS.
 async function translateInBrowserPreview(
   text: string,
   sourceLang: string,
   targetLang: string,
   config: TranslatorConfig,
+  externalSignal?: AbortSignal,
 ): Promise<TranslateResult> {
   if (config.provider !== "mymemory") {
     throw new Error(
@@ -155,7 +158,36 @@ async function translateInBrowserPreview(
   const url = new URL("https://api.mymemory.translated.net/get");
   url.searchParams.set("q", text);
   url.searchParams.set("langpair", `${effectiveSrc}|${effectiveDst}`);
-  const res = await fetch(url.toString());
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutId = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, BROWSER_PREVIEW_TIMEOUT_MS);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      window.clearTimeout(timeoutId);
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(url.toString(), { signal: controller.signal });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error("MyMemory 翻译请求超时（15 秒），请稍后重试");
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timeoutId);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+  }
+
   if (!res.ok) {
     throw new Error(`MyMemory 请求失败 (HTTP ${res.status})`);
   }
@@ -180,7 +212,10 @@ async function translateInBrowserPreview(
 }
 
 export default function TranslatorTool() {
-  const settings = useAppStore((s) => s.settings);
+  const translatorSettings = useAppStore((s) => s.settings.translator);
+  const aiBaseUrl = useAppStore((s) => s.settings.ai.baseUrl);
+  const aiModel = useAppStore((s) => s.settings.ai.model);
+  const screenTranslateShortcut = useAppStore((s) => s.settings.shortcuts.screen_translate);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const toast = useAppStore((s) => s.toast);
   const handoff = useAppStore((s) => s.handoff);
@@ -194,6 +229,14 @@ export default function TranslatorTool() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const translateSeqRef = useRef(0);
+  const previewAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+    };
+  }, []);
 
   const [configOpen, setConfigOpen] = useState(false);
   const [extensionOpen, setExtensionOpen] = useState(false);
@@ -260,7 +303,7 @@ export default function TranslatorTool() {
   };
 
   const [draftConfig, setDraftConfig] = useState<TranslatorConfig>(() => ({
-    ...settings.translator,
+    ...translatorSettings,
     apiKey: "",
   }));
   const [configDirty, setConfigDirty] = useState(false);
@@ -272,10 +315,10 @@ export default function TranslatorTool() {
   const [aiKeyStatus, setAiKeyStatus] = useState<AiKeyStatus>({
     hasKey: false,
     masked: "",
-    storage: "keychain",
+    storage: "local",
   });
   const [keyStatus, setKeyStatus] = useState<TranslatorApiKeyStatus>(() => ({
-    provider: settings.translator.provider || "mymemory",
+    provider: translatorSettings.provider || "mymemory",
     hasKey: false,
     masked: "",
     storage: "local",
@@ -291,15 +334,15 @@ export default function TranslatorTool() {
   useEffect(() => {
     if (configDirtyRef.current) return;
     setDraftConfig({
-      provider: settings.translator.provider,
-      apiUrl: settings.translator.apiUrl,
+      provider: translatorSettings.provider,
+      apiUrl: translatorSettings.apiUrl,
       apiKey: "",
-      model: settings.translator.model,
+      model: translatorSettings.model,
     });
   }, [
-    settings.translator.provider,
-    settings.translator.apiUrl,
-    settings.translator.model,
+    translatorSettings.provider,
+    translatorSettings.apiUrl,
+    translatorSettings.model,
   ]);
 
   const refreshAiKeyStatus = useCallback(async () => {
@@ -314,7 +357,13 @@ export default function TranslatorTool() {
 
   useEffect(() => {
     void refreshAiKeyStatus();
-  }, [refreshAiKeyStatus, settings.ai.baseUrl, settings.ai.model, configOpen]);
+  }, [refreshAiKeyStatus, aiBaseUrl, aiModel]);
+
+  useEffect(() => {
+    if (configOpen) {
+      void refreshAiKeyStatus();
+    }
+  }, [configOpen, refreshAiKeyStatus]);
 
   const refreshKeyStatus = useCallback(async (provider: string) => {
     const normalized = provider || "mymemory";
@@ -403,6 +452,9 @@ export default function TranslatorTool() {
       }
 
       const seq = ++translateSeqRef.current;
+      previewAbortRef.current?.abort();
+      const abortCtrl = isTauri() ? null : new AbortController();
+      previewAbortRef.current = abortCtrl;
       setLoading(true);
       setError(null);
       try {
@@ -421,7 +473,7 @@ export default function TranslatorTool() {
               targetLang: tgt,
               config: requestConfig,
             })
-          : await translateInBrowserPreview(text, src, tgt, requestConfig);
+          : await translateInBrowserPreview(text, src, tgt, requestConfig, abortCtrl?.signal);
 
         if (seq !== translateSeqRef.current) return;
         setResult(res);
@@ -523,18 +575,18 @@ export default function TranslatorTool() {
     setShowKey(false);
     setConfigDirty(true);
     configDirtyRef.current = true;
-    const matchesSaved = settings.translator.provider === providerId;
+    const matchesSaved = translatorSettings.provider === providerId;
     setDraftConfig((prev) => ({
       ...prev,
       provider: providerId,
       apiKey: "",
       apiUrl: matchesSaved
-        ? settings.translator.apiUrl
+        ? translatorSettings.apiUrl
         : meta
           ? meta.defaultUrl
           : prev.apiUrl,
       model: matchesSaved
-        ? settings.translator.model
+        ? translatorSettings.model
         : meta && meta.defaultModel
           ? meta.defaultModel
           : "",
@@ -667,7 +719,7 @@ export default function TranslatorTool() {
 
   const handleSwitchToGlobalAi = async () => {
     const nextCfg: TranslatorConfig = {
-      ...settings.translator,
+      ...translatorSettings,
       provider: "ai",
       apiKey: "",
     };
@@ -676,7 +728,7 @@ export default function TranslatorTool() {
       setConfigDirty(false);
       configDirtyRef.current = false;
       setDraftConfig(nextCfg);
-      toast(`已切换为全局 AI 模型 (${settings.ai.model})`, "success");
+      toast(`已切换为全局 AI 模型 (${aiModel})`, "success");
     }
   };
 
@@ -697,10 +749,10 @@ export default function TranslatorTool() {
   const currentProvider =
     PROVIDERS.find((p) => p.id === draftConfig.provider) ?? PROVIDERS[0];
   const globalAiReady =
-    aiKeyStatus.hasKey || isLocalEndpointUrl(settings.ai.baseUrl || "");
+    aiKeyStatus.hasKey || isLocalEndpointUrl(aiBaseUrl || "");
   const providerBadgeText =
     draftConfig.provider === "ai"
-      ? `全局 AI · ${settings.ai.model || "未配置模型"}`
+      ? `全局 AI · ${aiModel || "未配置模型"}`
       : currentProvider.name;
 
   return (
@@ -773,7 +825,7 @@ export default function TranslatorTool() {
       <div className="flex h-full min-h-0 flex-col gap-3.5">
         {isTauri() &&
           !configOpen &&
-          settings.translator.provider === "mymemory" &&
+          translatorSettings.provider === "mymemory" &&
           globalAiReady && (
             <AlertBanner
               tone="info"
@@ -786,7 +838,7 @@ export default function TranslatorTool() {
             >
               检测到已配置全局 AI 模型（
               <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[11px]">
-                {settings.ai.model || "gpt-4o-mini"}
+                {aiModel || "gpt-4o-mini"}
               </code>
               ），可直接复用而无需在翻译里重复配置。
             </AlertBanner>
@@ -822,113 +874,115 @@ export default function TranslatorTool() {
             </div>
           }
         >
-          <div className="space-y-4 text-[12px]">
-            <p className="leading-relaxed text-[var(--text-secondary)]">
-              在 Chrome / Arc / Edge / Brave 中安装配套扩展后，按全局{" "}
-              <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
-                {settings.shortcuts.screen_translate || "⌘⌥T"}
-              </kbd>{" "}
-              将直接对当前网页做 <strong className="text-[var(--text-primary)]">DOM 原位双语 / 替换翻译</strong>
-              （0 截屏、可自由滚动与点击、滚动懒加载、共享全局 AI 模型与本地 SQLite 缓存）。
-            </p>
+          {isTauri() && extensionOpen && (
+            <div className="space-y-4 text-[12px]">
+              <p className="leading-relaxed text-[var(--text-secondary)]">
+                在 Chrome / Arc / Edge / Brave 中安装配套扩展后，按全局{" "}
+                <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+                  {screenTranslateShortcut || "⌘⌥T"}
+                </kbd>{" "}
+                将直接对当前网页做 <strong className="text-[var(--text-primary)]">DOM 原位双语 / 替换翻译</strong>
+                （0 截屏、可自由滚动与点击、滚动懒加载、共享全局 AI 模型与本地 SQLite 缓存）。
+              </p>
 
-            <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
-              <div className="min-w-0 space-y-1">
-                <div className="font-medium text-[var(--text-primary)]">
-                  内置最新版扩展（自动写入本机配对 Token，升级软件后自动同步更新）
+              <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
+                <div className="min-w-0 space-y-1">
+                  <div className="font-medium text-[var(--text-primary)]">
+                    内置最新版扩展（自动写入本机配对 Token，升级软件后自动同步更新）
+                  </div>
+                  <div
+                    className="truncate font-mono text-[11px] text-[var(--text-muted)]"
+                    title={bridgeStatus?.extensionDir || ""}
+                  >
+                    {bridgeStatus?.extensionExported
+                      ? `当前已导出目录：${bridgeStatus.extensionDir}`
+                      : `推荐保存到：${bridgeStatus?.extensionDir || "下载/doraemon-translate"}`}
+                  </div>
                 </div>
-                <div
-                  className="truncate font-mono text-[11px] text-[var(--text-muted)]"
-                  title={bridgeStatus?.extensionDir || ""}
-                >
-                  {bridgeStatus?.extensionExported
-                    ? `当前已导出目录：${bridgeStatus.extensionDir}`
-                    : `推荐保存到：${bridgeStatus?.extensionDir || "下载/doraemon-translate"}`}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {bridgeStatus?.extensionExported && (
+                    <>
+                      <CopyButton text={bridgeStatus.extensionDir} label="复制路径" size="xs" />
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={() => void handleOpenExportedExtensionDir()}
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        打开目录
+                      </Button>
+                    </>
+                  )}
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    disabled={exportingExt}
+                    onClick={() => void handleExportChromeExtension()}
+                  >
+                    {exportingExt ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5" />
+                    )}
+                    {bridgeStatus?.extensionExported ? "更改目录 / 重新下载" : "下载扩展到指定目录"}
+                  </Button>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {bridgeStatus?.extensionExported && (
-                  <>
-                    <CopyButton text={bridgeStatus.extensionDir} label="复制路径" size="xs" />
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      onClick={() => void handleOpenExportedExtensionDir()}
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" />
-                      打开目录
-                    </Button>
-                  </>
-                )}
+
+              <div className="space-y-2">
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
+                  <div className="font-medium text-[var(--text-primary)]">1. 选择目录下载</div>
+                  <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
+                    点击上方按钮选一个方便找到的目录（如「下载」），自动生成{" "}
+                    <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                      doraemon-translate
+                    </code>{" "}
+                    文件夹
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
+                  <div className="font-medium text-[var(--text-primary)]">2. 加载已解压扩展</div>
+                  <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
+                    打开{" "}
+                    <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                      chrome://extensions
+                    </code>{" "}
+                    开启开发者模式，点击「加载已解压的扩展程序」选中该文件夹
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
+                  <div className="font-medium text-[var(--text-primary)]">3. 右键 / 快捷键翻译</div>
+                  <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
+                    网页右键点「翻译为中文」或按{" "}
+                    <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-primary)]">
+                      ⌘⌥T
+                    </kbd>{" "}
+                    即刻翻译；日后升级软件会自动同步该目录
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3 text-[11.5px] text-[var(--text-muted)]">
+                <span>
+                  共享本地段落译文缓存：
+                  <strong className="font-mono text-[var(--text-primary)]">
+                    {" "}
+                    {bridgeStatus?.cacheEntries ?? 0}{" "}
+                  </strong>
+                  条（供浏览器扩展复用，减少重复请求）
+                </span>
                 <Button
                   size="xs"
-                  variant="primary"
-                  disabled={exportingExt}
-                  onClick={() => void handleExportChromeExtension()}
+                  variant="ghost"
+                  disabled={!bridgeStatus || bridgeStatus.cacheEntries === 0}
+                  onClick={() => void handleClearTranslateCache()}
                 >
-                  {exportingExt ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Download className="h-3.5 w-3.5" />
-                  )}
-                  {bridgeStatus?.extensionExported ? "更改目录 / 重新下载" : "下载扩展到指定目录"}
+                  <Trash2 className="h-3 w-3" />
+                  清空译文缓存
                 </Button>
               </div>
             </div>
-
-            <div className="space-y-2">
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
-                <div className="font-medium text-[var(--text-primary)]">1. 选择目录下载</div>
-                <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                  点击上方按钮选一个方便找到的目录（如「下载」），自动生成{" "}
-                  <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                    doraemon-translate
-                  </code>{" "}
-                  文件夹
-                </div>
-              </div>
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
-                <div className="font-medium text-[var(--text-primary)]">2. 加载已解压扩展</div>
-                <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                  打开{" "}
-                  <code className="rounded-[5px] bg-[var(--bg-chip)] px-1 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                    chrome://extensions
-                  </code>{" "}
-                  开启开发者模式，点击「加载已解压的扩展程序」选中该文件夹
-                </div>
-              </div>
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3">
-                <div className="font-medium text-[var(--text-primary)]">3. 右键 / 快捷键翻译</div>
-                <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                  网页右键点「翻译为中文」或按{" "}
-                  <kbd className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-primary)]">
-                    ⌘⌥T
-                  </kbd>{" "}
-                  即刻翻译；日后升级软件会自动同步该目录
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3 text-[11.5px] text-[var(--text-muted)]">
-              <span>
-                共享本地段落译文缓存：
-                <strong className="font-mono text-[var(--text-primary)]">
-                  {" "}
-                  {bridgeStatus?.cacheEntries ?? 0}{" "}
-                </strong>
-                条（供浏览器扩展复用，减少重复请求）
-              </span>
-              <Button
-                size="xs"
-                variant="ghost"
-                disabled={!bridgeStatus || bridgeStatus.cacheEntries === 0}
-                onClick={() => void handleClearTranslateCache()}
-              >
-                <Trash2 className="h-3 w-3" />
-                清空译文缓存
-              </Button>
-            </div>
-          </div>
+          )}
         </SideDrawer>
 
         {/* Provider Config Side Drawer */}
@@ -949,7 +1003,7 @@ export default function TranslatorTool() {
                   setConfigDirty(false);
                   configDirtyRef.current = false;
                   setApiKeyDraft("");
-                  setDraftConfig({ ...settings.translator, apiKey: "" });
+                  setDraftConfig({ ...translatorSettings, apiKey: "" });
                   setConfigOpen(false);
                 }}
               >
@@ -967,254 +1021,258 @@ export default function TranslatorTool() {
             </>
           }
         >
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-              {PROVIDERS.map((p) => {
-                const hasStoredKey =
-                  p.id === "ai"
-                    ? globalAiReady
-                    : p.id !== "mymemory" && keyStatus.configuredProviders.includes(p.id);
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => handleProviderChange(p.id)}
-                    className={`cursor-pointer rounded-lg border p-2.5 text-left transition ${
-                      draftConfig.provider === p.id
-                        ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
-                        : "border-[var(--border-color)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-1 text-[12px] font-semibold text-[var(--text-primary)]">
-                      <span className="truncate">{p.name}</span>
-                      {hasStoredKey && (
-                        <span
-                          title={p.id === "ai" ? "全局 AI 已就绪" : "已配置独立 API Key"}
-                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
-                        />
+          {configOpen && (
+            <>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                {PROVIDERS.map((p) => {
+                  const hasStoredKey =
+                    p.id === "ai"
+                      ? globalAiReady
+                      : p.id !== "mymemory" && keyStatus.configuredProviders.includes(p.id);
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => handleProviderChange(p.id)}
+                      className={`cursor-pointer rounded-lg border p-2.5 text-left transition ${
+                        draftConfig.provider === p.id
+                          ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+                          : "border-[var(--border-color)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1 text-[12px] font-semibold text-[var(--text-primary)]">
+                        <span className="truncate">{p.name}</span>
+                        {hasStoredKey && (
+                          <span
+                            title={p.id === "ai" ? "全局 AI 已就绪" : "已配置独立 API Key"}
+                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
+                          />
+                        )}
+                      </div>
+                      <div className="mt-0.5 line-clamp-2 text-[11px] text-[var(--text-muted)]">
+                        {p.hint}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {draftConfig.provider === "ai" ? (
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
+                  <div className="min-w-0 space-y-1 text-[12px]">
+                    <div className="flex flex-wrap items-center gap-2 font-medium text-[var(--text-primary)]">
+                      <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      <span>当前复用的全局 AI 模型</span>
+                      {globalAiReady ? (
+                        <Badge tone="green">
+                          {aiKeyStatus.hasKey
+                            ? `密钥已配置 (${aiKeyStatus.masked})`
+                            : "本地端点可免 Key"}
+                        </Badge>
+                      ) : (
+                        <Badge tone="amber">尚未配置 API Key</Badge>
                       )}
                     </div>
-                    <div className="mt-0.5 line-clamp-2 text-[11px] text-[var(--text-muted)]">
-                      {p.hint}
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-[var(--text-muted)]">
+                      <span>
+                        接口：<code className="font-mono text-[var(--text-secondary)]">{aiBaseUrl}</code>
+                      </span>
+                      <span>
+                        模型：<code className="font-mono text-[var(--text-secondary)]">{aiModel || "未填写"}</code>
+                      </span>
                     </div>
-                  </button>
-                );
-              })}
-            </div>
-
-            {draftConfig.provider === "ai" ? (
-              <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
-                <div className="min-w-0 space-y-1 text-[12px]">
-                  <div className="flex flex-wrap items-center gap-2 font-medium text-[var(--text-primary)]">
-                    <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-                    <span>当前复用的全局 AI 模型</span>
-                    {globalAiReady ? (
-                      <Badge tone="green">
-                        {aiKeyStatus.hasKey
-                          ? `密钥已配置 (${aiKeyStatus.masked})`
-                          : "本地端点可免 Key"}
-                      </Badge>
-                    ) : (
-                      <Badge tone="amber">尚未配置 API Key</Badge>
-                    )}
                   </div>
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-[var(--text-muted)]">
-                    <span>
-                      接口：<code className="font-mono text-[var(--text-secondary)]">{settings.ai.baseUrl}</code>
-                    </span>
-                    <span>
-                      模型：<code className="font-mono text-[var(--text-secondary)]">{settings.ai.model || "未填写"}</code>
-                    </span>
-                  </div>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => sendHandoff({ target: "settings", text: "ai" })}
+                  >
+                    前往 AI 模型设置
+                    <ArrowRight className="h-3 w-3" />
+                  </Button>
                 </div>
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  onClick={() => sendHandoff({ target: "settings", text: "ai" })}
-                >
-                  前往 AI 模型设置
-                  <ArrowRight className="h-3 w-3" />
-                </Button>
-              </div>
-            ) : draftConfig.provider === "mymemory" ? (
-              <p className="mt-3 text-[12px] text-[var(--text-muted)]">
-                MyMemory 为免费公共翻译接口，无需 API Key 即可直接使用。若已配置全局 AI，推荐切换至「全局 AI 模型」获得更高质量的翻译效果。
-              </p>
-            ) : (
-              <div className="mt-4 space-y-3">
-                {draftConfig.provider === "openai" && (
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
-                    <span>快速填充预设：</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConfigDirty(true);
-                        configDirtyRef.current = true;
-                        setDraftConfig((c) => ({
-                          ...c,
-                          apiUrl: "https://api.openai.com/v1/chat/completions",
-                          model: "gpt-4o-mini",
-                        }));
-                      }}
-                      className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      OpenAI
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConfigDirty(true);
-                        configDirtyRef.current = true;
-                        setDraftConfig((c) => ({
-                          ...c,
-                          apiUrl: "https://api.deepseek.com/v1/chat/completions",
-                          model: "deepseek-chat",
-                        }));
-                      }}
-                      className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      DeepSeek
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleProviderChange("ollama")}
-                      className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      切换至本地 Ollama
-                    </button>
-                  </div>
-                )}
+              ) : draftConfig.provider === "mymemory" ? (
+                <p className="mt-3 text-[12px] text-[var(--text-muted)]">
+                  MyMemory 为免费公共翻译接口，无需 API Key 即可直接使用。若已配置全局 AI，推荐切换至「全局 AI 模型」获得更高质量的翻译效果。
+                </p>
+              ) : (
+                <div className="mt-4 space-y-3">
+                  {draftConfig.provider === "openai" && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
+                      <span>快速填充预设：</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfigDirty(true);
+                          configDirtyRef.current = true;
+                          setDraftConfig((c) => ({
+                            ...c,
+                            apiUrl: "https://api.openai.com/v1/chat/completions",
+                            model: "gpt-4o-mini",
+                          }));
+                        }}
+                        className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        OpenAI
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfigDirty(true);
+                          configDirtyRef.current = true;
+                          setDraftConfig((c) => ({
+                            ...c,
+                            apiUrl: "https://api.deepseek.com/v1/chat/completions",
+                            model: "deepseek-chat",
+                          }));
+                        }}
+                        className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        DeepSeek
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleProviderChange("ollama")}
+                        className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        切换至本地 Ollama
+                      </button>
+                    </div>
+                  )}
 
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <label className="block text-[12px]">
-                    <span className="mb-1 block font-medium text-[var(--text-secondary)]">API 地址 (URL)</span>
-                    <input
-                      type="url"
-                      value={draftConfig.apiUrl}
-                      onChange={(e) => {
-                        setConfigDirty(true);
-                        configDirtyRef.current = true;
-                        setDraftConfig((c) => ({ ...c, apiUrl: e.target.value }));
-                      }}
-                      placeholder={currentProvider.defaultUrl}
-                      className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:bg-[var(--bg-surface)] focus:shadow-[0_0_0_3px_var(--accent-soft)] focus:outline-none"
-                    />
-                  </label>
-                  {(draftConfig.provider === "openai" || draftConfig.provider === "ollama") && (
+                  <div className="grid gap-3 sm:grid-cols-2">
                     <label className="block text-[12px]">
-                      <span className="mb-1 block font-medium text-[var(--text-secondary)]">模型名称 (Model)</span>
+                      <span className="mb-1 block font-medium text-[var(--text-secondary)]">API 地址 (URL)</span>
                       <input
-                        type="text"
-                        value={draftConfig.model}
+                        type="url"
+                        value={draftConfig.apiUrl}
                         onChange={(e) => {
                           setConfigDirty(true);
                           configDirtyRef.current = true;
-                          setDraftConfig((c) => ({ ...c, model: e.target.value }));
+                          setDraftConfig((c) => ({ ...c, apiUrl: e.target.value }));
                         }}
-                        placeholder={currentProvider.defaultModel || "gpt-4o-mini"}
+                        placeholder={currentProvider.defaultUrl}
                         className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:bg-[var(--bg-surface)] focus:shadow-[0_0_0_3px_var(--accent-soft)] focus:outline-none"
                       />
                     </label>
-                  )}
-                </div>
-
-                {/* Per-provider API Key stored securely (never written to app_settings or localStorage) */}
-                <div className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <KeyRound className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                      <span className="text-[12px] font-medium text-[var(--text-primary)]">
-                        {currentProvider.name} API Key
-                      </span>
-                      {isTauri() ? (
-                        keyStatus.provider === draftConfig.provider && keyStatus.hasKey ? (
-                          <Badge tone="green" className="gap-1">
-                            <ShieldCheck className="h-3 w-3" />
-                            已配置 ({keyStatus.masked})
-                          </Badge>
-                        ) : draftConfig.provider === "ollama" ||
-                          draftConfig.provider === "libretranslate" ? (
-                          <Badge tone="blue">本地/公共端点可留空</Badge>
-                        ) : (
-                          <Badge tone="amber">未配置</Badge>
-                        )
-                      ) : (
-                        <Badge tone="neutral">仅内存草稿（预览模式）</Badge>
-                      )}
-                    </div>
-                    <Badge tone="neutral">
-                      {!isTauri()
-                        ? "桌面端支持安全存储"
-                        : keyStatus.storage === "keychain"
-                          ? "macOS 钥匙串加密"
-                          : "独立本地存储"}
-                    </Badge>
-                  </div>
-
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <div className="relative min-w-[200px] flex-1">
-                      <input
-                        type={showKey ? "text" : "password"}
-                        value={apiKeyDraft}
-                        onChange={(e) => setApiKeyDraft(e.target.value)}
-                        placeholder={
-                          keyStatus.provider === draftConfig.provider && keyStatus.hasKey
-                            ? "输入新密钥以覆盖当前引擎 Key…"
-                            : draftConfig.provider === "deepl"
-                              ? "xxxxxxxx-xxxx-...:fx"
-                              : "sk-..."
-                        }
-                        autoComplete="off"
-                        spellCheck={false}
-                        className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 pr-9 font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:shadow-[0_0_0_3px_var(--accent-soft)] focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowKey((v) => !v)}
-                        aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
-                        className="absolute top-1/2 right-1.5 inline-flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        {showKey ? (
-                          <EyeOff className="h-3.5 w-3.5" />
-                        ) : (
-                          <Eye className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                    </div>
-                    {isTauri() && (
-                      <>
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          disabled={savingKey || !apiKeyDraft.trim()}
-                          onClick={() => void handleSaveApiKey()}
-                        >
-                          {savingKey ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            "保存密钥"
-                          )}
-                        </Button>
-                        {keyStatus.provider === draftConfig.provider && keyStatus.hasKey && (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            disabled={savingKey}
-                            onClick={() => void handleDeleteApiKey()}
-                            className="text-rose-600 hover:bg-rose-500/10 hover:text-rose-700 dark:text-rose-400"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            清除
-                          </Button>
-                        )}
-                      </>
+                    {(draftConfig.provider === "openai" || draftConfig.provider === "ollama") && (
+                      <label className="block text-[12px]">
+                        <span className="mb-1 block font-medium text-[var(--text-secondary)]">模型名称 (Model)</span>
+                        <input
+                          type="text"
+                          value={draftConfig.model}
+                          onChange={(e) => {
+                            setConfigDirty(true);
+                            configDirtyRef.current = true;
+                            setDraftConfig((c) => ({ ...c, model: e.target.value }));
+                          }}
+                          placeholder={currentProvider.defaultModel || "gpt-4o-mini"}
+                          className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:bg-[var(--bg-surface)] focus:shadow-[0_0_0_3px_var(--accent-soft)] focus:outline-none"
+                        />
+                      </label>
                     )}
                   </div>
-                  <p className="text-[11px] text-[var(--text-muted)]">
-                    各独立翻译引擎密钥相互隔离存储，点击「保存密钥」会同时保存当前引擎与地址配置；如希望直接复用全局 AI，上方选择「全局 AI 模型」即可。
-                  </p>
+
+                  {/* Per-provider API Key stored securely (never written to app_settings or localStorage) */}
+                  <div className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <KeyRound className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                        <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                          {currentProvider.name} API Key
+                        </span>
+                        {isTauri() ? (
+                          keyStatus.provider === draftConfig.provider && keyStatus.hasKey ? (
+                            <Badge tone="green" className="gap-1">
+                              <ShieldCheck className="h-3 w-3" />
+                              已配置 ({keyStatus.masked})
+                            </Badge>
+                          ) : draftConfig.provider === "ollama" ||
+                            draftConfig.provider === "libretranslate" ? (
+                            <Badge tone="blue">本地/公共端点可留空</Badge>
+                          ) : (
+                            <Badge tone="amber">未配置</Badge>
+                          )
+                        ) : (
+                          <Badge tone="neutral">仅内存草稿（预览模式）</Badge>
+                        )}
+                      </div>
+                      <Badge tone="neutral">
+                        {!isTauri()
+                          ? "桌面端支持安全存储"
+                          : keyStatus.storage === "keychain"
+                            ? "macOS 钥匙串加密"
+                            : "独立本地存储"}
+                      </Badge>
+                    </div>
+
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <div className="relative min-w-[200px] flex-1">
+                        <input
+                          type={showKey ? "text" : "password"}
+                          value={apiKeyDraft}
+                          onChange={(e) => setApiKeyDraft(e.target.value)}
+                          placeholder={
+                            keyStatus.provider === draftConfig.provider && keyStatus.hasKey
+                              ? "输入新密钥以覆盖当前引擎 Key…"
+                              : draftConfig.provider === "deepl"
+                                ? "xxxxxxxx-xxxx-...:fx"
+                                : "sk-..."
+                          }
+                          autoComplete="off"
+                          spellCheck={false}
+                          className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 pr-9 font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:shadow-[0_0_0_3px_var(--accent-soft)] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowKey((v) => !v)}
+                          aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
+                          className="absolute top-1/2 right-1.5 inline-flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          {showKey ? (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                      {isTauri() && (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={savingKey || !apiKeyDraft.trim()}
+                            onClick={() => void handleSaveApiKey()}
+                          >
+                            {savingKey ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              "保存密钥"
+                            )}
+                          </Button>
+                          {keyStatus.provider === draftConfig.provider && keyStatus.hasKey && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={savingKey}
+                              onClick={() => void handleDeleteApiKey()}
+                              className="text-rose-600 hover:bg-rose-500/10 hover:text-rose-700 dark:text-rose-400"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              清除
+                            </Button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      各独立翻译引擎密钥相互隔离存储，点击「保存密钥」会同时保存当前引擎与地址配置；如希望直接复用全局 AI，上方选择「全局 AI 模型」即可。
+                    </p>
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
+            </>
+          )}
         </SideDrawer>
 
         {/* Language bar */}
@@ -1390,64 +1448,65 @@ export default function TranslatorTool() {
             ) : undefined
           }
         >
-          {history.length === 0 ? (
-            <EmptyState
-              compact
-              icon={<History className="h-5 w-5" />}
-              title="暂无翻译记录"
-              description="完成翻译后将自动记录在这里，方便随时回填"
-            />
-          ) : (
-            <div className="space-y-2">
-              {history.map((item) => (
-                <div
-                  key={item.id}
-                  onClick={() => {
-                    setSourceLang(
-                      LANGUAGES.some((l) => l.code === item.sourceLang)
-                        ? item.sourceLang
-                        : "auto",
-                    );
-                    setTargetLang(
-                      TARGET_LANGUAGES.some((l) => l.code === item.targetLang)
-                        ? item.targetLang
-                        : "zh-CN",
-                    );
-                    setSourceText(item.sourceText);
-                    setResult({
-                      translatedText: item.translatedText,
-                      provider: item.provider,
-                      durationMs: 0,
-                    });
-                    setError(null);
-                    setHistoryOpen(false);
-                  }}
-                  className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 transition hover:border-[var(--accent-border)] hover:bg-[var(--bg-surface)]"
-                >
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-                    <div className="flex items-center gap-1.5">
-                      <span>
-                        {langLabel(item.sourceLang)} → {langLabel(item.targetLang)}
-                      </span>
-                      <Badge tone="neutral">{item.provider}</Badge>
+          {historyOpen &&
+            (history.length === 0 ? (
+              <EmptyState
+                compact
+                icon={<History className="h-5 w-5" />}
+                title="暂无翻译记录"
+                description="完成翻译后将自动记录在这里，方便随时回填"
+              />
+            ) : (
+              <div className="space-y-2">
+                {history.map((item) => (
+                  <div
+                    key={item.id}
+                    onClick={() => {
+                      setSourceLang(
+                        LANGUAGES.some((l) => l.code === item.sourceLang)
+                          ? item.sourceLang
+                          : "auto",
+                      );
+                      setTargetLang(
+                        TARGET_LANGUAGES.some((l) => l.code === item.targetLang)
+                          ? item.targetLang
+                          : "zh-CN",
+                      );
+                      setSourceText(item.sourceText);
+                      setResult({
+                        translatedText: item.translatedText,
+                        provider: item.provider,
+                        durationMs: 0,
+                      });
+                      setError(null);
+                      setHistoryOpen(false);
+                    }}
+                    className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-3 transition hover:border-[var(--accent-border)] hover:bg-[var(--bg-surface)]"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                      <div className="flex items-center gap-1.5">
+                        <span>
+                          {langLabel(item.sourceLang)} → {langLabel(item.targetLang)}
+                        </span>
+                        <Badge tone="neutral">{item.provider}</Badge>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span>{formatRelativeTime(item.createdAt)}</span>
+                        <span onClick={(e) => e.stopPropagation()}>
+                          <CopyButton text={item.translatedText} size="xs" />
+                        </span>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <span>{formatRelativeTime(item.createdAt)}</span>
-                      <span onClick={(e) => e.stopPropagation()}>
-                        <CopyButton text={item.translatedText} size="xs" />
-                      </span>
-                    </div>
+                    <p className="mt-1.5 line-clamp-2 text-[12px] text-[var(--text-secondary)]">
+                      {item.sourceText}
+                    </p>
+                    <p className="mt-1 line-clamp-2 text-[12.5px] font-medium text-[var(--text-primary)]">
+                      {item.translatedText}
+                    </p>
                   </div>
-                  <p className="mt-1.5 line-clamp-2 text-[12px] text-[var(--text-secondary)]">
-                    {item.sourceText}
-                  </p>
-                  <p className="mt-1 line-clamp-2 text-[12.5px] font-medium text-[var(--text-primary)]">
-                    {item.translatedText}
-                  </p>
-                </div>
-              ))}
-            </div>
-          )}
+                ))}
+              </div>
+            ))}
         </SideDrawer>
       </div>
     </ToolShell>

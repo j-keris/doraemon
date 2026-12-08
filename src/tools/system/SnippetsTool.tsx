@@ -144,6 +144,22 @@ export default function SnippetsTool() {
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const importRef = useRef<HTMLInputElement>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const exportUrlTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const exportBlobUrlRef = useRef<string | null>(null);
+  const insertRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
+      if (exportUrlTimerRef.current !== null) clearTimeout(exportUrlTimerRef.current);
+      if (exportBlobUrlRef.current !== null) {
+        URL.revokeObjectURL(exportBlobUrlRef.current);
+        exportBlobUrlRef.current = null;
+      }
+      if (insertRafRef.current !== null) cancelAnimationFrame(insertRafRef.current);
+    };
+  }, []);
 
   const fetchSnippets = useCallback(async () => {
     if (isTauri()) {
@@ -350,7 +366,11 @@ export default function SnippetsTool() {
           : "已渲染变量并复制到剪贴板",
         nativeDraftClipboardSkipped ? "info" : "success",
       );
-      setTimeout(() => setCopiedId((cur) => (cur === targetId ? null : cur)), 1300);
+      if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedId((cur) => (cur === targetId ? null : cur));
+      }, 1300);
     } catch (e) {
       toast(`渲染复制失败: ${String(e)}`, "error");
     }
@@ -368,7 +388,9 @@ export default function SnippetsTool() {
     const next = draft.content.slice(0, start) + token + draft.content.slice(end);
     setDraft((d) => ({ ...d, content: next }));
     setDirty(true);
-    requestAnimationFrame(() => {
+    if (insertRafRef.current !== null) cancelAnimationFrame(insertRafRef.current);
+    insertRafRef.current = requestAnimationFrame(() => {
+      insertRafRef.current = null;
       el.focus();
       el.setSelectionRange(start + token.length, start + token.length);
     });
@@ -398,7 +420,18 @@ export default function SnippetsTool() {
     a.href = url;
     a.download = filename;
     a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (exportUrlTimerRef.current !== null) clearTimeout(exportUrlTimerRef.current);
+    if (exportBlobUrlRef.current !== null) {
+      URL.revokeObjectURL(exportBlobUrlRef.current);
+    }
+    exportBlobUrlRef.current = url;
+    exportUrlTimerRef.current = setTimeout(() => {
+      exportUrlTimerRef.current = null;
+      if (exportBlobUrlRef.current === url) {
+        exportBlobUrlRef.current = null;
+      }
+      URL.revokeObjectURL(url);
+    }, 1000);
     toast(`已导出 ${snippets.length} 条片段`, "success");
   };
 
@@ -569,7 +602,7 @@ export default function SnippetsTool() {
                         e.stopPropagation();
                         void handleRenderAndCopy(item);
                       }}
-                      className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-border)] hover:text-[var(--accent)]"
+                      className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-border)] hover:text-[var(--accent)]"
                     >
                       {copiedId === item.id ? (
                         <Check className="h-3.5 w-3.5 text-emerald-500" />
@@ -693,7 +726,7 @@ export default function SnippetsTool() {
                     type="button"
                     title={v.desc}
                     onClick={() => insertVariable(v.token)}
-                    className="cursor-pointer rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--accent-text)] transition-colors hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)]"
+                    className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--accent-text)] transition-colors hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)]"
                   >
                     {v.token}
                   </button>

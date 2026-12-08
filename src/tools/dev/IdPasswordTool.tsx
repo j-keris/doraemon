@@ -179,7 +179,7 @@ export default function IdPasswordTool() {
   const pwdPool = useMemo(
     () =>
       getPasswordPool({
-        length: pwdLength,
+        length: 16,
         uppercase: useUpper,
         lowercase: useLower,
         numbers: useDigits,
@@ -187,7 +187,7 @@ export default function IdPasswordTool() {
         excludeAmbiguous,
         customSymbols,
       }),
-    [pwdLength, useUpper, useLower, useDigits, useSymbols, excludeAmbiguous, customSymbols],
+    [useUpper, useLower, useDigits, useSymbols, excludeAmbiguous, customSymbols],
   );
 
   const entropyBits = useMemo(
@@ -225,6 +225,8 @@ export default function IdPasswordTool() {
   ]);
 
   const activePasswordList = secretPresetOutput ? secretPresetOutput.values : generatedPasswords;
+  const allIdsText = useMemo(() => generatedIds.items.join("\n"), [generatedIds.items]);
+  const allPasswordsText = useMemo(() => activePasswordList.join("\n"), [activePasswordList]);
 
   return (
     <ToolShell
@@ -323,7 +325,7 @@ export default function IdPasswordTool() {
                         key={n}
                         type="button"
                         onClick={() => setIdCount(n)}
-                        className={`flex-1 cursor-pointer rounded-lg border py-1 font-mono text-[11px] font-medium transition ${
+                        className={`flex-1 cursor-pointer rounded-full border py-1 font-mono text-[11px] font-medium transition ${
                           idCount === n
                             ? "border-transparent bg-[var(--cta-bg)] text-[var(--cta-fg)] [box-shadow:var(--cta-shadow)]"
                             : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -389,7 +391,7 @@ export default function IdPasswordTool() {
                             key={p.label}
                             type="button"
                             onClick={() => setNanoAlphabet(p.value)}
-                            className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                            className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
                           >
                             {p.label}
                           </button>
@@ -573,7 +575,7 @@ export default function IdPasswordTool() {
                   刷新
                 </Button>
                 <CopyButton
-                  text={generatedIds.items.join("\n")}
+                  text={allIdsText}
                   label="复制全部"
                   size="xs"
                   disabled={generatedIds.items.length === 0}
@@ -636,7 +638,7 @@ export default function IdPasswordTool() {
                   刷新
                 </Button>
                 <SensitiveCopyButton
-                  text={activePasswordList.join("\n")}
+                  text={allPasswordsText}
                   label="复制全部"
                   disabled={activePasswordList.length === 0}
                 />

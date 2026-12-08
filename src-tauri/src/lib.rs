@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod db;
+pub mod http;
 pub mod models;
 pub mod shortcuts;
 pub mod sync;
@@ -58,7 +59,13 @@ pub fn run() {
             let database = Database::open(data_dir)?;
             let settings = database.load_settings();
             let state = AppState::new(database);
+            let db_for_hygiene = state.db.clone();
             app.manage(state);
+
+            // Background startup hygiene for orphaned temp/pin/partial/clipboard files.
+            tauri::async_runtime::spawn_blocking(move || {
+                db_for_hygiene.cleanup_orphaned_temp_files();
+            });
 
             if let Err(e) = tray::setup_tray(app.handle(), &settings.menubar) {
                 eprintln!("[doraemon] tray setup warning: {e}");
@@ -76,13 +83,16 @@ pub fn run() {
 
             let start_minimized =
                 settings.start_minimized || std::env::args().any(|a| a == "--minimized");
-            if let Some(win) = app.get_webview_window("main") {
-                apply_main_window_theme(&win, &settings.theme);
-                if start_minimized {
-                    setup_launch_state.store(3, Ordering::SeqCst);
+            if start_minimized {
+                setup_launch_state.store(3, Ordering::SeqCst);
+                if let Some(win) = app.get_webview_window("main") {
                     let _ = win.hide();
-                    tray::sync_macos_activation_policy(app.handle(), &settings.menubar);
-                } else if setup_launch_state
+                }
+                tray::sync_macos_activation_policy(app.handle(), &settings.menubar);
+            } else if let Ok(win) = commands::system::get_or_create_main_window(app.handle(), false)
+            {
+                apply_main_window_theme(&win, &settings.theme);
+                if setup_launch_state
                     .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
                 {
@@ -122,13 +132,30 @@ pub fn run() {
             }
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::Focused(true) = event {
+            if let WindowEvent::Destroyed = event {
+                commands::system::mark_window_destroyed(window.label());
+                if window.label() == "main" {
+                    window
+                        .app_handle()
+                        .state::<AppState>()
+                        .main_window_visible
+                        .store(false, Ordering::Relaxed);
+                }
+                return;
+            }
+            if let WindowEvent::Focused(focused) = event {
                 if window.label() == "main" {
                     let state = window.app_handle().state::<AppState>();
-                    state.vpn_runtime.flush_if_visible(window.app_handle(), &state.db);
+                    if *focused {
+                        state.main_window_visible.store(true, Ordering::Relaxed);
+                        state.vpn_runtime.flush_if_visible(window.app_handle(), &state.db);
+                    }
                 }
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
+                if commands::system::is_destroying_window(window.label()) {
+                    return;
+                }
                 if window.label() == "main" {
                     let state = window.app_handle().state::<AppState>();
                     let settings = state.db.load_settings();
@@ -138,6 +165,7 @@ pub fn run() {
                     if can_hide_to_tray {
                         api.prevent_close();
                         let _ = window.hide();
+                        state.main_window_visible.store(false, Ordering::Relaxed);
                         tray::sync_macos_activation_policy(window.app_handle(), &settings.menubar);
                     } else {
                         state.shutdown();
@@ -152,9 +180,17 @@ pub fn run() {
                 } else if window.label() == "ibar" {
                     api.prevent_close();
                     tray::hide_ibar_window_internal(window.app_handle());
-                } else if window.label() == "palette" || window.label() == "menubar" {
+                } else if window.label() == "palette" {
                     api.prevent_close();
                     let _ = window.hide();
+                    commands::system::schedule_auxiliary_window_idle_destroy(
+                        window.app_handle(),
+                        "palette",
+                        120,
+                    );
+                } else if window.label() == "menubar" {
+                    api.prevent_close();
+                    commands::system::hide_menubar_window_internal(window.app_handle());
                 } else if (window.label() == "capture" || window.label().starts_with("capture-"))
                     && !commands::system::is_destroying_capture_pool()
                 {
@@ -191,6 +227,7 @@ pub fn run() {
             commands::system::get_menubar_status,
             commands::system::open_capture_window,
             commands::system::reveal_capture_window,
+            commands::system::set_capture_windows_suspended,
             commands::system::get_last_capture,
             commands::system::get_capture_snapshot,
             commands::system::close_all_capture_windows,
@@ -201,6 +238,7 @@ pub fn run() {
             commands::system::save_text_file,
             // clipboard (#1)
             commands::clipboard::list_clipboard,
+            commands::clipboard::get_clipboard_item,
             commands::clipboard::toggle_clipboard_pin,
             commands::clipboard::update_clipboard_item_text,
             commands::clipboard::delete_clipboard_item,

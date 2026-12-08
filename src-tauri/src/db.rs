@@ -1,19 +1,25 @@
 use crate::models::{AppSettings, CaptureSnapshot, PinItem, RenamePair};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+const SQLITE_READ_POOL_SIZE: usize = 3;
+const TRANSLATION_CACHE_PRUNE_INTERVAL: usize = 25;
 
 pub struct Database {
     pub conn: Mutex<Connection>,
+    read_pool: Vec<Mutex<Connection>>,
+    read_rr: AtomicUsize,
     pub data_dir: PathBuf,
     pub images_dir: PathBuf,
     pub sync_trash_dir: PathBuf,
     pub sync_partial_dir: PathBuf,
     settings_cache: RwLock<Option<AppSettings>>,
     settings_corrupt: AtomicBool,
+    translation_cache_writes: AtomicUsize,
 }
 
 #[cfg(unix)]
@@ -106,6 +112,10 @@ impl Database {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -12000;
+            PRAGMA journal_size_limit = 67108864;
+            PRAGMA auto_vacuum = INCREMENTAL;
 
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -128,6 +138,7 @@ impl Database {
                 updated_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_clip_updated ON clipboard_items(pinned DESC, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_clip_kind_updated ON clipboard_items(kind, pinned DESC, updated_at DESC);
 
             CREATE TABLE IF NOT EXISTS color_history (
                 id TEXT PRIMARY KEY,
@@ -135,6 +146,8 @@ impl Database {
                 label TEXT,
                 created_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_color_created ON color_history(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_color_hex ON color_history(hex);
 
             CREATE TABLE IF NOT EXISTS snippets (
                 id TEXT PRIMARY KEY,
@@ -146,6 +159,8 @@ impl Database {
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_snippets_rank ON snippets(use_count DESC, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_snippets_cat_rank ON snippets(category, use_count DESC, updated_at DESC);
 
             CREATE TABLE IF NOT EXISTS sticky_notes (
                 id TEXT PRIMARY KEY,
@@ -157,6 +172,7 @@ impl Database {
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_notes_updated ON sticky_notes(pinned DESC, updated_at DESC);
 
             CREATE TABLE IF NOT EXISTS translation_history (
                 id TEXT PRIMARY KEY,
@@ -167,6 +183,7 @@ impl Database {
                 provider TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_trans_hist_created ON translation_history(created_at DESC);
 
             CREATE TABLE IF NOT EXISTS pomodoro_sessions (
                 id TEXT PRIMARY KEY,
@@ -175,6 +192,7 @@ impl Database {
                 day TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_pomo_day ON pomodoro_sessions(day, created_at DESC);
 
             CREATE TABLE IF NOT EXISTS hosts_profiles (
                 id TEXT PRIMARY KEY,
@@ -256,6 +274,7 @@ impl Database {
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_sync_logs_folder_time ON sync_logs(folder_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_sync_logs_created ON sync_logs(created_at DESC);
 
             CREATE TABLE IF NOT EXISTS vpn_profiles (
                 id TEXT PRIMARY KEY,
@@ -281,14 +300,33 @@ impl Database {
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
 
+        let mut read_pool = Vec::with_capacity(SQLITE_READ_POOL_SIZE);
+        for _ in 0..SQLITE_READ_POOL_SIZE {
+            if let Ok(rconn) = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let _ = rconn.execute_batch(
+                    "PRAGMA query_only = ON;
+                     PRAGMA busy_timeout = 5000;
+                     PRAGMA temp_store = MEMORY;
+                     PRAGMA cache_size = -6000;",
+                );
+                read_pool.push(Mutex::new(rconn));
+            }
+        }
+
         let db = Self {
             conn: Mutex::new(conn),
+            read_pool,
+            read_rr: AtomicUsize::new(0),
             data_dir,
             images_dir,
             sync_trash_dir,
             sync_partial_dir,
             settings_cache: RwLock::new(None),
             settings_corrupt: AtomicBool::new(false),
+            translation_cache_writes: AtomicUsize::new(0),
         };
         db.migrate_clipboard_columns()?;
         db.seed_defaults()?;
@@ -302,6 +340,122 @@ impl Database {
             set_unix_mode(&file, 0o600);
         }
         Ok(db)
+    }
+
+    /// Acquires a read-only SQLite connection from the WAL reader pool, enabling concurrent
+    /// reads without blocking on the primary writer `self.conn` mutex.
+    pub fn read_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        if self.read_pool.is_empty() {
+            return self.conn.lock().map_err(|e| e.to_string());
+        }
+        let start = self.read_rr.fetch_add(1, Ordering::Relaxed) % self.read_pool.len();
+        for offset in 0..self.read_pool.len() {
+            let slot = &self.read_pool[(start + offset) % self.read_pool.len()];
+            if let Ok(guard) = slot.try_lock() {
+                return Ok(guard);
+            }
+        }
+        self.read_pool[start].lock().map_err(|e| e.to_string())
+    }
+
+    /// Reclaims freed pages incrementally after bulk deletes.
+    pub fn incremental_vacuum(&self, pages: u32) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch(&format!("PRAGMA incremental_vacuum({pages});"));
+        }
+    }
+
+    /// Truncates the SQLite WAL file cleanly during application shutdown.
+    pub fn wal_checkpoint_truncate(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+
+    /// Low-priority background hygiene on startup: cleans stale tmp/ocr files, leftover pin files,
+    /// orphaned sync `.part` files older than 24h, and unreferenced clipboard images.
+    pub fn cleanup_orphaned_temp_files(&self) {
+        use std::collections::HashSet;
+        use std::time::{Duration, SystemTime};
+
+        let now = SystemTime::now();
+        let stale_cutoff = Duration::from_secs(24 * 3600);
+
+        // 1. Clean `$APPDATA/tmp` (stale OCR temp PNGs from previous runs/crashes)
+        let tmp_dir = self.data_dir.join("tmp");
+        if let Ok(entries) = std::fs::read_dir(&tmp_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+
+        // 2. Clean `$APPDATA/pins` (ephemeral pin snapshots from previous app runs)
+        let pins_dir = self.data_dir.join("pins");
+        if let Ok(entries) = std::fs::read_dir(&pins_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+
+        // 3. Clean stale `.part` files in `$APPDATA/sync_partial` older than 24 hours
+        if let Ok(entries) = std::fs::read_dir(&self.sync_partial_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let is_stale = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|m| now.duration_since(m).ok())
+                    .map(|age| age >= stale_cutoff)
+                    .unwrap_or(false);
+                if is_stale {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+
+        // 4. Reconcile orphaned files in `clipboard_images` not referenced by `clipboard_items`
+        let referenced: HashSet<String> = if let Ok(conn) = self.read_conn() {
+            conn.prepare("SELECT image_path FROM clipboard_items WHERE image_path IS NOT NULL AND image_path != ''")
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |r| r.get::<_, String>(0))
+                        .ok()
+                        .map(|rows| rows.filter_map(Result::ok).collect())
+                })
+                .unwrap_or_default()
+        } else {
+            return;
+        };
+
+        if let Ok(entries) = std::fs::read_dir(&self.images_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let path_str = path.to_string_lossy();
+                let is_old = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|m| now.duration_since(m).ok())
+                    .map(|age| age >= Duration::from_secs(600))
+                    .unwrap_or(false);
+                if is_old && !referenced.contains(path_str.as_ref()) {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
     }
 
     fn migrate_clipboard_columns(&self) -> Result<(), String> {
@@ -534,25 +688,47 @@ impl Database {
         if sources.is_empty() {
             return out;
         }
-        let Ok(conn) = self.conn.lock() else {
-            return out;
-        };
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT translated_text FROM translation_cache WHERE cache_key = ?1",
-        ) else {
-            return out;
-        };
+        // Compute SHA-256 keys outside any SQLite lock and deduplicate inputs first.
+        let mut key_to_src: HashMap<String, String> = HashMap::with_capacity(sources.len());
+        let mut keys: Vec<String> = Vec::with_capacity(sources.len());
         for raw in sources {
             let trimmed = raw.trim();
-            if trimmed.is_empty() || out.contains_key(trimmed) {
+            if trimmed.is_empty() {
                 continue;
             }
             let key = Self::translation_cache_key(target_lang, model_key, trimmed);
-            if let Ok(translated) = stmt.query_row(params![key], |r| r.get::<_, String>(0)) {
-                if !translated.trim().is_empty() {
-                    out.insert(trimmed.to_string(), translated);
-                }
+            if key_to_src.insert(key.clone(), trimmed.to_string()).is_none() {
+                keys.push(key);
             }
+        }
+        if keys.is_empty() {
+            return out;
+        }
+        let Ok(conn) = self.read_conn() else {
+            return out;
+        };
+        // Query in chunks using IN (...) to avoid per-key round-trips while staying well under SQLITE_MAX_VARIABLE_NUMBER.
+        for chunk in keys.chunks(128) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT cache_key, translated_text FROM translation_cache WHERE cache_key IN ({placeholders})"
+            );
+            let Ok(mut stmt) = conn.prepare(&sql) else {
+                continue;
+            };
+            let params_iter = rusqlite::params_from_iter(chunk.iter());
+            if let Ok(rows) = stmt.query_map(params_iter, |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    let (key, translated) = row;
+                    if !translated.trim().is_empty() {
+                        if let Some(src) = key_to_src.get(&key) {
+                            out.insert(src.clone(), translated);
+                        }
+                    }
+                }
+            };
         }
         out
     }
@@ -566,12 +742,31 @@ impl Database {
         if entries.is_empty() {
             return Ok(());
         }
+        // Pre-validate and compute SHA-256 keys outside the SQLite write lock.
+        let mut prepared: Vec<(String, &str, &str)> = Vec::with_capacity(entries.len());
+        for (src, dst) in entries {
+            let s = src.trim();
+            let t = dst.trim();
+            if s.is_empty() || t.is_empty() || s.len() > 8000 || t.len() > 16000 {
+                continue;
+            }
+            let key = Self::translation_cache_key(target_lang, model_key, s);
+            prepared.push((key, s, t));
+        }
+        if prepared.is_empty() {
+            return Ok(());
+        }
         let now = chrono::Utc::now().timestamp_millis();
+        let should_prune = self
+            .translation_cache_writes
+            .fetch_add(1, Ordering::Relaxed)
+            % TRANSLATION_CACHE_PRUNE_INTERVAL
+            == 0;
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         {
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "INSERT INTO translation_cache (cache_key, target_lang, model_key, source_text, translated_text, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                      ON CONFLICT(cache_key) DO UPDATE SET
@@ -579,31 +774,26 @@ impl Database {
                        updated_at = excluded.updated_at",
                 )
                 .map_err(|e| e.to_string())?;
-            for (src, dst) in entries {
-                let s = src.trim();
-                let t = dst.trim();
-                if s.is_empty() || t.is_empty() || s.len() > 8000 || t.len() > 16000 {
-                    continue;
-                }
-                let key = Self::translation_cache_key(target_lang, model_key, s);
+            for (key, s, t) in &prepared {
                 stmt.execute(params![key, target_lang, model_key, s, t, now])
                     .map_err(|e| e.to_string())?;
             }
         }
-        // Keep cache bounded at 10,000 most-recent segments.
-        let _ = tx.execute(
-            "DELETE FROM translation_cache WHERE cache_key IN (
-                SELECT cache_key FROM translation_cache ORDER BY updated_at DESC LIMIT -1 OFFSET 10000
-            )",
-            [],
-        );
+        // Keep cache bounded at 10,000 most-recent segments, pruning periodically rather than every batch.
+        if should_prune {
+            let _ = tx.execute(
+                "DELETE FROM translation_cache WHERE cache_key IN (
+                    SELECT cache_key FROM translation_cache ORDER BY updated_at DESC LIMIT -1 OFFSET 10000
+                )",
+                [],
+            );
+        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn count_translation_cache(&self) -> u64 {
-        self.conn
-            .lock()
+        self.read_conn()
             .ok()
             .and_then(|c| {
                 c.query_row("SELECT COUNT(*) FROM translation_cache", [], |r| {
@@ -616,9 +806,12 @@ impl Database {
     }
 
     pub fn clear_translation_cache(&self) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM translation_cache", [])
-            .map_err(|e| format!("清空翻译缓存失败: {e}"))?;
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM translation_cache", [])
+                .map_err(|e| format!("清空翻译缓存失败: {e}"))?;
+        }
+        self.incremental_vacuum(200);
         Ok(())
     }
 
@@ -794,6 +987,7 @@ pub struct AppState {
     pub sync_runtime: Arc<crate::sync::SyncRuntime>,
     pub vpn_runtime: Arc<crate::vpn::VpnRuntime>,
     pub translate_bridge: Arc<crate::translate_bridge::TranslateBridgeRuntime>,
+    pub main_window_visible: AtomicBool,
 }
 
 impl AppState {
@@ -815,12 +1009,16 @@ impl AppState {
             sync_runtime: Arc::new(crate::sync::SyncRuntime::new()),
             vpn_runtime: Arc::new(crate::vpn::VpnRuntime::new()),
             translate_bridge: Arc::new(crate::translate_bridge::TranslateBridgeRuntime::new()),
+            main_window_visible: AtomicBool::new(false),
         }
     }
 
     pub fn shutdown(&self) {
+        crate::commands::clipboard::stop_clipboard_watcher();
+        crate::shortcuts::stop_double_tap_listener();
         crate::commands::ai::stop_selection_monitor();
         crate::commands::ai::cancel_all_streams_in_map(&self.ai_streams);
+        crate::commands::daily::abort_keep_awake_timer();
         self.translate_bridge.shutdown();
         self.sync_runtime.shutdown();
         self.vpn_runtime.shutdown();
@@ -851,6 +1049,7 @@ impl AppState {
                 let _ = handle.join();
             }
         }
+        self.db.wal_checkpoint_truncate();
     }
 }
 
@@ -859,6 +1058,11 @@ pub const KEYCHAIN_SERVICE: &str = "com.doraemon.toolbox";
 #[cfg(target_os = "macos")]
 extern "C" {
     fn doraemon_sel_free_str(ptr: *mut std::ffi::c_char);
+    fn doraemon_has_apple_team_id() -> bool;
+    fn doraemon_keychain_exists(
+        service: *const std::ffi::c_char,
+        account: *const std::ffi::c_char,
+    ) -> bool;
     fn doraemon_keychain_set(
         service: *const std::ffi::c_char,
         account: *const std::ffi::c_char,
@@ -884,18 +1088,30 @@ extern "C" {
     ) -> bool;
 }
 
-pub fn secret_storage_kind() -> &'static str {
+/// Returns `true` only when the current binary is signed with an Apple-anchored
+/// certificate that carries a `TeamIdentifier` (giving macOS Keychain a stable
+/// `teamid:` XARA partition across rebuilds). Self-signed / ad-hoc macOS builds
+/// and non-macOS platforms use local `0600` storage to avoid per-build Keychain prompts.
+pub fn should_use_keychain() -> bool {
     #[cfg(target_os = "macos")]
     {
-        "keychain"
+        static HAS_APPLE_TEAM_ID: OnceLock<bool> = OnceLock::new();
+        *HAS_APPLE_TEAM_ID.get_or_init(|| unsafe { doraemon_has_apple_team_id() })
     }
     #[cfg(not(target_os = "macos"))]
     {
+        false
+    }
+}
+
+pub fn secret_storage_kind() -> &'static str {
+    if should_use_keychain() {
+        "keychain"
+    } else {
         "local"
     }
 }
 
-#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeychainLookup {
     Found(String),
@@ -903,31 +1119,58 @@ pub enum KeychainLookup {
     Error(i32),
 }
 
-#[cfg(target_os = "macos")]
+/// Checks whether a generic-password item exists in macOS Keychain using a
+/// metadata-only query (never decrypts payload and never triggers a prompt).
+pub fn keychain_exists(service: &str, account: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(svc) = std::ffi::CString::new(service) else {
+            return false;
+        };
+        let Ok(acct) = std::ffi::CString::new(account) else {
+            return false;
+        };
+        unsafe { doraemon_keychain_exists(svc.as_ptr(), acct.as_ptr()) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (service, account);
+        false
+    }
+}
+
 pub fn keychain_get_checked(service: &str, account: &str) -> KeychainLookup {
-    const ERR_SEC_PARAM: i32 = -50;
-    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
-    let Ok(svc) = std::ffi::CString::new(service) else {
-        return KeychainLookup::Error(ERR_SEC_PARAM);
-    };
-    let Ok(acct) = std::ffi::CString::new(account) else {
-        return KeychainLookup::Error(ERR_SEC_PARAM);
-    };
-    let mut status: i32 = 0;
-    unsafe {
-        let ptr = doraemon_keychain_get_status(svc.as_ptr(), acct.as_ptr(), &mut status);
-        if !ptr.is_null() {
-            let s = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
-            doraemon_sel_free_str(ptr);
-            if status == 0 {
-                return KeychainLookup::Found(s);
+    #[cfg(target_os = "macos")]
+    {
+        const ERR_SEC_PARAM: i32 = -50;
+        const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+        let Ok(svc) = std::ffi::CString::new(service) else {
+            return KeychainLookup::Error(ERR_SEC_PARAM);
+        };
+        let Ok(acct) = std::ffi::CString::new(account) else {
+            return KeychainLookup::Error(ERR_SEC_PARAM);
+        };
+        let mut status: i32 = 0;
+        unsafe {
+            let ptr = doraemon_keychain_get_status(svc.as_ptr(), acct.as_ptr(), &mut status);
+            if !ptr.is_null() {
+                let s = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+                doraemon_sel_free_str(ptr);
+                if status == 0 {
+                    return KeychainLookup::Found(s);
+                }
             }
         }
+        if status == ERR_SEC_ITEM_NOT_FOUND {
+            KeychainLookup::NotFound
+        } else {
+            KeychainLookup::Error(status)
+        }
     }
-    if status == ERR_SEC_ITEM_NOT_FOUND {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (service, account);
         KeychainLookup::NotFound
-    } else {
-        KeychainLookup::Error(status)
     }
 }
 
@@ -1012,8 +1255,42 @@ pub fn keychain_delete(service: &str, account: &str) -> bool {
     }
 }
 
+fn secret_exists_cache() -> &'static RwLock<HashMap<String, bool>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn set_secret_exists_cached(service: &str, account: &str, exists: bool) {
+    if let Ok(mut map) = secret_exists_cache().write() {
+        map.insert(format!("{service}\0{account}"), exists);
+    }
+}
+
+/// Checks whether a secret exists using an in-memory boolean cache (never stores plaintext secrets),
+/// avoiding synchronous macOS Keychain IPC on hot UI/status paths.
+pub fn secret_exists_with_db(
+    db: &Database,
+    db_key: &str,
+    service: &str,
+    account: &str,
+) -> bool {
+    let cache_key = format!("{service}\0{account}");
+    if let Ok(map) = secret_exists_cache().read() {
+        if let Some(&exists) = map.get(&cache_key) {
+            return exists;
+        }
+    }
+    let exists = db_secret_get(db, db_key, service, account)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    set_secret_exists_cached(service, account, exists);
+    exists
+}
+
+const KEYCHAIN_MIGRATED_PREFIX: &str = "keychain_migrated::";
+
 fn db_secret_read_row(db: &Database, db_key: &str) -> Option<String> {
-    let conn = db.conn.lock().ok()?;
+    let conn = db.read_conn().ok()?;
     conn.query_row(
         "SELECT value FROM settings WHERE key = ?1",
         params![db_key],
@@ -1024,6 +1301,16 @@ fn db_secret_read_row(db: &Database, db_key: &str) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
+fn db_secret_write_row(db: &Database, db_key: &str, value: &str) -> Result<(), String> {
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+        params![db_key, value],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn db_secret_delete_row(db: &Database, db_key: &str) -> Result<(), String> {
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM settings WHERE key = ?1", params![db_key])
@@ -1031,30 +1318,188 @@ fn db_secret_delete_row(db: &Database, db_key: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn db_secret_get(db: &Database, db_key: &str, service: &str, account: &str) -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(val) = keychain_get(service, account)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            return Some(val);
+fn db_is_keychain_migrated(db: &Database, db_key: &str) -> bool {
+    let marker = format!("{KEYCHAIN_MIGRATED_PREFIX}{db_key}");
+    let Ok(conn) = db.read_conn() else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![marker],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .as_deref()
+    == Some("1")
+}
+
+fn db_mark_keychain_migrated(db: &Database, db_key: &str) {
+    let marker = format!("{KEYCHAIN_MIGRATED_PREFIX}{db_key}");
+    if let Ok(conn) = db.conn.lock() {
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, '1')",
+            params![marker],
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn db_secret_get_with<E, G, S>(
+    db: &Database,
+    db_key: &str,
+    service: &str,
+    account: &str,
+    use_keychain: bool,
+    try_legacy_keychain: bool,
+    kc_exists: E,
+    kc_get: G,
+    kc_set: S,
+) -> Option<String>
+where
+    E: Fn() -> bool,
+    G: Fn() -> KeychainLookup,
+    S: Fn(&str) -> bool,
+{
+    if use_keychain {
+        if let KeychainLookup::Found(raw) = kc_get() {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() {
+                set_secret_exists_cached(service, account, true);
+                return Some(trimmed);
+            }
         }
-        // If a database migrated from Windows/Linux contains a leftover local secret row, read & promote it.
+        // If a database migrated from Windows/Linux or a self-signed build contains a local secret row, promote it.
         if let Some(legacy) = db_secret_read_row(db, db_key) {
-            if keychain_set(service, account, &legacy) {
+            if kc_set(&legacy) {
                 let _ = db_secret_delete_row(db, db_key);
             }
+            set_secret_exists_cached(service, account, true);
             return Some(legacy);
         }
-        None
+        set_secret_exists_cached(service, account, false);
+        return None;
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        // shortcut: non-macOS builds store API secrets in isolated SQLite `settings` rows excluded from `app_settings` JSON and backup exports; upgrade to `keyring` crate when adding OS vault encryption on Windows/Linux.
-        let _ = (service, account);
-        db_secret_read_row(db, db_key)
+
+    // Local mode (non-macOS or self-signed/ad-hoc macOS without Apple TeamIdentifier):
+    // secrets live in isolated `settings` rows inside the `0600` SQLite DB (excluded from `app_settings` JSON and backups).
+    if let Some(val) = db_secret_read_row(db, db_key) {
+        set_secret_exists_cached(service, account, true);
+        return Some(val);
     }
+
+    // One-time rescue migration from legacy macOS Keychain items created before self-signed builds switched to local storage.
+    if try_legacy_keychain && !db_is_keychain_migrated(db, db_key) {
+        if !kc_exists() {
+            db_mark_keychain_migrated(db, db_key);
+        } else {
+            match kc_get() {
+                KeychainLookup::Found(raw) => {
+                    let trimmed = raw.trim().to_string();
+                    if trimmed.is_empty() {
+                        db_mark_keychain_migrated(db, db_key);
+                    } else {
+                        if db_secret_write_row(db, db_key, &trimmed).is_ok() {
+                            db_mark_keychain_migrated(db, db_key);
+                        }
+                        set_secret_exists_cached(service, account, true);
+                        return Some(trimmed);
+                    }
+                }
+                KeychainLookup::NotFound => {
+                    db_mark_keychain_migrated(db, db_key);
+                }
+                KeychainLookup::Error(_) => {
+                    // User denied or Keychain locked: stay quiet for the rest of this session without corrupting state.
+                }
+            }
+        }
+    }
+
+    set_secret_exists_cached(service, account, false);
+    None
+}
+
+fn db_secret_set_with<S, D>(
+    db: &Database,
+    db_key: &str,
+    service: &str,
+    account: &str,
+    secret: &str,
+    use_keychain: bool,
+    kc_set: S,
+    kc_delete: D,
+) -> Result<String, String>
+where
+    S: Fn(&str) -> bool,
+    D: Fn() -> bool,
+{
+    let storage = if use_keychain { "keychain" } else { "local" };
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        db_secret_delete_with(db, db_key, service, account, use_keychain, kc_delete)?;
+        return Ok(storage.to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("API Key 包含无效空字符".to_string());
+    }
+    if use_keychain {
+        if !kc_set(trimmed) {
+            return Err("写入 macOS 钥匙串失败，请检查系统钥匙串访问权限".to_string());
+        }
+        let _ = db_secret_delete_row(db, db_key);
+        set_secret_exists_cached(service, account, true);
+        Ok(storage.to_string())
+    } else {
+        db_secret_write_row(db, db_key, trimmed)?;
+        db_mark_keychain_migrated(db, db_key);
+        set_secret_exists_cached(service, account, true);
+        Ok(storage.to_string())
+    }
+}
+
+fn db_secret_delete_with<D>(
+    db: &Database,
+    db_key: &str,
+    service: &str,
+    account: &str,
+    use_keychain: bool,
+    kc_delete: D,
+) -> Result<(), String>
+where
+    D: Fn() -> bool,
+{
+    if use_keychain {
+        if !kc_delete() {
+            return Err("从 macOS 钥匙串删除密钥失败，请检查系统钥匙串访问权限".to_string());
+        }
+        let _ = db_secret_delete_row(db, db_key);
+        set_secret_exists_cached(service, account, false);
+        Ok(())
+    } else {
+        let res = db_secret_delete_row(db, db_key);
+        if res.is_ok() {
+            // Mark migrated so a stale legacy Keychain item is never resurrected after deletion,
+            // while avoiding `SecItemDelete` (which could itself trigger a XARA prompt).
+            db_mark_keychain_migrated(db, db_key);
+            set_secret_exists_cached(service, account, false);
+        }
+        res
+    }
+}
+
+fn db_secret_get(db: &Database, db_key: &str, service: &str, account: &str) -> Option<String> {
+    let use_keychain = should_use_keychain();
+    db_secret_get_with(
+        db,
+        db_key,
+        service,
+        account,
+        use_keychain,
+        cfg!(target_os = "macos"),
+        || keychain_exists(service, account),
+        || keychain_get_checked(service, account),
+        |secret| keychain_set(service, account, secret),
+    )
 }
 
 fn db_secret_set(
@@ -1064,34 +1509,17 @@ fn db_secret_set(
     account: &str,
     secret: &str,
 ) -> Result<String, String> {
-    let trimmed = secret.trim();
-    if trimmed.is_empty() {
-        db_secret_delete(db, db_key, service, account)?;
-        return Ok(secret_storage_kind().to_string());
-    }
-    if trimmed.contains('\0') {
-        return Err("API Key 包含无效空字符".to_string());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if !keychain_set(service, account, trimmed) {
-            return Err("写入 macOS 钥匙串失败，请检查系统钥匙串访问权限".to_string());
-        }
-        let _ = db_secret_delete_row(db, db_key);
-        Ok(secret_storage_kind().to_string())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        // shortcut: non-macOS builds persist secrets in isolated SQLite `settings` rows rather than an OS keyring.
-        let _ = (service, account);
-        let conn = db.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-            params![db_key, trimmed],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(secret_storage_kind().to_string())
-    }
+    let use_keychain = should_use_keychain();
+    db_secret_set_with(
+        db,
+        db_key,
+        service,
+        account,
+        secret,
+        use_keychain,
+        |val| keychain_set(service, account, val),
+        || keychain_delete(service, account),
+    )
 }
 
 fn db_secret_delete(
@@ -1100,19 +1528,10 @@ fn db_secret_delete(
     service: &str,
     account: &str,
 ) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        if !keychain_delete(service, account) {
-            return Err("从 macOS 钥匙串删除密钥失败，请检查系统钥匙串访问权限".to_string());
-        }
-        let _ = db_secret_delete_row(db, db_key);
-        Ok(())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (service, account);
-        db_secret_delete_row(db, db_key)
-    }
+    let use_keychain = should_use_keychain();
+    db_secret_delete_with(db, db_key, service, account, use_keychain, || {
+        keychain_delete(service, account)
+    })
 }
 
 pub fn secret_get_with_db(
@@ -1379,5 +1798,209 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_secret_skips_keychain_when_absent_and_persists_in_sqlite() {
+        use std::cell::Cell;
+
+        let dir = std::env::temp_dir().join(format!("doraemon-db-sec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db = Database::open(dir.clone()).expect("open db");
+        let slot = format!("test_api_key_{}", uuid::Uuid::new_v4());
+
+        let exists_calls = Cell::new(0usize);
+        let get_calls = Cell::new(0usize);
+
+        // First lookup checks metadata-only `kc_exists` once, marks migrated, never calls `kc_get`.
+        let first = db_secret_get_with(
+            &db,
+            &slot,
+            KEYCHAIN_SERVICE,
+            &slot,
+            false,
+            true,
+            || {
+                exists_calls.set(exists_calls.get() + 1);
+                false
+            },
+            || {
+                get_calls.set(get_calls.get() + 1);
+                panic!("kc_get must not be called when metadata says item does not exist");
+            },
+            |_| panic!("kc_set must not be called in local mode"),
+        );
+        assert_eq!(first, None);
+        assert_eq!(exists_calls.get(), 1);
+        assert_eq!(get_calls.get(), 0);
+
+        // Second lookup skips even `kc_exists` thanks to the persisted migration marker.
+        let second = db_secret_get_with(
+            &db,
+            &slot,
+            KEYCHAIN_SERVICE,
+            &slot,
+            false,
+            true,
+            || panic!("kc_exists must not be called after slot is marked migrated"),
+            || panic!("kc_get must not be called"),
+            |_| panic!("kc_set must not be called"),
+        );
+        assert_eq!(second, None);
+
+        // Saving stores locally in SQLite and never touches Keychain.
+        let storage = db_secret_set_with(
+            &db,
+            &slot,
+            KEYCHAIN_SERVICE,
+            &slot,
+            "sk-local-1234",
+            false,
+            |_| panic!("kc_set must not be called in local mode"),
+            || panic!("kc_delete must not be called in local mode"),
+        )
+        .expect("save local secret");
+        assert_eq!(storage, "local");
+
+        let loaded = db_secret_get_with(
+            &db,
+            &slot,
+            KEYCHAIN_SERVICE,
+            &slot,
+            false,
+            true,
+            || panic!("kc_exists must not be called when local row exists"),
+            || panic!("kc_get must not be called when local row exists"),
+            |_| panic!("kc_set must not be called"),
+        );
+        assert_eq!(loaded.as_deref(), Some("sk-local-1234"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_secret_migrates_legacy_keychain_once_and_never_resurrects_after_delete() {
+        use std::cell::Cell;
+
+        let dir = std::env::temp_dir().join(format!("doraemon-db-mig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db = Database::open(dir.clone()).expect("open db");
+        let slot = format!("test_mig_key_{}", uuid::Uuid::new_v4());
+
+        let kc_reads = Cell::new(0usize);
+        let rescued = db_secret_get_with(
+            &db,
+            &slot,
+            KEYCHAIN_SERVICE,
+            &slot,
+            false,
+            true,
+            || true,
+            || {
+                kc_reads.set(kc_reads.get() + 1);
+                KeychainLookup::Found("sk-legacy-from-kc".to_string())
+            },
+            |_| panic!("kc_set must not be called in local mode"),
+        );
+        assert_eq!(rescued.as_deref(), Some("sk-legacy-from-kc"));
+        assert_eq!(kc_reads.get(), 1);
+
+        // Subsequent reads serve directly from SQLite and never touch Keychain again.
+        let cached_local = db_secret_get_with(
+            &db,
+            &slot,
+            KEYCHAIN_SERVICE,
+            &slot,
+            false,
+            true,
+            || panic!("must not query keychain after migration"),
+            || panic!("must not read keychain after migration"),
+            |_| panic!("kc_set must not be called"),
+        );
+        assert_eq!(cached_local.as_deref(), Some("sk-legacy-from-kc"));
+
+        // Deleting in local mode neither calls `SecItemDelete` nor resurrects the stale Keychain item.
+        db_secret_delete_with(&db, &slot, KEYCHAIN_SERVICE, &slot, false, || {
+            panic!("kc_delete must not be called in local mode");
+        })
+        .expect("delete local secret");
+
+        let after_delete = db_secret_get_with(
+            &db,
+            &slot,
+            KEYCHAIN_SERVICE,
+            &slot,
+            false,
+            true,
+            || panic!("must not re-probe legacy keychain after delete"),
+            || panic!("must not resurrect stale keychain item"),
+            |_| panic!("kc_set must not be called"),
+        );
+        assert_eq!(after_delete, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_secret_denied_legacy_keychain_fails_cleanly_and_new_save_supersedes() {
+        let dir = std::env::temp_dir().join(format!("doraemon-db-deny-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db = Database::open(dir.clone()).expect("open db");
+        let slot = format!("test_deny_key_{}", uuid::Uuid::new_v4());
+
+        // Denied Keychain read returns None without writing a corrupt row or marking migrated.
+        let denied = db_secret_get_with(
+            &db,
+            &slot,
+            KEYCHAIN_SERVICE,
+            &slot,
+            false,
+            true,
+            || true,
+            || KeychainLookup::Error(-128),
+            |_| panic!("kc_set must not be called"),
+        );
+        assert_eq!(denied, None);
+        assert!(!db_is_keychain_migrated(&db, &slot));
+
+        // Saving a fresh key locally marks the slot migrated so legacy Keychain is never touched again.
+        db_secret_set_with(
+            &db,
+            &slot,
+            KEYCHAIN_SERVICE,
+            &slot,
+            "sk-fresh-key",
+            false,
+            |_| panic!("kc_set must not be called"),
+            || panic!("kc_delete must not be called"),
+        )
+        .expect("save fresh key");
+        assert!(db_is_keychain_migrated(&db, &slot));
+
+        let loaded = db_secret_get_with(
+            &db,
+            &slot,
+            KEYCHAIN_SERVICE,
+            &slot,
+            false,
+            true,
+            || panic!("must not query keychain once replaced locally"),
+            || panic!("must not read keychain once replaced locally"),
+            |_| panic!("kc_set must not be called"),
+        );
+        assert_eq!(loaded.as_deref(), Some("sk-fresh-key"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unsigned_test_binary_disables_keychain_and_metadata_probe_is_non_interactive() {
+        assert!(!should_use_keychain());
+        assert_eq!(secret_storage_kind(), "local");
+        assert!(!keychain_exists(
+            KEYCHAIN_SERVICE,
+            "__doraemon_nonexistent_metadata_probe_key__"
+        ));
     }
 }

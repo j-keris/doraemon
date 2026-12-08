@@ -116,10 +116,11 @@ struct ClientGuard {
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
-        let prev = self.runtime.connected_clients.load(Ordering::SeqCst);
-        if prev > 0 {
-            self.runtime.connected_clients.fetch_sub(1, Ordering::SeqCst);
-        }
+        let _ = self.runtime.connected_clients.fetch_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |v| Some(v.saturating_sub(1)),
+        );
     }
 }
 
@@ -389,17 +390,40 @@ async fn handle_health(AxumState(ctx): AxumState<BridgeCtx>, headers: HeaderMap)
         return attach_cors((StatusCode::UNAUTHORIZED, "Invalid token").into_response(), origin);
     }
 
-    let settings = state.db.load_settings();
-    let ai_ok = resolve_ai_runtime_config(&state).is_ok();
+    let app_for_blocking = ctx.app.clone();
+    let (port, connected_clients, model, ai_ok, cache_entries) =
+        match tokio::task::spawn_blocking(move || {
+            let state = app_for_blocking.state::<AppState>();
+            let settings = state.db.load_settings();
+            let ai_ok = resolve_ai_runtime_config(&state).is_ok();
+            let cache_entries = state.db.count_translation_cache();
+            (
+                state.translate_bridge.port.load(Ordering::SeqCst),
+                state.translate_bridge.connected_clients.load(Ordering::SeqCst),
+                settings.ai.model,
+                ai_ok,
+                cache_entries,
+            )
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => {
+                return attach_cors(
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response(),
+                    origin,
+                );
+            }
+        };
     let payload = serde_json::json!({
         "ok": true,
         "app": "doraemon",
         "version": env!("CARGO_PKG_VERSION"),
-        "port": state.translate_bridge.port.load(Ordering::SeqCst),
+        "port": port,
         "aiConfigured": ai_ok,
-        "model": settings.ai.model,
-        "cacheEntries": state.db.count_translation_cache(),
-        "connectedClients": state.translate_bridge.connected_clients.load(Ordering::SeqCst),
+        "model": model,
+        "cacheEntries": cache_entries,
+        "connectedClients": connected_clients,
     });
     attach_cors(Json(payload).into_response(), origin)
 }
@@ -724,22 +748,39 @@ async fn handle_translate_batch(
     let app_clone = ctx.app.clone();
 
     tokio::spawn(async move {
-        let state = app_clone.state::<AppState>();
-        let (base_url, model, api_key) = match resolve_ai_runtime_config(&state) {
-            Ok(cfg) => cfg,
-            Err(err) => {
+        let app_for_cfg = app_clone.clone();
+        let target_for_lookup = effective_target.clone();
+        let texts_for_lookup = texts;
+        let pre_res = tokio::task::spawn_blocking(move || {
+            let state = app_for_cfg.state::<AppState>();
+            let (base_url, model, api_key) = resolve_ai_runtime_config(&state)?;
+            let model_key = format!("ai|{base_url}|{model}");
+            let cached_map = state.db.lookup_translation_cache(
+                &target_for_lookup,
+                &model_key,
+                &texts_for_lookup,
+            );
+            Ok::<_, String>((base_url, model, api_key, model_key, cached_map))
+        })
+        .await;
+
+        let (base_url, model, api_key, model_key, cached_map) = match pre_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
                 let _ = tx
                     .send(Ok(sse_data_frame(&serde_json::json!({ "error": err }))))
                     .await;
                 return;
             }
+            Err(e) => {
+                let _ = tx
+                    .send(Ok(sse_data_frame(
+                        &serde_json::json!({ "error": format!("初始化翻译任务失败: {e}") }),
+                    )))
+                    .await;
+                return;
+            }
         };
-        let model_key = format!("ai|{base_url}|{model}");
-
-        // Phase 1: Instant SQLite cache lookup (< 2ms).
-        let cached_map = state
-            .db
-            .lookup_translation_cache(&effective_target, &model_key, &texts);
         let mut cached_count: usize = 0;
         let mut misses: Vec<TranslateBatchItem> = Vec::new();
         for item in &items {
@@ -811,23 +852,7 @@ async fn handle_translate_batch(
             .collect::<Vec<_>>()
             .join("\n");
 
-        let client = match reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("Doraemon/0.1")
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = tx
-                    .send(Ok(sse_data_frame(
-                        &serde_json::json!({ "error": format!("初始化请求失败: {e}") }),
-                    )))
-                    .await;
-                return;
-            }
-        };
+        let client = crate::http::shared_http_client();
 
         let endpoint = format!("{base_url}/chat/completions");
         let mut body = serde_json::json!({
@@ -846,6 +871,8 @@ async fn handle_translate_batch(
 
         let mut http_req = client
             .post(&endpoint)
+            .timeout(Duration::from_secs(60))
+            .header("User-Agent", "Doraemon/0.1")
             .header("Accept", "text/event-stream, application/json")
             .json(&body);
         if !api_key.is_empty() {
@@ -866,7 +893,9 @@ async fn handle_translate_batch(
 
         let status = resp.status();
         if !status.is_success() {
-            let err_body = resp.text().await.unwrap_or_default();
+            let err_body = crate::http::read_response_text_capped(resp, 512 * 1024)
+                .await
+                .unwrap_or_default();
             let msg = extract_api_error_message(status, &err_body);
             let _ = tx
                 .send(Ok(sse_data_frame(&serde_json::json!({ "error": msg }))))
@@ -890,7 +919,9 @@ async fn handle_translate_batch(
         let mut translated_count: usize = 0;
 
         if content_type.contains("application/json") && !content_type.contains("event-stream") {
-            let body_text = resp.text().await.unwrap_or_default();
+            let body_text = crate::http::read_response_text_capped(resp, 4 * 1024 * 1024)
+                .await
+                .unwrap_or_default();
             if let Ok(json) = serde_json::from_str::<Value>(&body_text) {
                 if let Some(content) = json
                     .pointer("/choices/0/message/content")
@@ -1015,9 +1046,17 @@ async fn handle_translate_batch(
         }
 
         if !new_cache_rows.is_empty() {
-            let _ = state
-                .db
-                .upsert_translation_cache(&effective_target, &model_key, &new_cache_rows);
+            let db_for_save = app_clone.state::<AppState>().db.clone();
+            let target_for_save = effective_target.clone();
+            let model_for_save = model_key.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = db_for_save.upsert_translation_cache(
+                    &target_for_save,
+                    &model_for_save,
+                    &new_cache_rows,
+                );
+            })
+            .await;
         }
 
         let _ = tx
@@ -1078,23 +1117,28 @@ pub fn init_translate_bridge(app: AppHandle) {
         runtime.port.store(actual_port, Ordering::SeqCst);
         runtime.running.store(true, Ordering::SeqCst);
 
-        // Keep previously exported extension directory (custom + legacy) in sync on every launch.
-        let saved_ext_dir = app_clone
-            .state::<AppState>()
-            .db
-            .get_translate_extension_dir()
-            .map(PathBuf::from);
-        if let Some(ref custom_dir) = saved_ext_dir {
-            if custom_dir.join("manifest.json").exists() {
-                let _ = export_chrome_extension_to_dir(custom_dir, actual_port, &token);
+        // Keep previously exported extension directory (custom + legacy) in sync off the async worker.
+        let sync_app = app_clone.clone();
+        let sync_data_dir = data_dir.clone();
+        let sync_token = token.clone();
+        tokio::task::spawn_blocking(move || {
+            let saved_ext_dir = sync_app
+                .state::<AppState>()
+                .db
+                .get_translate_extension_dir()
+                .map(PathBuf::from);
+            if let Some(ref custom_dir) = saved_ext_dir {
+                if custom_dir.join("manifest.json").exists() {
+                    let _ = export_chrome_extension_to_dir(custom_dir, actual_port, &sync_token);
+                }
             }
-        }
-        let legacy_dir = extension_export_dir(&data_dir);
-        if legacy_dir.join("manifest.json").exists()
-            && saved_ext_dir.as_deref() != Some(legacy_dir.as_path())
-        {
-            let _ = export_chrome_extension_to_dir(&legacy_dir, actual_port, &token);
-        }
+            let legacy_dir = extension_export_dir(&sync_data_dir);
+            if legacy_dir.join("manifest.json").exists()
+                && saved_ext_dir.as_deref() != Some(legacy_dir.as_path())
+            {
+                let _ = export_chrome_extension_to_dir(&legacy_dir, actual_port, &sync_token);
+            }
+        });
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         if let Ok(mut g) = runtime.shutdown_tx.lock() {
@@ -1122,83 +1166,89 @@ pub fn init_translate_bridge(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn get_translate_bridge_status(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> TranslateBridgeStatus {
-    let port = state.translate_bridge.port.load(Ordering::SeqCst);
-    let token = state.translate_bridge.current_token();
-    let dl_dir = app.path().download_dir().ok();
-    let dir = resolve_active_extension_dir(&state.db, dl_dir.as_deref());
-    let exported = dir.join("manifest.json").exists();
-    let settings = state.db.load_settings();
-    let ai_configured = resolve_ai_runtime_config(&state).is_ok();
-    let last_browser = state
-        .translate_bridge
-        .last_client_browser
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-
-    TranslateBridgeStatus {
-        running: state.translate_bridge.running.load(Ordering::SeqCst),
-        port,
-        token,
-        connected_clients: state
+pub async fn get_translate_bridge_status(app: AppHandle) -> Result<TranslateBridgeStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let port = state.translate_bridge.port.load(Ordering::SeqCst);
+        let token = state.translate_bridge.current_token();
+        let dl_dir = app.path().download_dir().ok();
+        let dir = resolve_active_extension_dir(&state.db, dl_dir.as_deref());
+        let exported = dir.join("manifest.json").exists();
+        let settings = state.db.load_settings();
+        let ai_configured = resolve_ai_runtime_config(&state).is_ok();
+        let last_browser = state
             .translate_bridge
-            .connected_clients
-            .load(Ordering::SeqCst),
-        last_browser,
-        extension_dir: dir.to_string_lossy().to_string(),
-        extension_exported: exported,
-        default_download_dir: dl_dir
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default(),
-        cache_entries: state.db.count_translation_cache(),
-        ai_configured,
-        model: settings.ai.model,
-    }
+            .last_client_browser
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        TranslateBridgeStatus {
+            running: state.translate_bridge.running.load(Ordering::SeqCst),
+            port,
+            token,
+            connected_clients: state
+                .translate_bridge
+                .connected_clients
+                .load(Ordering::SeqCst),
+            last_browser,
+            extension_dir: dir.to_string_lossy().to_string(),
+            extension_exported: exported,
+            default_download_dir: dl_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            cache_entries: state.db.count_translation_cache(),
+            ai_configured,
+            model: settings.ai.model,
+        }
+    })
+    .await
+    .map_err(|e| format!("读取翻译桥接状态失败: {e}"))
 }
 
 #[tauri::command]
-pub fn export_chrome_extension(
+pub async fn export_chrome_extension(
     app: AppHandle,
-    state: State<'_, AppState>,
     target_dir: Option<String>,
     reveal: Option<bool>,
 ) -> Result<String, String> {
-    let port = state.translate_bridge.port.load(Ordering::SeqCst);
-    let token = {
-        let cur = state.translate_bridge.current_token();
-        if cur.is_empty() {
-            let created = state.db.get_or_create_translate_bridge_token()?;
-            if let Ok(mut g) = state.translate_bridge.token.lock() {
-                *g = created.clone();
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let port = state.translate_bridge.port.load(Ordering::SeqCst);
+        let token = {
+            let cur = state.translate_bridge.current_token();
+            if cur.is_empty() {
+                let created = state.db.get_or_create_translate_bridge_token()?;
+                if let Ok(mut g) = state.translate_bridge.token.lock() {
+                    *g = created.clone();
+                }
+                created
+            } else {
+                cur
             }
-            created
-        } else {
-            cur
+        };
+
+        let target = match target_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(custom) => resolve_extension_target_dir(Path::new(custom))?,
+            None => {
+                let dl_dir = app.path().download_dir().ok();
+                resolve_active_extension_dir(&state.db, dl_dir.as_deref())
+            }
+        };
+
+        let dir = export_chrome_extension_to_dir(&target, port, &token)?;
+        let path_str = dir.to_string_lossy().to_string();
+        let _ = state.db.set_translate_extension_dir(&path_str);
+
+        if reveal.unwrap_or(true) {
+            reveal_directory(&dir);
         }
-    };
 
-    let target = match target_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(custom) => resolve_extension_target_dir(Path::new(custom))?,
-        None => {
-            let dl_dir = app.path().download_dir().ok();
-            resolve_active_extension_dir(&state.db, dl_dir.as_deref())
-        }
-    };
-
-    let dir = export_chrome_extension_to_dir(&target, port, &token)?;
-    let path_str = dir.to_string_lossy().to_string();
-    let _ = state.db.set_translate_extension_dir(&path_str);
-
-    if reveal.unwrap_or(true) {
-        reveal_directory(&dir);
-    }
-
-    Ok(path_str)
+        Ok(path_str)
+    })
+    .await
+    .map_err(|e| format!("导出扩展失败: {e}"))?
 }
 
 fn current_cache_model_key(state: &AppState) -> String {
@@ -1209,32 +1259,45 @@ fn current_cache_model_key(state: &AppState) -> String {
 }
 
 #[tauri::command]
-pub fn lookup_translation_cache(
-    state: State<'_, AppState>,
+pub async fn lookup_translation_cache(
+    app: AppHandle,
     target_lang: String,
     sources: Vec<String>,
-) -> HashMap<String, String> {
-    let model_key = current_cache_model_key(&state);
-    state
-        .db
-        .lookup_translation_cache(target_lang.trim(), &model_key, &sources)
+) -> Result<HashMap<String, String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let model_key = current_cache_model_key(&state);
+        state
+            .db
+            .lookup_translation_cache(target_lang.trim(), &model_key, &sources)
+    })
+    .await
+    .map_err(|e| format!("查询翻译缓存失败: {e}"))
 }
 
 #[tauri::command]
-pub fn save_translation_cache(
-    state: State<'_, AppState>,
+pub async fn save_translation_cache(
+    app: AppHandle,
     target_lang: String,
     entries: Vec<(String, String)>,
 ) -> Result<(), String> {
-    let model_key = current_cache_model_key(&state);
-    state
-        .db
-        .upsert_translation_cache(target_lang.trim(), &model_key, &entries)
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let model_key = current_cache_model_key(&state);
+        state
+            .db
+            .upsert_translation_cache(target_lang.trim(), &model_key, &entries)
+    })
+    .await
+    .map_err(|e| format!("保存翻译缓存失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn clear_translation_cache(state: State<'_, AppState>) -> Result<(), String> {
-    state.db.clear_translation_cache()
+pub async fn clear_translation_cache(state: State<'_, AppState>) -> Result<(), String> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || db.clear_translation_cache())
+        .await
+        .map_err(|e| format!("清空翻译缓存失败: {e}"))?
 }
 
 #[cfg(test)]

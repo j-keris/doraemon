@@ -194,21 +194,42 @@ export default function CalculatorTool() {
   const quickInputRef = useRef<HTMLInputElement | null>(null);
   const padRef = useRef<HTMLTextAreaElement | null>(null);
   const resultsScrollRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const latestScratchpadRef = useRef(scratchpad);
+  latestScratchpadRef.current = scratchpad;
 
   useEffect(() => {
-    try {
-      localStorage.setItem(SCRATCHPAD_KEY, scratchpad);
-    } catch {
-      // ignore storage quota
-    }
+    const id = window.setTimeout(() => {
+      try {
+        localStorage.setItem(SCRATCHPAD_KEY, scratchpad);
+      } catch {
+        // ignore storage quota
+      }
+    }, 300);
+    return () => window.clearTimeout(id);
   }, [scratchpad]);
 
+  // Flush latest scratchpad and clean up copy timer on unmount
   useEffect(() => {
-    try {
-      localStorage.setItem(HISTORY_KEY, JSON.stringify(history.slice(0, 40)));
-    } catch {
-      // ignore storage quota
-    }
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      try {
+        localStorage.setItem(SCRATCHPAD_KEY, latestScratchpadRef.current);
+      } catch {
+        // ignore storage quota
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      try {
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(history.slice(0, 40)));
+      } catch {
+        // ignore storage quota
+      }
+    }, 300);
+    return () => window.clearTimeout(id);
   }, [history]);
 
   useEffect(() => {
@@ -279,7 +300,11 @@ export default function CalculatorTool() {
     try {
       await copyText(text);
       setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1200);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedKey((cur) => (cur === key ? null : cur));
+      }, 1200);
     } catch (e) {
       toast(`复制失败: ${String(e)}`, "error");
     }
@@ -437,7 +462,7 @@ export default function CalculatorTool() {
                     type="button"
                     onClick={() => commitQuickToHistory()}
                     title="点击复制结果并保存到历史"
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1 font-mono text-[14px] font-semibold text-[var(--accent-text)] transition hover:bg-[var(--accent)]/18"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3.5 py-1 font-mono text-[14px] font-semibold text-[var(--accent-text)] transition hover:bg-[var(--accent)]/18"
                   >
                     <span>
                       = {quickResult.formatted}
@@ -476,7 +501,7 @@ export default function CalculatorTool() {
                   type="button"
                   onClick={() => void handleCopyValue(item.val.replaceAll("_", ""), item.label)}
                   title={`点击复制 ${item.label}`}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-1 font-mono text-[11.5px] text-[var(--text-primary)] [box-shadow:var(--btn-secondary-shadow)] transition hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
                 >
                   <span className="text-[10px] font-semibold text-[var(--text-muted)]">
                     {item.label}
@@ -505,7 +530,7 @@ export default function CalculatorTool() {
                   key={tpl.label}
                   type="button"
                   onClick={() => setScratchpad(tpl.content)}
-                  className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   {tpl.label}
                 </button>
@@ -560,7 +585,7 @@ export default function CalculatorTool() {
                             ? `变量 ${row.result.assignedVar} = ${display}（点击复制）`
                             : `点击复制 ${display}`
                         }
-                        className="inline-flex max-w-full cursor-pointer items-center gap-1 truncate rounded-md px-1.5 py-0.5 text-right font-semibold text-emerald-600 transition hover:bg-emerald-500/12 dark:text-emerald-400"
+                        className="inline-flex max-w-full cursor-pointer items-center gap-1 truncate rounded-full px-2 py-0.5 text-right font-semibold text-emerald-600 transition hover:bg-emerald-500/12 dark:text-emerald-400"
                       >
                         {row.result.assignedVar && (
                           <span className="text-[10.5px] font-normal text-[var(--text-muted)]">
@@ -594,7 +619,7 @@ export default function CalculatorTool() {
                 key={item.label}
                 type="button"
                 onClick={() => insertToken(item.insert)}
-                className="h-6 cursor-pointer rounded-md border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 font-mono text-[11px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.97]"
+                className="h-6 cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[11px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.97]"
               >
                 {item.label}
               </button>
@@ -613,7 +638,7 @@ export default function CalculatorTool() {
                     key={name}
                     type="button"
                     onClick={() => insertToken(name)}
-                    className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
+                    className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--bg-surface)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
                   >
                     {name}={formatCalcNumber(val)}
                   </button>
@@ -654,32 +679,34 @@ export default function CalculatorTool() {
             </Button>
           }
         >
-          <div className="grid gap-1.5">
-            {KEYPAD_ROWS.map((row, rIdx) => (
-              <div key={rIdx} className="grid grid-cols-6 gap-1.5">
-                {row.map((key) => {
-                  const toneStyle =
-                    key.tone === "eq"
-                      ? "bg-[var(--cta-bg)] text-[var(--cta-fg)] border-transparent [box-shadow:var(--cta-shadow)] hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)]"
-                      : key.tone === "op"
-                        ? "bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-border)] hover:bg-[var(--accent)]/18"
-                        : key.tone === "fn"
-                          ? "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-color)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                          : "bg-[var(--bg-surface)] text-[var(--text-primary)] border-[var(--border-color)] [box-shadow:var(--btn-secondary-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]";
-                  return (
-                    <button
-                      key={key.label}
-                      type="button"
-                      onClick={() => insertToken(key.insert)}
-                      className={`cursor-pointer rounded-lg border py-2 font-mono text-[12px] font-medium transition active:scale-[0.97] ${toneStyle}`}
-                    >
-                      {key.label}
-                    </button>
-                  );
-                })}
-              </div>
-            ))}
-          </div>
+          {keypadOpen && (
+            <div className="grid gap-1.5">
+              {KEYPAD_ROWS.map((row, rIdx) => (
+                <div key={rIdx} className="grid grid-cols-6 gap-1.5">
+                  {row.map((key) => {
+                    const toneStyle =
+                      key.tone === "eq"
+                        ? "bg-[var(--cta-bg)] text-[var(--cta-fg)] border-transparent [box-shadow:var(--cta-shadow)] hover:bg-[var(--cta-bg-hover)] active:bg-[var(--cta-bg-active)]"
+                        : key.tone === "op"
+                          ? "bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-border)] hover:bg-[var(--accent)]/18"
+                          : key.tone === "fn"
+                            ? "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-color)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                            : "bg-[var(--bg-surface)] text-[var(--text-primary)] border-[var(--border-color)] [box-shadow:var(--btn-secondary-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]";
+                    return (
+                      <button
+                        key={key.label}
+                        type="button"
+                        onClick={() => insertToken(key.insert)}
+                        className={`cursor-pointer rounded-full border py-2 font-mono text-[12px] font-medium transition active:scale-[0.97] ${toneStyle}`}
+                      >
+                        {key.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          )}
         </SideDrawer>
 
         {/* History Side Drawer */}
@@ -704,41 +731,42 @@ export default function CalculatorTool() {
             ) : undefined
           }
         >
-          {history.length === 0 ? (
-            <EmptyState
-              compact
-              icon={<History className="h-5 w-5" />}
-              title="暂无计算历史"
-              description="在顶部快速输入栏按回车即可记录计算历史"
-            />
-          ) : (
-            <div className="space-y-1.5">
-              {history.map((item) => {
-                const fullVal = item.unit ? `${item.formatted} ${item.unit}` : item.formatted;
-                return (
-                  <div
-                    key={item.id}
-                    onClick={() => {
-                      setQuickExpr(item.expr);
-                      setFocusTarget("quick");
-                      setHistoryOpen(false);
-                    }}
-                    className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[12px] transition hover:border-[var(--accent-border)] hover:bg-[var(--bg-surface)]"
-                  >
-                    <span className="truncate text-[var(--text-secondary)]">{item.expr}</span>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <span className="font-semibold text-[var(--text-primary)] tabular-nums">
-                        = {fullVal}
-                      </span>
-                      <span onClick={(e) => e.stopPropagation()}>
-                        <CopyButton text={fullVal} size="xs" />
-                      </span>
+          {historyOpen &&
+            (history.length === 0 ? (
+              <EmptyState
+                compact
+                icon={<History className="h-5 w-5" />}
+                title="暂无计算历史"
+                description="在顶部快速输入栏按回车即可记录计算历史"
+              />
+            ) : (
+              <div className="space-y-1.5">
+                {history.map((item) => {
+                  const fullVal = item.unit ? `${item.formatted} ${item.unit}` : item.formatted;
+                  return (
+                    <div
+                      key={item.id}
+                      onClick={() => {
+                        setQuickExpr(item.expr);
+                        setFocusTarget("quick");
+                        setHistoryOpen(false);
+                      }}
+                      className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[12px] transition hover:border-[var(--accent-border)] hover:bg-[var(--bg-surface)]"
+                    >
+                      <span className="truncate text-[var(--text-secondary)]">{item.expr}</span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className="font-semibold text-[var(--text-primary)] tabular-nums">
+                          = {fullVal}
+                        </span>
+                        <span onClick={(e) => e.stopPropagation()}>
+                          <CopyButton text={fullVal} size="xs" />
+                        </span>
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+                  );
+                })}
+              </div>
+            ))}
         </SideDrawer>
       </div>
     </ToolShell>

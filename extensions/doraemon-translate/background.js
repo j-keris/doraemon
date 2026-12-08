@@ -1,11 +1,24 @@
 const DEFAULT_PORT = 39427;
 const KEEPALIVE_ALARM = "doraemon-bridge-keepalive";
 const MENU_TRANSLATE_ZH = "doraemon-translate-zh-cn";
+const CONFIG_KEYS = ["port", "token", "targetLang", "displayMode", "autoSites"];
+const HEALTH_TIMEOUT_MS = 4000;
+const STREAM_IDLE_TIMEOUT_MS = 45000;
+const SSE_BACKOFF_STEPS_MS = [5000, 15000, 30000, 60000, 120000];
+const SSE_ALARM_MIN_INTERVAL_MS = 60000;
+
+let bundledConfigCache = null;
+let bundledConfigPromise = null;
+let storedConfigCache = null;
+let storedConfigPromise = null;
+let storedConfigVersion = 0;
 
 let sseController = null;
 let sseConnected = false;
+let sseGeneration = 0;
 let reconnectTimer = null;
-let reconnectDelayMs = 1500;
+let reconnectStepIndex = 0;
+let lastSseAttemptAt = 0;
 let lastHealth = null;
 const tabActiveState = new Map(); // tabId -> { active, targetLang, displayMode }
 
@@ -19,27 +32,81 @@ function detectBrowserName() {
 }
 
 async function readBundledBridgeConfig() {
-  try {
-    const url = chrome.runtime.getURL("bridge-config.json");
-    const res = await fetch(url);
-    if (!res.ok) return {};
-    const data = await res.json();
-    return data && typeof data === "object" ? data : {};
-  } catch {
-    return {};
+  if (bundledConfigCache !== null) return bundledConfigCache;
+  if (!bundledConfigPromise) {
+    bundledConfigPromise = (async () => {
+      try {
+        const url = chrome.runtime.getURL("bridge-config.json");
+        const res = await fetch(url);
+        if (!res.ok) return {};
+        const data = await res.json();
+        return data && typeof data === "object" ? data : {};
+      } catch {
+        return {};
+      }
+    })().then((cfg) => {
+      bundledConfigCache = cfg;
+      bundledConfigPromise = null;
+      return cfg;
+    });
   }
+  return bundledConfigPromise;
+}
+
+async function readStoredConfig() {
+  if (storedConfigCache !== null) return storedConfigCache;
+  if (!storedConfigPromise) {
+    const versionAtStart = storedConfigVersion;
+    storedConfigPromise = chrome.storage.local
+      .get(CONFIG_KEYS)
+      .then((data) => {
+        const snapshot = data && typeof data === "object" ? { ...data } : {};
+        if (storedConfigVersion === versionAtStart) {
+          storedConfigCache = snapshot;
+        }
+        storedConfigPromise = null;
+        return storedConfigCache !== null ? storedConfigCache : snapshot;
+      })
+      .catch(() => {
+        storedConfigPromise = null;
+        return {};
+      });
+  }
+  return storedConfigPromise;
+}
+
+if (chrome.storage && chrome.storage.onChanged) {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== "local") return;
+    let relevant = false;
+    for (const key of CONFIG_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(changes, key)) {
+        relevant = true;
+        break;
+      }
+    }
+    if (!relevant) return;
+    storedConfigVersion += 1;
+    if (storedConfigCache !== null) {
+      for (const key of CONFIG_KEYS) {
+        if (!Object.prototype.hasOwnProperty.call(changes, key)) continue;
+        const { newValue } = changes[key];
+        if (newValue === undefined) {
+          delete storedConfigCache[key];
+        } else {
+          storedConfigCache[key] = newValue;
+        }
+      }
+    } else {
+      storedConfigPromise = null;
+    }
+  });
 }
 
 async function getConfig() {
   const [bundled, stored] = await Promise.all([
     readBundledBridgeConfig(),
-    chrome.storage.local.get([
-      "port",
-      "token",
-      "targetLang",
-      "displayMode",
-      "autoSites",
-    ]),
+    readStoredConfig(),
   ]);
 
   const port = Number(stored.port || bundled.port || DEFAULT_PORT) || DEFAULT_PORT;
@@ -60,8 +127,11 @@ async function checkBridgeHealth() {
     lastHealth = { ok: false, error: "缺少本地连接 Token，请从 Doraemon 重新导出扩展目录" };
     return lastHealth;
   }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), HEALTH_TIMEOUT_MS);
   try {
     const res = await fetch(`${bridgeBaseUrl(cfg.port)}/api/health`, {
+      signal: ctrl.signal,
       headers: { "X-Doraemon-Token": cfg.token },
     });
     if (!res.ok) {
@@ -75,27 +145,50 @@ async function checkBridgeHealth() {
     const json = await res.json();
     lastHealth = { ...json, ok: true };
     return lastHealth;
-  } catch {
-    lastHealth = { ok: false, error: "未检测到运行中的 Doraemon 桌面应用" };
+  } catch (err) {
+    lastHealth = {
+      ok: false,
+      error:
+        err && err.name === "AbortError"
+          ? "连接 Doraemon 桌面应用超时"
+          : "未检测到运行中的 Doraemon 桌面应用",
+    };
     return lastHealth;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-function scheduleReconnect() {
-  if (reconnectTimer) return;
-  const wait = reconnectDelayMs;
-  reconnectDelayMs = Math.min(15000, Math.round(reconnectDelayMs * 1.5));
+function cancelReconnectTimer() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function scheduleReconnect(gen) {
+  if (gen !== sseGeneration) return;
+  if (reconnectTimer || sseController) return;
+  const wait = SSE_BACKOFF_STEPS_MS[Math.min(reconnectStepIndex, SSE_BACKOFF_STEPS_MS.length - 1)];
+  if (reconnectStepIndex < SSE_BACKOFF_STEPS_MS.length - 1) {
+    reconnectStepIndex += 1;
+  }
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
+    if (gen !== sseGeneration) return;
     void connectBridgeEvents();
   }, wait);
 }
 
 async function connectBridgeEvents() {
   if (sseController) return;
+  cancelReconnectTimer();
+  const gen = ++sseGeneration;
   const cfg = await getConfig();
+  if (gen !== sseGeneration || sseController) return;
   if (!cfg.token) return;
 
+  lastSseAttemptAt = Date.now();
   const ctrl = new AbortController();
   sseController = ctrl;
   const url = `${bridgeBaseUrl(cfg.port)}/api/events?token=${encodeURIComponent(cfg.token)}&browser=${encodeURIComponent(detectBrowserName())}`;
@@ -109,9 +202,13 @@ async function connectBridgeEvents() {
     if (!res.ok || !res.body) {
       throw new Error(`HTTP ${res.status}`);
     }
+    if (gen !== sseGeneration) {
+      ctrl.abort();
+      return;
+    }
 
     sseConnected = true;
-    reconnectDelayMs = 1500;
+    reconnectStepIndex = 0;
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
@@ -119,7 +216,7 @@ async function connectBridgeEvents() {
 
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done || gen !== sseGeneration) break;
       buf += decoder.decode(value, { stream: true });
       let nl = buf.indexOf("\n");
       while (nl >= 0) {
@@ -148,11 +245,13 @@ async function connectBridgeEvents() {
   } catch {
     // Disconnected or Doraemon closed; reconnect on backoff
   } finally {
-    sseConnected = false;
     if (sseController === ctrl) {
       sseController = null;
     }
-    scheduleReconnect();
+    if (gen === sseGeneration) {
+      sseConnected = false;
+      scheduleReconnect(gen);
+    }
   }
 }
 
@@ -231,8 +330,12 @@ async function triggerToggleOnActiveTab(explicitTabId, forcedTargetLang) {
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "doraemon-translate-stream") return;
   const controllers = new Map();
+  let portDisconnected = false;
+  let abortGen = 0;
 
   port.onDisconnect.addListener(() => {
+    portDisconnected = true;
+    abortGen += 1;
     for (const ctrl of controllers.values()) {
       ctrl.abort();
     }
@@ -242,6 +345,7 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onMessage.addListener((msg) => {
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "ABORT_ALL") {
+      abortGen += 1;
       for (const ctrl of controllers.values()) ctrl.abort();
       controllers.clear();
       return;
@@ -249,8 +353,10 @@ chrome.runtime.onConnect.addListener((port) => {
     if (msg.type !== "TRANSLATE_BATCH") return;
 
     const { requestId, targetLang, pageTitle, items } = msg;
+    const batchGen = abortGen;
     void (async () => {
       const cfg = await getConfig();
+      if (portDisconnected || batchGen !== abortGen) return;
       if (!cfg.token) {
         try {
           port.postMessage({
@@ -264,7 +370,76 @@ chrome.runtime.onConnect.addListener((port) => {
 
       const ctrl = new AbortController();
       controllers.set(requestId, ctrl);
+      let idleTimer = null;
+      let timedOut = false;
+      let receivedDone = false;
+      let sentTerminalEvent = false;
+      let reader = null;
+
+      const clearIdleTimer = () => {
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+      };
+
+      const resetIdleTimer = () => {
+        clearIdleTimer();
+        idleTimer = setTimeout(() => {
+          timedOut = true;
+          ctrl.abort();
+        }, STREAM_IDLE_TIMEOUT_MS);
+      };
+
+      const safePost = (payload) => {
+        if (portDisconnected) return false;
+        try {
+          port.postMessage(payload);
+          return true;
+        } catch {
+          portDisconnected = true;
+          ctrl.abort();
+          return false;
+        }
+      };
+
+      const handleSseLine = (line) => {
+        if (!line.startsWith("data:")) return;
+        const raw = line.slice(5).trim();
+        if (!raw) return;
+        let ev;
+        try {
+          ev = JSON.parse(raw);
+        } catch {
+          // ignore malformed JSON chunk
+          return;
+        }
+        if (ev.error) {
+          sentTerminalEvent = true;
+          safePost({ type: "ERROR", requestId, error: ev.error });
+        } else if (ev.done) {
+          receivedDone = true;
+          sentTerminalEvent = true;
+          safePost({
+            type: "DONE",
+            requestId,
+            effectiveTarget: ev.effectiveTarget,
+            cachedCount: ev.cachedCount || 0,
+            translatedCount: ev.translatedCount || 0,
+          });
+        } else if (typeof ev.id === "number" && typeof ev.t === "string") {
+          safePost({
+            type: "ITEM",
+            requestId,
+            id: ev.id,
+            t: ev.t,
+            cached: Boolean(ev.cached),
+          });
+        }
+      };
+
       try {
+        resetIdleTimer();
         const res = await fetch(`${bridgeBaseUrl(cfg.port)}/api/translate-batch`, {
           method: "POST",
           signal: ctrl.signal,
@@ -285,11 +460,12 @@ chrome.runtime.onConnect.addListener((port) => {
           throw new Error(text || `本地桥接请求失败 (HTTP ${res.status})`);
         }
 
-        const reader = res.body.getReader();
+        reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buf = "";
 
         while (true) {
+          resetIdleTimer();
           const { value, done } = await reader.read();
           if (done) break;
           buf += decoder.decode(value, { stream: true });
@@ -297,42 +473,38 @@ chrome.runtime.onConnect.addListener((port) => {
           while (nl >= 0) {
             const line = buf.slice(0, nl).replace(/\r$/, "").trim();
             buf = buf.slice(nl + 1);
-            if (line.startsWith("data:")) {
-              const raw = line.slice(5).trim();
-              if (raw) {
-                try {
-                  const ev = JSON.parse(raw);
-                  if (ev.error) {
-                    port.postMessage({ type: "ERROR", requestId, error: ev.error });
-                  } else if (ev.done) {
-                    port.postMessage({
-                      type: "DONE",
-                      requestId,
-                      effectiveTarget: ev.effectiveTarget,
-                      cachedCount: ev.cachedCount || 0,
-                      translatedCount: ev.translatedCount || 0,
-                    });
-                  } else if (typeof ev.id === "number" && typeof ev.t === "string") {
-                    port.postMessage({
-                      type: "ITEM",
-                      requestId,
-                      id: ev.id,
-                      t: ev.t,
-                      cached: Boolean(ev.cached),
-                    });
-                  }
-                } catch {
-                  // ignore malformed JSON chunk
-                }
-              }
-            }
+            handleSseLine(line);
             nl = buf.indexOf("\n");
           }
         }
+
+        buf += decoder.decode();
+        if (buf.trim()) {
+          handleSseLine(buf.replace(/\r$/, "").trim());
+          buf = "";
+        }
+
+        if (!receivedDone && !sentTerminalEvent && !portDisconnected && !ctrl.signal.aborted) {
+          sentTerminalEvent = true;
+          try {
+            port.postMessage({
+              type: "ERROR",
+              requestId,
+              error: "翻译连接意外中断，请重试",
+            });
+          } catch {}
+        }
       } catch (err) {
-        if (!ctrl.signal.aborted) {
-          const msgText =
-            err && err.name === "TypeError"
+        if (reader) {
+          try {
+            void reader.cancel().catch(() => {});
+          } catch {}
+        }
+        if (!sentTerminalEvent && !portDisconnected && (timedOut || !ctrl.signal.aborted)) {
+          sentTerminalEvent = true;
+          const msgText = timedOut
+            ? "翻译响应超时，请稍后重试"
+            : err && err.name === "TypeError"
               ? "无法连接 Doraemon 桌面应用，请确认 Doraemon 正在运行"
               : String(err && err.message ? err.message : err);
           try {
@@ -340,6 +512,7 @@ chrome.runtime.onConnect.addListener((port) => {
           } catch {}
         }
       } finally {
+        clearIdleTimer();
         controllers.delete(requestId);
       }
     })();
@@ -353,7 +526,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     void (async () => {
       const cfg = await getConfig();
       const health = await checkBridgeHealth();
-      if (health.ok && !sseConnected) {
+      if (health.ok && !sseConnected && !sseController) {
+        reconnectStepIndex = 0;
         void connectBridgeEvents();
       }
       const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -391,13 +565,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.displayMode !== undefined) next.displayMode = msg.displayMode;
       if (msg.autoSites !== undefined) next.autoSites = msg.autoSites;
       await chrome.storage.local.set(next);
+      storedConfigVersion += 1;
+      if (storedConfigCache !== null) {
+        Object.assign(storedConfigCache, next);
+      } else {
+        storedConfigPromise = null;
+      }
 
       if (msg.port !== undefined || msg.token !== undefined) {
+        sseGeneration += 1;
+        cancelReconnectTimer();
         if (sseController) {
-          sseController.abort();
+          const prevCtrl = sseController;
           sseController = null;
+          sseConnected = false;
+          prevCtrl.abort();
         }
-        reconnectDelayMs = 500;
+        reconnectStepIndex = 0;
         void connectBridgeEvents();
       }
 
@@ -483,9 +667,10 @@ chrome.commands.onCommand.addListener((command) => {
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === KEEPALIVE_ALARM && !sseConnected) {
-    void connectBridgeEvents();
-  }
+  if (alarm.name !== KEEPALIVE_ALARM) return;
+  if (sseConnected || sseController || reconnectTimer) return;
+  if (Date.now() - lastSseAttemptAt < SSE_ALARM_MIN_INTERVAL_MS) return;
+  void connectBridgeEvents();
 });
 
 function setupContextMenus() {
@@ -514,17 +699,31 @@ if (chrome.contextMenus) {
   });
 }
 
-function boot() {
-  chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 1 });
+function ensureKeepaliveAlarm(forceReset = false) {
+  if (!chrome.alarms) return;
+  if (forceReset) {
+    chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 2 });
+    return;
+  }
+  chrome.alarms.get(KEEPALIVE_ALARM, (existing) => {
+    void chrome.runtime.lastError;
+    if (!existing) {
+      chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 2 });
+    }
+  });
+}
+
+function boot(forceResetAlarm = false) {
+  ensureKeepaliveAlarm(forceResetAlarm);
   void connectBridgeEvents();
 }
 
 chrome.runtime.onInstalled.addListener(() => {
   setupContextMenus();
-  boot();
+  boot(true);
 });
 chrome.runtime.onStartup.addListener(() => {
   setupContextMenus();
-  boot();
+  boot(true);
 });
-boot();
+boot(false);

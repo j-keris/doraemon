@@ -1,6 +1,6 @@
-import React, { useMemo, useState } from "react";
+import React, { useDeferredValue, useMemo, useState } from "react";
 import { Badge, Button, CopyButton, SectionCard, SegmentedControl, ToolShell } from "@/components/ui";
-import { convertRadixBigInt, groupRadixString } from "@/lib/devUtils";
+import { groupRadixString, parseRadixBigInt } from "@/lib/devUtils";
 
 type ConverterTab = "radix" | "storage" | "css";
 
@@ -84,33 +84,51 @@ export default function BaseUnitTool() {
   const [viewportW, setViewportW] = useState(1440);
   const [viewportH, setViewportH] = useState(900);
 
-  const radixBaseResult = useMemo(
-    () => convertRadixBigInt(radixInput, fromBase, 10, uppercase),
-    [radixInput, fromBase, uppercase],
-  );
+  const deferredRadixInput = useDeferredValue(radixInput);
+
+  const radixParsed = useMemo(() => {
+    if (tab !== "radix") return null;
+    const res = parseRadixBigInt(deferredRadixInput, fromBase);
+    if (!res.ok) return res;
+    const abs = res.value < 0n ? -res.value : res.value;
+    const binAbs = abs.toString(2);
+    const bitLength = abs === 0n ? 1 : binAbs.length;
+    return {
+      ok: true as const,
+      value: res.value,
+      abs,
+      binAbs,
+      negative: res.negative,
+      bitLength,
+    };
+  }, [tab, deferredRadixInput, fromBase]);
 
   const radixRows = useMemo(() => {
-    if (!radixBaseResult.ok) return null;
-    const fmt = (base: number, groupSize: number, sep: string, prefix = "") => {
-      const res = convertRadixBigInt(radixInput, fromBase, base, uppercase);
-      if (!res.ok) return { raw: "", display: "" };
-      const body = grouped ? groupRadixString(res.value, groupSize, sep) : res.value;
+    if (!radixParsed || !radixParsed.ok) return null;
+    const { abs, binAbs, negative } = radixParsed;
+    const fmt = (
+      base: number,
+      groupSize: number,
+      sep: string,
+      prefix = "",
+      precomputedAbs?: string,
+    ) => {
+      const rawAbs = precomputedAbs ?? abs.toString(base);
+      const casedAbs = uppercase ? rawAbs.toUpperCase() : rawAbs;
+      const raw = negative ? `-${casedAbs}` : casedAbs;
+      const display = grouped ? groupRadixString(raw, groupSize, sep) : raw;
       const prefixed =
-        prefix && res.negative
-          ? `-${prefix}${res.value.slice(1)}`
-          : prefix
-            ? `${prefix}${res.value}`
-            : res.value;
-      return { raw: res.value, prefixed, display: body };
+        prefix && negative ? `-${prefix}${casedAbs}` : prefix ? `${prefix}${casedAbs}` : raw;
+      return { raw, prefixed, display };
     };
     return {
-      bin: fmt(2, 4, " ", "0b"),
+      bin: fmt(2, 4, " ", "0b", binAbs),
       oct: fmt(8, 3, " ", "0o"),
       dec: fmt(10, 3, ","),
       hex: fmt(16, 4, " ", "0x"),
       custom: fmt(customToBase, 4, " "),
     };
-  }, [radixBaseResult.ok, radixInput, fromBase, customToBase, grouped, uppercase]);
+  }, [radixParsed, customToBase, grouped, uppercase]);
 
   const totalBytes = useMemo(() => {
     const n = Number(storageVal);
@@ -182,9 +200,9 @@ export default function BaseUnitTool() {
               className="flex min-h-0 flex-1 flex-col"
               bodyClassName="min-h-0 flex-1 space-y-4 overflow-y-auto"
               extra={
-                radixBaseResult.ok && (
+                radixParsed?.ok && (
                   <Badge tone="blue">
-                    {widthBadgeText(radixBaseResult.bitLength, radixBaseResult.negative)}
+                    {widthBadgeText(radixParsed.bitLength, radixParsed.negative)}
                   </Badge>
                 )
               }
@@ -223,8 +241,13 @@ export default function BaseUnitTool() {
                     className="h-9 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 font-mono text-[14px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
                   />
                 </div>
-                {!radixBaseResult.ok && (
-                  <p className="text-[12px] text-rose-500">{radixBaseResult.error}</p>
+                {radixInput.length > 4000 && radixParsed?.ok && (
+                  <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                    超长整数（{radixInput.length.toLocaleString()} 字符），已启用延迟渲染以保持输入流畅
+                  </p>
+                )}
+                {radixParsed && !radixParsed.ok && (
+                  <p className="text-[12px] text-rose-500">{radixParsed.error}</p>
                 )}
               </div>
 
@@ -264,7 +287,7 @@ export default function BaseUnitTool() {
                         setFromBase(ex.base);
                         setRadixInput(ex.val);
                       }}
-                      className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                      className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
                     >
                       {ex.label}
                     </button>
@@ -376,7 +399,7 @@ export default function BaseUnitTool() {
                         setViewportW(vp.w);
                         setViewportH(vp.h);
                       }}
-                      className="cursor-pointer rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                      className="cursor-pointer rounded-full border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
                     >
                       {vp.label}
                     </button>
@@ -399,7 +422,7 @@ export default function BaseUnitTool() {
                           setCssUnit("px");
                           setCssValue(String(px));
                         }}
-                        className="cursor-pointer rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-1 font-mono text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                        className="cursor-pointer rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
                       >
                         <span className="font-semibold text-[var(--text-primary)]">{px}px</span>
                         <span className="mx-0.5 text-[var(--text-muted)]">=</span>

@@ -291,7 +291,17 @@ function permBadge(status: string) {
 }
 
 export default function SettingsTool() {
-  const settings = useAppStore((s) => s.settings);
+  const theme = useAppStore((s) => s.settings.theme);
+  const launchAtLogin = useAppStore((s) => s.settings.launchAtLogin);
+  const autoConnectVpn = useAppStore((s) => s.settings.autoConnectVpn);
+  const minimizeToTray = useAppStore((s) => s.settings.minimizeToTray);
+  const startMinimized = useAppStore((s) => s.settings.startMinimized);
+  const menubar = useAppStore((s) => s.settings.menubar);
+  const shortcuts = useAppStore((s) => s.settings.shortcuts);
+  const clipboardMaxItems = useAppStore((s) => s.settings.clipboardMaxItems);
+  const clipboardPollMs = useAppStore((s) => s.settings.clipboardPollMs);
+  const clipboardIgnoredApps = useAppStore((s) => s.settings.clipboardIgnoredApps);
+  const disabledTools = useAppStore((s) => s.settings.disabledTools);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setThemeWithTransition = useAppStore((s) => s.setThemeWithTransition);
   const performanceMode = useAppStore((s) => s.performanceMode);
@@ -375,7 +385,7 @@ export default function SettingsTool() {
     if (!activeItem) return;
 
     const finishCombo = (combo: string) => {
-      const next = { ...settings.shortcuts, [activeItem.key]: combo };
+      const next = { ...shortcuts, [activeItem.key]: combo };
       void updateSettings({ shortcuts: next });
       setRecordingKey(null);
       toast(`已更新「${activeItem.label}」为 ${formatShortcutDisplay(combo, isMac)}`, "success");
@@ -392,7 +402,7 @@ export default function SettingsTool() {
       }
       if (e.key === "Backspace") {
         clearPendingTap();
-        void updateSettings({ shortcuts: { ...settings.shortcuts, [activeItem.key]: "" } });
+        void updateSettings({ shortcuts: { ...shortcuts, [activeItem.key]: "" } });
         setRecordingKey(null);
         return;
       }
@@ -475,11 +485,11 @@ export default function SettingsTool() {
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("blur", onWindowBlur);
     };
-  }, [recordingKey, settings.shortcuts, isMac, clearPendingTap, updateSettings, toast]);
+  }, [recordingKey, shortcuts, isMac, clearPendingTap, updateSettings, toast]);
 
   const [newAppTag, setNewAppTag] = useState("");
-  const [maxItemsDraft, setMaxItemsDraft] = useState(String(settings.clipboardMaxItems));
-  const [pollMsDraft, setPollMsDraft] = useState(String(settings.clipboardPollMs));
+  const [maxItemsDraft, setMaxItemsDraft] = useState(String(clipboardMaxItems));
+  const [pollMsDraft, setPollMsDraft] = useState(String(clipboardPollMs));
   const [keepPinnedOnClear, setKeepPinnedOnClear] = useState(true);
   const [confirmClear, setConfirmClear] = useState(false);
   const [notifStatus, setNotifStatus] = useState<string>("unknown");
@@ -493,12 +503,12 @@ export default function SettingsTool() {
   }, [tab, focusedPerm]);
 
   useEffect(() => {
-    setMaxItemsDraft(String(settings.clipboardMaxItems));
-  }, [settings.clipboardMaxItems]);
+    setMaxItemsDraft(String(clipboardMaxItems));
+  }, [clipboardMaxItems]);
 
   useEffect(() => {
-    setPollMsDraft(String(settings.clipboardPollMs));
-  }, [settings.clipboardPollMs]);
+    setPollMsDraft(String(clipboardPollMs));
+  }, [clipboardPollMs]);
 
   const checkNotifPermission = useCallback(async () => {
     try {
@@ -563,9 +573,9 @@ export default function SettingsTool() {
     const parsed = Number(maxItemsDraft.trim());
     const clamped = Number.isFinite(parsed)
       ? Math.max(50, Math.min(5000, Math.round(parsed)))
-      : settings.clipboardMaxItems;
+      : clipboardMaxItems;
     setMaxItemsDraft(String(clamped));
-    if (clamped !== settings.clipboardMaxItems) {
+    if (clamped !== clipboardMaxItems) {
       void updateSettings({ clipboardMaxItems: clamped });
     }
   };
@@ -574,9 +584,9 @@ export default function SettingsTool() {
     const parsed = Number(pollMsDraft.trim());
     const clamped = Number.isFinite(parsed)
       ? Math.max(250, Math.min(10000, Math.round(parsed)))
-      : settings.clipboardPollMs;
+      : clipboardPollMs;
     setPollMsDraft(String(clamped));
-    if (clamped !== settings.clipboardPollMs) {
+    if (clamped !== clipboardPollMs) {
       void updateSettings({ clipboardPollMs: clamped });
     }
   };
@@ -584,27 +594,27 @@ export default function SettingsTool() {
   const handleAddIgnoredApp = () => {
     const trimmed = newAppTag.trim();
     if (!trimmed) return;
-    if (settings.clipboardIgnoredApps.includes(trimmed)) {
+    if (clipboardIgnoredApps.includes(trimmed)) {
       toast("该应用已在忽略列表中", "info");
       return;
     }
     void updateSettings({
-      clipboardIgnoredApps: [...settings.clipboardIgnoredApps, trimmed],
+      clipboardIgnoredApps: [...clipboardIgnoredApps, trimmed],
     });
     setNewAppTag("");
   };
 
   const handleRemoveIgnoredApp = (app: string) => {
     void updateSettings({
-      clipboardIgnoredApps: settings.clipboardIgnoredApps.filter((a) => a !== app),
+      clipboardIgnoredApps: clipboardIgnoredApps.filter((a) => a !== app),
     });
   };
 
-  const disabledSet = useMemo(() => new Set(settings.disabledTools), [settings.disabledTools]);
+  const disabledSet = useMemo(() => new Set(disabledTools), [disabledTools]);
   const enabledCount = TOOL_REGISTRY.length - disabledSet.size;
 
   const toggleToolEnabled = (toolId: string) => {
-    const next = new Set(settings.disabledTools);
+    const next = new Set(disabledTools);
     if (next.has(toolId)) next.delete(toolId);
     else next.add(toolId);
     void updateSettings({ disabledTools: Array.from(next) });
@@ -612,7 +622,7 @@ export default function SettingsTool() {
 
   const setCategoryEnabled = (cat: ToolCategory, enabled: boolean) => {
     const catIds = TOOL_REGISTRY.filter((t) => t.category === cat).map((t) => t.id);
-    const next = new Set(settings.disabledTools);
+    const next = new Set(disabledTools);
     for (const id of catIds) {
       if (enabled) next.delete(id);
       else next.add(id);
@@ -622,9 +632,10 @@ export default function SettingsTool() {
 
   const buildBackupJson = async (): Promise<string> => {
     if (isTauri()) return api.exportAppData();
+    const currentSettings = useAppStore.getState().settings;
     const safeSettings: AppSettings = {
-      ...settings,
-      translator: { ...settings.translator, apiKey: "" },
+      ...currentSettings,
+      translator: { ...currentSettings.translator, apiKey: "" },
     };
     return JSON.stringify(
       {
@@ -682,7 +693,6 @@ export default function SettingsTool() {
     if (!file) return;
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text);
       if (isTauri()) {
         try {
           await api.importAppData(text);
@@ -703,6 +713,7 @@ export default function SettingsTool() {
         }
         await useAppStore.getState().loadBootstrap();
       } else {
+        const parsed = JSON.parse(text);
         if (parsed.settings) await updateSettings(parsed.settings);
         if (Array.isArray(parsed.snippets)) {
           localStorage.setItem("doraemon.snippets.v1", JSON.stringify(parsed.snippets));
@@ -743,7 +754,7 @@ export default function SettingsTool() {
     isMac &&
     platformInfo?.permissions.accessibility === "denied" &&
     platformInfo?.permissions.inputMonitoring === "denied" &&
-    Object.values(settings.shortcuts).some((v) => isDoubleTapShortcut(v));
+    Object.values(shortcuts).some((v) => isDoubleTapShortcut(v));
 
   const hasShortcutPermWarning = shortcutWarnings.some((w) => w.includes("权限"));
 
@@ -791,12 +802,12 @@ export default function SettingsTool() {
     { value: "system", label: "跟随系统" },
   ];
 
-  const menubarIconStyle = settings.menubar.iconStyle === "color" ? "color" : "template";
+  const menubarIconStyle = menubar.iconStyle === "color" ? "color" : "template";
   const menubarLeftClick =
-    settings.menubar.leftClickAction === "menu" || settings.menubar.leftClickAction === "main"
-      ? settings.menubar.leftClickAction
+    menubar.leftClickAction === "menu" || menubar.leftClickAction === "main"
+      ? menubar.leftClickAction
       : "popover";
-  const menubarTitleMode = settings.menubar.titleMode === "icon_only" ? "icon_only" : "compact";
+  const menubarTitleMode = menubar.titleMode === "icon_only" ? "icon_only" : "compact";
   const activeTabLabel = TABS.find((t) => t.value === tab)?.label ?? "偏好设置";
 
   return (
@@ -902,7 +913,7 @@ export default function SettingsTool() {
                     className="flex shrink-0 items-center gap-2.5"
                   >
                     {themeOptions.map((opt) => {
-                      const active = settings.theme === opt.value;
+                      const active = theme === opt.value;
                       return (
                         <button
                           key={opt.value}
@@ -972,7 +983,7 @@ export default function SettingsTool() {
                   </div>
                   <Toggle
                     label="开机自动启动"
-                    checked={settings.launchAtLogin}
+                    checked={launchAtLogin}
                     onChange={(v) => void updateSettings({ launchAtLogin: v })}
                   />
                 </div>
@@ -988,7 +999,7 @@ export default function SettingsTool() {
                   </div>
                   <Toggle
                     label="自动连接 VPN"
-                    checked={settings.autoConnectVpn}
+                    checked={autoConnectVpn}
                     onChange={(v) => {
                       void (async () => {
                         await updateSettings({ autoConnectVpn: v });
@@ -1018,7 +1029,7 @@ export default function SettingsTool() {
                   </div>
                   <Toggle
                     label="最小化到托盘"
-                    checked={settings.minimizeToTray}
+                    checked={minimizeToTray}
                     onChange={(v) => void updateSettings({ minimizeToTray: v })}
                   />
                 </div>
@@ -1034,7 +1045,7 @@ export default function SettingsTool() {
                   </div>
                   <Toggle
                     label="启动时隐藏主窗口"
-                    checked={settings.startMinimized}
+                    checked={startMinimized}
                     onChange={(v) => void updateSettings({ startMinimized: v })}
                   />
                 </div>
@@ -1053,7 +1064,7 @@ export default function SettingsTool() {
                   <Button
                     size="xs"
                     variant="secondary"
-                    disabled={!settings.menubar.enabled}
+                    disabled={!menubar.enabled}
                     onClick={() => void api.toggleMenubarWindow().catch(() => {})}
                   >
                     预览快捷面板
@@ -1075,13 +1086,13 @@ export default function SettingsTool() {
                   </div>
                   <Toggle
                     label="在顶部菜单栏显示本应用图标"
-                    checked={settings.menubar.enabled}
+                    checked={menubar.enabled}
                     onChange={(v) =>
                       void updateSettings({
                         menubar: {
-                          ...settings.menubar,
+                          ...menubar,
                           enabled: v,
-                          hideDockIcon: v ? settings.menubar.hideDockIcon : false,
+                          hideDockIcon: v ? menubar.hideDockIcon : false,
                         },
                       })
                     }
@@ -1104,7 +1115,7 @@ export default function SettingsTool() {
                       value={menubarIconStyle}
                       onChange={(next) =>
                         void updateSettings({
-                          menubar: { ...settings.menubar, iconStyle: next },
+                          menubar: { ...menubar, iconStyle: next },
                         })
                       }
                       options={[
@@ -1130,7 +1141,7 @@ export default function SettingsTool() {
                     value={menubarLeftClick}
                     onChange={(next) =>
                       void updateSettings({
-                        menubar: { ...settings.menubar, leftClickAction: next },
+                        menubar: { ...menubar, leftClickAction: next },
                       })
                     }
                     options={[
@@ -1154,19 +1165,19 @@ export default function SettingsTool() {
                       </div>
                       <Toggle
                         label="隐藏 Dock 图标"
-                        checked={settings.menubar.hideDockIcon}
+                        checked={menubar.hideDockIcon}
                         onChange={(v) => {
-                          if (v && !settings.menubar.enabled) {
+                          if (v && !menubar.enabled) {
                             toast("请先开启菜单栏图标", "info");
                             return;
                           }
                           void updateSettings({
-                            menubar: { ...settings.menubar, hideDockIcon: v },
+                            menubar: { ...menubar, hideDockIcon: v },
                           });
                         }}
                       />
                     </div>
-                    {settings.menubar.hideDockIcon && (
+                    {menubar.hideDockIcon && (
                       <div className="flex items-center justify-between gap-4 py-3.5 first:pt-0 last:pb-0">
                         <div className="min-w-0">
                           <div className="text-[13px] font-medium text-[var(--text-primary)]">
@@ -1178,10 +1189,10 @@ export default function SettingsTool() {
                         </div>
                         <Toggle
                           label="打开主窗口时临时显示 Dock 图标"
-                          checked={settings.menubar.showDockWhenMainOpen}
+                          checked={menubar.showDockWhenMainOpen}
                           onChange={(v) =>
                             void updateSettings({
-                              menubar: { ...settings.menubar, showDockWhenMainOpen: v },
+                              menubar: { ...menubar, showDockWhenMainOpen: v },
                             })
                           }
                         />
@@ -1217,7 +1228,7 @@ export default function SettingsTool() {
                         )[previewTrayState]}
                       </span>
                     </div>
-                    <div className="flex items-center gap-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-app)] p-1">
+                    <div className="flex items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--bg-app)] p-1">
                       {(
                         [
                           { id: "idle", label: "空闲默认" },
@@ -1237,7 +1248,7 @@ export default function SettingsTool() {
                             title={item.label}
                             aria-label={item.label}
                             onClick={() => setPreviewTrayState(item.id)}
-                            className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] transition-colors ${
+                            className={`inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
                               active
                                 ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] [box-shadow:var(--seg-shadow)] ring-1 ring-[var(--accent)]"
                                 : "text-[var(--text-primary)] opacity-70 hover:bg-[var(--bg-hover)] hover:opacity-100"
@@ -1245,7 +1256,7 @@ export default function SettingsTool() {
                           >
                             <TrayStatusIcon
                               state={item.id}
-                              iconStyle={isMac ? settings.menubar.iconStyle : "color"}
+                              iconStyle={isMac ? menubar.iconStyle : "color"}
                               size={18}
                             />
                           </button>
@@ -1270,7 +1281,7 @@ export default function SettingsTool() {
                     value={menubarTitleMode}
                     onChange={(next) =>
                       void updateSettings({
-                        menubar: { ...settings.menubar, titleMode: next },
+                        menubar: { ...menubar, titleMode: next },
                       })
                     }
                     options={[
@@ -1280,7 +1291,7 @@ export default function SettingsTool() {
                   />
                 </div>
 
-                {settings.menubar.titleMode !== "icon_only" && (
+                {menubar.titleMode !== "icon_only" && (
                   <>
                     <div className="space-y-2 py-3.5">
                       <div className="flex flex-wrap items-center justify-between gap-2 pb-0.5 text-[11.5px] text-[var(--text-muted)]">
@@ -1293,7 +1304,7 @@ export default function SettingsTool() {
                           <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)]">
                             <TrayStatusIcon
                               state="recording"
-                              iconStyle={isMac ? settings.menubar.iconStyle : "color"}
+                              iconStyle={isMac ? menubar.iconStyle : "color"}
                               size={17}
                             />
                           </span>
@@ -1313,10 +1324,10 @@ export default function SettingsTool() {
                         </div>
                         <Toggle
                           label="录屏进行中状态图标"
-                          checked={settings.menubar.titleShowRecorder}
+                          checked={menubar.titleShowRecorder}
                           onChange={(v) =>
                             void updateSettings({
-                              menubar: { ...settings.menubar, titleShowRecorder: v },
+                              menubar: { ...menubar, titleShowRecorder: v },
                             })
                           }
                         />
@@ -1327,17 +1338,17 @@ export default function SettingsTool() {
                           <span className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] px-1.5 text-[var(--text-primary)]">
                             <TrayStatusIcon
                               state="sync_error"
-                              iconStyle={isMac ? settings.menubar.iconStyle : "color"}
+                              iconStyle={isMac ? menubar.iconStyle : "color"}
                               size={16}
                             />
                             <TrayStatusIcon
                               state="sync_conflict"
-                              iconStyle={isMac ? settings.menubar.iconStyle : "color"}
+                              iconStyle={isMac ? menubar.iconStyle : "color"}
                               size={16}
                             />
                             <TrayStatusIcon
                               state="syncing"
-                              iconStyle={isMac ? settings.menubar.iconStyle : "color"}
+                              iconStyle={isMac ? menubar.iconStyle : "color"}
                               size={16}
                             />
                           </span>
@@ -1357,10 +1368,10 @@ export default function SettingsTool() {
                         </div>
                         <Toggle
                           label="文件同步状态图标"
-                          checked={settings.menubar.titleShowSync}
+                          checked={menubar.titleShowSync}
                           onChange={(v) =>
                             void updateSettings({
-                              menubar: { ...settings.menubar, titleShowSync: v },
+                              menubar: { ...menubar, titleShowSync: v },
                             })
                           }
                         />
@@ -1371,7 +1382,7 @@ export default function SettingsTool() {
                           <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)]">
                             <TrayStatusIcon
                               state="pomodoro"
-                              iconStyle={isMac ? settings.menubar.iconStyle : "color"}
+                              iconStyle={isMac ? menubar.iconStyle : "color"}
                               size={17}
                             />
                           </span>
@@ -1391,10 +1402,10 @@ export default function SettingsTool() {
                         </div>
                         <Toggle
                           label="番茄钟状态图标"
-                          checked={settings.menubar.titleShowPomodoro}
+                          checked={menubar.titleShowPomodoro}
                           onChange={(v) =>
                             void updateSettings({
-                              menubar: { ...settings.menubar, titleShowPomodoro: v },
+                              menubar: { ...menubar, titleShowPomodoro: v },
                             })
                           }
                         />
@@ -1405,7 +1416,7 @@ export default function SettingsTool() {
                           <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-primary)]">
                             <TrayStatusIcon
                               state="keep_awake"
-                              iconStyle={isMac ? settings.menubar.iconStyle : "color"}
+                              iconStyle={isMac ? menubar.iconStyle : "color"}
                               size={17}
                             />
                           </span>
@@ -1425,17 +1436,17 @@ export default function SettingsTool() {
                         </div>
                         <Toggle
                           label="防休眠状态图标"
-                          checked={settings.menubar.titleShowKeepAwake}
+                          checked={menubar.titleShowKeepAwake}
                           onChange={(v) =>
                             void updateSettings({
-                              menubar: { ...settings.menubar, titleShowKeepAwake: v },
+                              menubar: { ...menubar, titleShowKeepAwake: v },
                             })
                           }
                         />
                       </div>
                     </div>
 
-                    {isMac && settings.menubar.titleShowPomodoro && (
+                    {isMac && menubar.titleShowPomodoro && (
                       <div className="flex items-center justify-between gap-4 py-3.5 first:pt-0 last:pb-0">
                         <div className="min-w-0">
                           <div className="text-[13px] font-medium text-[var(--text-primary)]">
@@ -1447,10 +1458,10 @@ export default function SettingsTool() {
                         </div>
                         <Toggle
                           label="番茄钟附带倒计时数字"
-                          checked={settings.menubar.titleShowPomodoroText}
+                          checked={menubar.titleShowPomodoroText}
                           onChange={(v) =>
                             void updateSettings({
-                              menubar: { ...settings.menubar, titleShowPomodoroText: v },
+                              menubar: { ...menubar, titleShowPomodoroText: v },
                             })
                           }
                         />
@@ -1468,10 +1479,10 @@ export default function SettingsTool() {
                       </div>
                       <Toggle
                         label="多状态并发微点提示"
-                        checked={settings.menubar.statusShowMultiDot}
+                        checked={menubar.statusShowMultiDot}
                         onChange={(v) =>
                           void updateSettings({
-                            menubar: { ...settings.menubar, statusShowMultiDot: v },
+                            menubar: { ...menubar, statusShowMultiDot: v },
                           })
                         }
                       />
@@ -1558,7 +1569,7 @@ export default function SettingsTool() {
             </p>
             <div className="divide-y divide-[var(--border-subtle)]">
               {SHORTCUT_ITEMS.map((item) => {
-                const value = settings.shortcuts[item.key] ?? "";
+                const value = shortcuts[item.key] ?? "";
                 const defaultVal = DEFAULT_SETTINGS.shortcuts[item.key] ?? "";
                 const tokens = shortcutKeyTokens(value, isMac);
                 const displayValue = formatShortcutDisplay(value, isMac);
@@ -1594,10 +1605,10 @@ export default function SettingsTool() {
                               setRecordingKey(null);
                             }
                             void updateSettings({
-                              shortcuts: { ...settings.shortcuts, [item.key]: defaultVal },
+                              shortcuts: { ...shortcuts, [item.key]: defaultVal },
                             });
                           }}
-                          className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-transparent text-[var(--text-muted)] transition-colors hover:border-[var(--border-color)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-transparent text-[var(--text-muted)] transition-colors hover:border-[var(--border-color)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         >
                           <RotateCcw className="h-3.5 w-3.5" />
                         </button>
@@ -1619,7 +1630,7 @@ export default function SettingsTool() {
                             setRecordingKey(item.key);
                           }
                         }}
-                        className={`inline-flex h-8 w-[184px] shrink-0 cursor-pointer items-center justify-center gap-1 rounded-lg border px-2.5 text-[11.5px] transition-colors focus:outline-none ${
+                        className={`inline-flex h-8 w-[184px] shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full border px-3 text-[11.5px] transition-colors focus:outline-none ${
                           recording
                             ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)] shadow-[0_0_0_3px_var(--accent-soft)]"
                             : tokens.length === 0
@@ -1744,7 +1755,7 @@ export default function SettingsTool() {
                 当以下应用位于前台时，复制的敏感内容（如密码、密钥）不会被写入剪贴板历史。
               </p>
               <div className="mb-3 flex flex-wrap gap-1.5">
-                {settings.clipboardIgnoredApps.map((app) => (
+                {clipboardIgnoredApps.map((app) => (
                   <span
                     key={app}
                     className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 text-[12px] text-[var(--text-primary)]"
@@ -1754,13 +1765,13 @@ export default function SettingsTool() {
                       type="button"
                       onClick={() => handleRemoveIgnoredApp(app)}
                       aria-label={`移除 ${app}`}
-                      className="inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded-[5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      className="inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       <X className="h-3 w-3" />
                     </button>
                   </span>
                 ))}
-                {settings.clipboardIgnoredApps.length === 0 && (
+                {clipboardIgnoredApps.length === 0 && (
                   <span className="text-[12px] text-[var(--text-muted)]">暂无忽略应用</span>
                 )}
               </div>

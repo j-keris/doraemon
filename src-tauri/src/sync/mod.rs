@@ -12,8 +12,9 @@ use crate::models::{
 use crate::sync::diff::{
     compile_ignore_matcher, compute_file_sha256, compute_sync_plan, has_exact_case_entry,
     is_protected_ignore_file, is_same_file_identity, make_conflict_rel_path, metadata_mtime_ms,
-    move_distinct_file, normalize_and_validate_rel_path, resolve_safe_path, scan_local_folder,
-    set_file_mtime_and_exec, strip_sync_conflict_suffix, two_stage_case_rename, FileEntry, SyncOp,
+    move_distinct_file, normalize_and_validate_rel_path, resolve_safe_path,
+    scan_local_folder_cancellable, set_file_mtime_and_exec, strip_sync_conflict_suffix,
+    two_stage_case_rename, FileEntry, SyncOp,
 };
 use crate::sync::server::{
     atomic_install_file, build_router, generate_pairing_code, install_file_exact_case, AckEntry,
@@ -28,12 +29,14 @@ use crate::sync::trash::{ensure_disk_space, move_to_trash, prune_trash};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use reqwest::Client;
 use rusqlite::params;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -44,9 +47,19 @@ const PAIR_CODE_TTL_MS: i64 = 5 * 60_000;
 const WATCH_DEBOUNCE_MS: u64 = 1_500;
 const MAX_DIFF_TEXT_BYTES: usize = 512 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+const MAX_JSON_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SNAPSHOT_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CASE_CONFLICTS_CACHE: usize = 2_000;
+const HTTP_IO_CONCURRENCY: usize = 12;
+const FOLDER_SYNC_CONCURRENCY: usize = 2;
+const SYNC_LOG_PRUNE_INTERVAL: usize = 50;
+
+static SYNC_LOG_WRITE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 type CaseConflictKey = (String, String, String);
 type CaseConflictShas = (String, String);
+type PeerAuthRow = (String, String, Option<String>, String);
+type IgnoreCacheEntry = (i128, u64, Arc<globset::GlobSet>);
 
 #[derive(Debug, Clone)]
 pub struct ActivePairing {
@@ -127,10 +140,32 @@ pub struct SyncRuntime {
     pub active_syncs: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub echo_suppress: Mutex<HashMap<(String, String), (String, i64)>>,
     pub case_conflicts: Mutex<HashMap<CaseConflictKey, CaseConflictShas>>,
-    pub debounce_gen: Mutex<HashMap<String, u64>>,
+    pub debounce_deadlines: Mutex<HashMap<String, Instant>>,
+    pub dirty_while_syncing: Mutex<HashSet<String>>,
+    pub folder_sync_sem: Arc<tokio::sync::Semaphore>,
+    pub http_io_sem: Arc<tokio::sync::Semaphore>,
+    pub peer_auth_cache: Mutex<Option<(Instant, Vec<PeerAuthRow>)>>,
+    pub peer_last_seen_flushed: Mutex<HashMap<String, i64>>,
+    pub ignore_cache: Mutex<HashMap<String, IgnoreCacheEntry>>,
     pub watchers: Mutex<Vec<RecommendedWatcher>>,
     pub cached_tailscale: Mutex<Option<CachedTailscaleInfo>>,
     pub scheduler_stop: Arc<AtomicBool>,
+}
+
+fn ignore_file_mtime_nanos(root: &Path) -> i128 {
+    fs::metadata(root.join(".doraemonignore"))
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(-1)
+}
+
+fn hash_ignore_key(root: &Path, extra_patterns: &[String]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    root.hash(&mut hasher);
+    extra_patterns.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl SyncRuntime {
@@ -146,10 +181,87 @@ impl SyncRuntime {
             active_syncs: Mutex::new(HashMap::new()),
             echo_suppress: Mutex::new(HashMap::new()),
             case_conflicts: Mutex::new(HashMap::new()),
-            debounce_gen: Mutex::new(HashMap::new()),
+            debounce_deadlines: Mutex::new(HashMap::new()),
+            dirty_while_syncing: Mutex::new(HashSet::new()),
+            folder_sync_sem: Arc::new(tokio::sync::Semaphore::new(FOLDER_SYNC_CONCURRENCY)),
+            http_io_sem: Arc::new(tokio::sync::Semaphore::new(HTTP_IO_CONCURRENCY)),
+            peer_auth_cache: Mutex::new(None),
+            peer_last_seen_flushed: Mutex::new(HashMap::new()),
+            ignore_cache: Mutex::new(HashMap::new()),
             watchers: Mutex::new(Vec::new()),
             cached_tailscale: Mutex::new(None),
             scheduler_stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn get_or_compile_ignore_matcher(
+        &self,
+        folder_id: &str,
+        root: &Path,
+        extra_patterns: &[String],
+    ) -> Arc<globset::GlobSet> {
+        let mtime_nanos = ignore_file_mtime_nanos(root);
+        let patterns_hash = hash_ignore_key(root, extra_patterns);
+        if let Ok(cache) = self.ignore_cache.lock() {
+            if let Some((cached_mtime, cached_hash, matcher)) = cache.get(folder_id) {
+                if *cached_mtime == mtime_nanos && *cached_hash == patterns_hash {
+                    return Arc::clone(matcher);
+                }
+            }
+        }
+        let compiled = Arc::new(compile_ignore_matcher(Some(root), extra_patterns));
+        if let Ok(mut cache) = self.ignore_cache.lock() {
+            cache.insert(
+                folder_id.to_string(),
+                (mtime_nanos, patterns_hash, Arc::clone(&compiled)),
+            );
+        }
+        compiled
+    }
+
+    pub fn invalidate_ignore_cache(&self, folder_id: &str) {
+        if let Ok(mut cache) = self.ignore_cache.lock() {
+            cache.remove(folder_id);
+        }
+    }
+
+    pub fn invalidate_peer_auth_cache(&self) {
+        if let Ok(mut cache) = self.peer_auth_cache.lock() {
+            *cache = None;
+        }
+    }
+
+    pub fn record_case_conflict(
+        &self,
+        folder_id: String,
+        local_path: String,
+        remote_path: String,
+        local_sha: String,
+        remote_sha: String,
+    ) {
+        if let Ok(mut seen) = self.case_conflicts.lock() {
+            let key = (folder_id, local_path, remote_path);
+            if !seen.contains_key(&key) && seen.len() >= MAX_CASE_CONFLICTS_CACHE {
+                let to_drop: Vec<CaseConflictKey> = seen.keys().take(256).cloned().collect();
+                for k in to_drop {
+                    seen.remove(&k);
+                }
+            }
+            seen.insert(key, (local_sha, remote_sha));
+        }
+    }
+
+    pub fn clear_case_conflicts_for_folder(&self, folder_id: &str) {
+        if let Ok(mut seen) = self.case_conflicts.lock() {
+            seen.retain(|(fid, _, _), _| fid != folder_id);
+        }
+    }
+
+    pub fn clear_case_conflicts_for_path(&self, folder_id: &str, rel_path: &str) {
+        if let Ok(mut seen) = self.case_conflicts.lock() {
+            seen.retain(|(fid, local, remote), _| {
+                !(fid == folder_id && (local == rel_path || remote == rel_path))
+            });
         }
     }
 
@@ -200,6 +312,12 @@ impl SyncRuntime {
     pub fn shutdown(&self) {
         self.scheduler_stop.store(true, Ordering::SeqCst);
         self.cancel_all_syncs();
+        if let Ok(mut d) = self.debounce_deadlines.lock() {
+            d.clear();
+        }
+        if let Ok(mut dirty) = self.dirty_while_syncing.lock() {
+            dirty.clear();
+        }
         if let Ok(mut w) = self.watchers.lock() {
             w.clear();
         }
@@ -216,7 +334,7 @@ impl Default for SyncRuntime {
 // ── SQLite helpers ──────────────────────────────────────────────────────────
 
 pub fn load_peer_row(db: &Database, peer_id: &str) -> Result<PeerRow, String> {
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let conn = db.read_conn()?;
     conn.query_row(
         "SELECT id, name, tailscale_node_id, address, port, shared_token, last_seen_at, created_at
          FROM sync_peers WHERE id = ?1",
@@ -238,7 +356,7 @@ pub fn load_peer_row(db: &Database, peer_id: &str) -> Result<PeerRow, String> {
 }
 
 pub fn load_all_peers(db: &Database) -> Result<Vec<PeerRow>, String> {
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let conn = db.read_conn()?;
     let mut stmt = conn
         .prepare(
             "SELECT id, name, tailscale_node_id, address, port, shared_token, last_seen_at, created_at
@@ -265,7 +383,7 @@ pub fn load_all_peers(db: &Database) -> Result<Vec<PeerRow>, String> {
 }
 
 pub fn load_folder_row(db: &Database, folder_id: &str) -> Result<FolderRow, String> {
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let conn = db.read_conn()?;
     conn.query_row(
         "SELECT id, peer_id, name, local_path, mode, conflict_policy, ignore_patterns,
                 watch_enabled, interval_secs, paused, last_sync_at, last_status, last_error, created_at
@@ -277,7 +395,7 @@ pub fn load_folder_row(db: &Database, folder_id: &str) -> Result<FolderRow, Stri
 }
 
 pub fn load_all_folder_rows(db: &Database) -> Result<Vec<FolderRow>, String> {
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let conn = db.read_conn()?;
     let mut stmt = conn
         .prepare(
             "SELECT id, peer_id, name, local_path, mode, conflict_policy, ignore_patterns,
@@ -315,7 +433,7 @@ fn row_to_folder(r: &rusqlite::Row<'_>) -> rusqlite::Result<FolderRow> {
 }
 
 pub fn load_manifest_map(db: &Database, folder_id: &str) -> Result<HashMap<String, FileEntry>, String> {
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let conn = db.read_conn()?;
     let mut stmt = conn
         .prepare(
             "SELECT rel_path, entry_type, size, mtime_ms, sha256, executable
@@ -390,17 +508,20 @@ pub fn record_sync_log(
 ) {
     let now = chrono::Utc::now().timestamp_millis();
     let id = uuid::Uuid::new_v4().to_string();
+    let write_n = SYNC_LOG_WRITE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     if let Ok(conn) = db.conn.lock() {
         let _ = conn.execute(
             "INSERT INTO sync_logs (id, folder_id, level, action, rel_path, bytes, detail, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![id, folder_id, level, action, rel_path, bytes as i64, detail, now],
         );
-        // Keep logs bounded to the newest 1000 rows globally.
-        let _ = conn.execute(
-            "DELETE FROM sync_logs WHERE id NOT IN (SELECT id FROM sync_logs ORDER BY created_at DESC LIMIT 1000)",
-            [],
-        );
+        // Amortize pruning to every 50 writes and leverage `idx_sync_logs_created`.
+        if write_n % SYNC_LOG_PRUNE_INTERVAL == 0 {
+            let _ = conn.execute(
+                "DELETE FROM sync_logs WHERE rowid IN (SELECT rowid FROM sync_logs ORDER BY created_at DESC LIMIT -1 OFFSET 1000)",
+                [],
+            );
+        }
     }
 }
 
@@ -465,8 +586,7 @@ fn has_existing_case_conflict(
     let (local_path, local_entry) = local;
     let (remote_path, remote_sha) = remote;
     let rows: Vec<(String, i64)> = db
-        .conn
-        .lock()
+        .read_conn()
         .ok()
         .and_then(|conn| {
             let mut stmt = conn
@@ -569,6 +689,25 @@ pub fn get_tailscale_status_full(db: &Database, runtime: &SyncRuntime) -> Tailsc
     }
 }
 
+pub fn count_conflicts_fast(db: &Database, folder_id: Option<&str>) -> u32 {
+    let Ok(conn) = db.read_conn() else {
+        return 0;
+    };
+    let count: i64 = match folder_id {
+        Some(fid) => conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_conflicts WHERE folder_id = ?1",
+                params![fid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0),
+        None => conn
+            .query_row("SELECT COUNT(*) FROM sync_conflicts", [], |r| r.get(0))
+            .unwrap_or(0),
+    };
+    count.max(0) as u32
+}
+
 pub fn build_overview_status(state: &AppState) -> SyncOverviewStatus {
     let cfg = state.db.load_settings().sync;
     let peers = load_all_peers(&state.db).unwrap_or_default();
@@ -605,9 +744,7 @@ pub fn build_overview_status(state: &AppState) -> SyncOverviewStatus {
         _ => 0,
     };
 
-    let conflict_count = list_conflicts(&state.db, None)
-        .map(|v| v.len() as u32)
-        .unwrap_or(0);
+    let conflict_count = count_conflicts_fast(&state.db, None);
     let error_count = folders
         .iter()
         .filter(|f| !f.paused && matches!(f.last_status.as_str(), "error" | "guard_blocked"))
@@ -680,7 +817,7 @@ pub fn list_folders(db: &Database) -> Result<Vec<SyncFolder>, String> {
         .map(|p| (p.id, p.name))
         .collect();
     let rows = load_all_folder_rows(db)?;
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let conn = db.read_conn()?;
     let mut out = Vec::with_capacity(rows.len());
     for f in rows {
         let (file_count, total_bytes): (i64, i64) = conn
@@ -902,7 +1039,7 @@ pub fn list_conflicts(db: &Database, folder_id: Option<&str>) -> Result<Vec<Sync
         .map(|f| (f.id.clone(), f))
         .collect();
     let rows: Vec<(String, String, String, String, i64)> = {
-        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let conn = db.read_conn()?;
         if let Some(fid) = folder_id {
             let mut stmt = conn
                 .prepare(
@@ -973,9 +1110,12 @@ pub fn list_conflicts(db: &Database, folder_id: Option<&str>) -> Result<Vec<Sync
     }
 
     if !stale_ids.is_empty() {
-        if let Ok(conn) = db.conn.lock() {
-            for sid in stale_ids {
-                let _ = conn.execute("DELETE FROM sync_conflicts WHERE id = ?1", params![sid]);
+        if let Ok(mut conn) = db.conn.lock() {
+            if let Ok(tx) = conn.transaction() {
+                for sid in stale_ids {
+                    let _ = tx.execute("DELETE FROM sync_conflicts WHERE id = ?1", params![sid]);
+                }
+                let _ = tx.commit();
             }
         }
     }
@@ -1016,7 +1156,7 @@ fn read_text_preview(path: &Path) -> (String, bool) {
 
 pub fn get_conflict_diff(db: &Database, conflict_id: &str) -> Result<SyncConflictDiffPayload, String> {
     let (fid, rel_path, conflict_path): (String, String, String) = {
-        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let conn = db.read_conn()?;
         conn.query_row(
             "SELECT folder_id, rel_path, conflict_path FROM sync_conflicts WHERE id = ?1",
             params![conflict_id],
@@ -1040,8 +1180,17 @@ pub fn get_conflict_diff(db: &Database, conflict_id: &str) -> Result<SyncConflic
 }
 
 pub fn resolve_conflict(db: &Database, conflict_id: &str, choice: &str) -> Result<String, String> {
+    resolve_conflict_with_runtime(db, None, conflict_id, choice)
+}
+
+pub fn resolve_conflict_with_runtime(
+    db: &Database,
+    runtime: Option<&SyncRuntime>,
+    conflict_id: &str,
+    choice: &str,
+) -> Result<String, String> {
     let (fid, rel_path, conflict_path): (String, String, String) = {
-        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let conn = db.read_conn()?;
         conn.query_row(
             "SELECT folder_id, rel_path, conflict_path FROM sync_conflicts WHERE id = ?1",
             params![conflict_id],
@@ -1075,6 +1224,13 @@ pub fn resolve_conflict(db: &Database, conflict_id: &str, choice: &str) -> Resul
         other => return Err(format!("不支持的冲突处理方式: {other}")),
     }
 
+    if let Some(rt) = runtime {
+        rt.clear_case_conflicts_for_path(&fid, &rel_path);
+        if let Some(stripped) = strip_sync_conflict_suffix(&conflict_path) {
+            rt.clear_case_conflicts_for_path(&fid, &stripped);
+        }
+    }
+
     if let Ok(conn) = db.conn.lock() {
         let _ = conn.execute("DELETE FROM sync_conflicts WHERE id = ?1", params![conflict_id]);
         let remaining: i64 = conn
@@ -1105,7 +1261,7 @@ pub fn resolve_conflict(db: &Database, conflict_id: &str, choice: &str) -> Resul
 
 pub fn list_trash(db: &Database, folder_id: Option<&str>, limit: u32) -> Result<Vec<SyncTrashItem>, String> {
     let lim = limit.clamp(1, 500) as i64;
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let conn = db.read_conn()?;
     let items: Vec<SyncTrashItem> = if let Some(fid) = folder_id {
         let mut stmt = conn
             .prepare(
@@ -1160,7 +1316,7 @@ pub fn list_trash(db: &Database, folder_id: Option<&str>, limit: u32) -> Result<
 
 pub fn list_logs(db: &Database, folder_id: Option<&str>, limit: u32) -> Result<Vec<SyncLogItem>, String> {
     let lim = limit.clamp(1, 500) as i64;
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let conn = db.read_conn()?;
     let items: Vec<SyncLogItem> = if let Some(fid) = folder_id {
         let mut stmt = conn
             .prepare(
@@ -1221,7 +1377,12 @@ pub async fn start_or_reconfigure_server(
     app: Option<AppHandle>,
 ) -> Result<Option<String>, String> {
     let _lifecycle_guard = runtime.server_lifecycle_lock.lock().await;
-    let cfg = db.load_settings().sync;
+    let cfg = {
+        let db_cfg = Arc::clone(&db);
+        tokio::task::spawn_blocking(move || db_cfg.load_settings().sync)
+            .await
+            .map_err(|e| e.to_string())?
+    };
     if !cfg.enabled {
         runtime.stop_server();
         if let Ok(mut err) = runtime.server_error.lock() {
@@ -1372,14 +1533,23 @@ pub fn create_pairing_code(db: &Database, runtime: &SyncRuntime) -> Result<SyncP
 
 // ── HTTP Client & URL helpers ───────────────────────────────────────────────
 
-fn build_http_client(timeout_secs: u64) -> Result<Client, String> {
-    Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(timeout_secs))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy() // Talk directly over Tailscale interface; bypass system HTTP proxies!
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
+async fn read_json_capped<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<T, String> {
+    let bytes = crate::http::read_response_bytes_capped(resp, max_bytes)
+        .await
+        .map_err(|e| format!("读取 {label} 响应失败: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("解析 {label} 失败: {e}"))
+}
+
+async fn resolve_safe_path_async(root: &str, rel: &str) -> Result<PathBuf, String> {
+    let root_buf = PathBuf::from(root);
+    let rel_owned = rel.to_string();
+    tokio::task::spawn_blocking(move || resolve_safe_path(&root_buf, &rel_owned))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 fn format_base_url(address: &str, port: u16) -> String {
@@ -1425,26 +1595,6 @@ async fn read_error_body(mut resp: reqwest::Response) -> String {
     }
 }
 
-async fn read_response_bytes_capped(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-    label: &str,
-) -> Result<Vec<u8>, String> {
-    if let Some(cl) = resp.content_length() {
-        if cl > max_bytes as u64 {
-            return Err(format!("下载 {label} 响应体超出上限 ({cl} > {max_bytes})"));
-        }
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!("下载 {label} 响应体超出分块上限 ({max_bytes} 字节)"));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
-}
-
 pub async fn pair_with_peer(
     db: &Database,
     runtime: &SyncRuntime,
@@ -1474,10 +1624,11 @@ pub async fn pair_with_peer(
         .and_then(|g| g.as_ref().and_then(|s| s.parse::<SocketAddr>().ok()).map(|sa| sa.port()))
         .unwrap_or(cfg.listen_port);
 
-    let client = build_http_client(15)?;
+    let client = crate::http::sync_http_client();
     let url = format!("{}/v1/pair", validated_base_url(&addr, port)?);
     let resp = client
         .post(&url)
+        .timeout(Duration::from_secs(15))
         .json(&PairRequest {
             code: clean_code,
             device_id: cfg.device_id,
@@ -1493,10 +1644,8 @@ pub async fn pair_with_peer(
     if !resp.status().is_success() {
         return Err(read_error_body(resp).await);
     }
-    let body: PairResponse = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析配对响应失败: {e}"))?;
+    let body: PairResponse =
+        read_json_capped(resp, MAX_JSON_RESPONSE_BYTES, "配对响应").await?;
 
     let now = chrono::Utc::now().timestamp_millis();
     let bound_node = body
@@ -1535,6 +1684,7 @@ pub async fn pair_with_peer(
         )
         .map_err(|e| format!("保存配对信息失败: {e}"))?;
     }
+    runtime.invalidate_peer_auth_cache();
 
     Ok(SyncPeer {
         id: body.device_id,
@@ -1549,16 +1699,20 @@ pub async fn pair_with_peer(
 
 pub async fn ping_peer(db: &Database, peer_id: &str) -> Result<SyncPeerPingResult, String> {
     let peer = load_peer_row(db, peer_id)?;
-    let client = build_http_client(8)?;
+    let client = crate::http::sync_http_client();
     let url = format!("{}/v1/ping", validated_base_url(&peer.address, peer.port)?);
     let started = Instant::now();
-    match client.get(&url).bearer_auth(&peer.shared_token).send().await {
+    match client
+        .get(&url)
+        .timeout(Duration::from_secs(8))
+        .bearer_auth(&peer.shared_token)
+        .send()
+        .await
+    {
         Ok(resp) if resp.status().is_success() => {
             let latency_ms = started.elapsed().as_millis() as u64;
-            let info: PingResponse = resp
-                .json()
-                .await
-                .map_err(|e| format!("解析响应失败: {e}"))?;
+            let info: PingResponse =
+                read_json_capped(resp, MAX_JSON_RESPONSE_BYTES, "Ping 响应").await?;
             let now = chrono::Utc::now().timestamp_millis();
             if let Ok(conn) = db.conn.lock() {
                 let _ = conn.execute(
@@ -1597,10 +1751,11 @@ pub async fn list_remote_folders(db: &Database, peer_id: &str) -> Result<Vec<Rem
         .into_iter()
         .map(|f| f.id)
         .collect();
-    let client = build_http_client(10)?;
+    let client = crate::http::sync_http_client();
     let url = format!("{}/v1/folders", validated_base_url(&peer.address, peer.port)?);
     let resp = client
         .get(&url)
+        .timeout(Duration::from_secs(10))
         .bearer_auth(&peer.shared_token)
         .send()
         .await
@@ -1608,10 +1763,8 @@ pub async fn list_remote_folders(db: &Database, peer_id: &str) -> Result<Vec<Rem
     if !resp.status().is_success() {
         return Err(read_error_body(resp).await);
     }
-    let list: Vec<RemoteFolderDto> = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析对端目录列表失败: {e}"))?;
+    let list: Vec<RemoteFolderDto> =
+        read_json_capped(resp, MAX_JSON_RESPONSE_BYTES, "对端目录列表").await?;
     Ok(list
         .into_iter()
         .map(|d| RemoteFolderOffer {
@@ -1652,6 +1805,7 @@ async fn fetch_remote_snapshot(
     );
     let resp = client
         .get(&url)
+        .timeout(Duration::from_secs(60))
         .bearer_auth(&peer.shared_token)
         .send()
         .await
@@ -1659,10 +1813,8 @@ async fn fetch_remote_snapshot(
     if !resp.status().is_success() {
         return Err(read_error_body(resp).await);
     }
-    let snap: SnapshotResponse = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析对端快照失败: {e}"))?;
+    let snap: SnapshotResponse =
+        read_json_capped(resp, MAX_SNAPSHOT_RESPONSE_BYTES, "对端快照").await?;
     let mut map = HashMap::with_capacity(snap.entries.len());
     for mut e in snap.entries {
         let Ok(norm) = normalize_and_validate_rel_path(&e.rel_path) else {
@@ -1681,34 +1833,40 @@ async fn fetch_remote_snapshot(
 }
 
 pub async fn preview_folder_sync(db: Arc<Database>, folder_id: &str) -> Result<SyncPlanPreview, String> {
-    let folder = load_folder_row(&db, folder_id)?;
-    let peer = load_peer_row(&db, &folder.peer_id)?;
-    let cfg = db.load_settings().sync;
-    let client = build_http_client(60)?;
-
     let db_scan = Arc::clone(&db);
-    let fid = folder.id.clone();
-    let local_root = folder.local_path.clone();
-    let ignores = folder.ignore_patterns.clone();
-    let (base, local) = tokio::task::spawn_blocking(move || {
-        let base = load_manifest_map(&db_scan, &fid)?;
-        let local = scan_local_folder(Path::new(&local_root), &ignores, &base)?;
-        Ok::<_, String>((base, local))
+    let fid = folder_id.to_string();
+    let (folder, peer, cfg, base, local) = tokio::task::spawn_blocking(move || {
+        let folder = load_folder_row(&db_scan, &fid)?;
+        let peer = load_peer_row(&db_scan, &folder.peer_id)?;
+        let cfg = db_scan.load_settings().sync;
+        let base = load_manifest_map(&db_scan, &folder.id)?;
+        let local = scan_local_folder_cancellable(
+            Path::new(&folder.local_path),
+            &folder.ignore_patterns,
+            &base,
+            None,
+        )?;
+        Ok::<_, String>((folder, peer, cfg, base, local))
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    let (_remote_name, remote) = fetch_remote_snapshot(&client, &peer, &folder.id).await?;
-    let computed = compute_sync_plan(
-        &folder.id,
-        &folder.name,
-        &folder.mode,
-        &base,
-        &local,
-        &remote,
-        cfg.mass_delete_guard_count,
-        cfg.mass_delete_guard_ratio,
-    );
+    let client = crate::http::sync_http_client();
+    let (_remote_name, remote) = fetch_remote_snapshot(client, &peer, &folder.id).await?;
+    let computed = tokio::task::spawn_blocking(move || {
+        compute_sync_plan(
+            &folder.id,
+            &folder.name,
+            &folder.mode,
+            &base,
+            &local,
+            &remote,
+            cfg.mass_delete_guard_count,
+            cfg.mass_delete_guard_ratio,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(computed.preview)
 }
 
@@ -1742,20 +1900,31 @@ async fn upload_file_to_peer(
         return Err("同步租约已失效或发生竞争 (HTTP 409)".to_string());
     }
     let base_url = validated_base_url(&peer.address, peer.port)?;
-    // Guard against uploading a file that is actively being written right now.
-    let meta = fs::metadata(local_abs).map_err(|e| format!("读取本地文件失败 ({remote_rel}): {e}"))?;
-    let cur_size = meta.len();
-    let cur_mtime = metadata_mtime_ms(&meta);
-    if cur_size != entry.size || cur_mtime != entry.mtime_ms {
-        return Err(format!("文件正在被修改，已延后至下轮同步: {remote_rel}"));
-    }
+    // Guard against uploading a file that is actively being written right now (off-worker).
+    let path_owned = local_abs.to_path_buf();
+    let expected_size = entry.size;
+    let expected_mtime = entry.mtime_ms;
+    let rel_owned = remote_rel.to_string();
+    let (cur_size, small_data) = tokio::task::spawn_blocking(move || -> Result<(u64, Option<Vec<u8>>), String> {
+        let meta = fs::metadata(&path_owned)
+            .map_err(|e| format!("读取本地文件失败 ({rel_owned}): {e}"))?;
+        let cur_size = meta.len();
+        let cur_mtime = metadata_mtime_ms(&meta);
+        if cur_size != expected_size || cur_mtime != expected_mtime {
+            return Err(format!("文件正在被修改，已延后至下轮同步: {rel_owned}"));
+        }
+        if cur_size <= CHUNK_SIZE as u64 {
+            let data = fs::read(&path_owned)
+                .map_err(|e| format!("读取文件失败 ({rel_owned}): {e}"))?;
+            Ok((cur_size, Some(data)))
+        } else {
+            Ok((cur_size, None))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
-    if cur_size <= CHUNK_SIZE as u64 {
-        let path_owned = local_abs.to_path_buf();
-        let data = tokio::task::spawn_blocking(move || fs::read(&path_owned))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("读取文件失败 ({remote_rel}): {e}"))?;
+    if let Some(data) = small_data {
         let mut query: Vec<(&str, String)> = vec![
             ("path", remote_rel.to_string()),
             ("sha256", entry.sha256.clone()),
@@ -1768,6 +1937,7 @@ async fn upload_file_to_peer(
         }
         let resp = client
             .put(format!("{base_url}/v1/folders/{folder_id}/file"))
+            .timeout(Duration::from_secs(120))
             .bearer_auth(&peer.shared_token)
             .header(SYNC_SESSION_HEADER, session_id)
             .query(&query)
@@ -1786,6 +1956,7 @@ async fn upload_file_to_peer(
     // Large file (> 4 MiB): resumable 4 MiB chunked upload.
     let init_resp = client
         .post(format!("{base_url}/v1/folders/{folder_id}/uploads"))
+        .timeout(Duration::from_secs(30))
         .bearer_auth(&peer.shared_token)
         .header(SYNC_SESSION_HEADER, session_id)
         .json(&InitUploadRequest {
@@ -1803,7 +1974,8 @@ async fn upload_file_to_peer(
     if !init_resp.status().is_success() {
         return Err(read_error_body(init_resp).await);
     }
-    let init: InitUploadResponse = init_resp.json().await.map_err(|e| e.to_string())?;
+    let init: InitUploadResponse =
+        read_json_capped(init_resp, MAX_JSON_RESPONSE_BYTES, "分块上传初始化").await?;
     let mut offset = init.received_bytes.min(cur_size);
     let mut sent = 0u64;
     *done_bytes = done_bytes.saturating_add(offset);
@@ -1833,6 +2005,7 @@ async fn upload_file_to_peer(
                 "{base_url}/v1/folders/{folder_id}/uploads/{}",
                 init.upload_id
             ))
+            .timeout(Duration::from_secs(120))
             .bearer_auth(&peer.shared_token)
             .header(SYNC_SESSION_HEADER, session_id)
             .query(&[("offset", offset.to_string())])
@@ -1868,6 +2041,7 @@ async fn upload_file_to_peer(
             "{base_url}/v1/folders/{folder_id}/uploads/{}/commit",
             init.upload_id
         ))
+        .timeout(Duration::from_secs(120))
         .bearer_auth(&peer.shared_token)
         .header(SYNC_SESSION_HEADER, session_id)
         .send()
@@ -1882,8 +2056,8 @@ async fn upload_file_to_peer(
 #[allow(clippy::too_many_arguments)]
 async fn download_file_from_peer(
     client: &Client,
-    db: &Database,
-    runtime: &SyncRuntime,
+    db: &Arc<Database>,
+    runtime: &Arc<SyncRuntime>,
     peer: &PeerRow,
     folder: &FolderRow,
     remote_rel: &str,
@@ -1900,9 +2074,6 @@ async fn download_file_from_peer(
     if entry.entry_type != "file" || !is_valid_sha256_hex(&entry.sha256) {
         return Err(format!("远端文件元数据无效，拒绝下载: {remote_rel}"));
     }
-    let root = Path::new(&folder.local_path);
-    ensure_disk_space(root, entry.size)?;
-    let dst = resolve_safe_path(root, local_target_rel)?;
     let base_url = validated_base_url(&peer.address, peer.port)?;
 
     let safe_fid: String = folder
@@ -1913,23 +2084,41 @@ async fn download_file_from_peer(
     let part_path = db
         .sync_partial_dir
         .join(format!("dl-{safe_fid}-{}.part", entry.sha256));
-    fs::create_dir_all(&db.sync_partial_dir).map_err(|e| e.to_string())?;
 
-    let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-    let mut offset = if existing_len <= entry.size {
-        existing_len
-    } else {
-        let _ = fs::remove_file(&part_path);
-        0
-    };
+    // Pre-download checks (disk space, path validation, partial resume state) off Tokio workers.
+    let root_pre = PathBuf::from(&folder.local_path);
+    let target_rel_pre = local_target_rel.to_string();
+    let partial_dir_pre = db.sync_partial_dir.clone();
+    let part_path_pre = part_path.clone();
+    let entry_size = entry.size;
+    let (dst, mut offset) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64), String> {
+        ensure_disk_space(&root_pre, entry_size)?;
+        let dst = resolve_safe_path(&root_pre, &target_rel_pre)?;
+        fs::create_dir_all(&partial_dir_pre).map_err(|e| e.to_string())?;
+        let existing_len = fs::metadata(&part_path_pre).map(|m| m.len()).unwrap_or(0);
+        let offset = if existing_len <= entry_size {
+            existing_len
+        } else {
+            let _ = fs::remove_file(&part_path_pre);
+            0
+        };
+        if entry_size == 0 {
+            fs::write(&part_path_pre, []).map_err(|e| e.to_string())?;
+        }
+        Ok((dst, offset))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
     let mut downloaded = 0u64;
     *done_bytes = done_bytes.saturating_add(offset);
 
     if entry.size == 0 {
-        fs::write(&part_path, []).map_err(|e| e.to_string())?;
+        // Already materialized 0-byte part file above.
     } else if entry.size <= CHUNK_SIZE as u64 && offset == 0 {
         let resp = client
             .get(format!("{base_url}/v1/folders/{}/file", folder.id))
+            .timeout(Duration::from_secs(120))
             .bearer_auth(&peer.shared_token)
             .query(&[("path", remote_rel)])
             .send()
@@ -1938,7 +2127,9 @@ async fn download_file_from_peer(
         if !resp.status().is_success() {
             return Err(format!("下载 {remote_rel} 失败: {}", read_error_body(resp).await));
         }
-        let bytes = read_response_bytes_capped(resp, MAX_HTTP_CHUNK_BYTES, remote_rel).await?;
+        let bytes = crate::http::read_response_bytes_capped(resp, MAX_HTTP_CHUNK_BYTES)
+            .await
+            .map_err(|e| format!("下载 {remote_rel} 失败: {e}"))?;
         let p = part_path.clone();
         let len = bytes.len() as u64;
         tokio::task::spawn_blocking(move || fs::write(&p, &bytes))
@@ -1955,6 +2146,7 @@ async fn download_file_from_peer(
             let end = (offset + CHUNK_SIZE as u64 - 1).min(entry.size - 1);
             let resp = client
                 .get(format!("{base_url}/v1/folders/{}/file", folder.id))
+                .timeout(Duration::from_secs(120))
                 .bearer_auth(&peer.shared_token)
                 .query(&[("path", remote_rel)])
                 .header("range", format!("bytes={offset}-{end}"))
@@ -1971,7 +2163,9 @@ async fn download_file_from_peer(
                 ));
             }
             let expected_max = (end - offset + 1).min(MAX_HTTP_CHUNK_BYTES as u64) as usize;
-            let bytes = read_response_bytes_capped(resp, expected_max, remote_rel).await?;
+            let bytes = crate::http::read_response_bytes_capped(resp, expected_max)
+                .await
+                .map_err(|e| format!("下载 {remote_rel} 失败: {e}"))?;
             let chunk_len = bytes.len() as u64;
             if chunk_len == 0 {
                 return Err(format!("下载 {remote_rel} 意外收到空分块"));
@@ -2012,35 +2206,63 @@ async fn download_file_from_peer(
         }
     }
 
-    let p_verify = part_path.clone();
-    let actual_sha = tokio::task::spawn_blocking(move || compute_file_sha256(&p_verify))
-        .await
-        .map_err(|e| e.to_string())??;
-    if actual_sha != entry.sha256 {
-        let _ = fs::remove_file(&part_path);
-        return Err(format!("下载文件 SHA-256 校验不匹配: {remote_rel}"));
-    }
+    // Post-download SHA-256 verification, conflict check, trash move, atomic install,
+    // mtime/exec apply, and post-mtime echo suppression refresh — all off Tokio workers.
+    let db_post = Arc::clone(db);
+    let rt_post = Arc::clone(runtime);
+    let root_post = PathBuf::from(&folder.local_path);
+    let fid_post = folder.id.clone();
+    let fname_post = folder.name.clone();
+    let remote_rel_post = remote_rel.to_string();
+    let target_rel_post = local_target_rel.to_string();
+    let expected_sha = entry.sha256.clone();
+    let entry_mtime = entry.mtime_ms;
+    let entry_exec = entry.executable;
+    let local_base_owned = local_base_sha.map(String::from);
 
-    // Optimistic concurrency guard on local destination before replacing.
-    if dst.exists() {
-        let cur_sha = compute_file_sha256(&dst)?;
-        if let Some(exp_base) = local_base_sha.filter(|s| !s.is_empty()) {
-            if cur_sha != exp_base && cur_sha != actual_sha {
-                let _ = fs::remove_file(&part_path);
-                return Err(format!("本地文件在下载期间被修改，已跳过覆盖: {local_target_rel}"));
+    let final_mtime = tokio::task::spawn_blocking(move || -> Result<i64, String> {
+        let actual_sha = compute_file_sha256(&part_path)?;
+        if actual_sha != expected_sha {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!("下载文件 SHA-256 校验不匹配: {remote_rel_post}"));
+        }
+
+        // Optimistic concurrency guard on local destination before replacing.
+        if dst.exists() {
+            let cur_sha = compute_file_sha256(&dst)?;
+            if let Some(exp_base) = local_base_owned.as_deref().filter(|s| !s.is_empty()) {
+                if cur_sha != exp_base && cur_sha != actual_sha {
+                    let _ = fs::remove_file(&part_path);
+                    return Err(format!(
+                        "本地文件在下载期间被修改，已跳过覆盖: {target_rel_post}"
+                    ));
+                }
+            }
+            if cur_sha != actual_sha {
+                move_to_trash(
+                    &db_post,
+                    &fid_post,
+                    &fname_post,
+                    &target_rel_post,
+                    &dst,
+                    "overwrite",
+                )?;
             }
         }
-        if cur_sha != actual_sha {
-            move_to_trash(db, &folder.id, &folder.name, local_target_rel, &dst, "overwrite")?;
-        }
-    }
 
-    runtime.suppress_echo(&folder.id, local_target_rel, &actual_sha);
-    install_file_exact_case(root, local_target_rel, &part_path, &dst)?;
-    set_file_mtime_and_exec(&dst, entry.mtime_ms, entry.executable);
-    let final_mtime = fs::metadata(&dst)
-        .map(|m| metadata_mtime_ms(&m))
-        .unwrap_or(entry.mtime_ms);
+        rt_post.suppress_echo(&fid_post, &target_rel_post, &actual_sha);
+        install_file_exact_case(&root_post, &target_rel_post, &part_path, &dst)?;
+        set_file_mtime_and_exec(&dst, entry_mtime, entry_exec);
+        // Refresh echo suppression AFTER install + mtime/chmod updates so late FS events are filtered.
+        rt_post.suppress_echo(&fid_post, &target_rel_post, &actual_sha);
+        let final_mtime = fs::metadata(&dst)
+            .map(|m| metadata_mtime_ms(&m))
+            .unwrap_or(entry_mtime);
+        Ok(final_mtime)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
     Ok((downloaded, final_mtime))
 }
 
@@ -2053,12 +2275,21 @@ pub async fn execute_folder_sync(
     conflict_override: Option<String>,
 ) -> Result<SyncRunResult, String> {
     let started = Instant::now();
-    let folder = load_folder_row(&db, folder_id)?;
-    if folder.paused {
-        return Err(format!("目录「{}」已暂停同步", folder.name));
-    }
-    let peer = load_peer_row(&db, &folder.peer_id)?;
-    let cfg = db.load_settings().sync;
+    let (folder, peer, cfg) = {
+        let db_load = Arc::clone(&db);
+        let fid_load = folder_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<(FolderRow, PeerRow, crate::models::SyncGlobalConfig), String> {
+            let folder = load_folder_row(&db_load, &fid_load)?;
+            if folder.paused {
+                return Err(format!("目录「{}」已暂停同步", folder.name));
+            }
+            let peer = load_peer_row(&db_load, &folder.peer_id)?;
+            let cfg = db_load.load_settings().sync;
+            Ok((folder, peer, cfg))
+        })
+        .await
+        .map_err(|e| e.to_string())??
+    };
 
     // Atomically check inbound lease lock before marking this folder active for outbound sync.
     let cancel = Arc::new(AtomicBool::new(false));
@@ -2094,6 +2325,36 @@ pub async fn execute_folder_sync(
     let _active_guard = ActiveGuard {
         rt: Arc::clone(&runtime),
         fid: folder_id.to_string(),
+    };
+
+    // Cap simultaneous folder syncs (e.g. scheduler bursts) while keeping cancellation responsive.
+    let _sync_permit = loop {
+        if cancel.load(Ordering::SeqCst) || runtime.scheduler_stop.load(Ordering::SeqCst) {
+            return Ok(SyncRunResult {
+                folder_id: folder.id.clone(),
+                status: "cancelled".to_string(),
+                uploaded: 0,
+                downloaded: 0,
+                deleted_remote: 0,
+                deleted_local: 0,
+                moved: 0,
+                conflicts: 0,
+                transferred_bytes: 0,
+                duration_ms: started.elapsed().as_millis() as u64,
+                message: "已手动取消同步".to_string(),
+                plan: None,
+            });
+        }
+        match tokio::time::timeout(
+            Duration::from_millis(200),
+            Arc::clone(&runtime.folder_sync_sem).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => break permit,
+            Ok(Err(_)) => return Err("同步服务正在关闭".to_string()),
+            Err(_) => continue,
+        }
     };
 
     update_folder_status(&db, &folder.id, "syncing", None, false);
@@ -2182,9 +2443,27 @@ pub async fn execute_folder_sync(
         }
     }
 
+    // Release active marker and permit BEFORE checking `dirty_while_syncing` so no
+    // notify event occurring around completion can fall through the gap.
     drop(_active_guard);
+    drop(_sync_permit);
+    let was_dirty = runtime
+        .dirty_while_syncing
+        .lock()
+        .ok()
+        .map(|mut set| set.remove(folder_id))
+        .unwrap_or(false);
     if let Some(a) = &app {
         refresh_sync_tray_badge(a);
+        if was_dirty && !runtime.scheduler_stop.load(Ordering::SeqCst) {
+            let should_resync = match &outcome {
+                Ok(res) => !matches!(res.status.as_str(), "cancelled" | "guard_blocked"),
+                Err(_) => false,
+            };
+            if should_resync {
+                schedule_debounced_folder_sync(a.clone(), folder_id.to_string());
+            }
+        }
     }
     outcome
 }
@@ -2199,15 +2478,16 @@ async fn run_sync_locked(
     cfg: &crate::models::SyncGlobalConfig,
     allow_mass_delete: bool,
     conflict_override: Option<&str>,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     started: Instant,
 ) -> Result<SyncRunResult, String> {
-    let client = build_http_client(120)?;
+    let client = crate::http::sync_http_client();
     let base_url = validated_base_url(&peer.address, peer.port)?;
 
     // Acquire remote folder lease lock.
     let lock_resp = client
         .post(format!("{base_url}/v1/folders/{}/lock", folder.id))
+        .timeout(Duration::from_secs(15))
         .bearer_auth(&peer.shared_token)
         .json(&LockRequest {
             device_id: cfg.device_id.clone(),
@@ -2220,7 +2500,8 @@ async fn run_sync_locked(
     if !lock_resp.status().is_success() {
         return Err(read_error_body(lock_resp).await);
     }
-    let lease: LockResponse = lock_resp.json().await.map_err(|e| e.to_string())?;
+    let lease: LockResponse =
+        read_json_capped(lock_resp, MAX_JSON_RESPONSE_BYTES, "同步锁响应").await?;
     let session_id = lease.session_id.clone();
 
     // Background 20s lease heartbeat keeps remote lock alive during large chunked uploads/downloads.
@@ -2232,7 +2513,7 @@ async fn run_sync_locked(
         }
     }
     let hb_handle = {
-        let hb_client = client.clone();
+        let hb_client = crate::http::sync_http_client();
         let hb_url = format!("{base_url}/v1/folders/{}/lock", folder.id);
         let hb_token = peer.shared_token.clone();
         let hb_dev = cfg.device_id.clone();
@@ -2243,6 +2524,7 @@ async fn run_sync_locked(
                 tokio::time::sleep(Duration::from_secs(20)).await;
                 let res = hb_client
                     .post(&hb_url)
+                    .timeout(Duration::from_secs(15))
                     .bearer_auth(&hb_token)
                     .json(&LockRequest {
                         device_id: hb_dev.clone(),
@@ -2269,7 +2551,7 @@ async fn run_sync_locked(
         folder,
         peer,
         cfg,
-        &client,
+        client,
         &base_url,
         &session_id,
         &lease_lost,
@@ -2285,6 +2567,7 @@ async fn run_sync_locked(
     // Best-effort lease unlock (always carries session_id).
     let _ = client
         .post(format!("{base_url}/v1/folders/{}/unlock", folder.id))
+        .timeout(Duration::from_secs(10))
         .bearer_auth(&peer.shared_token)
         .header(SYNC_SESSION_HEADER, &session_id)
         .json(&LockRequest {
@@ -2311,32 +2594,67 @@ async fn execute_plan_ops(
     lease_lost: &AtomicBool,
     allow_mass_delete: bool,
     conflict_override: Option<&str>,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     started: Instant,
 ) -> Result<SyncRunResult, String> {
     let db_scan = Arc::clone(db);
     let fid = folder.id.clone();
     let root_str = folder.local_path.clone();
     let ignores = folder.ignore_patterns.clone();
-    let (base, local) = tokio::task::spawn_blocking(move || {
+    let cancel_scan = Arc::clone(cancel);
+    let scan_res = tokio::task::spawn_blocking(move || {
         let base = load_manifest_map(&db_scan, &fid)?;
-        let local = scan_local_folder(Path::new(&root_str), &ignores, &base)?;
+        let local = scan_local_folder_cancellable(
+            Path::new(&root_str),
+            &ignores,
+            &base,
+            Some(cancel_scan.as_ref()),
+        )?;
         Ok::<_, String>((base, local))
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?;
+    let (base, local) = match scan_res {
+        Ok(pair) => pair,
+        Err(e) if e == "CANCELLED" => {
+            return Ok(SyncRunResult {
+                folder_id: folder.id.clone(),
+                status: "cancelled".to_string(),
+                uploaded: 0,
+                downloaded: 0,
+                deleted_remote: 0,
+                deleted_local: 0,
+                moved: 0,
+                conflicts: 0,
+                transferred_bytes: 0,
+                duration_ms: started.elapsed().as_millis() as u64,
+                message: "已手动取消同步".to_string(),
+                plan: None,
+            });
+        }
+        Err(e) => return Err(e),
+    };
 
     let (remote_name, remote) = fetch_remote_snapshot(client, peer, &folder.id).await?;
-    let computed = compute_sync_plan(
-        &folder.id,
-        &folder.name,
-        &folder.mode,
-        &base,
-        &local,
-        &remote,
-        cfg.mass_delete_guard_count,
-        cfg.mass_delete_guard_ratio,
-    );
+    let plan_fid = folder.id.clone();
+    let plan_fname = folder.name.clone();
+    let plan_mode = folder.mode.clone();
+    let guard_count = cfg.mass_delete_guard_count;
+    let guard_ratio = cfg.mass_delete_guard_ratio;
+    let computed = tokio::task::spawn_blocking(move || {
+        compute_sync_plan(
+            &plan_fid,
+            &plan_fname,
+            &plan_mode,
+            &base,
+            &local,
+            &remote,
+            guard_count,
+            guard_ratio,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     if computed.preview.mass_delete_triggered && !allow_mass_delete {
         let msg = computed
@@ -2384,7 +2702,6 @@ async fn execute_plan_ops(
     let mut last_lease_renew = Instant::now();
 
     let effective_policy = conflict_override.unwrap_or(folder.conflict_policy.as_str());
-    let root = Path::new(&folder.local_path);
 
     for op in computed.ops {
         if cancel.load(Ordering::SeqCst) {
@@ -2412,6 +2729,7 @@ async fn execute_plan_ops(
         if last_lease_renew.elapsed() >= Duration::from_secs(20) {
             if let Ok(r) = client
                 .post(format!("{base_url}/v1/folders/{}/lock", folder.id))
+                .timeout(Duration::from_secs(15))
                 .bearer_auth(&peer.shared_token)
                 .json(&LockRequest {
                     device_id: cfg.device_id.clone(),
@@ -2477,6 +2795,7 @@ async fn execute_plan_ops(
                 );
                 let resp = client
                     .post(format!("{base_url}/v1/folders/{}/copy-by-hash", folder.id))
+                    .timeout(Duration::from_secs(120))
                     .bearer_auth(&peer.shared_token)
                     .header(SYNC_SESSION_HEADER, session_id)
                     .json(&CopyByHashRequest {
@@ -2520,7 +2839,7 @@ async fn execute_plan_ops(
                     }
                     _ => {
                         // Fallback: regular upload + delete if source was missing or unsupported.
-                        if let Ok(src_abs) = resolve_safe_path(root, &to_path) {
+                        if let Ok(src_abs) = resolve_safe_path_async(&folder.local_path, &to_path).await {
                             match upload_file_to_peer(
                                 client,
                                 peer,
@@ -2548,6 +2867,7 @@ async fn execute_plan_ops(
                                     let _ = upsert_manifest_entry(db, &folder.id, &entry);
                                     match client
                                         .delete(format!("{base_url}/v1/folders/{}/file", folder.id))
+                                        .timeout(Duration::from_secs(60))
                                         .bearer_auth(&peer.shared_token)
                                         .header(SYNC_SESSION_HEADER, session_id)
                                         .query(&[
@@ -2587,87 +2907,111 @@ async fn execute_plan_ops(
                 remote: entry,
                 ..
             } => {
-                if let (Ok(src), Ok(dst)) = (
-                    resolve_safe_path(root, &from_path),
-                    resolve_safe_path(root, &to_path),
-                ) {
-                    if src.exists()
-                        && compute_file_sha256(&src).ok().as_deref() == Some(&entry.sha256)
+                let db_mv = Arc::clone(db);
+                let rt_mv = Arc::clone(runtime);
+                let root_mv = PathBuf::from(&folder.local_path);
+                let fid_mv = folder.id.clone();
+                let fname_mv = folder.name.clone();
+                let from_mv = from_path.clone();
+                let to_mv = to_path.clone();
+                let sha_mv = entry.sha256.clone();
+                let mtime_mv = entry.mtime_ms;
+                let exec_mv = entry.executable;
+
+                let move_outcome = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+                    let Ok(src) = resolve_safe_path(&root_mv, &from_mv) else {
+                        return Ok(false);
+                    };
+                    let Ok(dst) = resolve_safe_path(&root_mv, &to_mv) else {
+                        return Ok(false);
+                    };
+                    if !src.exists()
+                        || compute_file_sha256(&src).ok().as_deref() != Some(sha_mv.as_str())
                     {
-                        if let Some(p) = dst.parent() {
-                            let _ = fs::create_dir_all(p);
-                        }
-                        runtime.suppress_echo(&folder.id, &from_path, "");
-                        runtime.suppress_echo(&folder.id, &to_path, &entry.sha256);
-
-                        let dst_meta = fs::symlink_metadata(&dst).ok();
-                        let same_identity =
-                            dst_meta.is_some() && is_same_file_identity(&src, &dst);
-                        let move_res: Result<(), String> = if same_identity {
-                            // Pure case-only rename on APFS/NTFS: two-stage temp rename; NEVER copy+remove.
-                            two_stage_case_rename(&src, &dst)
-                        } else if let Some(meta) = dst_meta {
-                            if !meta.is_file() {
-                                Err(format!("目标路径已存在非普通文件: {to_path}"))
-                            } else {
-                                move_to_trash(
-                                    db,
-                                    &folder.id,
-                                    &folder.name,
-                                    &to_path,
-                                    &dst,
-                                    "overwrite",
-                                )
-                                .and_then(|_| move_distinct_file(&src, &dst))
-                            }
-                        } else {
-                            move_distinct_file(&src, &dst)
-                        };
-
-                        if let Err(err) = move_res {
-                            soft_errors.push(format!(
-                                "本地移动文件失败 ({from_path} -> {to_path}): {err}"
-                            ));
-                        } else {
-                            set_file_mtime_and_exec(&dst, entry.mtime_ms, entry.executable);
-                            let _ = delete_manifest_entry(db, &folder.id, &from_path);
-                            let _ = upsert_manifest_entry(db, &folder.id, &entry);
-                            acks.push(AckEntry {
-                                rel_path: from_path.clone(),
-                                entry_type: "file".to_string(),
-                                size: 0,
-                                mtime_ms: 0,
-                                sha256: String::new(),
-                                executable: false,
-                                deleted: true,
-                            });
-                            acks.push(AckEntry {
-                                rel_path: entry.rel_path.clone(),
-                                entry_type: "file".to_string(),
-                                size: entry.size,
-                                mtime_ms: entry.mtime_ms,
-                                sha256: entry.sha256.clone(),
-                                executable: entry.executable,
-                                deleted: false,
-                            });
-                            moved += 1;
-                            record_sync_log(
-                                db,
-                                &folder.id,
-                                "info",
-                                "rename",
-                                Some(&to_path),
-                                entry.size,
-                                Some(&format!("本地重命名自 {from_path}")),
-                            );
-                        }
+                        return Ok(false);
                     }
+                    if let Some(p) = dst.parent() {
+                        let _ = fs::create_dir_all(p);
+                    }
+                    rt_mv.suppress_echo(&fid_mv, &from_mv, "");
+                    rt_mv.suppress_echo(&fid_mv, &to_mv, &sha_mv);
+
+                    let dst_meta = fs::symlink_metadata(&dst).ok();
+                    let same_identity =
+                        dst_meta.is_some() && is_same_file_identity(&src, &dst);
+                    if same_identity {
+                        // Pure case-only rename on APFS/NTFS: two-stage temp rename; NEVER copy+remove.
+                        two_stage_case_rename(&src, &dst)?;
+                    } else if let Some(meta) = dst_meta {
+                        if !meta.is_file() {
+                            return Err(format!("目标路径已存在非普通文件: {to_mv}"));
+                        }
+                        move_to_trash(
+                            &db_mv,
+                            &fid_mv,
+                            &fname_mv,
+                            &to_mv,
+                            &dst,
+                            "overwrite",
+                        )?;
+                        move_distinct_file(&src, &dst)?;
+                    } else {
+                        move_distinct_file(&src, &dst)?;
+                    }
+                    set_file_mtime_and_exec(&dst, mtime_mv, exec_mv);
+                    rt_mv.suppress_echo(&fid_mv, &from_mv, "");
+                    rt_mv.suppress_echo(&fid_mv, &to_mv, &sha_mv);
+                    Ok(true)
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+
+                match move_outcome {
+                    Err(err) => {
+                        soft_errors.push(format!(
+                            "本地移动文件失败 ({from_path} -> {to_path}): {err}"
+                        ));
+                    }
+                    Ok(true) => {
+                        let _ = delete_manifest_entry(db, &folder.id, &from_path);
+                        let _ = upsert_manifest_entry(db, &folder.id, &entry);
+                        acks.push(AckEntry {
+                            rel_path: from_path.clone(),
+                            entry_type: "file".to_string(),
+                            size: 0,
+                            mtime_ms: 0,
+                            sha256: String::new(),
+                            executable: false,
+                            deleted: true,
+                        });
+                        acks.push(AckEntry {
+                            rel_path: entry.rel_path.clone(),
+                            entry_type: "file".to_string(),
+                            size: entry.size,
+                            mtime_ms: entry.mtime_ms,
+                            sha256: entry.sha256.clone(),
+                            executable: entry.executable,
+                            deleted: false,
+                        });
+                        moved += 1;
+                        record_sync_log(
+                            db,
+                            &folder.id,
+                            "info",
+                            "rename",
+                            Some(&to_path),
+                            entry.size,
+                            Some(&format!("本地重命名自 {from_path}")),
+                        );
+                    }
+                    Ok(false) => {}
                 }
                 done_files += 1;
             }
             SyncOp::MkdirRemote { rel_path } => {
                 let res = client
                     .post(format!("{base_url}/v1/folders/{}/mkdir", folder.id))
+                    .timeout(Duration::from_secs(30))
                     .bearer_auth(&peer.shared_token)
                     .header(SYNC_SESSION_HEADER, session_id)
                     .query(&[("path", rel_path.as_str())])
@@ -2690,28 +3034,42 @@ async fn execute_plan_ops(
                 done_files += 1;
             }
             SyncOp::MkdirLocal { rel_path } => {
-                if let Ok(abs) = resolve_safe_path(root, &rel_path) {
-                    runtime.suppress_echo(&folder.id, &rel_path, "");
-                    if fs::create_dir_all(&abs).is_ok() {
-                        let e = FileEntry {
-                            rel_path: rel_path.clone(),
-                            entry_type: "dir".to_string(),
-                            size: 0,
-                            mtime_ms: 0,
-                            sha256: String::new(),
-                            executable: false,
-                        };
-                        let _ = upsert_manifest_entry(db, &folder.id, &e);
-                        acks.push(AckEntry {
-                            rel_path,
-                            entry_type: "dir".to_string(),
-                            size: 0,
-                            mtime_ms: 0,
-                            sha256: String::new(),
-                            executable: false,
-                            deleted: false,
-                        });
+                let rt_mk = Arc::clone(runtime);
+                let root_mk = PathBuf::from(&folder.local_path);
+                let fid_mk = folder.id.clone();
+                let rel_mk = rel_path.clone();
+                let created = tokio::task::spawn_blocking(move || -> bool {
+                    let Ok(abs) = resolve_safe_path(&root_mk, &rel_mk) else {
+                        return false;
+                    };
+                    rt_mk.suppress_echo(&fid_mk, &rel_mk, "");
+                    let ok = fs::create_dir_all(&abs).is_ok();
+                    if ok {
+                        rt_mk.suppress_echo(&fid_mk, &rel_mk, "");
                     }
+                    ok
+                })
+                .await
+                .unwrap_or(false);
+                if created {
+                    let e = FileEntry {
+                        rel_path: rel_path.clone(),
+                        entry_type: "dir".to_string(),
+                        size: 0,
+                        mtime_ms: 0,
+                        sha256: String::new(),
+                        executable: false,
+                    };
+                    let _ = upsert_manifest_entry(db, &folder.id, &e);
+                    acks.push(AckEntry {
+                        rel_path,
+                        entry_type: "dir".to_string(),
+                        size: 0,
+                        mtime_ms: 0,
+                        sha256: String::new(),
+                        executable: false,
+                        deleted: false,
+                    });
                 }
                 done_files += 1;
             }
@@ -2735,7 +3093,7 @@ async fn execute_plan_ops(
                         message: None,
                     },
                 );
-                match resolve_safe_path(root, &rel_path) {
+                match resolve_safe_path_async(&folder.local_path, &rel_path).await {
                     Ok(abs) => {
                         match upload_file_to_peer(
                             client,
@@ -2880,6 +3238,7 @@ async fn execute_plan_ops(
                 }
                 let resp = client
                     .delete(format!("{base_url}/v1/folders/{}/file", folder.id))
+                    .timeout(Duration::from_secs(60))
                     .bearer_auth(&peer.shared_token)
                     .header(SYNC_SESSION_HEADER, session_id)
                     .query(&[
@@ -2925,22 +3284,30 @@ async fn execute_plan_ops(
                     done_files += 1;
                     continue;
                 }
-                match resolve_safe_path(root, &rel_path) {
-                    Ok(abs) => {
-                        if abs.exists() && has_exact_case_entry(root, &rel_path) {
-                            let cur = compute_file_sha256(&abs).unwrap_or_default();
-                            if !expected_sha.is_empty() && cur != expected_sha {
-                                soft_errors.push(format!("本地文件已被修改，跳过删除: {rel_path}"));
-                                done_files += 1;
-                                continue;
-                            }
-                            runtime.suppress_echo(&folder.id, &rel_path, "");
-                            if let Err(e) = move_to_trash(db, &folder.id, &folder.name, &rel_path, &abs, "delete") {
-                                soft_errors.push(e);
-                                done_files += 1;
-                                continue;
-                            }
+                let db_del = Arc::clone(db);
+                let rt_del = Arc::clone(runtime);
+                let root_del = PathBuf::from(&folder.local_path);
+                let fid_del = folder.id.clone();
+                let fname_del = folder.name.clone();
+                let rel_del = rel_path.clone();
+                let exp_del = expected_sha.clone();
+                let del_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                    let abs = resolve_safe_path(&root_del, &rel_del)?;
+                    if abs.exists() && has_exact_case_entry(&root_del, &rel_del) {
+                        let cur = compute_file_sha256(&abs).unwrap_or_default();
+                        if !exp_del.is_empty() && cur != exp_del {
+                            return Err(format!("本地文件已被修改，跳过删除: {rel_del}"));
                         }
+                        rt_del.suppress_echo(&fid_del, &rel_del, "");
+                        move_to_trash(&db_del, &fid_del, &fname_del, &rel_del, &abs, "delete")?;
+                        rt_del.suppress_echo(&fid_del, &rel_del, "");
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                match del_res {
+                    Ok(()) => {
                         deleted_local += 1;
                         let _ = delete_manifest_entry(db, &folder.id, &rel_path);
                         acks.push(AckEntry {
@@ -2969,6 +3336,7 @@ async fn execute_plan_ops(
             SyncOp::RmdirRemote { rel_path } => {
                 let _ = client
                     .post(format!("{base_url}/v1/folders/{}/rmdir", folder.id))
+                    .timeout(Duration::from_secs(30))
                     .bearer_auth(&peer.shared_token)
                     .header(SYNC_SESSION_HEADER, session_id)
                     .query(&[("path", rel_path.as_str())])
@@ -2978,12 +3346,20 @@ async fn execute_plan_ops(
                 done_files += 1;
             }
             SyncOp::RmdirLocal { rel_path } => {
-                if let Ok(abs) = resolve_safe_path(root, &rel_path) {
-                    runtime.suppress_echo(&folder.id, &rel_path, "");
-                    if abs.is_dir() {
-                        let _ = fs::remove_dir(&abs);
+                let rt_rm = Arc::clone(runtime);
+                let root_rm = PathBuf::from(&folder.local_path);
+                let fid_rm = folder.id.clone();
+                let rel_rm = rel_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(abs) = resolve_safe_path(&root_rm, &rel_rm) {
+                        rt_rm.suppress_echo(&fid_rm, &rel_rm, "");
+                        if abs.is_dir() {
+                            let _ = fs::remove_dir(&abs);
+                        }
+                        rt_rm.suppress_echo(&fid_rm, &rel_rm, "");
                     }
-                }
+                })
+                .await;
                 let _ = delete_manifest_entry(db, &folder.id, &rel_path);
                 acks.push(AckEntry {
                     rel_path,
@@ -3032,7 +3408,7 @@ async fn execute_plan_ops(
                     }
                     "newer_wins" | "prefer_local" | "prefer_remote" => {
                         if local_wins {
-                            if let Ok(abs) = resolve_safe_path(root, &local_path_rel) {
+                            if let Ok(abs) = resolve_safe_path_async(&folder.local_path, &local_path_rel).await {
                                 match upload_file_to_peer(
                                     client,
                                     peer,
@@ -3061,6 +3437,7 @@ async fn execute_plan_ops(
                                         if is_case_collision {
                                             let del_res = client
                                                 .delete(format!("{base_url}/v1/folders/{}/file", folder.id))
+                                                .timeout(Duration::from_secs(60))
                                                 .bearer_auth(&peer.shared_token)
                                                 .header(SYNC_SESSION_HEADER, session_id)
                                                 .query(&[
@@ -3131,43 +3508,53 @@ async fn execute_plan_ops(
                                         deleted: false,
                                     });
                                     if is_case_collision {
-                                        let mut cleaned = true;
-                                        if let Ok(l_abs) = resolve_safe_path(root, &local_path_rel) {
-                                            if l_abs.exists() && has_exact_case_entry(root, &local_path_rel) {
-                                                if compute_file_sha256(&l_abs).ok().as_deref()
-                                                    != Some(l_entry.sha256.as_str())
-                                                {
-                                                    cleaned = false;
-                                                    soft_errors.push(format!(
-                                                        "本地大小写冲突旧文件在下载期间被修改，已跳过清理: {local_path_rel}"
-                                                    ));
-                                                } else {
-                                                    runtime.suppress_echo(&folder.id, &local_path_rel, "");
-                                                    if let Err(e) = move_to_trash(
-                                                        db,
-                                                        &folder.id,
-                                                        &folder.name,
-                                                        &local_path_rel,
+                                        let db_cc = Arc::clone(db);
+                                        let rt_cc = Arc::clone(runtime);
+                                        let root_cc = PathBuf::from(&folder.local_path);
+                                        let fid_cc = folder.id.clone();
+                                        let fname_cc = folder.name.clone();
+                                        let lrel_cc = local_path_rel.clone();
+                                        let lsha_cc = l_entry.sha256.clone();
+                                        let clean_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                                            if let Ok(l_abs) = resolve_safe_path(&root_cc, &lrel_cc) {
+                                                if l_abs.exists() && has_exact_case_entry(&root_cc, &lrel_cc) {
+                                                    if compute_file_sha256(&l_abs).ok().as_deref()
+                                                        != Some(lsha_cc.as_str())
+                                                    {
+                                                        return Err(format!(
+                                                            "本地大小写冲突旧文件在下载期间被修改，已跳过清理: {lrel_cc}"
+                                                        ));
+                                                    }
+                                                    rt_cc.suppress_echo(&fid_cc, &lrel_cc, "");
+                                                    move_to_trash(
+                                                        &db_cc,
+                                                        &fid_cc,
+                                                        &fname_cc,
+                                                        &lrel_cc,
                                                         &l_abs,
                                                         "overwrite",
-                                                    ) {
-                                                        cleaned = false;
-                                                        soft_errors.push(e);
-                                                    }
+                                                    )?;
+                                                    rt_cc.suppress_echo(&fid_cc, &lrel_cc, "");
                                                 }
                                             }
-                                        }
-                                        if cleaned {
-                                            let _ = delete_manifest_entry(db, &folder.id, &local_path_rel);
-                                            acks.push(AckEntry {
-                                                rel_path: local_path_rel.clone(),
-                                                entry_type: "file".to_string(),
-                                                size: 0,
-                                                mtime_ms: 0,
-                                                sha256: String::new(),
-                                                executable: false,
-                                                deleted: true,
-                                            });
+                                            Ok(())
+                                        })
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                        match clean_res {
+                                            Ok(()) => {
+                                                let _ = delete_manifest_entry(db, &folder.id, &local_path_rel);
+                                                acks.push(AckEntry {
+                                                    rel_path: local_path_rel.clone(),
+                                                    entry_type: "file".to_string(),
+                                                    size: 0,
+                                                    mtime_ms: 0,
+                                                    sha256: String::new(),
+                                                    executable: false,
+                                                    deleted: true,
+                                                });
+                                            }
+                                            Err(e) => soft_errors.push(e),
                                         }
                                     }
                                     record_sync_log(
@@ -3188,14 +3575,27 @@ async fn execute_plan_ops(
                         // Safe `keep_both` for case-fold collisions (e.g. `B.txt` vs `b.txt`):
                         // preserve each side's original file untouched and mirror conflict copies once per content pair.
                         conflicts += 1;
-                        if !has_existing_case_conflict(
-                            db,
-                            runtime,
-                            root,
-                            &folder.id,
-                            (&local_path_rel, &l_entry),
-                            (&remote_path_rel, &r_entry.sha256),
-                        ) {
+                        let db_chk = Arc::clone(db);
+                        let rt_chk = Arc::clone(runtime);
+                        let root_chk = PathBuf::from(&folder.local_path);
+                        let fid_chk = folder.id.clone();
+                        let lrel_chk = local_path_rel.clone();
+                        let lentry_chk = l_entry.clone();
+                        let rrel_chk = remote_path_rel.clone();
+                        let rsha_chk = r_entry.sha256.clone();
+                        let already_exists = tokio::task::spawn_blocking(move || {
+                            has_existing_case_conflict(
+                                &db_chk,
+                                &rt_chk,
+                                &root_chk,
+                                &fid_chk,
+                                (&lrel_chk, &lentry_chk),
+                                (&rrel_chk, &rsha_chk),
+                            )
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if !already_exists {
                             let now_ms = chrono::Utc::now().timestamp_millis();
                             let local_conflict_rel =
                                 make_conflict_rel_path(&remote_path_rel, &remote_name, now_ms);
@@ -3228,17 +3628,14 @@ async fn execute_plan_ops(
                                         &local_path_rel,
                                         &local_conflict_rel,
                                     );
-                                    if let Ok(mut seen) = runtime.case_conflicts.lock() {
-                                        seen.insert(
-                                            (
-                                                folder.id.clone(),
-                                                local_path_rel.clone(),
-                                                remote_path_rel.clone(),
-                                            ),
-                                            (l_entry.sha256.clone(), r_entry.sha256.clone()),
-                                        );
-                                    }
-                                    if let Ok(l_abs) = resolve_safe_path(root, &local_path_rel) {
+                                    runtime.record_case_conflict(
+                                        folder.id.clone(),
+                                        local_path_rel.clone(),
+                                        remote_path_rel.clone(),
+                                        l_entry.sha256.clone(),
+                                        r_entry.sha256.clone(),
+                                    );
+                                    if let Ok(l_abs) = resolve_safe_path_async(&folder.local_path, &local_path_rel).await {
                                         let mut dummy_done = done_bytes;
                                         let _ = upload_file_to_peer(
                                             client,
@@ -3307,6 +3704,7 @@ async fn execute_plan_ops(
                                 // 2) Ask remote to keep a local copy of its losing version under the exact same conflict filename.
                                 let _ = client
                                     .post(format!("{base_url}/v1/folders/{}/copy-by-hash", folder.id))
+                                    .timeout(Duration::from_secs(120))
                                     .bearer_auth(&peer.shared_token)
                                     .header(SYNC_SESSION_HEADER, session_id)
                                     .json(&CopyByHashRequest {
@@ -3321,7 +3719,7 @@ async fn execute_plan_ops(
                                     .send()
                                     .await;
                                 // 3) Push winning local file to remote canonical path.
-                                if let Ok(abs) = resolve_safe_path(root, &rel_path) {
+                                if let Ok(abs) = resolve_safe_path_async(&folder.local_path, &rel_path).await {
                                     match upload_file_to_peer(
                                         client,
                                         peer,
@@ -3365,18 +3763,38 @@ async fn execute_plan_ops(
                             }
                         } else {
                             let conflict_rel = make_conflict_rel_path(&rel_path, &cfg.device_name, now_ms);
-                            if let (Ok(l_abs), Ok(c_abs)) = (
-                                resolve_safe_path(root, &rel_path),
-                                resolve_safe_path(root, &conflict_rel),
-                            ) {
+                            let rt_cp = Arc::clone(runtime);
+                            let root_cp = PathBuf::from(&folder.local_path);
+                            let fid_cp = folder.id.clone();
+                            let rel_cp = rel_path.clone();
+                            let crel_cp = conflict_rel.clone();
+                            let lsha_cp = l_entry.sha256.clone();
+                            let lmtime_cp = l_entry.mtime_ms;
+                            let lexec_cp = l_entry.executable;
+                            let copy_res = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>, String> {
+                                let (Ok(l_abs), Ok(c_abs)) = (
+                                    resolve_safe_path(&root_cp, &rel_cp),
+                                    resolve_safe_path(&root_cp, &crel_cp),
+                                ) else {
+                                    return Ok(None);
+                                };
                                 if let Some(p) = c_abs.parent() {
                                     let _ = fs::create_dir_all(p);
                                 }
-                                runtime.suppress_echo(&folder.id, &conflict_rel, &l_entry.sha256);
-                                if let Err(e) = fs::copy(&l_abs, &c_abs) {
-                                    soft_errors.push(format!("备份本地冲突副本失败: {e}"));
-                                } else {
-                                    set_file_mtime_and_exec(&c_abs, l_entry.mtime_ms, l_entry.executable);
+                                rt_cp.suppress_echo(&fid_cp, &crel_cp, &lsha_cp);
+                                fs::copy(&l_abs, &c_abs)
+                                    .map_err(|e| format!("备份本地冲突副本失败: {e}"))?;
+                                set_file_mtime_and_exec(&c_abs, lmtime_cp, lexec_cp);
+                                rt_cp.suppress_echo(&fid_cp, &crel_cp, &lsha_cp);
+                                Ok(Some(c_abs))
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?;
+
+                            match copy_res {
+                                Err(e) => soft_errors.push(e),
+                                Ok(None) => {}
+                                Ok(Some(c_abs)) => {
                                     // Mirror conflict copy to peer (skip_manifest=true because conflict files are ignored).
                                     let mut dummy_done = done_bytes;
                                     let _ = upload_file_to_peer(
@@ -3461,12 +3879,15 @@ async fn execute_plan_ops(
 
     flush_acks(db, client, base_url, peer, &folder.id, session_id, &mut acks).await;
 
-    // Prune expired / over-quota trash items in background.
-    let _ = prune_trash(db, cfg.trash_retention_days, cfg.trash_max_mb);
+    // Prune expired / over-quota trash items in background without holding up sync completion.
+    let db_prune = Arc::clone(db);
+    let trash_retention_days = cfg.trash_retention_days;
+    let trash_max_mb = cfg.trash_max_mb;
+    tokio::task::spawn_blocking(move || {
+        let _ = prune_trash(&db_prune, trash_retention_days, trash_max_mb);
+    });
 
-    let pending_conflicts = list_conflicts(db, Some(&folder.id))
-        .map(|v| v.len() as u32)
-        .unwrap_or(0);
+    let pending_conflicts = count_conflicts_fast(db, Some(&folder.id));
     let status = if !soft_errors.is_empty() {
         "error"
     } else if conflicts > 0 || pending_conflicts > 0 {
@@ -3541,6 +3962,7 @@ async fn flush_acks(
     let count = batch.len();
     match client
         .post(format!("{base_url}/v1/folders/{folder_id}/ack"))
+        .timeout(Duration::from_secs(60))
         .bearer_auth(&peer.shared_token)
         .header(SYNC_SESSION_HEADER, session_id)
         .json(&AckRequest { entries: batch })
@@ -3578,33 +4000,95 @@ async fn flush_acks(
 
 pub fn schedule_debounced_folder_sync(app: AppHandle, folder_id: String) {
     let state = app.state::<AppState>();
-    let gen = {
-        let Ok(mut map) = state.sync_runtime.debounce_gen.lock() else {
+    if state.sync_runtime.scheduler_stop.load(Ordering::SeqCst) {
+        return;
+    }
+    // If a sync is already active for this folder, mark it dirty so a single follow-up sync
+    // runs once the active run finishes (without spawning extra debounce tasks).
+    if state
+        .sync_runtime
+        .active_syncs
+        .lock()
+        .map(|m| m.contains_key(&folder_id))
+        .unwrap_or(false)
+    {
+        if let Ok(mut dirty) = state.sync_runtime.dirty_while_syncing.lock() {
+            dirty.insert(folder_id);
+        }
+        return;
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(WATCH_DEBOUNCE_MS);
+    let should_spawn = {
+        let Ok(mut map) = state.sync_runtime.debounce_deadlines.lock() else {
             return;
         };
-        let next = map.get(&folder_id).copied().unwrap_or(0).wrapping_add(1);
-        map.insert(folder_id.clone(), next);
-        next
+        let already_scheduled = map.contains_key(&folder_id);
+        map.insert(folder_id.clone(), deadline);
+        !already_scheduled
     };
+    if !should_spawn {
+        return;
+    }
 
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(WATCH_DEBOUNCE_MS)).await;
+        loop {
+            let next_deadline = {
+                let state = app.state::<AppState>();
+                if state.sync_runtime.scheduler_stop.load(Ordering::SeqCst) {
+                    if let Ok(mut map) = state.sync_runtime.debounce_deadlines.lock() {
+                        map.remove(&folder_id);
+                    }
+                    return;
+                }
+                let Ok(mut map) = state.sync_runtime.debounce_deadlines.lock() else {
+                    return;
+                };
+                match map.get(&folder_id).copied() {
+                    Some(d) if Instant::now() < d => Some(d),
+                    Some(_) => {
+                        map.remove(&folder_id);
+                        None
+                    }
+                    None => return,
+                }
+            };
+            if let Some(d) = next_deadline {
+                let wait = d.saturating_duration_since(Instant::now());
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            } else {
+                break;
+            }
+        }
+
         let state = app.state::<AppState>();
-        let latest = state
-            .sync_runtime
-            .debounce_gen
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&folder_id).copied())
-            .unwrap_or(0);
-        if latest != gen {
+        if state.sync_runtime.scheduler_stop.load(Ordering::SeqCst) {
             return;
         }
-        if !state.db.load_settings().sync.enabled {
+        // If another sync started while we were debouncing, hand off via `dirty_while_syncing`.
+        if state
+            .sync_runtime
+            .active_syncs
+            .lock()
+            .map(|m| m.contains_key(&folder_id))
+            .unwrap_or(false)
+        {
+            if let Ok(mut dirty) = state.sync_runtime.dirty_while_syncing.lock() {
+                dirty.insert(folder_id);
+            }
             return;
         }
         let db = Arc::clone(&state.db);
         let rt = Arc::clone(&state.sync_runtime);
+        let db_cfg = Arc::clone(&db);
+        let enabled = tokio::task::spawn_blocking(move || db_cfg.load_settings().sync.enabled)
+            .await
+            .unwrap_or(false);
+        if !enabled {
+            return;
+        }
         let _ = execute_folder_sync(db, rt, Some(app.clone()), &folder_id, false, None).await;
     });
 }
@@ -3624,7 +4108,9 @@ pub fn rebuild_watchers(app: &AppHandle) {
             if !root.is_dir() {
                 continue;
             }
-            let matcher = compile_ignore_matcher(Some(&root), &f.ignore_patterns);
+            let matcher = state
+                .sync_runtime
+                .get_or_compile_ignore_matcher(&f.id, &root, &f.ignore_patterns);
             let fid = f.id.clone();
             let app_cb = app.clone();
             let rt_cb = Arc::clone(&state.sync_runtime);
@@ -3692,6 +4178,7 @@ pub fn spawn_scheduler(app: AppHandle) {
     let stop = Arc::clone(&app.state::<AppState>().sync_runtime.scheduler_stop);
     tauri::async_runtime::spawn(async move {
         let mut prev_online: HashSet<String> = HashSet::new();
+        let mut tick_count: u64 = 0;
         loop {
             if stop.load(Ordering::SeqCst) {
                 break;
@@ -3700,18 +4187,63 @@ pub fn spawn_scheduler(app: AppHandle) {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
+            tick_count = tick_count.wrapping_add(1);
 
             let state = app.state::<AppState>();
-            let cfg = state.db.load_settings().sync;
-            if !cfg.enabled {
+            let db = Arc::clone(&state.db);
+            let rt = Arc::clone(&state.sync_runtime);
+
+            let db_load = Arc::clone(&db);
+            let Ok((cfg_enabled, peers, folders)) = tokio::task::spawn_blocking(move || {
+                let enabled = db_load.load_settings().sync.enabled;
+                if !enabled {
+                    return (false, HashMap::new(), Vec::new());
+                }
+                let peers: HashMap<String, PeerRow> = load_all_peers(&db_load)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| (p.id.clone(), p))
+                    .collect();
+                let folders = load_all_folder_rows(&db_load).unwrap_or_default();
+                (true, peers, folders)
+            })
+            .await
+            else {
+                continue;
+            };
+
+            if !cfg_enabled {
                 prev_online.clear();
                 continue;
             }
 
-            let db = Arc::clone(&state.db);
-            let rt = Arc::clone(&state.sync_runtime);
-            // Ensure HTTP server is bound (handles Tailscale reconnect / wakeup).
-            let _ = start_or_reconfigure_server(Arc::clone(&db), Arc::clone(&rt), Some(app.clone())).await;
+            let server_bound = rt
+                .server_bind_addr
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+            let cached_ts_running = rt
+                .cached_tailscale
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| c.running))
+                .unwrap_or(false);
+            let has_folder_error = folders
+                .iter()
+                .any(|f| !f.paused && f.last_status == "error");
+
+            // Avoid spawning `tailscale status` every 30s when healthy: stretch to 120s (every 4th tick),
+            // while retaining 30s probing when unbound, offline, or recovering from folder errors.
+            let should_probe_tailscale =
+                !server_bound || !cached_ts_running || has_folder_error || tick_count % 4 == 0;
+            if should_probe_tailscale {
+                let _ = start_or_reconfigure_server(
+                    Arc::clone(&db),
+                    Arc::clone(&rt),
+                    Some(app.clone()),
+                )
+                .await;
+            }
 
             let cur_online = rt
                 .cached_tailscale
@@ -3723,12 +4255,6 @@ pub fn spawn_scheduler(app: AppHandle) {
             let newly_online: HashSet<String> = cur_online.difference(&prev_online).cloned().collect();
             prev_online = cur_online;
 
-            let peers: HashMap<String, PeerRow> = load_all_peers(&db)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| (p.id.clone(), p))
-                .collect();
-            let folders = load_all_folder_rows(&db).unwrap_or_default();
             let now_ms = chrono::Utc::now().timestamp_millis();
 
             for f in folders {
@@ -3761,6 +4287,7 @@ pub fn spawn_scheduler(app: AppHandle) {
                     let rt_run = Arc::clone(&rt);
                     let app_run = app.clone();
                     let fid = f.id.clone();
+                    // Concurrency across due folders is bounded inside `execute_folder_sync` by `folder_sync_sem`.
                     tauri::async_runtime::spawn(async move {
                         let _ = execute_folder_sync(db_run, rt_run, Some(app_run), &fid, false, None).await;
                     });
@@ -3836,9 +4363,10 @@ mod tests {
         let peer_a_id = peers_on_b[0].id.clone();
 
         // Unauthenticated request rejected with 401.
-        let raw_client = build_http_client(5).unwrap();
+        let raw_client = crate::http::sync_http_client();
         let unauth = raw_client
             .get(format!("http://{addr_b}/v1/ping"))
+            .timeout(Duration::from_secs(5))
             .bearer_auth("wrong-token")
             .send()
             .await
@@ -4010,7 +4538,7 @@ mod tests {
         .unwrap();
         let _ = addr_a;
 
-        let raw = build_http_client(5).unwrap();
+        let raw = crate::http::sync_http_client();
 
         // 1. Pairing rejects non-Tailnet / injected callback_address with 400 (without consuming code).
         let pairing = create_pairing_code(&db_b, &rt_b).unwrap();

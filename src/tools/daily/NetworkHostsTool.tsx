@@ -95,24 +95,43 @@ export default function NetworkHostsTool() {
   const [netLoading, setNetLoading] = useState(false);
   const [publicIpLoading, setPublicIpLoading] = useState(false);
 
+  const mountedRef = useRef(true);
+  const portsSeqRef = useRef(0);
+  const hostsSeqRef = useRef(0);
+  const netSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadPorts = useCallback(async () => {
     if (!isTauri()) return;
+    const seq = ++portsSeqRef.current;
     setPortsLoading(true);
     try {
       const list = await api.listListeningPorts();
+      if (!mountedRef.current || seq !== portsSeqRef.current) return;
       setPorts(list);
     } catch (e) {
+      if (!mountedRef.current || seq !== portsSeqRef.current) return;
       toast(`获取监听端口失败: ${String(e)}`, "error");
     } finally {
-      setPortsLoading(false);
+      if (mountedRef.current && seq === portsSeqRef.current) {
+        setPortsLoading(false);
+      }
     }
   }, [toast]);
 
   const loadHosts = useCallback(async () => {
     if (!isTauri()) return;
+    const seq = ++hostsSeqRef.current;
     setHostsLoading(true);
     try {
       const payload: HostsPayload = await api.readSystemHosts();
+      if (!mountedRef.current || seq !== hostsSeqRef.current) return;
       setHostsPath(payload.hostsPath || "/etc/hosts");
       setSystemHosts(payload.systemContent);
       setProfiles(payload.profiles);
@@ -127,28 +146,36 @@ export default function NetworkHostsTool() {
         setProfileEnabledDraft(match.enabled);
       }
     } catch (e) {
+      if (!mountedRef.current || seq !== hostsSeqRef.current) return;
       toast(`读取 Hosts 失败: ${String(e)}`, "error");
     } finally {
-      setHostsLoading(false);
+      if (mountedRef.current && seq === hostsSeqRef.current) {
+        setHostsLoading(false);
+      }
     }
   }, [toast]);
 
   const loadNetwork = useCallback(
     async (fetchPublicIp = false) => {
       if (!isTauri()) return;
+      const seq = ++netSeqRef.current;
       if (fetchPublicIp) setPublicIpLoading(true);
       else setNetLoading(true);
       try {
         const info = await api.getNetworkInfo(fetchPublicIp);
+        if (!mountedRef.current || seq !== netSeqRef.current) return;
         setNetInfo(info);
         if (fetchPublicIp) {
           toast(info.publicIp ? `公网 IP: ${info.publicIp}` : "未能获取公网 IP", "info");
         }
       } catch (e) {
+        if (!mountedRef.current || seq !== netSeqRef.current) return;
         toast(`获取网络信息失败: ${String(e)}`, "error");
       } finally {
-        setNetLoading(false);
-        setPublicIpLoading(false);
+        if (mountedRef.current && seq === netSeqRef.current) {
+          setNetLoading(false);
+          setPublicIpLoading(false);
+        }
       }
     },
     [toast],
@@ -307,19 +334,29 @@ export default function NetworkHostsTool() {
     }
   };
 
-  // Use live draft for selected profile in merged preview
+  const needsMergedHosts = hostsView === "merged" || confirmApplyOpen;
+
+  // Use live draft for selected profile only when merged preview or apply confirm modal is active
   const effectiveProfiles = useMemo(() => {
+    if (!needsMergedHosts) return profiles;
     return profiles.map((p) =>
       p.id === selectedProfileId
         ? { ...p, name: profileNameDraft || p.name, content: profileContentDraft, enabled: profileEnabledDraft }
         : p,
     );
-  }, [profiles, selectedProfileId, profileNameDraft, profileContentDraft, profileEnabledDraft]);
+  }, [
+    needsMergedHosts,
+    profiles,
+    selectedProfileId,
+    profileNameDraft,
+    profileContentDraft,
+    profileEnabledDraft,
+  ]);
 
-  const mergedHosts = useMemo(
-    () => buildMergedHosts(systemHosts || "127.0.0.1 localhost\n::1 localhost", effectiveProfiles),
-    [systemHosts, effectiveProfiles],
-  );
+  const mergedHosts = useMemo(() => {
+    if (!needsMergedHosts) return "";
+    return buildMergedHosts(systemHosts || "127.0.0.1 localhost\n::1 localhost", effectiveProfiles);
+  }, [needsMergedHosts, systemHosts, effectiveProfiles]);
 
   const handleApplyHosts = async () => {
     if (!isTauri()) {
@@ -399,7 +436,7 @@ export default function NetworkHostsTool() {
                       key={quick}
                       type="button"
                       onClick={() => setPortQuery(active ? "" : quick)}
-                      className={`h-7 cursor-pointer rounded-lg border px-2.5 font-mono text-[11px] font-medium transition ${
+                      className={`h-7 cursor-pointer rounded-full border px-3 font-mono text-[11px] font-medium transition ${
                         active
                           ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                           : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"

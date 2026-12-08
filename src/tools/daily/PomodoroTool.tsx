@@ -151,14 +151,31 @@ function formatClock(totalSeconds: number): string {
   return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
-/** Synthesizes a soft two-tone bell chime using Web Audio API (no external audio assets). */
-function playGentleChime(variant: "timer" | "hydration" = "timer"): void {
+let sharedChimeAudioCtx: AudioContext | null = null;
+
+function getSharedAudioContext(): AudioContext | null {
   try {
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!AudioCtx) return null;
+    if (!sharedChimeAudioCtx || sharedChimeAudioCtx.state === "closed") {
+      sharedChimeAudioCtx = new AudioCtx();
+    }
+    if (sharedChimeAudioCtx.state === "suspended") {
+      void sharedChimeAudioCtx.resume().catch(() => {});
+    }
+    return sharedChimeAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+/** Synthesizes a soft two-tone bell chime using a reusable Web Audio context. */
+function playGentleChime(variant: "timer" | "hydration" = "timer"): void {
+  try {
+    const ctx = getSharedAudioContext();
+    if (!ctx) return;
     const now = ctx.currentTime;
     const notes = variant === "timer" ? [523.25, 659.25, 783.99] : [587.33, 880];
 
@@ -172,13 +189,13 @@ function playGentleChime(variant: "timer" | "hydration" = "timer"): void {
       gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.16 + 0.9);
       osc.connect(gain);
       gain.connect(ctx.destination);
+      osc.onended = () => {
+        osc.disconnect();
+        gain.disconnect();
+      };
       osc.start(now + idx * 0.16);
       osc.stop(now + idx * 0.16 + 0.95);
     });
-
-    window.setTimeout(() => {
-      void ctx.close();
-    }, 1800);
   } catch {
     // ignore autoplay restriction errors
   }
@@ -216,11 +233,11 @@ const MODE_META: Record<
 
 export default function PomodoroTool() {
   const toast = useAppStore((s) => s.toast);
-  const activeTool = useAppStore((s) => s.activeTool);
+  const isActiveTool = useAppStore((s) => s.activeTool === "pomodoro");
   const [notifMissing, setNotifMissing] = useState(false);
 
   useEffect(() => {
-    if (!isTauri() || activeTool !== "pomodoro") return;
+    if (!isTauri() || !isActiveTool) return;
     let alive = true;
     void import("@tauri-apps/plugin-notification")
       .then((mod) => mod.isPermissionGranted())
@@ -231,11 +248,16 @@ export default function PomodoroTool() {
     return () => {
       alive = false;
     };
-  }, [activeTool]);
+  }, [isActiveTool]);
 
-  const [prefs, setPrefs] = useState<PomodoroPrefs>(loadPrefs);
+  const initialPrefsRef = useRef<PomodoroPrefs | null>(null);
+  if (initialPrefsRef.current === null) {
+    initialPrefsRef.current = loadPrefs();
+  }
+
+  const [prefs, setPrefs] = useState<PomodoroPrefs>(() => initialPrefsRef.current!);
   const [mode, setMode] = useState<TimerMode>("focus");
-  const [remainingSec, setRemainingSec] = useState(() => loadPrefs().focusMin * 60);
+  const [remainingSec, setRemainingSec] = useState(() => initialPrefsRef.current!.focusMin * 60);
   const [running, setRunning] = useState(false);
   const [cycleFocusDone, setCycleFocusDone] = useState(0);
   const [showDurations, setShowDurations] = useState(false);
@@ -243,7 +265,7 @@ export default function PomodoroTool() {
 
   // Hydration / posture reminder state
   const [reminderSec, setReminderSec] = useState(
-    () => loadPrefs().breakReminderIntervalMin * 60,
+    () => initialPrefsRef.current!.breakReminderIntervalMin * 60,
   );
   const reminderEndRef = useRef<number | null>(null);
 
@@ -252,6 +274,45 @@ export default function PomodoroTool() {
   const remainingSecRef = useRef(remainingSec);
   remainingSecRef.current = remainingSec;
   const sessionGenRef = useRef(0);
+  const syncTrayRef = useRef(prefs.syncTray);
+  syncTrayRef.current = prefs.syncTray;
+  const lastTrayTextRef = useRef<string | null>(null);
+  const uiVisibleRef = useRef(
+    isActiveTool && (typeof document === "undefined" || !document.hidden),
+  );
+
+  const pushTrayStatus = useCallback((nextText: string | null) => {
+    if (!isTauri()) return;
+    if (lastTrayTextRef.current === nextText) return;
+    lastTrayTextRef.current = nextText;
+    void api.updateTrayStatus(nextText).catch(() => {});
+  }, []);
+
+  const syncVisibleClocksFromRefs = useCallback(() => {
+    if (endAtRef.current !== null) {
+      const left = Math.max(0, Math.ceil((endAtRef.current - Date.now()) / 1000));
+      remainingSecRef.current = left;
+      setRemainingSec(left);
+    }
+    if (reminderEndRef.current !== null) {
+      const remLeft = Math.max(0, Math.ceil((reminderEndRef.current - Date.now()) / 1000));
+      setReminderSec(remLeft);
+    }
+  }, []);
+
+  useEffect(() => {
+    const updateVisibility = () => {
+      const visible = isActiveTool && (typeof document === "undefined" || !document.hidden);
+      const wasVisible = uiVisibleRef.current;
+      uiVisibleRef.current = visible;
+      if (visible && !wasVisible) {
+        syncVisibleClocksFromRefs();
+      }
+    };
+    updateVisibility();
+    document.addEventListener("visibilitychange", updateVisibility);
+    return () => document.removeEventListener("visibilitychange", updateVisibility);
+  }, [isActiveTool, syncVisibleClocksFromRefs]);
 
   const updatePref = <K extends keyof PomodoroPrefs>(key: K, value: PomodoroPrefs[K]) => {
     setPrefs((prev) => {
@@ -277,10 +338,11 @@ export default function PomodoroTool() {
     [prefs],
   );
 
-  // Clear tray text on unmount
+  // Clear tray text on unmount only if currently shown
   useEffect(() => {
     return () => {
-      if (isTauri()) {
+      if (isTauri() && lastTrayTextRef.current !== null) {
+        lastTrayTextRef.current = null;
         void api.updateTrayStatus(null).catch(() => {});
       }
     };
@@ -301,15 +363,15 @@ export default function PomodoroTool() {
     })();
   }, []);
 
-  // Sync remaining time to system tray when running
+  // Sync tray status when running/syncTray changes (skip redundant null updates while paused)
   useEffect(() => {
     if (!isTauri()) return;
     if (running && prefs.syncTray) {
-      void api.updateTrayStatus(formatClock(remainingSec)).catch(() => {});
+      pushTrayStatus(formatClock(remainingSecRef.current));
     } else {
-      void api.updateTrayStatus(null).catch(() => {});
+      pushTrayStatus(null);
     }
-  }, [running, prefs.syncTray, remainingSec]);
+  }, [running, prefs.syncTray, pushTrayStatus]);
 
   const handleSessionFinished = useCallback(
     async (finishedMode: TimerMode, skipped = false) => {
@@ -366,7 +428,7 @@ export default function PomodoroTool() {
     [cycleFocusDone, getModeMinutes, prefs.autoStartNext, prefs.soundEnabled, toast],
   );
 
-  // Main countdown loop (drift-free using wall clock end timestamp)
+  // Main countdown loop (drift-free using wall clock end timestamp; skips UI re-renders when hidden)
   useEffect(() => {
     if (!running) return;
     if (!endAtRef.current) {
@@ -378,17 +440,25 @@ export default function PomodoroTool() {
       if (left <= 0) {
         if (!completedGuardRef.current) {
           completedGuardRef.current = true;
+          remainingSecRef.current = 0;
           setRemainingSec(0);
           void handleSessionFinished(mode, false);
         }
       } else {
-        setRemainingSec(left);
+        const changed = left !== remainingSecRef.current;
+        remainingSecRef.current = left;
+        if (changed && syncTrayRef.current) {
+          pushTrayStatus(formatClock(left));
+        }
+        if (changed && uiVisibleRef.current) {
+          setRemainingSec(left);
+        }
       }
     }, 250);
     return () => window.clearInterval(id);
-  }, [running, mode, handleSessionFinished]);
+  }, [running, mode, handleSessionFinished, pushTrayStatus]);
 
-  // Hydration / posture reminder loop
+  // Hydration / posture reminder loop (skips React UI state updates when hidden)
   useEffect(() => {
     if (!prefs.breakReminderEnabled) {
       reminderEndRef.current = null;
@@ -410,8 +480,10 @@ export default function PomodoroTool() {
         );
         toast("久坐提醒：起身活动一下、喝口水吧", "info");
         reminderEndRef.current = Date.now() + intervalMs;
-        setReminderSec(Math.max(1, prefs.breakReminderIntervalMin) * 60);
-      } else {
+        if (uiVisibleRef.current) {
+          setReminderSec(Math.max(1, prefs.breakReminderIntervalMin) * 60);
+        }
+      } else if (uiVisibleRef.current) {
         setReminderSec(left);
       }
     }, 1000);
@@ -768,7 +840,7 @@ export default function PomodoroTool() {
                         reminderEndRef.current = Date.now() + min * 60 * 1000;
                       }
                     }}
-                    className={`h-8 cursor-pointer rounded-lg border px-1.5 text-[11.5px] font-medium whitespace-nowrap transition ${
+                    className={`h-8 cursor-pointer rounded-full border px-2 text-[11.5px] font-medium whitespace-nowrap transition ${
                       prefs.breakReminderIntervalMin === min
                         ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                         : "border-[var(--border-color)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"

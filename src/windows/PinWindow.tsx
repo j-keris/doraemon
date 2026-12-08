@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Check,
   Copy,
@@ -9,13 +9,15 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { api, copyImageDataUrl, isTauri, pickSavePath } from "@/lib/tauri";
-import { useAppStore } from "@/store/useAppStore";
 import {
   SCREENSHOT_OVERLAY,
+  canvasToPngDataUrlAsync,
+  clearCanvasSurface,
   isPreciseWheel,
   pinchZoomFactor,
-} from "@/tools/system/AnnotationCanvas";
+} from "@/lib/annotationEngine";
+import { api, copyImageDataUrl, isTauri, pickSavePath, toAssetUrl } from "@/lib/tauri";
+import { useAppStore } from "@/store/useAppStore";
 import type { PinItem } from "@/types/tools";
 
 const MIN_ZOOM = 0.25;
@@ -42,12 +44,17 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   const [copied, setCopied] = useState(false);
 
   const rootRef = useRef<HTMLDivElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
   const baseSizeRef = useRef<{ width: number; height: number }>({ width: 400, height: 300 });
   const zoomRef = useRef(1);
   zoomRef.current = zoom;
   const wheelAccumRef = useRef(0);
   const zoomTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const zoomRafRef = useRef<number | null>(null);
+  const resizeInFlightRef = useRef(false);
+  const pendingZoomRef = useRef<number | null>(null);
 
   const flashNotice = useCallback((text: string, tone: PinNotice["tone"] = "info") => {
     setNotice({ text, tone });
@@ -75,53 +82,120 @@ export default function PinWindow({ pinId }: { pinId: string }) {
     return () => {
       if (zoomTimerRef.current) clearTimeout(zoomTimerRef.current);
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      if (zoomRafRef.current !== null) cancelAnimationFrame(zoomRafRef.current);
     };
   }, [pinId]);
+
+  const pinImageSrc = useMemo(() => {
+    if (!pin) return "";
+    return toAssetUrl(pin.imagePath) || pin.dataUrl || "";
+  }, [pin]);
+
+  const resolvePinDataUrl = useCallback(async (): Promise<string | null> => {
+    if (!pin) return null;
+    if (pin.dataUrl) return pin.dataUrl;
+    if (pinImageSrc) {
+      try {
+        const res = await fetch(pinImageSrc);
+        if (res.ok) {
+          const blob = await res.blob();
+          return await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result));
+            reader.onerror = () => reject(reader.error ?? new Error("FileReader failed"));
+            reader.readAsDataURL(blob);
+          });
+        }
+      } catch {
+        // fallback to loaded <img> canvas encode below
+      }
+    }
+    const imgEl = imgRef.current;
+    if (imgEl && imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0) {
+      const canvas = document.createElement("canvas");
+      canvas.width = imgEl.naturalWidth;
+      canvas.height = imgEl.naturalHeight;
+      try {
+        canvas.getContext("2d")?.drawImage(imgEl, 0, 0);
+        return await canvasToPngDataUrlAsync(canvas);
+      } finally {
+        clearCanvasSurface(canvas);
+      }
+    }
+    return null;
+  }, [pin, pinImageSrc]);
 
   const closePin = useCallback(async () => {
     if (!isTauri()) return;
     try {
       await api.closePinWindow(pinId);
     } catch {
-      const { getCurrentWindow } = await import("@tauri-apps/api/window");
       await getCurrentWindow().close().catch(() => {});
     }
   }, [pinId]);
 
-  const applyZoom = useCallback(async (nextZoomRaw: number) => {
-    const next = Math.round(Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, nextZoomRaw)) * 100) / 100;
-    zoomRef.current = next;
-    setZoom(next);
-    setShowZoomBadge(true);
-    if (zoomTimerRef.current) clearTimeout(zoomTimerRef.current);
-    zoomTimerRef.current = setTimeout(() => setShowZoomBadge(false), ZOOM_BADGE_MS);
-
-    if (isTauri()) {
-      try {
-        const { getCurrentWindow, LogicalSize } = await import("@tauri-apps/api/window");
-        const w = Math.max(80, Math.round(baseSizeRef.current.width * next));
-        const h = Math.max(80, Math.round(baseSizeRef.current.height * next));
-        await getCurrentWindow().setSize(new LogicalSize(w, h));
-      } catch {
+  const flushWindowResize = useCallback(() => {
+    if (!isTauri() || resizeInFlightRef.current) return;
+    const targetZoom = pendingZoomRef.current;
+    if (targetZoom === null) return;
+    pendingZoomRef.current = null;
+    resizeInFlightRef.current = true;
+    const w = Math.max(80, Math.round(baseSizeRef.current.width * targetZoom));
+    const h = Math.max(80, Math.round(baseSizeRef.current.height * targetZoom));
+    void getCurrentWindow()
+      .setSize(new LogicalSize(w, h))
+      .catch(() => {
         // fallback gracefully if OS blocks resize
-      }
-    }
+      })
+      .finally(() => {
+        resizeInFlightRef.current = false;
+        if (pendingZoomRef.current !== null) {
+          flushWindowResize();
+        }
+      });
   }, []);
 
+  const applyZoom = useCallback(
+    (nextZoomRaw: number) => {
+      const next = Math.round(Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, nextZoomRaw)) * 100) / 100;
+      zoomRef.current = next;
+      pendingZoomRef.current = next;
+      if (zoomRafRef.current === null) {
+        zoomRafRef.current = requestAnimationFrame(() => {
+          zoomRafRef.current = null;
+          setZoom(zoomRef.current);
+          setShowZoomBadge(true);
+          if (zoomTimerRef.current) clearTimeout(zoomTimerRef.current);
+          zoomTimerRef.current = setTimeout(() => setShowZoomBadge(false), ZOOM_BADGE_MS);
+          flushWindowResize();
+        });
+      }
+    },
+    [flushWindowResize],
+  );
+
   const handleCopy = useCallback(async () => {
-    if (!pin?.dataUrl) return;
+    const dataUrl = await resolvePinDataUrl();
+    if (!dataUrl) return;
     try {
-      await copyImageDataUrl(pin.dataUrl);
+      await copyImageDataUrl(dataUrl);
       setCopied(true);
       flashNotice("已复制到剪贴板", "success");
-      setTimeout(() => setCopied(false), 1200);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopied(false);
+      }, 1200);
     } catch (e) {
       flashNotice(`复制失败: ${String(e)}`, "error");
     }
-  }, [flashNotice, pin?.dataUrl]);
+  }, [flashNotice, resolvePinDataUrl]);
 
   const handleSave = useCallback(async () => {
-    if (!pin?.dataUrl) return;
+    if (!pin) return;
+    const dataUrl = await resolvePinDataUrl();
+    if (!dataUrl) return;
     if (isTauri()) {
       const path = await pickSavePath({
         title: "保存贴图",
@@ -130,25 +204,27 @@ export default function PinWindow({ pinId }: { pinId: string }) {
       });
       if (!path) return;
       try {
-        await api.saveDataUrlImage(pin.dataUrl, path);
+        await api.saveDataUrlImage(dataUrl, path);
         flashNotice("已保存 PNG", "success");
       } catch (e) {
         flashNotice(`保存失败: ${String(e)}`, "error");
       }
     }
-  }, [flashNotice, pin]);
+  }, [flashNotice, pin, resolvePinDataUrl]);
 
   const handleOcr = useCallback(async () => {
-    if (!pin?.dataUrl || !isTauri()) return;
+    if (!isTauri()) return;
+    const dataUrl = await resolvePinDataUrl();
+    if (!dataUrl) return;
     try {
       const { emit } = await import("@tauri-apps/api/event");
       await api.showMainWindow("ocr");
-      await emit("doraemon://handoff", { target: "ocr", imageDataUrl: pin.dataUrl });
+      await emit("doraemon://handoff", { target: "ocr", imageDataUrl: dataUrl });
       flashNotice("已发送到 OCR 识字", "info");
     } catch (e) {
       flashNotice(`发送 OCR 失败: ${String(e)}`, "error");
     }
-  }, [flashNotice, pin?.dataUrl]);
+  }, [flashNotice, resolvePinDataUrl]);
 
   const handleToggleClickThrough = useCallback(async () => {
     const next = !clickThrough;
@@ -251,8 +327,10 @@ export default function PinWindow({ pinId }: { pinId: string }) {
       className="group fixed inset-0 overflow-hidden select-none"
     >
       <img
-        src={pin.dataUrl}
+        ref={imgRef}
+        src={pinImageSrc}
         alt={pin.title}
+        decoding="async"
         draggable={false}
         className="absolute inset-0 block h-full w-full cursor-move object-contain"
         onLoad={(e) => {

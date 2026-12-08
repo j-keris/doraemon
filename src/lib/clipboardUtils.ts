@@ -1,5 +1,8 @@
 import type { ClipboardItem } from "@/types/tools";
 
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER_FATAL = new TextDecoder("utf-8", { fatal: true });
+
 export type DisplayClipKind = "text" | "code" | "link" | "color" | "image" | "file";
 
 export const KIND_LABELS: Record<DisplayClipKind, string> = {
@@ -240,7 +243,7 @@ export function formatByteMetric(bytes?: number | null): string {
 export function estimateItemByteSize(item: ClipboardItem): number {
   if (item.byteSize && item.byteSize > 0) return item.byteSize;
   if (item.kind === "image") return 0;
-  return new TextEncoder().encode(item.content || "").byteLength;
+  return UTF8_ENCODER.encode(item.content || "").byteLength;
 }
 
 export function formatItemMetric(item: ClipboardItem, displayKind: DisplayClipKind): string {
@@ -292,12 +295,13 @@ export function formatCardTimestamp(ts: number, nowTs = Date.now()): string {
 }
 
 function utf8ToBase64(str: string): string {
-  const bytes = new TextEncoder().encode(str);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
+  const bytes = UTF8_ENCODER.encode(str);
+  const CHUNK = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + CHUNK)));
   }
-  return btoa(binary);
+  return btoa(parts.join(""));
 }
 
 function base64ToUtf8(b64: string): string {
@@ -322,7 +326,7 @@ function base64ToUtf8(b64: string): string {
     bytes[i] = binary.charCodeAt(i);
   }
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return UTF8_DECODER_FATAL.decode(bytes);
   } catch {
     throw new Error("Base64 解码结果不是有效的 UTF-8 文本");
   }

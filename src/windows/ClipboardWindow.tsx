@@ -43,7 +43,8 @@ import {
   previewTextTransform,
   splitFilePaths,
 } from "@/lib/clipboardUtils";
-import { api, copyImageDataUrl, copyText, isTauri } from "@/lib/tauri";
+import { api, copyImageDataUrl, copyText, isTauri, toAssetUrl } from "@/lib/tauri";
+import { registerTauriListeners } from "@/lib/useTauriEvents";
 import { useAppStore } from "@/store/useAppStore";
 import type {
   ClipboardItem,
@@ -115,9 +116,16 @@ const KIND_TABS: readonly KindTabItem[] = [
 
 const VIRTUALIZE_THRESHOLD = 50;
 const CARD_GAP = 6;
+const ROW_STRIDE = CLIP_CARD_HEIGHT + CARD_GAP;
 const OVERSCAN_COUNT = 8;
 const DEFAULT_VIEWPORT_HEIGHT = 640;
-const MAX_THUMB_CACHE = 80;
+const MAX_THUMB_CACHE = 24;
+const MAX_FULL_CONTENT_CACHE = 16;
+const CARD_PREVIEW_CHAR_LIMIT = 400;
+
+function needsFullContent(item: ClipboardItem): boolean {
+  return item.kind !== "image" && (item.charCount > 2048 || item.content.length < item.charCount);
+}
 
 const CLIP_MONO_CLASS = "font-mono tabular-nums";
 
@@ -184,55 +192,30 @@ const DEMO_ITEMS: ClipboardItem[] = [
   },
 ];
 
-function estimateClipCardHeight(_item: ClipboardItem): number {
-  return CLIP_CARD_HEIGHT;
-}
-
-function findIndexForOffset(offsets: readonly number[], targetOffset: number): number {
-  let low = 0;
-  let high = Math.max(0, offsets.length - 2);
-  while (low < high) {
-    const mid = (low + high + 1) >> 1;
-    if (offsets[mid] <= targetOffset) low = mid;
-    else high = mid - 1;
-  }
-  return low;
-}
-
 function useClipboardVirtualList(items: ClipboardItem[], drawerOpen: boolean) {
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(DEFAULT_VIEWPORT_HEIGHT);
-  const [measuredHeights, setMeasuredHeights] = useState<Map<string, number>>(() => new Map());
   const stripRef = useRef<HTMLDivElement>(null);
   const scrollRafRef = useRef<number | null>(null);
 
   const isVirtualized = items.length > VIRTUALIZE_THRESHOLD;
 
-  const layout = useMemo(() => {
-    const offsets = new Array<number>(items.length + 1);
-    offsets[0] = 0;
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i];
-      const h = measuredHeights.get(item.id) ?? estimateClipCardHeight(item);
-      offsets[i + 1] = offsets[i] + h + CARD_GAP;
-    }
-    const totalHeight = items.length > 0 ? Math.max(0, offsets[items.length] - CARD_GAP) : 0;
-    return { offsets, totalHeight };
-  }, [items, measuredHeights]);
-
   const visibleRange = useMemo(() => {
     if (!isVirtualized || items.length === 0) {
       return { start: 0, end: items.length, topSpacer: 0, bottomSpacer: 0 };
     }
-    const { offsets, totalHeight } = layout;
-    const firstVisible = findIndexForOffset(offsets, Math.max(0, scrollTop));
-    const lastVisible = findIndexForOffset(offsets, Math.max(0, scrollTop + viewportHeight));
+    const firstVisible = Math.max(0, Math.floor(Math.max(0, scrollTop) / ROW_STRIDE));
+    const lastVisible = Math.min(
+      items.length - 1,
+      Math.floor(Math.max(0, scrollTop + viewportHeight) / ROW_STRIDE),
+    );
     const start = Math.max(0, firstVisible - OVERSCAN_COUNT);
     const end = Math.min(items.length, lastVisible + OVERSCAN_COUNT + 1);
-    const topSpacer = start > 0 ? Math.max(0, offsets[start] - CARD_GAP) : 0;
-    const bottomSpacer = end < items.length ? Math.max(0, totalHeight - offsets[end]) : 0;
+    const topSpacer = start > 0 ? Math.max(0, start * ROW_STRIDE - CARD_GAP) : 0;
+    const bottomSpacer =
+      end < items.length ? Math.max(0, (items.length - end) * ROW_STRIDE - CARD_GAP) : 0;
     return { start, end, topSpacer, bottomSpacer };
-  }, [isVirtualized, items.length, layout, scrollTop, viewportHeight]);
+  }, [isVirtualized, items.length, scrollTop, viewportHeight]);
 
   useEffect(() => {
     const el = stripRef.current;
@@ -248,46 +231,6 @@ function useClipboardVirtualList(items: ClipboardItem[], drawerOpen: boolean) {
     observer.observe(el);
     return () => observer.disconnect();
   }, [drawerOpen]);
-
-  useLayoutEffect(() => {
-    if (!isVirtualized || drawerOpen || !stripRef.current) return;
-    const cards = stripRef.current.querySelectorAll<HTMLElement>("[data-clip-id]");
-    const updates: Array<[string, number]> = [];
-    cards.forEach((card) => {
-      const id = card.dataset.clipId;
-      if (!id) return;
-      const measured = Math.round(card.offsetHeight);
-      if (measured > 0) updates.push([id, measured]);
-    });
-    if (updates.length === 0) return;
-    setMeasuredHeights((prev) => {
-      let changed = false;
-      for (const [id, measured] of updates) {
-        const existing = prev.get(id);
-        if (existing === undefined || Math.abs(existing - measured) > 1) {
-          changed = true;
-          break;
-        }
-      }
-      if (!changed) return prev;
-      const next = new Map(prev);
-      for (const [id, measured] of updates) next.set(id, measured);
-      return next;
-    });
-  }, [drawerOpen, isVirtualized, items, visibleRange.end, visibleRange.start]);
-
-  useEffect(() => {
-    setMeasuredHeights((prev) => {
-      if (items.length === 0) return prev.size === 0 ? prev : new Map();
-      if (prev.size <= Math.max(500, items.length * 2)) return prev;
-      const validIds = new Set(items.map((item) => item.id));
-      const next = new Map<string, number>();
-      prev.forEach((height, id) => {
-        if (validIds.has(id)) next.set(id, height);
-      });
-      return next;
-    });
-  }, [items]);
 
   useEffect(() => {
     return () => {
@@ -305,9 +248,9 @@ function useClipboardVirtualList(items: ClipboardItem[], drawerOpen: boolean) {
   const ensureIndexVisible = useCallback(
     (index: number) => {
       const container = stripRef.current;
-      if (!container || index < 0 || index >= layout.offsets.length - 1) return;
-      const targetTop = layout.offsets[index];
-      const targetBottom = layout.offsets[index + 1] - CARD_GAP;
+      if (!container || index < 0 || index >= items.length) return;
+      const targetTop = index * ROW_STRIDE;
+      const targetBottom = targetTop + CLIP_CARD_HEIGHT;
       if (targetTop < container.scrollTop) {
         container.scrollTop = targetTop;
         setScrollTop(targetTop);
@@ -317,7 +260,7 @@ function useClipboardVirtualList(items: ClipboardItem[], drawerOpen: boolean) {
         setScrollTop(nextTop);
       }
     },
-    [layout.offsets],
+    [items.length],
   );
 
   const handleListScroll = useCallback(() => {
@@ -335,7 +278,10 @@ function useClipboardVirtualList(items: ClipboardItem[], drawerOpen: boolean) {
     });
   }, [isVirtualized]);
 
-  const visibleItems = isVirtualized ? items.slice(visibleRange.start, visibleRange.end) : items;
+  const visibleItems = useMemo(
+    () => (isVirtualized ? items.slice(visibleRange.start, visibleRange.end) : items),
+    [isVirtualized, items, visibleRange.end, visibleRange.start],
+  );
 
   return {
     stripRef,
@@ -467,6 +413,7 @@ const ClipCard = memo<ClipCardProps>(
                   src={sourceIconDataUrl}
                   alt=""
                   draggable={false}
+                  decoding="async"
                   className="w-3.5 h-3.5 rounded-[4px] shrink-0 object-contain"
                 />
               ) : (
@@ -504,7 +451,7 @@ const ClipCard = memo<ClipCardProps>(
                 onClick={handleCopyClick}
                 title="仅复制 (⌘C)"
                 aria-label="仅复制"
-                className={`w-[18px] h-[18px] rounded-[6px] inline-flex items-center justify-center cursor-pointer border-none transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${
+                className={`w-[18px] h-[18px] rounded-full inline-flex items-center justify-center cursor-pointer border-none transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${
                   copiedFeedback
                     ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
                     : "bg-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
@@ -526,7 +473,7 @@ const ClipCard = memo<ClipCardProps>(
                 title={item.pinned ? "取消收藏 (⌘D)" : "收藏 (⌘D)"}
                 aria-label={item.pinned ? "取消收藏" : "收藏"}
                 aria-pressed={item.pinned}
-                className={`w-[18px] h-[18px] rounded-[6px] hidden group-hover:inline-flex group-focus-within:inline-flex items-center justify-center cursor-pointer border-none bg-transparent transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${
+                className={`w-[18px] h-[18px] rounded-full hidden group-hover:inline-flex group-focus-within:inline-flex items-center justify-center cursor-pointer border-none bg-transparent transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${
                   item.pinned
                     ? "text-amber-500 hover:bg-[var(--bg-hover)] dark:text-amber-400"
                     : "text-[var(--text-muted)] hover:text-amber-600 hover:bg-[var(--bg-hover)] dark:hover:text-amber-400"
@@ -543,7 +490,7 @@ const ClipCard = memo<ClipCardProps>(
                 }}
                 title="大窗预览 / 转换 / 编辑 (Space)"
                 aria-label="大窗预览"
-                className="w-[18px] h-[18px] rounded-[6px] hidden group-hover:inline-flex group-focus-within:inline-flex items-center justify-center cursor-pointer border-none bg-transparent text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                className="w-[18px] h-[18px] rounded-full hidden group-hover:inline-flex group-focus-within:inline-flex items-center justify-center cursor-pointer border-none bg-transparent text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
               >
                 <Maximize2 className="h-[10.5px] w-[10.5px]" />
               </button>
@@ -556,7 +503,7 @@ const ClipCard = memo<ClipCardProps>(
                 }}
                 title="删除记录 (⌘⌫)"
                 aria-label="删除记录"
-                className="w-[18px] h-[18px] rounded-[6px] hidden group-hover:inline-flex group-focus-within:inline-flex items-center justify-center cursor-pointer border-none bg-transparent text-[var(--text-muted)] transition-colors hover:text-rose-600 hover:bg-rose-500/10 dark:hover:text-rose-400 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                className="w-[18px] h-[18px] rounded-full hidden group-hover:inline-flex group-focus-within:inline-flex items-center justify-center cursor-pointer border-none bg-transparent text-[var(--text-muted)] transition-colors hover:text-rose-600 hover:bg-rose-500/10 dark:hover:text-rose-400 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
               >
                 <Trash2 className="h-[10.5px] w-[10.5px]" />
               </button>
@@ -571,6 +518,8 @@ const ClipCard = memo<ClipCardProps>(
                   <img
                     src={thumbDataUrl}
                     alt={item.preview || "图片预览"}
+                    loading="lazy"
+                    decoding="async"
                     draggable={false}
                     className="max-h-full max-w-full object-contain"
                   />
@@ -594,7 +543,7 @@ const ClipCard = memo<ClipCardProps>(
               <div className="flex h-full items-center gap-1.5 text-[11.5px] truncate">
                 <FolderOpen className="shrink-0 h-3.5 w-3.5 text-[var(--accent)]" />
                 <span className="truncate font-medium text-[var(--text-primary)]">
-                  {item.preview || item.content}
+                  {(item.preview || item.content).slice(0, CARD_PREVIEW_CHAR_LIMIT)}
                 </span>
               </div>
             ) : displayKind === "code" ? (
@@ -602,12 +551,12 @@ const ClipCard = memo<ClipCardProps>(
                 <pre
                   className={`${CLIP_MONO_CLASS} m-0 w-full min-w-0 text-[11px] leading-[1.38] whitespace-pre-wrap break-words line-clamp-2 overflow-hidden`}
                 >
-                  {item.content || item.preview}
+                  {(item.preview || item.content).slice(0, CARD_PREVIEW_CHAR_LIMIT)}
                 </pre>
               </div>
             ) : (
               <div className="text-[12px] leading-[1.42] whitespace-pre-wrap break-words line-clamp-2 text-[var(--text-secondary)]">
-                {item.preview || item.content}
+                {(item.preview || item.content).slice(0, CARD_PREVIEW_CHAR_LIMIT)}
               </div>
             )}
           </div>
@@ -622,6 +571,8 @@ ClipCard.displayName = "ClipCard";
 interface PreviewPaneProps {
   isDark: boolean;
   item: ClipboardItem;
+  fullContent?: string;
+  loadingFullContent?: boolean;
   imageDataUrl?: string | null;
   initialTab: DrawerTabMode;
   onClose: () => void;
@@ -634,6 +585,8 @@ interface PreviewPaneProps {
 const PreviewPane: React.FC<PreviewPaneProps> = ({
   isDark,
   item,
+  fullContent,
+  loadingFullContent = false,
   imageDataUrl,
   initialTab,
   onClose,
@@ -643,22 +596,23 @@ const PreviewPane: React.FC<PreviewPaneProps> = ({
   onPasteEdited,
 }) => {
   const isTextCapable = item.kind !== "image" && item.kind !== "file";
+  const resolvedContent = fullContent ?? item.content;
   const [tab, setTab] = useState<DrawerTabMode>(isTextCapable ? initialTab : "preview");
   const [selectedTransform, setSelectedTransform] = useState<string>("json-pretty");
-  const [draftText, setDraftText] = useState<string>(item.content);
+  const [draftText, setDraftText] = useState<string>(resolvedContent);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    setDraftText(item.content);
+    setDraftText(resolvedContent);
     if (!isTextCapable) setTab("preview");
-  }, [item.id, item.content, isTextCapable]);
+  }, [item.id, resolvedContent, isTextCapable]);
 
-  const fullText = item.content || item.preview || "";
+  const fullText = resolvedContent || item.preview || "";
   const byteMetric = formatByteMetric(estimateItemByteSize(item));
   const parsedColor = isTextCapable ? parseColorString(fullText) : null;
   const filePaths = useMemo(
-    () => (item.kind === "file" ? splitFilePaths(item.content || item.preview) : []),
-    [item.content, item.kind, item.preview],
+    () => (item.kind === "file" ? splitFilePaths(resolvedContent || item.preview) : []),
+    [resolvedContent, item.kind, item.preview],
   );
 
   const transformResult = useMemo(() => {
@@ -674,7 +628,7 @@ const PreviewPane: React.FC<PreviewPaneProps> = ({
           <button
             type="button"
             onClick={() => setTab("preview")}
-            className={`inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors ${
+            className={`inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11.5px] font-medium transition-colors ${
               tab === "preview"
                 ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                 : "border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -689,7 +643,7 @@ const PreviewPane: React.FC<PreviewPaneProps> = ({
               <button
                 type="button"
                 onClick={() => setTab("transform")}
-                className={`inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors ${
+                className={`inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11.5px] font-medium transition-colors ${
                   tab === "transform"
                     ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-500/16 dark:text-emerald-300"
                     : "border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -702,7 +656,7 @@ const PreviewPane: React.FC<PreviewPaneProps> = ({
               <button
                 type="button"
                 onClick={() => setTab("edit")}
-                className={`inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors ${
+                className={`inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[11.5px] font-medium transition-colors ${
                   tab === "edit"
                     ? "border-amber-500/35 bg-amber-500/12 text-amber-700 dark:border-amber-500/40 dark:bg-amber-500/16 dark:text-amber-300"
                     : "border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -724,7 +678,7 @@ const PreviewPane: React.FC<PreviewPaneProps> = ({
             onClick={onClose}
             title="收起预览 (Space / Esc)"
             aria-label="收起预览"
-            className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-lg border-none bg-[var(--bg-chip)] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full border-none bg-[var(--bg-chip)] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-3 w-3" />
           </button>
@@ -746,6 +700,8 @@ const PreviewPane: React.FC<PreviewPaneProps> = ({
                     <img
                       src={imageDataUrl}
                       alt="剪贴板图片"
+                      loading="lazy"
+                      decoding="async"
                       className="max-h-full max-w-full object-contain"
                     />
                   ) : (
@@ -790,7 +746,7 @@ const PreviewPane: React.FC<PreviewPaneProps> = ({
                   </div>
                 )}
                 <pre className={`${CLIP_MONO_CLASS} m-0 text-[12px] leading-[1.55] whitespace-pre-wrap break-words text-[var(--text-primary)]`}>
-                  {fullText}
+                  {loadingFullContent ? "正在加载完整内容…" : fullText}
                 </pre>
               </>
             )}
@@ -807,7 +763,7 @@ const PreviewPane: React.FC<PreviewPaneProps> = ({
                     key={opt.id}
                     type="button"
                     onClick={() => setSelectedTransform(opt.id)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] cursor-pointer border transition-colors ${
+                    className={`px-3 py-1 rounded-full text-[11px] cursor-pointer border transition-colors ${
                       active
                         ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium"
                         : "border-[var(--border-color)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -888,7 +844,7 @@ const PreviewPane: React.FC<PreviewPaneProps> = ({
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  disabled={saving}
+                  disabled={saving || loadingFullContent}
                   onClick={() => {
                     setSaving(true);
                     void onSaveEdit(draftText).finally(() => setSaving(false));
@@ -900,7 +856,7 @@ const PreviewPane: React.FC<PreviewPaneProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={saving}
+                  disabled={saving || loadingFullContent}
                   onClick={() => {
                     setSaving(true);
                     void onPasteEdited(draftText).finally(() => setSaving(false));
@@ -937,17 +893,24 @@ export default function ClipboardWindow() {
   const [accessibilityTrusted, setAccessibilityTrusted] = useState(true);
   const [openAnimKey, setOpenAnimKey] = useState(0);
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
+  const [fullContentCache, setFullContentCache] = useState<Record<string, string>>({});
+  const [loadingFullId, setLoadingFullId] = useState<string | null>(null);
   const [icons, setIcons] = useState<Record<string, string>>({});
   const [toast, setToast] = useState<ClipboardToast | null>(null);
 
   const panelRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(true);
+  const windowVisibleRef = useRef(true);
+  const dirtyRef = useRef(false);
   const thumbsRef = useRef(thumbs);
   thumbsRef.current = thumbs;
+  const fullContentCacheRef = useRef(fullContentCache);
+  fullContentCacheRef.current = fullContentCache;
   const iconsRef = useRef(icons);
   iconsRef.current = icons;
   const loadingThumbsRef = useRef<Set<string>>(new Set());
+  const loadingFullRef = useRef<Set<string>>(new Set());
   const requestedBundlesRef = useRef<Set<string>>(new Set());
   const stackPasteInFlightRef = useRef(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -993,15 +956,26 @@ export default function ClipboardWindow() {
     el.classList.add("clip-dock-animate");
   }, [openAnimKey]);
 
-  const hidePanel = useCallback(async (restoreFocus = true) => {
-    if (!isTauri()) return;
-    try {
-      await api.hideClipboardWindow(restoreFocus);
-    } catch {
-      const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await getCurrentWindow().hide().catch(() => {});
-    }
+  const clearVolatileCaches = useCallback(() => {
+    setThumbs((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+    setFullContentCache((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+    setLoadingFullId(null);
   }, []);
+
+  const hidePanel = useCallback(
+    async (restoreFocus = true) => {
+      windowVisibleRef.current = false;
+      clearVolatileCaches();
+      if (!isTauri()) return;
+      try {
+        await api.hideClipboardWindow(restoreFocus);
+      } catch {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        await getCurrentWindow().hide().catch(() => {});
+      }
+    },
+    [clearVolatileCaches],
+  );
 
   const fetchItems = useCallback(
     async (opts?: { keyword?: string; kind?: FilterKindOption }) => {
@@ -1106,7 +1080,7 @@ export default function ClipboardWindow() {
     ensureIndexVisible(selectedIndex);
   }, [ensureIndexVisible, selectedIndex, selectedItem, stripRef]);
 
-  // Prune thumbnail cache entries whose items were deleted or are no longer loaded
+  // Prune fallback thumbnail & full-content caches for deleted items
   useEffect(() => {
     const validIds = new Set(items.map((item) => item.id));
     setThumbs((prev) => {
@@ -1118,15 +1092,25 @@ export default function ClipboardWindow() {
       }
       return next;
     });
+    setFullContentCache((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((id) => validIds.has(id))) return prev;
+      const next: Record<string, string> = {};
+      for (const id of keys) {
+        if (validIds.has(id)) next[id] = prev[id];
+      }
+      return next;
+    });
   }, [items]);
 
-  // Lazy-load thumbnails for visible image entries + selected preview image
+  // Lazy-load Base64 thumbnails ONLY as a fallback when imagePath is absent
   useEffect(() => {
     if (!native) return;
     const candidates = selectedItem?.kind === "image" ? [selectedItem, ...visibleItems] : visibleItems;
-    for (const item of candidates.slice(0, 32)) {
+    for (const item of candidates.slice(0, 24)) {
       if (
         item.kind !== "image" ||
+        item.imagePath ||
         thumbsRef.current[item.id] ||
         loadingThumbsRef.current.has(item.id)
       ) {
@@ -1136,7 +1120,7 @@ export default function ClipboardWindow() {
       void api
         .getClipboardImageDataUrl(item.id)
         .then((url) => {
-          if (!mountedRef.current || !url) return;
+          if (!mountedRef.current || !windowVisibleRef.current || !url) return;
           setThumbs((prev) => {
             const next = { ...prev };
             delete next[item.id];
@@ -1157,7 +1141,50 @@ export default function ClipboardWindow() {
     }
   }, [native, selectedItem, visibleItems]);
 
-  // Batch-load native macOS source app icons for visible cards
+  // Lazy-load full text on demand when PreviewPane inspects a truncated large text item (>2048 chars)
+  useEffect(() => {
+    if (!native || !drawerOpen || !selectedItem || !needsFullContent(selectedItem)) {
+      setLoadingFullId(null);
+      return;
+    }
+    const id = selectedItem.id;
+    if (Object.hasOwn(fullContentCacheRef.current, id)) {
+      setLoadingFullId(null);
+      return;
+    }
+    if (loadingFullRef.current.has(id)) {
+      setLoadingFullId(id);
+      return;
+    }
+    loadingFullRef.current.add(id);
+    setLoadingFullId(id);
+    void api
+      .getClipboardItem(id)
+      .then((full) => {
+        if (!mountedRef.current || !windowVisibleRef.current || !full) return;
+        setFullContentCache((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          next[id] = full.content;
+          const keys = Object.keys(next);
+          if (keys.length > MAX_FULL_CONTENT_CACHE) {
+            for (const oldKey of keys.slice(0, keys.length - MAX_FULL_CONTENT_CACHE)) {
+              delete next[oldKey];
+            }
+          }
+          return next;
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        loadingFullRef.current.delete(id);
+        if (mountedRef.current) {
+          setLoadingFullId((cur) => (cur === id ? null : cur));
+        }
+      });
+  }, [drawerOpen, native, selectedItem]);
+
+  // Batch-load native macOS source app icons for visible cards with stable per-bundleId dedup
   useEffect(() => {
     if (!native) return;
     const missing: string[] = [];
@@ -1168,20 +1195,10 @@ export default function ClipboardWindow() {
       missing.push(bid);
     }
     if (missing.length === 0) return;
-    let cancelled = false;
-    let settled = false;
-    const releaseMissing = () => {
-      for (const bid of missing) requestedBundlesRef.current.delete(bid);
-    };
     void api
       .getClipboardAppIcons(missing)
       .then((fetched) => {
-        settled = true;
-        if (cancelled) {
-          releaseMissing();
-          return;
-        }
-        if (!fetched) return;
+        if (!mountedRef.current || !fetched) return;
         const entries = Object.entries(fetched).filter(([, url]) => Boolean(url));
         if (entries.length === 0) return;
         setIcons((prev) => {
@@ -1191,13 +1208,8 @@ export default function ClipboardWindow() {
         });
       })
       .catch(() => {
-        settled = true;
-        releaseMissing();
+        for (const bid of missing) requestedBundlesRef.current.delete(bid);
       });
-    return () => {
-      cancelled = true;
-      if (!settled) releaseMissing();
-    };
   }, [native, visibleItems]);
 
   const toggleDrawer = useCallback(
@@ -1215,58 +1227,62 @@ export default function ClipboardWindow() {
   useEffect(() => {
     searchInputRef.current?.focus();
     const onFocus = () => {
+      windowVisibleRef.current = true;
+      if (dirtyRef.current) {
+        dirtyRef.current = false;
+        void fetchRef.current();
+      }
       if (!drawerOpenRef.current) searchInputRef.current?.focus();
     };
     window.addEventListener("focus", onFocus);
 
-    let disposed = false;
-    const unlisteners: Array<() => void> = [];
-    if (isTauri()) {
-      void (async () => {
-        const { listen } = await import("@tauri-apps/api/event");
-        const u1 = await listen("doraemon://clipboard-updated", () => {
-          if (!disposed) void fetchRef.current();
-        });
-        if (disposed) u1();
-        else unlisteners.push(u1);
+    const stopListening = registerTauriListeners(async (bind) => {
+      await bind("doraemon://clipboard-updated", () => {
+        if (!windowVisibleRef.current) {
+          dirtyRef.current = true;
+          return;
+        }
+        void fetchRef.current();
+      });
 
-        const u2 = await listen<ClipboardWindowOpenedPayload | number>(
-          "doraemon://clipboard-window-opened",
-          (event) => {
-            if (disposed) return;
-            const payload = event.payload;
-            if (payload && typeof payload === "object") {
-              if (typeof payload.accessibilityTrusted === "boolean") {
-                setAccessibilityTrusted(payload.accessibilityTrusted);
-              }
-              if (typeof payload.pinned === "boolean") {
-                setIsPinned(payload.pinned);
-              }
+      await bind("doraemon://clipboard-window-hidden", () => {
+        windowVisibleRef.current = false;
+        clearVolatileCaches();
+      });
+
+      await bind<ClipboardWindowOpenedPayload | number>(
+        "doraemon://clipboard-window-opened",
+        (payload) => {
+          windowVisibleRef.current = true;
+          dirtyRef.current = false;
+          if (payload && typeof payload === "object") {
+            if (typeof payload.accessibilityTrusted === "boolean") {
+              setAccessibilityTrusted(payload.accessibilityTrusted);
             }
-            setKeyword("");
-            setSelectedItemId(null);
-            setDrawerOpen(false);
-            dismissToast();
-            resetScroll();
-            setOpenAnimKey((k) => k + 1);
-            void api.setClipboardWindowExpanded(false).catch(() => {});
-            void fetchRef.current({ keyword: "" });
-            window.requestAnimationFrame(() => {
-              searchInputRef.current?.focus();
-            });
-          },
-        );
-        if (disposed) u2();
-        else unlisteners.push(u2);
-      })();
-    }
+            if (typeof payload.pinned === "boolean") {
+              setIsPinned(payload.pinned);
+            }
+          }
+          setKeyword("");
+          setSelectedItemId(null);
+          setDrawerOpen(false);
+          dismissToast();
+          resetScroll();
+          setOpenAnimKey((k) => k + 1);
+          void api.setClipboardWindowExpanded(false).catch(() => {});
+          void fetchRef.current({ keyword: "" });
+          window.requestAnimationFrame(() => {
+            searchInputRef.current?.focus();
+          });
+        },
+      );
+    });
 
     return () => {
-      disposed = true;
       window.removeEventListener("focus", onFocus);
-      for (const fn of unlisteners) fn();
+      stopListening();
     };
-  }, [dismissToast, resetScroll]);
+  }, [clearVolatileCaches, dismissToast, resetScroll]);
 
   const handlePasteResultFeedback = useCallback(
     (res: ClipboardPasteResult) => {
@@ -1681,7 +1697,7 @@ export default function ClipboardWindow() {
     <div className="clip-dock-shell box-border w-full h-dvh min-h-0 select-none px-3 pt-2.5 pb-3.5 flex flex-col bg-transparent overflow-hidden">
       <div
         ref={panelRef}
-        className="clip-dock-animate relative flex-1 min-h-0 w-full flex flex-col rounded-2xl overflow-hidden isolate border border-solid border-[var(--border-color)] bg-[rgba(242,242,237,0.96)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-[32px] backdrop-saturate-[160%] dark:bg-[rgba(24,24,24,0.96)]"
+        className="clip-dock-animate relative flex-1 min-h-0 w-full flex flex-col rounded-2xl overflow-hidden isolate border border-solid border-[var(--border-color)] bg-[rgba(242,242,237,0.96)] text-[var(--text-primary)] [box-shadow:var(--panel-shadow)] backdrop-blur-xl dark:bg-[rgba(24,24,24,0.96)]"
       >
         {/* Top FilterBar */}
         <div className="flex flex-col gap-1.5 px-3 pt-2 pb-2 border-b border-[var(--border-subtle)] bg-[var(--bg-header-glass)] shrink-0 select-none">
@@ -1892,7 +1908,13 @@ export default function ClipboardWindow() {
           <PreviewPane
             isDark={isDark}
             item={selectedItem}
-            imageDataUrl={thumbs[selectedItem.id]}
+            fullContent={fullContentCache[selectedItem.id]}
+            loadingFullContent={loadingFullId === selectedItem.id}
+            imageDataUrl={
+              selectedItem.kind === "image"
+                ? (toAssetUrl(selectedItem.imagePath) ?? thumbs[selectedItem.id] ?? null)
+                : null
+            }
             initialTab={drawerTab}
             onClose={() => toggleDrawer(false)}
             onCopyTransformed={async (output) => {
@@ -1924,6 +1946,7 @@ export default function ClipboardWindow() {
                 if (isTauri()) {
                   const updated = await api.updateClipboardItemText(selectedItem.id, newText);
                   setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+                  setFullContentCache((prev) => ({ ...prev, [updated.id]: newText }));
                 } else {
                   setItems((prev) =>
                     prev.map((x) =>
@@ -1947,9 +1970,11 @@ export default function ClipboardWindow() {
             onPasteEdited={async (newText) => {
               try {
                 if (isTauri()) {
-                  if (newText !== selectedItem.content) {
+                  const existingText = fullContentCache[selectedItem.id] ?? selectedItem.content;
+                  if (newText !== existingText) {
                     const updated = await api.updateClipboardItemText(selectedItem.id, newText);
                     setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+                    setFullContentCache((prev) => ({ ...prev, [updated.id]: newText }));
                   }
                   const res = await api.pasteClipboardItem({
                     id: selectedItem.id,
@@ -1993,6 +2018,10 @@ export default function ClipboardWindow() {
                 {visibleItems.map((item, localIdx) => {
                   const absoluteIdx = visibleRange.start + localIdx;
                   const resolvedIcon = item.sourceBundle ? (icons[item.sourceBundle] ?? null) : null;
+                  const resolvedThumb =
+                    item.kind === "image"
+                      ? (toAssetUrl(item.imagePath) ?? thumbs[item.id] ?? null)
+                      : null;
                   return (
                     <ClipCard
                       key={item.id}
@@ -2002,7 +2031,7 @@ export default function ClipboardWindow() {
                       stackOrder={pasteStackOrderMap.get(item.id) ?? 0}
                       isDark={isDark}
                       sourceIconDataUrl={resolvedIcon}
-                      thumbDataUrl={thumbs[item.id] ?? null}
+                      thumbDataUrl={resolvedThumb}
                       onSelect={handleSelectCard}
                       onPaste={handlePasteCard}
                       onCopyOnly={handleCopyOnly}

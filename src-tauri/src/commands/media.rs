@@ -9,13 +9,13 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
 use image::{
-    DynamicImage, ExtendedColorType, Frame as ImageFrame, ImageEncoder, ImageFormat, RgbImage,
-    RgbaImage,
+    DynamicImage, ExtendedColorType, Frame as ImageFrame, ImageEncoder, ImageFormat, ImageReader,
+    Limits, RgbImage, RgbaImage,
 };
 use qrcode::{render::svg, EcLevel, QrCode};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufWriter, Read as _, Write as _};
+use std::io::{BufWriter, Cursor, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::Command;
@@ -23,12 +23,91 @@ use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{State, WebviewWindow};
+use tauri::{Manager, State, WebviewWindow};
 
 const MAX_RESIZE_PIXELS: u64 = 200_000_000;
+const MAX_DECODE_PIXELS: u64 = 100_000_000;
+const MAX_DECODE_DIMENSION: u32 = 32_768;
+const MAX_DECODE_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_QR_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_QR_DECODE_SIDE: u32 = 2400;
 const MAX_ICON_SIZES: usize = 32;
-static FFMPEG_PATH: OnceLock<PathBuf> = OnceLock::new();
+const FFMPEG_CACHE_TTL: Duration = Duration::from_secs(30);
+const SCREENCAPTURE_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+const FFMPEG_GIF_ENCODE_TIMEOUT: Duration = Duration::from_secs(120);
+
+static FFMPEG_PATH_CACHE: OnceLock<Mutex<Option<(Instant, Option<PathBuf>)>>> = OnceLock::new();
+static IMAGE_WORK_SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+
+fn image_work_sem() -> &'static tokio::sync::Semaphore {
+    IMAGE_WORK_SEM.get_or_init(|| tokio::sync::Semaphore::new(3))
+}
+
+fn image_decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    limits
+}
+
+fn validate_decode_dimensions(w: u32, h: u32) -> Result<(), String> {
+    if w == 0 || h == 0 {
+        return Err("图片尺寸无效（宽或高为 0）".into());
+    }
+    if w > MAX_DECODE_DIMENSION || h > MAX_DECODE_DIMENSION {
+        return Err(format!(
+            "图片尺寸 {w}×{h} 超过单边 {MAX_DECODE_DIMENSION}px 上限"
+        ));
+    }
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if pixels > MAX_DECODE_PIXELS {
+        return Err(format!(
+            "图片尺寸 {w}×{h}（{pixels} 像素）超过 {MAX_DECODE_PIXELS} 像素解码上限"
+        ));
+    }
+    Ok(())
+}
+
+fn decode_image_from_path_bounded(path: &Path) -> Result<DynamicImage, String> {
+    let mut probe = ImageReader::open(path)
+        .map_err(|e| format!("无法打开图片: {e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("无法识别图片格式: {e}"))?;
+    probe.limits(image_decode_limits());
+    let (w, h) = probe
+        .into_dimensions()
+        .map_err(|e| format!("无法读取图片尺寸: {e}"))?;
+    validate_decode_dimensions(w, h)?;
+
+    let mut reader = ImageReader::open(path)
+        .map_err(|e| format!("无法打开图片: {e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("无法识别图片格式: {e}"))?;
+    reader.limits(image_decode_limits());
+    reader
+        .decode()
+        .map_err(|e| format!("无法解码图片: {e}"))
+}
+
+fn decode_image_from_memory_bounded(bytes: &[u8]) -> Result<DynamicImage, String> {
+    let mut probe = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("无法识别图片格式: {e}"))?;
+    probe.limits(image_decode_limits());
+    let (w, h) = probe
+        .into_dimensions()
+        .map_err(|e| format!("无法读取图片尺寸: {e}"))?;
+    validate_decode_dimensions(w, h)?;
+
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("无法识别图片格式: {e}"))?;
+    reader.limits(image_decode_limits());
+    reader
+        .decode()
+        .map_err(|e| format!("无法解析图片内容: {e}"))
+}
 
 fn validate_no_traversal(raw: &str, label: &str) -> Result<PathBuf, String> {
     if raw.is_empty() {
@@ -122,17 +201,27 @@ fn validate_recording_output_path(raw: &str) -> Result<String, String> {
     Ok(final_path.to_string_lossy().to_string())
 }
 
-/// Resolve absolute path to `ffmpeg`. Caches only verified existing binaries so installing
-/// `ffmpeg` after app startup is detected without requiring a restart.
+/// Resolve absolute path to `ffmpeg` with a 30s TTL cache (covering both present and absent
+/// states so polling `get_recorder_status` never hammers `$PATH` with repeated `stat()` calls,
+/// while still picking up newly installed `ffmpeg` without restarting).
 fn resolve_ffmpeg_path() -> Option<PathBuf> {
-    if let Some(cached) = FFMPEG_PATH.get() {
-        if cached.is_file() {
-            return Some(cached.clone());
+    let cache = FFMPEG_PATH_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((checked_at, cached)) = guard.as_ref() {
+            if checked_at.elapsed() < FFMPEG_CACHE_TTL {
+                match cached {
+                    Some(path) if path.is_file() => return Some(path.clone()),
+                    None => return None,
+                    Some(_) => {}
+                }
+            }
         }
     }
-    let found = resolve_command_path("ffmpeg")?;
-    let _ = FFMPEG_PATH.set(found.clone());
-    Some(found)
+    let found = resolve_command_path("ffmpeg");
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), found.clone()));
+    }
+    found
 }
 
 fn has_ffmpeg_available() -> bool {
@@ -147,6 +236,10 @@ pub async fn convert_images(
     req: ImageConvertRequest,
 ) -> Result<Vec<ImageConvertResult>, String> {
     crate::commands::system::ensure_main_window(&window)?;
+    let _permit = image_work_sem()
+        .acquire()
+        .await
+        .map_err(|_| "图像处理并发信号量已关闭".to_string())?;
     tokio::task::spawn_blocking(move || convert_images_blocking(req))
         .await
         .map_err(|e| format!("图片转换任务异常: {e}"))?
@@ -327,9 +420,9 @@ fn convert_single_image(
         return fail(msg);
     }
 
-    let img = match image::open(&src) {
+    let img = match decode_image_from_path_bounded(&src) {
         Ok(i) => i,
-        Err(e) => return fail(format!("无法解码图片: {e}")),
+        Err(msg) => return fail(msg),
     };
 
     let resized = match apply_resize(img, req) {
@@ -341,7 +434,7 @@ fn convert_single_image(
 
     let encode_res: Result<(), String> = match norm_fmt {
         "jpeg" => {
-            let rgb = flatten_to_rgb_white(&resized);
+            let rgb = flatten_to_rgb_white(resized);
             File::create(&out_path)
                 .map_err(|e| format!("无法创建输出文件: {e}"))
                 .and_then(|file| {
@@ -359,17 +452,20 @@ fn convert_single_image(
             .map_err(|e| format!("PNG 编码失败: {e}")),
         "webp" => {
             // shortcut: image 0.25 built-in WebP encoder is lossless-only without libwebp lossy quality control; swap in webp crate when lossy quality knob is needed
-            let rgba = DynamicImage::ImageRgba8(resized.to_rgba8());
+            let rgba = match resized {
+                DynamicImage::ImageRgba8(_) => resized,
+                other => DynamicImage::ImageRgba8(other.into_rgba8()),
+            };
             rgba.save_with_format(&out_path, ImageFormat::WebP)
                 .map_err(|e| format!("WebP 编码失败: {e}"))
         }
         "bmp" => {
-            let rgb = DynamicImage::ImageRgb8(flatten_to_rgb_white(&resized));
+            let rgb = DynamicImage::ImageRgb8(flatten_to_rgb_white(resized));
             rgb.save_with_format(&out_path, ImageFormat::Bmp)
                 .map_err(|e| format!("BMP 编码失败: {e}"))
         }
         "gif" => {
-            let rgba = resized.to_rgba8();
+            let rgba = resized.into_rgba8();
             File::create(&out_path)
                 .map_err(|e| format!("无法创建输出文件: {e}"))
                 .and_then(|file| {
@@ -471,8 +567,13 @@ fn apply_resize(img: DynamicImage, req: &ImageConvertRequest) -> Result<DynamicI
 }
 
 /// Composite RGBA onto an opaque white background so transparent PNGs convert cleanly to JPEG/BMP/luma.
-fn flatten_to_rgb_white(img: &DynamicImage) -> RgbImage {
-    let rgba = img.to_rgba8();
+/// Consumes `img` so `ImageRgb8` is zero-copy and `ImageRgba8` avoids redundant buffer clones.
+fn flatten_to_rgb_white(img: DynamicImage) -> RgbImage {
+    let rgba = match img {
+        DynamicImage::ImageRgb8(rgb) => return rgb,
+        DynamicImage::ImageRgba8(rgba) => rgba,
+        other => other.into_rgba8(),
+    };
     let (w, h) = rgba.dimensions();
     let mut rgb = RgbImage::new(w, h);
     for (x, y, px) in rgba.enumerate_pixels() {
@@ -553,6 +654,10 @@ pub async fn decode_qr_image(
     image_data_url: Option<String>,
     image_path: Option<String>,
 ) -> Result<Vec<String>, String> {
+    let _permit = image_work_sem()
+        .acquire()
+        .await
+        .map_err(|_| "图像处理并发信号量已关闭".to_string())?;
     tokio::task::spawn_blocking(move || decode_qr_image_blocking(image_data_url, image_path))
         .await
         .map_err(|e| format!("二维码识别任务异常: {e}"))?
@@ -562,26 +667,32 @@ fn decode_qr_image_blocking(
     image_data_url: Option<String>,
     image_path: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let img = if let Some(data_url) = image_data_url.filter(|s| !s.trim().is_empty()) {
-        let trimmed = data_url.trim();
-        let b64 = if let Some((_, payload)) = trimmed.split_once(',') {
-            payload
-        } else {
-            trimmed
+    let mut img = if let Some(data_url) = image_data_url.filter(|s| !s.trim().is_empty()) {
+        let cleaned: String = {
+            let trimmed = data_url.trim();
+            let b64 = if let Some((_, payload)) = trimmed.split_once(',') {
+                payload
+            } else {
+                trimmed
+            };
+            let max_b64_len = (MAX_QR_IMAGE_BYTES / 3 + 1) * 4;
+            let non_ws_len = b64.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+            if non_ws_len > max_b64_len {
+                return Err("二维码图片数据过大（上限 32 MB）".into());
+            }
+            b64.chars().filter(|c| !c.is_ascii_whitespace()).collect()
         };
-        let max_b64_len = (MAX_QR_IMAGE_BYTES / 3 + 1) * 4;
-        let non_ws_len = b64.bytes().filter(|b| !b.is_ascii_whitespace()).count();
-        if non_ws_len > max_b64_len {
-            return Err("二维码图片数据过大（上限 32 MB）".into());
-        }
-        let cleaned: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        drop(data_url);
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(cleaned)
+            .decode(&cleaned)
             .map_err(|e| format!("无法解码 Base64 图片数据: {e}"))?;
+        drop(cleaned);
         if bytes.len() > MAX_QR_IMAGE_BYTES {
             return Err("二维码图片数据过大（上限 32 MB）".into());
         }
-        image::load_from_memory(&bytes).map_err(|e| format!("无法解析图片内容: {e}"))?
+        let decoded = decode_image_from_memory_bounded(&bytes)?;
+        drop(bytes);
+        decoded
     } else if let Some(path) = image_path.filter(|s| !s.trim().is_empty()) {
         let expanded = expand_tilde(&path);
         let p = validate_no_traversal(&expanded, "图片路径")?;
@@ -603,13 +714,18 @@ fn decode_qr_image_blocking(
         if bytes.len() > MAX_QR_IMAGE_BYTES {
             return Err("二维码图片文件过大（上限 32 MB）".into());
         }
-        image::load_from_memory(&bytes).map_err(|e| format!("无法解析图片内容: {e}"))?
+        let decoded = decode_image_from_memory_bounded(&bytes)?;
+        drop(bytes);
+        decoded
     } else {
         return Err("请提供图片 Data URL 或图片路径".into());
     };
 
-    let flattened = DynamicImage::ImageRgb8(flatten_to_rgb_white(&img));
-    let luma = flattened.to_luma8();
+    if img.width().max(img.height()) > MAX_QR_DECODE_SIDE {
+        img = img.thumbnail(MAX_QR_DECODE_SIDE, MAX_QR_DECODE_SIDE);
+    }
+
+    let luma = DynamicImage::ImageRgb8(flatten_to_rgb_white(img)).into_luma8();
     let (w, h) = luma.dimensions();
 
     let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(w as usize, h as usize, |x, y| {
@@ -633,6 +749,10 @@ pub async fn generate_app_icons(
     req: IconGenRequest,
 ) -> Result<IconGenResult, String> {
     crate::commands::system::ensure_main_window(&window)?;
+    let _permit = image_work_sem()
+        .acquire()
+        .await
+        .map_err(|_| "图像处理并发信号量已关闭".to_string())?;
     tokio::task::spawn_blocking(move || generate_app_icons_blocking(req))
         .await
         .map_err(|e| format!("图标生成任务异常: {e}"))?
@@ -681,7 +801,7 @@ fn generate_app_icons_blocking(req: IconGenRequest) -> Result<IconGenResult, Str
         (*b"ic14", 512),
     ];
 
-    let source = image::open(&input_path).map_err(|e| format!("无法打开源图片: {e}"))?;
+    let source = decode_image_from_path_bounded(&input_path)?;
     fs::create_dir_all(&output_dir).map_err(|e| format!("无法创建输出目录: {e}"))?;
 
     let should_cache = |size: u32| -> bool {
@@ -771,9 +891,9 @@ fn render_square_icon(source: &DynamicImage, size: u32) -> RgbaImage {
     if source.width() == source.height() {
         return source
             .resize_exact(size, size, FilterType::Lanczos3)
-            .to_rgba8();
+            .into_rgba8();
     }
-    let fitted = source.resize(size, size, FilterType::Lanczos3).to_rgba8();
+    let fitted = source.resize(size, size, FilterType::Lanczos3).into_rgba8();
     let mut canvas = RgbaImage::new(size, size);
     let offset_x = (size.saturating_sub(fitted.width())) / 2;
     let offset_y = (size.saturating_sub(fitted.height())) / 2;
@@ -866,8 +986,7 @@ pub(crate) fn build_icns_bytes(chunks: &[([u8; 4], Vec<u8>)]) -> Result<Vec<u8>,
 
 // ── Screen Recorder (#13) ───────────────────────────────────────────────────
 
-#[tauri::command]
-pub fn get_recorder_status(app: tauri::AppHandle, state: State<'_, AppState>) -> RecorderStatus {
+pub(crate) fn get_recorder_status_sync(app: &tauri::AppHandle, state: &AppState) -> RecorderStatus {
     let has_ffmpeg = has_ffmpeg_available();
     let (status, clear_badge) = {
         let Ok(mut rec) = state.recorder.lock() else {
@@ -912,19 +1031,51 @@ pub fn get_recorder_status(app: tauri::AppHandle, state: State<'_, AppState>) ->
         )
     };
     if clear_badge {
-        crate::tray::set_recording_badge(&app, false);
+        crate::tray::set_recording_badge(app, false);
     }
     status
 }
 
 #[tauri::command]
-pub fn start_screen_recording(
+pub async fn get_recorder_status(app: tauri::AppHandle) -> RecorderStatus {
+    let app_for_task = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let state = app_for_task.state::<AppState>();
+        get_recorder_status_sync(&app_for_task, &state)
+    })
+    .await
+    .unwrap_or_else(|_| RecorderStatus {
+        recording: false,
+        format: None,
+        output_path: None,
+        started_at: None,
+        frame_count: 0,
+        has_ffmpeg: false,
+        engine: "idle".to_string(),
+    })
+}
+
+#[tauri::command]
+pub async fn start_screen_recording(
     window: WebviewWindow,
     app: tauri::AppHandle,
-    state: State<'_, AppState>,
     req: StartRecordingRequest,
 ) -> Result<RecorderStatus, String> {
     crate::commands::system::ensure_main_window(&window)?;
+    let app_for_task = app.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        start_screen_recording_blocking(&app_for_task, req)
+    })
+    .await
+    .map_err(|e| format!("启动录屏任务异常: {e}"))??;
+    crate::tray::set_recording_badge(&app, true);
+    Ok(status)
+}
+
+fn start_screen_recording_blocking(
+    app: &tauri::AppHandle,
+    req: StartRecordingRequest,
+) -> Result<RecorderStatus, String> {
     let format = req.format.trim().to_ascii_lowercase();
     if format != "mp4" && format != "gif" {
         return Err(format!("不支持的录制格式: {}（仅支持 mp4/gif）", req.format));
@@ -935,6 +1086,37 @@ pub fn start_screen_recording(
         }
     }
     let output_path = validate_recording_output_path(&req.output_path)?;
+    let ffmpeg_bin = resolve_ffmpeg_path();
+    let has_ffmpeg = ffmpeg_bin.is_some();
+
+    let state = app.state::<AppState>();
+    let (old_child, old_worker) = {
+        let mut rec = state
+            .recorder
+            .lock()
+            .map_err(|e| format!("录屏状态锁异常: {e}"))?;
+
+        if rec.recording {
+            let still_running = rec
+                .child
+                .as_mut()
+                .map(|c| matches!(c.try_wait(), Ok(None)))
+                .unwrap_or(false)
+                || rec.worker.as_ref().is_some_and(|w| !w.is_finished());
+            if still_running {
+                return Err("当前正在录制中，请先停止现有录屏".into());
+            }
+        }
+        (rec.child.take(), rec.worker.take())
+    };
+
+    // Reap previously finished handles outside the recorder mutex so we never hold the lock across wait/join.
+    if let Some(mut c) = old_child {
+        stop_child_gracefully(&mut c);
+    }
+    if let Some(w) = old_worker {
+        let _ = w.join();
+    }
 
     let mut rec = state
         .recorder
@@ -942,27 +1124,9 @@ pub fn start_screen_recording(
         .map_err(|e| format!("录屏状态锁异常: {e}"))?;
 
     if rec.recording {
-        let still_running = rec
-            .child
-            .as_mut()
-            .map(|c| matches!(c.try_wait(), Ok(None)))
-            .unwrap_or(false)
-            || rec.worker.as_ref().is_some_and(|w| !w.is_finished());
-        if still_running {
-            return Err("当前正在录制中，请先停止现有录屏".into());
-        }
+        return Err("当前正在录制中，请先停止现有录屏".into());
     }
 
-    // Reap any previously finished worker/child before starting a new session.
-    if let Some(mut old_child) = rec.child.take() {
-        let _ = old_child.wait();
-    }
-    if let Some(old_worker) = rec.worker.take() {
-        let _ = old_worker.join();
-    }
-
-    let ffmpeg_bin = resolve_ffmpeg_path();
-    let has_ffmpeg = ffmpeg_bin.is_some();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let frame_count = Arc::new(Mutex::new(0u32));
     let started_at = chrono::Utc::now().timestamp_millis();
@@ -992,25 +1156,43 @@ pub fn start_screen_recording(
         let stop_clone = Arc::clone(&stop_flag);
         let count_clone = Arc::clone(&frame_count);
 
-        let worker = std::thread::Builder::new()
-            .name("doraemon-gif-recorder".to_string())
-            .spawn(move || {
-                run_gif_capture_loop(
-                    &out_clone,
-                    region.as_ref(),
-                    fps,
-                    max_width,
-                    max_seconds,
-                    stop_clone,
-                    count_clone,
-                )
-            })
-            .map_err(|e| format!("无法启动 GIF 录制线程: {e}"))?;
-
-        #[cfg(target_os = "macos")]
-        let engine = "rust-gif-screencapture";
-        #[cfg(not(target_os = "macos"))]
-        let engine = "rust-gif-ffmpeg";
+        let (worker, engine) = if let Some(ffmpeg_path) = ffmpeg_bin.clone() {
+            let mut video_req = req.clone();
+            video_req.fps = fps;
+            video_req.max_seconds = Some(max_seconds);
+            let worker = std::thread::Builder::new()
+                .name("doraemon-gif-ffmpeg".to_string())
+                .spawn(move || {
+                    run_gif_ffmpeg_pipeline(
+                        &out_clone,
+                        &video_req,
+                        &ffmpeg_path,
+                        fps,
+                        max_width,
+                        max_seconds,
+                        stop_clone,
+                        count_clone,
+                    )
+                })
+                .map_err(|e| format!("无法启动 GIF 录制线程: {e}"))?;
+            (worker, "ffmpeg-gif")
+        } else {
+            let worker = std::thread::Builder::new()
+                .name("doraemon-gif-recorder".to_string())
+                .spawn(move || {
+                    run_gif_capture_loop(
+                        &out_clone,
+                        region.as_ref(),
+                        fps,
+                        max_width,
+                        max_seconds,
+                        stop_clone,
+                        count_clone,
+                    )
+                })
+                .map_err(|e| format!("无法启动 GIF 录制线程: {e}"))?;
+            (worker, "rust-gif-screencapture")
+        };
 
         rec.recording = true;
         rec.format = Some("gif".to_string());
@@ -1023,7 +1205,7 @@ pub fn start_screen_recording(
         rec.engine = engine.to_string();
     }
 
-    let status = RecorderStatus {
+    Ok(RecorderStatus {
         recording: rec.recording,
         format: rec.format.clone(),
         output_path: rec.output_path.clone(),
@@ -1031,10 +1213,7 @@ pub fn start_screen_recording(
         frame_count: 0,
         has_ffmpeg,
         engine: rec.engine.clone(),
-    };
-    drop(rec);
-    crate::tray::set_recording_badge(&app, true);
-    Ok(status)
+    })
 }
 
 #[tauri::command]
@@ -1291,7 +1470,140 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn capture_single_png_frame(tmp_path: &Path, region: Option<&ScreenRegion>) -> Result<(), String> {
+/// Records to a temporary video via a single persistent capture process (zero per-frame fork+exec),
+/// then converts to an optimized palettegen/paletteuse GIF in one `ffmpeg` pass on stop.
+#[allow(clippy::too_many_arguments)]
+fn run_gif_ffmpeg_pipeline(
+    output_path: &str,
+    video_req: &StartRecordingRequest,
+    ffmpeg_path: &Path,
+    fps: u8,
+    max_width: u32,
+    max_seconds: u64,
+    stop_flag: Arc<AtomicBool>,
+    frame_count: Arc<Mutex<u32>>,
+) -> Result<u32, String> {
+    let tmp_video = TempFileGuard(
+        std::env::temp_dir().join(format!("doraemon-gif-src-{}.mp4", uuid::Uuid::new_v4())),
+    );
+    let tmp_video_str = tmp_video.0.to_string_lossy().to_string();
+    let (mut child, _) = spawn_mp4_recorder(&tmp_video_str, video_req, Some(ffmpeg_path))?;
+
+    let session_start = Instant::now();
+    let max_duration = Duration::from_secs(max_seconds);
+    while !stop_flag.load(Ordering::SeqCst) && session_start.elapsed() < max_duration {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        let est_frames = ((session_start.elapsed().as_millis() * fps.max(1) as u128) / 1000) as u32;
+        if let Ok(mut guard) = frame_count.lock() {
+            *guard = est_frames;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let recorded_ms = session_start.elapsed().as_millis();
+    stop_child_gracefully(&mut child);
+
+    let video_bytes = fs::metadata(&tmp_video.0).map(|m| m.len()).unwrap_or(0);
+    if video_bytes == 0 {
+        return Err("未捕获到任何画面，请确认已授予屏幕录制权限".into());
+    }
+
+    let vf = format!(
+        "fps={},scale='min({},iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3",
+        fps.max(1),
+        max_width
+    );
+    let mut convert_cmd = crate::db::hidden_command(ffmpeg_path);
+    convert_cmd
+        .args([
+            "-y",
+            "-i",
+            &tmp_video_str,
+            "-vf",
+            &vf,
+            "-loop",
+            "0",
+            output_path,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let mut conv_child = convert_cmd
+        .spawn()
+        .map_err(|e| format!("无法启动 ffmpeg 生成 GIF: {e}"))?;
+    let conv_deadline = Instant::now() + FFMPEG_GIF_ENCODE_TIMEOUT;
+    let conv_status = loop {
+        match conv_child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= conv_deadline {
+                    let _ = conv_child.kill();
+                    let _ = conv_child.wait();
+                    let _ = fs::remove_file(output_path);
+                    return Err("ffmpeg 转换 GIF 超时".into());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = conv_child.kill();
+                let _ = conv_child.wait();
+                let _ = fs::remove_file(output_path);
+                return Err(format!("等待 ffmpeg 转换 GIF 失败: {e}"));
+            }
+        }
+    };
+    if !conv_status.success() {
+        let _ = fs::remove_file(output_path);
+        return Err("ffmpeg 转换 GIF 失败".into());
+    }
+
+    let final_frames = ((recorded_ms * fps.max(1) as u128) / 1000).max(1) as u32;
+    if let Ok(mut guard) = frame_count.lock() {
+        *guard = final_frames;
+    }
+    Ok(final_frames)
+}
+
+fn wait_child_interruptible(
+    child: &mut Child,
+    timeout: Duration,
+    stop_flag: &AtomicBool,
+    label: &str,
+) -> Result<std::process::ExitStatus, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if stop_flag.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("cancelled".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{label} 抓帧超时"));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待 {label} 失败: {e}"));
+            }
+        }
+    }
+}
+
+fn capture_single_png_frame(
+    tmp_path: &Path,
+    region: Option<&ScreenRegion>,
+    stop_flag: &AtomicBool,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let mut cmd = Command::new("/usr/sbin/screencapture");
@@ -1300,13 +1612,19 @@ fn capture_single_png_frame(tmp_path: &Path, region: Option<&ScreenRegion>) -> R
             cmd.arg("-R")
                 .arg(format!("{},{},{},{}", r.x, r.y, r.width, r.height));
         }
-        let status = cmd
+        let mut child = cmd
             .arg(tmp_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .spawn()
             .map_err(|e| format!("无法调用 screencapture: {e}"))?;
+        let status = wait_child_interruptible(
+            &mut child,
+            SCREENCAPTURE_FRAME_TIMEOUT,
+            stop_flag,
+            "screencapture",
+        )?;
         if !status.success() {
             return Err("screencapture 抓帧失败，请检查屏幕录制权限".into());
         }
@@ -1328,14 +1646,16 @@ fn capture_single_png_frame(tmp_path: &Path, region: Option<&ScreenRegion>) -> R
                 &format!("{}x{}", r.width, r.height),
             ]);
         }
-        let status = cmd
+        let mut child = cmd
             .args(["-i", "desktop", "-frames:v", "1"])
             .arg(tmp_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .spawn()
             .map_err(|e| format!("无法调用 ffmpeg: {e}"))?;
+        let status =
+            wait_child_interruptible(&mut child, SCREENCAPTURE_FRAME_TIMEOUT, stop_flag, "ffmpeg")?;
         if !status.success() {
             return Err("ffmpeg 抓帧失败".into());
         }
@@ -1354,14 +1674,16 @@ fn capture_single_png_frame(tmp_path: &Path, region: Option<&ScreenRegion>) -> R
         } else {
             display
         };
-        let status = cmd
+        let mut child = cmd
             .args(["-i", &input, "-frames:v", "1"])
             .arg(tmp_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .spawn()
             .map_err(|e| format!("无法调用 ffmpeg: {e}"))?;
+        let status =
+            wait_child_interruptible(&mut child, SCREENCAPTURE_FRAME_TIMEOUT, stop_flag, "ffmpeg")?;
         if !status.success() {
             return Err("ffmpeg 抓帧失败".into());
         }
@@ -1393,8 +1715,11 @@ fn run_gif_capture_loop(
     while !stop_flag.load(Ordering::SeqCst) && session_start.elapsed() < max_duration {
         let frame_start = Instant::now();
 
-        if let Err(err) = capture_single_png_frame(&tmp_guard.0, region) {
+        if let Err(err) = capture_single_png_frame(&tmp_guard.0, region, &stop_flag) {
             let _ = fs::remove_file(&tmp_guard.0);
+            if stop_flag.load(Ordering::SeqCst) || err == "cancelled" {
+                break;
+            }
             consecutive_errors += 1;
             if captured == 0 && consecutive_errors >= 3 {
                 return Err(err);
@@ -1406,7 +1731,7 @@ fn run_gif_capture_loop(
             continue;
         }
 
-        let decoded = image::open(&tmp_guard.0);
+        let decoded = decode_image_from_path_bounded(&tmp_guard.0);
         let _ = fs::remove_file(&tmp_guard.0);
 
         let img = match decoded {
@@ -1449,9 +1774,9 @@ fn run_gif_capture_loop(
         };
 
         let rgba_img = if img.width() == tw && img.height() == th {
-            img.to_rgba8()
+            img.into_rgba8()
         } else {
-            img.resize_exact(tw, th, FilterType::Triangle).to_rgba8()
+            img.resize_exact(tw, th, FilterType::Triangle).into_rgba8()
         };
 
         // Sleep remaining interval in small ticks so stopping responds immediately.

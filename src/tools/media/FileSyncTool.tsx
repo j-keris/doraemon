@@ -1,5 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { diffLines } from "diff";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowLeftRight,
@@ -41,6 +40,7 @@ import {
   formatRelativeTime,
 } from "@/components/ui";
 import { api, isTauri, pickFiles, revealInFileManager } from "@/lib/tauri";
+import { registerTauriListeners } from "@/lib/useTauriEvents";
 import { useAppStore } from "@/store/useAppStore";
 import type {
   RemoteFolderOffer,
@@ -137,19 +137,661 @@ function formatClock(ts?: number | null): string {
   })}`;
 }
 
+interface DiffLineEntry {
+  kind: -1 | 0 | 1;
+  text: string;
+}
+
+interface DiffComputeResult {
+  lines: DiffLineEntry[];
+  added: number;
+  removed: number;
+  simplified: boolean;
+}
+
+const DIFF_ROW_HEIGHT = 18;
+const DIFF_OVERSCAN = 20;
+const DIFF_DEBOUNCE_MS = 80;
+const REFRESH_DEBOUNCE_MS = 200;
+const VIRTUAL_LIST_THRESHOLD = 60;
+const LOG_ROW_HEIGHT = 36;
+const TRASH_ROW_HEIGHT = 58;
+const LIST_OVERSCAN = 12;
+
+const LINE_DIFF_WORKER_SOURCE = `
+function splitLines(text) {
+  if (!text) return [];
+  const normalized = text.endsWith("\\n") ? text.slice(0, -1) : text;
+  return normalized.split("\\n");
+}
+
+function computeLineDiff(oldText, newText) {
+  const a = splitLines(oldText);
+  const b = splitLines(newText);
+  const n = a.length;
+  const m = b.length;
+
+  let start = 0;
+  while (start < n && start < m && a[start] === b[start]) start++;
+
+  let endA = n;
+  let endB = m;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+
+  const lines = [];
+  let added = 0;
+  let removed = 0;
+  let simplified = false;
+
+  for (let i = 0; i < start; i++) {
+    lines.push({ kind: 0, text: a[i] });
+  }
+
+  const aMid = a.slice(start, endA);
+  const bMid = b.slice(start, endB);
+  const N = aMid.length;
+  const M = bMid.length;
+
+  if (N === 0 && M > 0) {
+    for (let j = 0; j < M; j++) {
+      lines.push({ kind: 1, text: bMid[j] });
+      added++;
+    }
+  } else if (M === 0 && N > 0) {
+    for (let i = 0; i < N; i++) {
+      lines.push({ kind: -1, text: aMid[i] });
+      removed++;
+    }
+  } else if (N > 0 && M > 0) {
+    const maxD = Math.min(N + M, 1500);
+    const offset = maxD;
+    const v = new Int32Array(2 * maxD + 1);
+    const trace = [];
+    let foundD = -1;
+
+    for (let d = 0; d <= maxD; d++) {
+      for (let k = -d; k <= d; k += 2) {
+        let x;
+        if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+          x = v[offset + k + 1];
+        } else {
+          x = v[offset + k - 1] + 1;
+        }
+        let y = x - k;
+        while (x < N && y < M && aMid[x] === bMid[y]) {
+          x++;
+          y++;
+        }
+        v[offset + k] = x;
+        if (x >= N && y >= M) {
+          foundD = d;
+          break;
+        }
+      }
+      trace.push(v.slice(offset - d, offset + d + 1));
+      if (foundD !== -1) break;
+    }
+
+    if (foundD !== -1) {
+      const midOps = [];
+      let x = N;
+      let y = M;
+      for (let d = foundD; d > 0; d--) {
+        const prevV = trace[d - 1];
+        const k = x - y;
+        let prevK;
+        if (k === -d || (k !== d && prevV[k - 1 + (d - 1)] < prevV[k + 1 + (d - 1)])) {
+          prevK = k + 1;
+        } else {
+          prevK = k - 1;
+        }
+        const prevX = prevV[prevK + (d - 1)];
+        const prevY = prevX - prevK;
+        while (x > prevX && y > prevY) {
+          x--;
+          y--;
+          midOps.push({ kind: 0, text: aMid[x] });
+        }
+        if (x === prevX) {
+          y--;
+          midOps.push({ kind: 1, text: bMid[y] });
+          added++;
+        } else {
+          x--;
+          midOps.push({ kind: -1, text: aMid[x] });
+          removed++;
+        }
+      }
+      while (x > 0 && y > 0) {
+        x--;
+        y--;
+        midOps.push({ kind: 0, text: aMid[x] });
+      }
+      for (let i = midOps.length - 1; i >= 0; i--) {
+        lines.push(midOps[i]);
+      }
+    } else {
+      simplified = true;
+      for (let i = 0; i < N; i++) {
+        lines.push({ kind: -1, text: aMid[i] });
+        removed++;
+      }
+      for (let j = 0; j < M; j++) {
+        lines.push({ kind: 1, text: bMid[j] });
+        added++;
+      }
+    }
+  }
+
+  for (let i = endA; i < n; i++) {
+    lines.push({ kind: 0, text: a[i] });
+  }
+
+  return { lines, added, removed, simplified };
+}
+
+self.onmessage = function (ev) {
+  const { id, oldText, newText } = ev.data;
+  const result = computeLineDiff(oldText, newText);
+  self.postMessage({ id, result });
+};
+`;
+
+const PairingCodeCard = memo(function PairingCodeCard({
+  pairingCode,
+  onExpire,
+}: {
+  pairingCode: SyncPairingCode;
+  onExpire: () => void;
+}) {
+  const [remainingSec, setRemainingSec] = useState(() =>
+    Math.max(0, Math.floor((pairingCode.expiresAt - Date.now()) / 1000)),
+  );
+  const onExpireRef = useRef(onExpire);
+  onExpireRef.current = onExpire;
+
+  useEffect(() => {
+    const computeRemaining = () =>
+      Math.max(0, Math.floor((pairingCode.expiresAt - Date.now()) / 1000));
+    setRemainingSec(computeRemaining());
+    const timer = window.setInterval(() => {
+      const next = computeRemaining();
+      setRemainingSec(next);
+      if (next <= 0) {
+        window.clearInterval(timer);
+        onExpireRef.current();
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [pairingCode.code, pairingCode.expiresAt]);
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-3.5">
+      <div>
+        <div className="text-[11.5px] text-[var(--text-secondary)]">
+          在另一台 Mac 上选择「{pairingCode.deviceName}」并输入以下配对码（剩余{" "}
+          <span className="font-mono font-semibold">{remainingSec}s</span>，单次有效）
+        </div>
+        <div className="mt-1 font-mono text-[28px] font-bold tracking-[0.25em] text-[var(--text-primary)]">
+          {pairingCode.code}
+        </div>
+        <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+          地址：{pairingCode.address}:{pairingCode.port}
+        </div>
+      </div>
+      <div className="flex items-center gap-2">
+        <CopyButton text={pairingCode.code} label="复制配对码" />
+        <CopyButton
+          text={`${pairingCode.address}:${pairingCode.port}`}
+          label="复制地址"
+        />
+      </div>
+    </div>
+  );
+});
+
+const ConflictDiffViewer = memo(function ConflictDiffViewer({
+  payload,
+}: {
+  payload: SyncConflictDiffPayload;
+}) {
+  const [result, setResult] = useState<DiffComputeResult | null>(null);
+  const [computing, setComputing] = useState(true);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(288);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const jobIdRef = useRef(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    let worker: Worker | null = null;
+    let workerUrl: string | null = null;
+    const jobId = ++jobIdRef.current;
+    setComputing(true);
+    setScrollTop(0);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+
+    const cleanupWorker = () => {
+      if (worker) {
+        worker.terminate();
+        worker = null;
+      }
+      if (workerUrl) {
+        URL.revokeObjectURL(workerUrl);
+        workerUrl = null;
+      }
+    };
+
+    const runFallback = async () => {
+      try {
+        const { diffLines } = await import("diff");
+        if (cancelled || jobId !== jobIdRef.current) return;
+        const chunks = diffLines(payload.conflictText, payload.localText);
+        const lines: DiffLineEntry[] = [];
+        let added = 0;
+        let removed = 0;
+        for (const part of chunks) {
+          const kind: -1 | 0 | 1 = part.added ? 1 : part.removed ? -1 : 0;
+          const raw = part.value.endsWith("\n") ? part.value.slice(0, -1) : part.value;
+          const split = raw.split("\n");
+          for (const line of split) {
+            lines.push({ kind, text: line });
+            if (kind === 1) added++;
+            else if (kind === -1) removed++;
+          }
+        }
+        if (!cancelled && jobId === jobIdRef.current) {
+          setResult({ lines, added, removed, simplified: false });
+          setComputing(false);
+        }
+      } catch {
+        if (!cancelled && jobId === jobIdRef.current) {
+          setResult({ lines: [], added: 0, removed: 0, simplified: false });
+          setComputing(false);
+        }
+      }
+    };
+
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      if (typeof Worker !== "undefined" && typeof Blob !== "undefined") {
+        try {
+          const blob = new Blob([LINE_DIFF_WORKER_SOURCE], { type: "application/javascript" });
+          workerUrl = URL.createObjectURL(blob);
+          worker = new Worker(workerUrl);
+          worker.onmessage = (ev: MessageEvent<{ id: number; result: DiffComputeResult }>) => {
+            cleanupWorker();
+            if (cancelled || ev.data.id !== jobIdRef.current) return;
+            setResult(ev.data.result);
+            setComputing(false);
+          };
+          worker.onerror = () => {
+            cleanupWorker();
+            void runFallback();
+          };
+          worker.postMessage({
+            id: jobId,
+            oldText: payload.conflictText,
+            newText: payload.localText,
+          });
+          return;
+        } catch {
+          cleanupWorker();
+        }
+      }
+      void runFallback();
+    }, DIFF_DEBOUNCE_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      cleanupWorker();
+    };
+  }, [payload]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect.height;
+      if (h && h > 0) setViewportHeight(h);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [result]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      if (scrollRef.current) {
+        setScrollTop(scrollRef.current.scrollTop);
+      }
+    });
+  }, []);
+
+  const lines = result?.lines ?? [];
+  const totalHeight = lines.length * DIFF_ROW_HEIGHT;
+  const startIdx = Math.max(0, Math.floor(scrollTop / DIFF_ROW_HEIGHT) - DIFF_OVERSCAN);
+  const endIdx = Math.min(
+    lines.length,
+    Math.ceil((scrollTop + viewportHeight) / DIFF_ROW_HEIGHT) + DIFF_OVERSCAN,
+  );
+  const visibleSlice = lines.slice(startIdx, endIdx);
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/80 px-3 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+        <span>红色 (-) = 冲突副本 · 绿色 (+) = 当前主文件</span>
+        <span className="flex items-center gap-2 font-mono text-[10.5px]">
+          {result && (
+            <>
+              <span className="text-emerald-600 dark:text-emerald-300">+{result.added}</span>
+              <span className="text-rose-600 dark:text-rose-300">-{result.removed}</span>
+              <span>共 {lines.length} 行</span>
+            </>
+          )}
+          {result?.simplified && <span className="text-amber-500">差异过大 · 块级对比</span>}
+          {payload.truncated && <span className="text-amber-500">仅预览前 512 KB</span>}
+        </span>
+      </div>
+      {computing ? (
+        <div className="p-4 text-center text-[11.5px] text-[var(--text-muted)]">
+          正在后台计算文本差异…
+        </div>
+      ) : (
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="h-72 overflow-auto p-2.5 font-mono text-[11px]"
+        >
+          <div style={{ height: totalHeight, position: "relative" }}>
+            <div
+              style={{
+                transform: `translateY(${startIdx * DIFF_ROW_HEIGHT}px)`,
+                position: "absolute",
+                top: 0,
+                left: 0,
+                right: 0,
+              }}
+            >
+              {visibleSlice.map((line, offset) => {
+                const idx = startIdx + offset;
+                return (
+                  <div
+                    key={idx}
+                    style={{ height: DIFF_ROW_HEIGHT, lineHeight: `${DIFF_ROW_HEIGHT}px` }}
+                    className={`whitespace-pre px-1 ${
+                      line.kind === 1
+                        ? "bg-emerald-500/14 text-emerald-800 dark:text-emerald-200"
+                        : line.kind === -1
+                          ? "bg-rose-500/14 text-rose-800 dark:text-rose-200"
+                          : "text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    {line.kind === 1 ? "+ " : line.kind === -1 ? "- " : "  "}
+                    {line.text}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+});
+
+const VirtualizedSyncLogs = memo(function VirtualizedSyncLogs({
+  logs,
+  folderNameMap,
+}: {
+  logs: SyncLogItem[];
+  folderNameMap: Record<string, string>;
+}) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(400);
+  const virtualize = logs.length > VIRTUAL_LIST_THRESHOLD;
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !virtualize || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect.height;
+      if (h && h > 0) setViewportHeight(h);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [virtualize]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    if (!virtualize || rafRef.current !== null) return;
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = null;
+      if (scrollRef.current) setScrollTop(scrollRef.current.scrollTop);
+    });
+  }, [virtualize]);
+
+  const startIdx = virtualize
+    ? Math.max(0, Math.floor(scrollTop / LOG_ROW_HEIGHT) - LIST_OVERSCAN)
+    : 0;
+  const endIdx = virtualize
+    ? Math.min(logs.length, Math.ceil((scrollTop + viewportHeight) / LOG_ROW_HEIGHT) + LIST_OVERSCAN)
+    : logs.length;
+  const visibleLogs = virtualize ? logs.slice(startIdx, endIdx) : logs;
+
+  const renderRow = (l: SyncLogItem) => {
+    const meta = ACTION_BADGE[l.action] ?? {
+      label: l.action,
+      tone: "neutral" as const,
+    };
+    return (
+      <div
+        key={l.id}
+        style={virtualize ? { height: LOG_ROW_HEIGHT } : undefined}
+        className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-2 text-[11.5px] transition-colors last:border-b-0 hover:bg-[var(--bg-hover-soft)]"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <Badge tone={l.level === "error" ? "red" : meta.tone} className="shrink-0">
+            {meta.label}
+          </Badge>
+          <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+            [{folderNameMap[l.folderId] ?? l.folderId}]
+          </span>
+          <span className="truncate font-mono text-[var(--text-primary)]">
+            {l.relPath || l.detail || "—"}
+          </span>
+          {l.relPath && l.detail && (
+            <span className="truncate text-[10.5px] text-[var(--text-muted)]">· {l.detail}</span>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] text-[var(--text-muted)]">
+          {l.bytes > 0 && <span>{formatBytes(l.bytes)}</span>}
+          <span>{formatRelativeTime(l.createdAt)}</span>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div
+      ref={scrollRef}
+      onScroll={handleScroll}
+      className="max-h-[calc(100vh-300px)] min-h-[260px] overflow-y-auto"
+    >
+      {virtualize ? (
+        <div style={{ height: logs.length * LOG_ROW_HEIGHT, position: "relative" }}>
+          <div
+            style={{
+              transform: `translateY(${startIdx * LOG_ROW_HEIGHT}px)`,
+              position: "absolute",
+              top: 0,
+              left: 0,
+              right: 0,
+            }}
+          >
+            {visibleLogs.map(renderRow)}
+          </div>
+        </div>
+      ) : (
+        visibleLogs.map(renderRow)
+      )}
+    </div>
+  );
+});
+
+const VirtualizedTrashList = memo(function VirtualizedTrashList({
+  items,
+  onRestore,
+}: {
+  items: SyncTrashItem[];
+  onRestore: (item: SyncTrashItem) => void | Promise<void>;
+}) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(460);
+  const virtualize = items.length > VIRTUAL_LIST_THRESHOLD;
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !virtualize || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect.height;
+      if (h && h > 0) setViewportHeight(h);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [virtualize]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    if (!virtualize || rafRef.current !== null) return;
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = null;
+      if (scrollRef.current) setScrollTop(scrollRef.current.scrollTop);
+    });
+  }, [virtualize]);
+
+  const startIdx = virtualize
+    ? Math.max(0, Math.floor(scrollTop / TRASH_ROW_HEIGHT) - LIST_OVERSCAN)
+    : 0;
+  const endIdx = virtualize
+    ? Math.min(
+        items.length,
+        Math.ceil((scrollTop + viewportHeight) / TRASH_ROW_HEIGHT) + LIST_OVERSCAN,
+      )
+    : items.length;
+  const visibleItems = virtualize ? items.slice(startIdx, endIdx) : items;
+
+  const renderRow = (item: SyncTrashItem) => (
+    <div
+      key={item.id}
+      style={virtualize ? { height: TRASH_ROW_HEIGHT } : undefined}
+      className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5 py-2.5 transition-colors last:border-b-0 hover:bg-[var(--bg-hover-soft)]"
+    >
+      <div className="min-w-0">
+        <div className="flex items-center gap-1.5">
+          <Badge tone="neutral" className="shrink-0">
+            {item.folderName}
+          </Badge>
+          <Badge tone={item.reason === "delete" ? "red" : "amber"} className="shrink-0">
+            {TRASH_REASON[item.reason] ?? item.reason}
+          </Badge>
+          <span className="truncate font-mono text-[12px] text-[var(--text-primary)]">
+            {item.relPath}
+          </span>
+        </div>
+        <div className="mt-0.5 text-[10.5px] text-[var(--text-muted)]">
+          {formatBytes(item.size)} · {formatClock(item.deletedAt)}
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        <Button
+          size="xs"
+          variant="ghost"
+          onClick={() => void revealInFileManager(item.trashPath)}
+          title="在访达中显示备份文件"
+        >
+          <FolderOpen className="h-3.5 w-3.5" />
+        </Button>
+        <Button size="xs" variant="secondary" onClick={() => void onRestore(item)}>
+          <RotateCcw className="h-3 w-3" />
+          还原
+        </Button>
+      </div>
+    </div>
+  );
+
+  if (!virtualize) {
+    return <div>{visibleItems.map(renderRow)}</div>;
+  }
+
+  return (
+    <div
+      ref={scrollRef}
+      onScroll={handleScroll}
+      className="max-h-[calc(100vh-300px)] min-h-[260px] overflow-y-auto"
+    >
+      <div style={{ height: items.length * TRASH_ROW_HEIGHT, position: "relative" }}>
+        <div
+          style={{
+            transform: `translateY(${startIdx * TRASH_ROW_HEIGHT}px)`,
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+          }}
+        >
+          {visibleItems.map(renderRow)}
+        </div>
+      </div>
+    </div>
+  );
+});
+
 export default function FileSyncTool() {
-  const settings = useAppStore((s) => s.settings);
+  const syncSettings = useAppStore((s) => s.settings.sync);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const toast = useAppStore((s) => s.toast);
   const native = isTauri();
 
   const [tab, setTab] = useState<SyncTab>("folders");
+  const tabRef = useRef<SyncTab>(tab);
+  tabRef.current = tab;
   const [tsStatus, setTsStatus] = useState<TailscaleStatus | null>(null);
   const [loadingTs, setLoadingTs] = useState(false);
   const [peers, setPeers] = useState<SyncPeer[]>([]);
   const [folders, setFolders] = useState<SyncFolder[]>([]);
   const [conflicts, setConflicts] = useState<SyncConflictItem[]>([]);
+  const [conflictsLoaded, setConflictsLoaded] = useState(false);
   const [trashItems, setTrashItems] = useState<SyncTrashItem[]>([]);
+  const [trashLoaded, setTrashLoaded] = useState(false);
   const [logs, setLogs] = useState<SyncLogItem[]>([]);
   const [logFolderFilter, setLogFolderFilter] = useState<string>("all");
   const [remoteOffers, setRemoteOffers] = useState<
@@ -161,7 +803,6 @@ export default function FileSyncTool() {
 
   // Pairing states
   const [pairingCode, setPairingCode] = useState<SyncPairingCode | null>(null);
-  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [pairTarget, setPairTarget] = useState<{
     name: string;
     address: string;
@@ -200,60 +841,140 @@ export default function FileSyncTool() {
   const [loadingDiff, setLoadingDiff] = useState(false);
 
   // Sync settings drafts
-  const [deviceNameDraft, setDeviceNameDraft] = useState(settings.sync.deviceName);
-  const [portDraft, setPortDraft] = useState(String(settings.sync.listenPort));
-  const [retentionDraft, setRetentionDraft] = useState(String(settings.sync.trashRetentionDays));
-  const [maxMbDraft, setMaxMbDraft] = useState(String(settings.sync.trashMaxMb));
+  const [deviceNameDraft, setDeviceNameDraft] = useState(syncSettings.deviceName);
+  const [portDraft, setPortDraft] = useState(String(syncSettings.listenPort));
+  const [retentionDraft, setRetentionDraft] = useState(String(syncSettings.trashRetentionDays));
+  const [maxMbDraft, setMaxMbDraft] = useState(String(syncSettings.trashMaxMb));
   const [guardCountDraft, setGuardCountDraft] = useState(
-    String(settings.sync.massDeleteGuardCount),
+    String(syncSettings.massDeleteGuardCount),
   );
   const [guardRatioDraft, setGuardRatioDraft] = useState(
-    String(Math.round(settings.sync.massDeleteGuardRatio * 100)),
+    String(Math.round(syncSettings.massDeleteGuardRatio * 100)),
   );
 
   useEffect(() => {
-    setDeviceNameDraft(settings.sync.deviceName);
-    setPortDraft(String(settings.sync.listenPort));
-    setRetentionDraft(String(settings.sync.trashRetentionDays));
-    setMaxMbDraft(String(settings.sync.trashMaxMb));
-    setGuardCountDraft(String(settings.sync.massDeleteGuardCount));
-    setGuardRatioDraft(String(Math.round(settings.sync.massDeleteGuardRatio * 100)));
-  }, [settings.sync]);
+    setDeviceNameDraft(syncSettings.deviceName);
+    setPortDraft(String(syncSettings.listenPort));
+    setRetentionDraft(String(syncSettings.trashRetentionDays));
+    setMaxMbDraft(String(syncSettings.trashMaxMb));
+    setGuardCountDraft(String(syncSettings.massDeleteGuardCount));
+    setGuardRatioDraft(String(Math.round(syncSettings.massDeleteGuardRatio * 100)));
+  }, [syncSettings]);
+
+  const mountedRef = useRef(true);
+  const refreshSeqRef = useRef(0);
+  const refreshInFlightRef = useRef(false);
+  const pendingRefreshRef = useRef<{
+    withTailscale: boolean;
+    includeConflicts: boolean;
+    includeTrash: boolean;
+    includeLogs: boolean;
+  } | null>(null);
+  const refreshDebounceTimerRef = useRef<number | null>(null);
+  const debouncedTailscaleRef = useRef(false);
 
   useEffect(() => {
-    if (!pairingCode) return;
-    const timer = window.setInterval(() => {
-      const s = Math.floor(Date.now() / 1000);
-      setNowSec(s);
-      if (s * 1000 >= pairingCode.expiresAt) {
-        setPairingCode(null);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (refreshDebounceTimerRef.current !== null) {
+        window.clearTimeout(refreshDebounceTimerRef.current);
+        refreshDebounceTimerRef.current = null;
       }
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [pairingCode]);
+    };
+  }, []);
 
-  const refreshData = useCallback(async (withTailscale = true) => {
+  const refreshData = useCallback(async (withTailscale = true, tabOverride?: SyncTab) => {
     if (!isTauri()) return;
-    if (withTailscale) setLoadingTs(true);
+    if (refreshDebounceTimerRef.current !== null) {
+      window.clearTimeout(refreshDebounceTimerRef.current);
+      refreshDebounceTimerRef.current = null;
+      if (debouncedTailscaleRef.current) {
+        withTailscale = true;
+        debouncedTailscaleRef.current = false;
+      }
+    }
+
+    const activeTab = tabOverride ?? tabRef.current;
+    const req = {
+      withTailscale,
+      includeConflicts: activeTab === "conflicts",
+      includeTrash: activeTab === "trash",
+      includeLogs: activeTab === "logs",
+    };
+
+    if (refreshInFlightRef.current) {
+      const prev = pendingRefreshRef.current;
+      pendingRefreshRef.current = prev
+        ? {
+            withTailscale: prev.withTailscale || req.withTailscale,
+            includeConflicts: prev.includeConflicts || req.includeConflicts,
+            includeTrash: prev.includeTrash || req.includeTrash,
+            includeLogs: prev.includeLogs || req.includeLogs,
+          }
+        : req;
+      return;
+    }
+
+    refreshInFlightRef.current = true;
+    let currentReq: typeof req | null = req;
     try {
-      const [peerList, folderList, conflictList, trashList, logList, ts] = await Promise.all([
-        api.listSyncPeers().catch(() => null),
-        api.listSyncFolders().catch(() => null),
-        api.listSyncConflicts().catch(() => null),
-        api.listSyncTrash(null, 150).catch(() => null),
-        api.listSyncLogs(null, 150).catch(() => null),
-        withTailscale ? api.getTailscaleStatus().catch(() => null) : Promise.resolve(null),
-      ]);
-      if (peerList) setPeers(peerList);
-      if (folderList) setFolders(folderList);
-      if (conflictList) setConflicts(conflictList);
-      if (trashList) setTrashItems(trashList);
-      if (logList) setLogs(logList);
-      if (ts) setTsStatus(ts);
+      while (currentReq && mountedRef.current) {
+        const nextReq = currentReq;
+        currentReq = null;
+        const seq = ++refreshSeqRef.current;
+        if (nextReq.withTailscale) setLoadingTs(true);
+        try {
+          const [peerList, folderList, conflictList, trashList, logList, ts] = await Promise.all([
+            api.listSyncPeers().catch(() => null),
+            api.listSyncFolders().catch(() => null),
+            nextReq.includeConflicts ? api.listSyncConflicts().catch(() => null) : Promise.resolve(null),
+            nextReq.includeTrash ? api.listSyncTrash(null, 150).catch(() => null) : Promise.resolve(null),
+            nextReq.includeLogs ? api.listSyncLogs(null, 150).catch(() => null) : Promise.resolve(null),
+            nextReq.withTailscale ? api.getTailscaleStatus().catch(() => null) : Promise.resolve(null),
+          ]);
+          if (!mountedRef.current || seq !== refreshSeqRef.current) continue;
+          if (peerList) setPeers(peerList);
+          if (folderList) setFolders(folderList);
+          if (nextReq.includeConflicts && conflictList) {
+            setConflicts(conflictList);
+            setConflictsLoaded(true);
+          }
+          if (nextReq.includeTrash && trashList) {
+            setTrashItems(trashList);
+            setTrashLoaded(true);
+          }
+          if (nextReq.includeLogs && logList) setLogs(logList);
+          if (ts) setTsStatus(ts);
+        } finally {
+          if (nextReq.withTailscale && mountedRef.current) setLoadingTs(false);
+        }
+
+        if (pendingRefreshRef.current) {
+          currentReq = pendingRefreshRef.current;
+          pendingRefreshRef.current = null;
+        }
+      }
     } finally {
-      if (withTailscale) setLoadingTs(false);
+      refreshInFlightRef.current = false;
     }
   }, []);
+
+  const scheduleRefresh = useCallback(
+    (withTailscale = false) => {
+      if (withTailscale) debouncedTailscaleRef.current = true;
+      if (refreshDebounceTimerRef.current !== null) {
+        window.clearTimeout(refreshDebounceTimerRef.current);
+      }
+      refreshDebounceTimerRef.current = window.setTimeout(() => {
+        refreshDebounceTimerRef.current = null;
+        const tsFlag = debouncedTailscaleRef.current;
+        debouncedTailscaleRef.current = false;
+        void refreshData(tsFlag);
+      }, REFRESH_DEBOUNCE_MS);
+    },
+    [refreshData],
+  );
 
   const discoverRemoteOffers = useCallback(async (peerList: SyncPeer[]) => {
     if (!isTauri() || peerList.length === 0) {
@@ -275,12 +996,18 @@ export default function FileSyncTool() {
         }
       }),
     );
-    setRemoteOffers(found);
+    if (mountedRef.current) setRemoteOffers(found);
   }, []);
 
   useEffect(() => {
     void refreshData(true);
   }, [refreshData]);
+
+  useEffect(() => {
+    if (tab === "conflicts" || tab === "trash" || tab === "logs") {
+      void refreshData(false, tab);
+    }
+  }, [tab, refreshData]);
 
   const peersRef = useRef(peers);
   peersRef.current = peers;
@@ -294,26 +1021,16 @@ export default function FileSyncTool() {
   );
 
   useEffect(() => {
-    if (settings.sync.enabled && peerIdsKey) {
+    if (syncSettings.enabled && peerIdsKey) {
       void discoverRemoteOffers(peersRef.current);
     } else {
       setRemoteOffers([]);
     }
-  }, [settings.sync.enabled, peerIdsKey, folders.length, discoverRemoteOffers]);
+  }, [syncSettings.enabled, peerIdsKey, folders.length, discoverRemoteOffers]);
 
   useEffect(() => {
     if (!isTauri()) return;
-    let disposed = false;
-    const unlisteners: Array<() => void> = [];
-    const bind = async () => {
-      const { listen } = await import("@tauri-apps/api/event");
-      const add = async <T,>(evt: string, fn: (payload: T) => void) => {
-        const u = await listen<T>(evt, (e) => {
-          if (!disposed) fn(e.payload);
-        });
-        if (disposed) u();
-        else unlisteners.push(u);
-      };
+    return registerTauriListeners(async (add) => {
       await add<SyncProgressEvent>("doraemon://sync-status-changed", (evt) => {
         setProgressMap((prev) => {
           const next = { ...prev };
@@ -325,26 +1042,21 @@ export default function FileSyncTool() {
           return next;
         });
         if (evt.phase !== "scanning" && evt.phase !== "transferring") {
-          void refreshData(false);
+          scheduleRefresh(false);
         }
       });
       await add<number>("doraemon://sync-peers-changed", () => {
-        void refreshData(true);
+        scheduleRefresh(true);
       });
       await add<unknown>("doraemon://sync-overview-changed", () => {
-        void refreshData(false);
+        scheduleRefresh(false);
       });
-    };
-    void bind();
-    return () => {
-      disposed = true;
-      for (const u of unlisteners) u();
-    };
-  }, [refreshData]);
+    });
+  }, [scheduleRefresh]);
 
   const handleToggleService = async (enabled: boolean) => {
     try {
-      await updateSettings({ sync: { ...settings.sync, enabled } });
+      await updateSettings({ sync: { ...syncSettings, enabled } });
       toast(
         enabled ? "已启用同步服务，正在启动监听…" : "已停止同步服务",
         "success",
@@ -369,12 +1081,15 @@ export default function FileSyncTool() {
     try {
       const res = await api.startSyncPairing();
       setPairingCode(res);
-      setNowSec(Math.floor(Date.now() / 1000));
       toast("已生成一次性配对码（5 分钟有效）", "success");
     } catch (e) {
       toast(String(e), "error");
     }
   };
+
+  const handleExpirePairingCode = useCallback(() => {
+    setPairingCode(null);
+  }, []);
 
   const submitPair = async (
     address: string,
@@ -633,15 +1348,18 @@ export default function FileSyncTool() {
     }
   };
 
-  const handleRestoreTrash = async (item: SyncTrashItem) => {
-    try {
-      const restored = await api.restoreSyncTrashItem(item.id);
-      toast(`已还原到 ${restored}`, "success");
-      await refreshData(false);
-    } catch (e) {
-      toast(`还原失败: ${String(e)}`, "error");
-    }
-  };
+  const handleRestoreTrash = useCallback(
+    async (item: SyncTrashItem) => {
+      try {
+        const restored = await api.restoreSyncTrashItem(item.id);
+        toast(`已还原到 ${restored}`, "success");
+        await refreshData(false);
+      } catch (e) {
+        toast(`还原失败: ${String(e)}`, "error");
+      }
+    },
+    [refreshData, toast],
+  );
 
   const handlePurgeTrash = async () => {
     if (!window.confirm("确定永久清空同步回收站中的所有备份文件？此操作不可撤销。")) return;
@@ -662,8 +1380,8 @@ export default function FileSyncTool() {
     const guardRatio = Math.max(0.05, Math.min(1, (Number(guardRatioDraft) || 50) / 100));
     await updateSettings({
       sync: {
-        ...settings.sync,
-        deviceName: deviceNameDraft.trim() || settings.sync.deviceName,
+        ...syncSettings,
+        deviceName: deviceNameDraft.trim() || syncSettings.deviceName,
         listenPort: port,
         trashRetentionDays: retention,
         trashMaxMb: maxMb,
@@ -674,11 +1392,6 @@ export default function FileSyncTool() {
     toast("同步全局参数已保存", "success");
     await refreshData(true);
   };
-
-  const diffChunks = useMemo(() => {
-    if (!diffPayload) return [];
-    return diffLines(diffPayload.conflictText, diffPayload.localText);
-  }, [diffPayload]);
 
   const filteredLogs = useMemo(() => {
     if (logFolderFilter === "all") return logs;
@@ -702,9 +1415,13 @@ export default function FileSyncTool() {
     return set;
   }, [tsStatus]);
 
-  const remainingPairSec = pairingCode
-    ? Math.max(0, Math.floor(pairingCode.expiresAt / 1000) - nowSec)
-    : 0;
+  const conflictBadgeCount = useMemo(
+    () =>
+      conflictsLoaded
+        ? conflicts.length
+        : folders.reduce((sum, f) => sum + (f.conflictCount || 0), 0),
+    [conflictsLoaded, conflicts.length, folders],
+  );
 
   if (!native) {
     return (
@@ -733,10 +1450,15 @@ export default function FileSyncTool() {
       id: "conflicts",
       label: "冲突处理",
       icon: GitCompareArrows,
-      count: conflicts.length,
-      warn: conflicts.length > 0,
+      count: conflictBadgeCount,
+      warn: conflictBadgeCount > 0,
     },
-    { id: "trash", label: "安全回收站", icon: Trash2, count: trashItems.length },
+    {
+      id: "trash",
+      label: "安全回收站",
+      icon: Trash2,
+      count: trashLoaded ? trashItems.length : undefined,
+    },
     { id: "logs", label: "活动日志", icon: ScrollText },
     { id: "settings", label: "高级设置", icon: SlidersHorizontal },
   ];
@@ -761,7 +1483,7 @@ export default function FileSyncTool() {
           <Button
             size="sm"
             variant="primary"
-            disabled={!settings.sync.enabled || folders.length === 0 || syncingAll}
+            disabled={!syncSettings.enabled || folders.length === 0 || syncingAll}
             onClick={() => void handleRunSyncAll()}
           >
             <FolderSync className={`h-3.5 w-3.5 ${syncingAll ? "animate-spin" : ""}`} />
@@ -868,7 +1590,7 @@ export default function FileSyncTool() {
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                        {settings.sync.deviceName || tsStatus?.selfHostName || "本机 Mac"}
+                        {syncSettings.deviceName || tsStatus?.selfHostName || "本机 Mac"}
                       </span>
                       {tsStatus?.running ? (
                         <Badge tone="green">Tailscale 在线</Badge>
@@ -879,7 +1601,7 @@ export default function FileSyncTool() {
                       )}
                       {tsStatus?.serverListening ? (
                         <Badge tone="blue">监听 {tsStatus.serverBindAddr}</Badge>
-                      ) : settings.sync.enabled ? (
+                      ) : syncSettings.enabled ? (
                         <Badge tone="amber">等待监听</Badge>
                       ) : (
                         <Badge tone="neutral">服务已关闭</Badge>
@@ -902,7 +1624,7 @@ export default function FileSyncTool() {
                 </div>
 
                 <div className="flex shrink-0 items-center gap-3">
-                  {settings.sync.enabled && !tsStatus?.serverListening && (
+                  {syncSettings.enabled && !tsStatus?.serverListening && (
                     <Button size="xs" variant="secondary" onClick={() => void handleRestartServer()}>
                       重试绑定
                     </Button>
@@ -913,14 +1635,14 @@ export default function FileSyncTool() {
                     </span>
                     <Toggle
                       label="启用 Tailscale 同步服务"
-                      checked={settings.sync.enabled}
+                      checked={syncSettings.enabled}
                       onChange={(v) => void handleToggleService(v)}
                     />
                   </div>
                 </div>
               </div>
 
-              {tsStatus?.serverError && settings.sync.enabled && (
+              {tsStatus?.serverError && syncSettings.enabled && (
                 <AlertBanner tone="warning" className="mt-3">
                   {tsStatus.serverError}
                 </AlertBanner>
@@ -1533,7 +2255,7 @@ export default function FileSyncTool() {
                           <button
                             type="button"
                             onClick={() => setTab("conflicts")}
-                            className="mt-2.5 flex w-full cursor-pointer items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] font-medium text-amber-800 transition-colors hover:bg-amber-500/16 dark:text-amber-200"
+                            className="mt-2.5 flex w-full cursor-pointer items-center justify-between rounded-full border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-[11.5px] font-medium text-amber-800 transition-colors hover:bg-amber-500/16 dark:text-amber-200"
                           >
                             <span>存在 {f.conflictCount} 个冲突副本等待确认</span>
                             <span>前往对比解决 →</span>
@@ -1567,27 +2289,10 @@ export default function FileSyncTool() {
               }
             >
               {pairingCode ? (
-                <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-3.5">
-                  <div>
-                    <div className="text-[11.5px] text-[var(--text-secondary)]">
-                      在另一台 Mac 上选择「{pairingCode.deviceName}」并输入以下配对码（剩余{" "}
-                      <span className="font-mono font-semibold">{remainingPairSec}s</span>，单次有效）
-                    </div>
-                    <div className="mt-1 font-mono text-[28px] font-bold tracking-[0.25em] text-[var(--text-primary)]">
-                      {pairingCode.code}
-                    </div>
-                    <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
-                      地址：{pairingCode.address}:{pairingCode.port}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <CopyButton text={pairingCode.code} label="复制配对码" />
-                    <CopyButton
-                      text={`${pairingCode.address}:${pairingCode.port}`}
-                      label="复制地址"
-                    />
-                  </div>
-                </div>
+                <PairingCodeCard
+                  pairingCode={pairingCode}
+                  onExpire={handleExpirePairingCode}
+                />
               ) : (
                 <p className="text-[12px] text-[var(--text-muted)]">
                   {tsStatus?.serverListening
@@ -1742,7 +2447,7 @@ export default function FileSyncTool() {
                                   setPairTarget({
                                     name: cand.hostName,
                                     address: ip,
-                                    port: settings.sync.listenPort,
+                                    port: syncSettings.listenPort,
                                     nodeId: cand.nodeId || null,
                                   });
                                   setPairCodeInput("");
@@ -1925,38 +2630,7 @@ export default function FileSyncTool() {
                             正在加载文本差异…
                           </div>
                         ) : diffPayload ? (
-                          <>
-                            <div className="flex items-center justify-between border-b border-[var(--border-color)] bg-[var(--bg-subtle)]/80 px-3 py-1.5 text-[11px] font-medium text-[var(--text-muted)]">
-                              <span>
-                                红色 (-) = 冲突副本 · 绿色 (+) = 当前主文件
-                              </span>
-                              {diffPayload.truncated && (
-                                <span className="text-amber-500">仅预览前 512 KB</span>
-                              )}
-                            </div>
-                            <pre className="max-h-72 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed">
-                              {diffChunks.map((part, idx) => (
-                                <span
-                                  key={idx}
-                                  className={
-                                    part.added
-                                      ? "block bg-emerald-500/14 text-emerald-800 dark:text-emerald-200"
-                                      : part.removed
-                                        ? "block bg-rose-500/14 text-rose-800 dark:text-rose-200"
-                                        : "block text-[var(--text-secondary)]"
-                                  }
-                                >
-                                  {part.value
-                                    .replace(/\n$/, "")
-                                    .split("\n")
-                                    .map((line) =>
-                                      `${part.added ? "+ " : part.removed ? "- " : "  "}${line}`,
-                                    )
-                                    .join("\n")}
-                                </span>
-                              ))}
-                            </pre>
-                          </>
+                          <ConflictDiffViewer payload={diffPayload} />
                         ) : null}
                       </div>
                     )}
@@ -1984,7 +2658,7 @@ export default function FileSyncTool() {
               <EmptyState
                 icon={<Trash2 className="h-5 w-5" />}
                 title="回收站为空"
-                description={`同步触发的删除与覆盖旧版都会自动备份到这里，默认保留 ${settings.sync.trashRetentionDays} 天（上限 ${settings.sync.trashMaxMb} MB）。`}
+                description={`同步触发的删除与覆盖旧版都会自动备份到这里，默认保留 ${syncSettings.trashRetentionDays} 天（上限 ${syncSettings.trashMaxMb} MB）。`}
               />
             ) : (
               <div className="overflow-hidden rounded-xl border border-[var(--border-color)] bg-[var(--bg-surface)]">
@@ -1992,47 +2666,7 @@ export default function FileSyncTool() {
                   <span>备份文件</span>
                   <span>操作</span>
                 </div>
-                <div className="divide-y divide-[var(--border-subtle)]">
-                  {trashItems.map((item) => (
-                    <div
-                      key={item.id}
-                      className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 transition-colors hover:bg-[var(--bg-hover-soft)]"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Badge tone="neutral">{item.folderName}</Badge>
-                          <Badge tone={item.reason === "delete" ? "red" : "amber"}>
-                            {TRASH_REASON[item.reason] ?? item.reason}
-                          </Badge>
-                          <span className="truncate font-mono text-[12px] text-[var(--text-primary)]">
-                            {item.relPath}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 text-[10.5px] text-[var(--text-muted)]">
-                          {formatBytes(item.size)} · {formatClock(item.deletedAt)}
-                        </div>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          onClick={() => void revealInFileManager(item.trashPath)}
-                          title="在访达中显示备份文件"
-                        >
-                          <FolderOpen className="h-3.5 w-3.5" />
-                        </Button>
-                        <Button
-                          size="xs"
-                          variant="secondary"
-                          onClick={() => void handleRestoreTrash(item)}
-                        >
-                          <RotateCcw className="h-3 w-3" />
-                          还原
-                        </Button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                <VirtualizedTrashList items={trashItems} onRestore={handleRestoreTrash} />
               </div>
             )}
           </SectionCard>
@@ -2070,41 +2704,7 @@ export default function FileSyncTool() {
                   <span>操作与路径</span>
                   <span>大小与时间</span>
                 </div>
-                <div className="max-h-[calc(100vh-300px)] min-h-[260px] divide-y divide-[var(--border-subtle)] overflow-y-auto">
-                  {filteredLogs.map((l) => {
-                    const meta = ACTION_BADGE[l.action] ?? {
-                      label: l.action,
-                      tone: "neutral" as const,
-                    };
-                    return (
-                      <div
-                        key={l.id}
-                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[11.5px] transition-colors hover:bg-[var(--bg-hover-soft)]"
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          <Badge tone={l.level === "error" ? "red" : meta.tone}>
-                            {meta.label}
-                          </Badge>
-                          <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
-                            [{folderNameMap[l.folderId] ?? l.folderId}]
-                          </span>
-                          <span className="truncate font-mono text-[var(--text-primary)]">
-                            {l.relPath || l.detail || "—"}
-                          </span>
-                          {l.relPath && l.detail && (
-                            <span className="truncate text-[10.5px] text-[var(--text-muted)]">
-                              · {l.detail}
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] text-[var(--text-muted)]">
-                          {l.bytes > 0 && <span>{formatBytes(l.bytes)}</span>}
-                          <span>{formatRelativeTime(l.createdAt)}</span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                <VirtualizedSyncLogs logs={filteredLogs} folderNameMap={folderNameMap} />
               </div>
             )}
           </SectionCard>
@@ -2203,7 +2803,7 @@ export default function FileSyncTool() {
               </div>
             </div>
             <p className="mt-3 text-[11px] text-[var(--text-muted)]">
-              设备 ID：<code className="font-mono">{settings.sync.deviceId || "自动生成"}</code> ·
+              设备 ID：<code className="font-mono">{syncSettings.deviceId || "自动生成"}</code> ·
               当单次同步拟删除文件数和占比同时超过阈值时，自动暂停并要求手动放行，防止外置盘掉盘或误清空拖垮对端。
             </p>
           </SectionCard>

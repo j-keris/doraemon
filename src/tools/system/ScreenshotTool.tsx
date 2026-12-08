@@ -408,7 +408,7 @@ export default function ScreenshotTool() {
                   title="清空画布"
                   aria-label="清空画布"
                   onClick={() => setImageDataUrl(null)}
-                  className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-rose-500/10 hover:text-rose-500"
+                  className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-rose-500/10 hover:text-rose-500"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>

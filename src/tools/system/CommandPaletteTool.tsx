@@ -49,15 +49,12 @@ const CHEATSHEET = [
 ];
 
 export default function CommandPaletteTool() {
-  const settings = useAppStore((s) => s.settings);
+  const paletteShortcut = useAppStore((s) => s.settings.shortcuts.palette ?? "");
   const setActiveTool = useAppStore((s) => s.setActiveTool);
   const setPaletteOpen = useAppStore((s) => s.setPaletteOpen);
   const toast = useAppStore((s) => s.toast);
 
-  const globalShortcut = formatShortcutDisplay(
-    settings.shortcuts.palette ?? "",
-    detectIsMac(),
-  );
+  const globalShortcut = formatShortcutDisplay(paletteShortcut, detectIsMac());
 
   const handleLaunchFloating = async () => {
     if (isTauri()) {

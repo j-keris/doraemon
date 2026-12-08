@@ -6,6 +6,8 @@ use crate::models::{
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::Condvar;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{
@@ -22,8 +24,11 @@ const CURSOR_GAP_ABOVE: f64 = 10.0;
 const CURSOR_GAP_BELOW: f64 = 18.0;
 const MAX_SELECTION_CHARS: usize = 24_000;
 const BLUR_DEBOUNCE_MS: i64 = 240;
+const MAX_AI_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const SSE_BATCH_INTERVAL: Duration = Duration::from_millis(24);
+const SSE_BATCH_MAX_BYTES: usize = 512;
 
-const AI_KEY_ACCOUNT: &str = "ai_openai_api_key";
+pub(crate) const AI_KEY_ACCOUNT: &str = "ai_openai_api_key";
 const TRANSLATOR_OPENAI_KEY_ACCOUNT: &str = "translator_api_key_openai";
 
 static GLOBAL_APP_HANDLE: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
@@ -34,6 +39,7 @@ static LAST_ANCHOR: OnceLock<Mutex<(f64, f64)>> = OnceLock::new();
 static MOUSE_TRIGGER_SEQ: AtomicU64 = AtomicU64::new(0);
 static POPUP_OPEN_SEQ: AtomicU64 = AtomicU64::new(0);
 static POPUP_TARGET_PID: AtomicI32 = AtomicI32::new(0);
+static POPUP_VISIBLE: AtomicBool = AtomicBool::new(false);
 static POPUP_PINNED: AtomicBool = AtomicBool::new(false);
 static POPUP_IS_PANEL: AtomicBool = AtomicBool::new(false);
 static LAST_POPUP_SHOW_MS: AtomicI64 = AtomicI64::new(0);
@@ -44,7 +50,7 @@ extern "C" {
     fn doraemon_sel_free_str(ptr: *mut std::ffi::c_char);
     fn doraemon_sel_app_info_json(pid: i32) -> *mut std::ffi::c_char;
     fn doraemon_sel_list_apps_json() -> *mut std::ffi::c_char;
-    fn doraemon_sel_order_front_inactive(ns_win_ptr: *mut std::ffi::c_void);
+    fn doraemon_sel_order_front_active(ns_win_ptr: *mut std::ffi::c_void);
     fn doraemon_sel_inspect_ax_json(pid: i32) -> *mut std::ffi::c_char;
     fn doraemon_sel_capture_cmd_c(
         target_pid: i32,
@@ -54,7 +60,7 @@ extern "C" {
     fn doraemon_sel_set_popup_frame(x: f64, y: f64, w: f64, h: f64, visible: bool);
     fn doraemon_sel_start_mouse_monitor(
         trigger_cb: extern "C" fn(f64, f64, i32, i32),
-        dismiss_cb: extern "C" fn(),
+        dismiss_cb: extern "C" fn(bool),
     );
     fn doraemon_sel_stop_mouse_monitor();
     fn doraemon_cb_post_cmd_v(pid: i32) -> bool;
@@ -135,6 +141,15 @@ pub fn mask_api_key(key: &str) -> String {
     format!("{head}••••••••{tail}")
 }
 
+pub(crate) fn has_stored_api_key(db: &crate::db::Database) -> bool {
+    crate::db::secret_exists_with_db(
+        db,
+        AI_KEY_ACCOUNT,
+        crate::db::KEYCHAIN_SERVICE,
+        AI_KEY_ACCOUNT,
+    )
+}
+
 pub(crate) fn read_stored_api_key(state: &AppState) -> String {
     crate::db::secret_get_with_db(
         state,
@@ -165,42 +180,60 @@ fn build_key_status(key: &str) -> AiKeyStatus {
 }
 
 #[tauri::command]
-pub fn get_ai_key_status(state: State<'_, AppState>) -> AiKeyStatus {
-    let key = read_stored_api_key(&state);
-    build_key_status(&key)
+pub async fn get_ai_key_status(app: AppHandle) -> AiKeyStatus {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if !has_stored_api_key(&state.db) {
+            return build_key_status("");
+        }
+        let key = read_stored_api_key(&state);
+        build_key_status(&key)
+    })
+    .await
+    .unwrap_or_else(|_| build_key_status(""))
 }
 
 #[tauri::command]
-pub fn save_ai_api_key(
+pub async fn save_ai_api_key(
     window: WebviewWindow,
-    state: State<'_, AppState>,
+    app: AppHandle,
     api_key: String,
 ) -> Result<AiKeyStatus, String> {
     crate::commands::system::ensure_main_window(&window)?;
-    write_stored_api_key(&state, &api_key)?;
-    let key = read_stored_api_key(&state);
-    Ok(build_key_status(&key))
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        write_stored_api_key(&state, &api_key)?;
+        let trimmed = api_key.trim();
+        Ok(build_key_status(trimmed))
+    })
+    .await
+    .map_err(|e| format!("保存 AI API Key 任务异常: {e}"))?
 }
 
 #[tauri::command]
-pub fn import_ai_key_from_translator(
+pub async fn import_ai_key_from_translator(
     window: WebviewWindow,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<AiKeyStatus, String> {
     crate::commands::system::ensure_main_window(&window)?;
-    // Ensure any legacy plaintext translator.api_key is migrated first.
-    let mut settings = state.db.load_settings();
-    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        // Ensure any legacy plaintext translator.api_key is migrated first.
+        let mut settings = state.db.load_settings();
+        crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
 
-    let key = crate::db::secret_get_with_db(
-        &state,
-        TRANSLATOR_OPENAI_KEY_ACCOUNT,
-        crate::db::KEYCHAIN_SERVICE,
-        TRANSLATOR_OPENAI_KEY_ACCOUNT,
-    )
-    .ok_or_else(|| "翻译工具中未找到已保存的 OpenAI API Key".to_string())?;
-    write_stored_api_key(&state, &key)?;
-    Ok(build_key_status(&key))
+        let key = crate::db::secret_get_with_db(
+            &state,
+            TRANSLATOR_OPENAI_KEY_ACCOUNT,
+            crate::db::KEYCHAIN_SERVICE,
+            TRANSLATOR_OPENAI_KEY_ACCOUNT,
+        )
+        .ok_or_else(|| "翻译工具中未找到已保存的 OpenAI API Key".to_string())?;
+        write_stored_api_key(&state, &key)?;
+        Ok(build_key_status(&key))
+    })
+    .await
+    .map_err(|e| format!("导入翻译 API Key 任务异常: {e}"))?
 }
 
 // ---------------------------------------------------------------------------
@@ -307,16 +340,6 @@ fn resolve_effective_api_key(
     Ok(key)
 }
 
-fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(timeout_secs))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("Doraemon/0.1")
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
-}
-
 pub(crate) fn resolve_ai_runtime_config(state: &AppState) -> Result<(String, String, String), String> {
     let settings = state.db.load_settings();
     let base = normalize_openai_base_url(&settings.ai.base_url)?;
@@ -396,8 +419,11 @@ impl SseLineBuffer {
             if self.buf.last() == Some(&b'\r') {
                 self.buf.pop();
             }
-            let raw = std::mem::take(&mut self.buf);
-            lines.push(String::from_utf8_lossy(&raw).into_owned());
+            lines.push(String::from_utf8_lossy(&self.buf).into_owned());
+            self.buf.clear();
+            if self.buf.capacity() > 64 * 1024 {
+                self.buf.shrink_to(8 * 1024);
+            }
         }
         if !rest.is_empty() && !self.discarding {
             if self.buf.len().saturating_add(rest.len()) > MAX_SSE_LINE_BYTES {
@@ -419,11 +445,67 @@ impl SseLineBuffer {
         if self.buf.is_empty() {
             return None;
         }
-        let mut raw = std::mem::take(&mut self.buf);
-        if raw.last() == Some(&b'\r') {
-            raw.pop();
+        if self.buf.last() == Some(&b'\r') {
+            self.buf.pop();
         }
-        Some(String::from_utf8_lossy(&raw).into_owned())
+        let out = String::from_utf8_lossy(&self.buf).into_owned();
+        self.buf.clear();
+        Some(out)
+    }
+}
+
+struct StreamBatcher<'a, F: Fn(&str, Option<String>, Option<String>)> {
+    emit: &'a F,
+    pending_kind: Option<&'static str>,
+    pending_text: String,
+    last_flush: Instant,
+}
+
+impl<'a, F: Fn(&str, Option<String>, Option<String>)> StreamBatcher<'a, F> {
+    fn new(emit: &'a F) -> Self {
+        Self {
+            emit,
+            pending_kind: None,
+            pending_text: String::new(),
+            last_flush: Instant::now(),
+        }
+    }
+
+    fn push(&mut self, kind: &'static str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.pending_kind.is_some_and(|k| k != kind) {
+            self.flush();
+        }
+        if self.pending_kind.is_none() {
+            self.pending_kind = Some(kind);
+            self.last_flush = Instant::now();
+        }
+        self.pending_text.push_str(text);
+        if self.pending_text.len() >= SSE_BATCH_MAX_BYTES
+            || self.last_flush.elapsed() >= SSE_BATCH_INTERVAL
+        {
+            self.flush();
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending_text.is_empty()
+    }
+
+    fn time_until_flush(&self) -> Duration {
+        SSE_BATCH_INTERVAL.saturating_sub(self.last_flush.elapsed())
+    }
+
+    fn flush(&mut self) {
+        if let Some(kind) = self.pending_kind.take() {
+            if !self.pending_text.is_empty() {
+                let text = std::mem::take(&mut self.pending_text);
+                (self.emit)(kind, Some(text), None);
+            }
+        }
+        self.last_flush = Instant::now();
     }
 }
 
@@ -536,9 +618,13 @@ pub async fn fetch_ai_models(
     let base = normalize_openai_base_url(&raw_url)?;
     let key = resolve_effective_api_key(&state, &base, saved_for_check, api_key_override)?;
 
-    let client = build_http_client(15)?;
+    let client = crate::http::shared_http_client();
     let endpoint = format!("{base}/models");
-    let mut req = client.get(&endpoint).header("Accept", "application/json");
+    let mut req = client
+        .get(&endpoint)
+        .timeout(Duration::from_secs(15))
+        .header(reqwest::header::USER_AGENT, "Doraemon/0.1")
+        .header("Accept", "application/json");
     if !key.is_empty() {
         req = req.bearer_auth(&key);
     }
@@ -548,8 +634,7 @@ pub async fn fetch_ai_models(
         .await
         .map_err(|e| format!("请求模型列表失败: {e}"))?;
     let status = resp.status();
-    let body = resp
-        .text()
+    let body = crate::http::read_response_text_capped(resp, MAX_AI_HTTP_RESPONSE_BYTES)
         .await
         .map_err(|e| format!("读取响应失败: {e}"))?;
     if !status.is_success() {
@@ -600,7 +685,7 @@ pub async fn test_ai_connection(
     let base = normalize_openai_base_url(&raw_url)?;
     let key = resolve_effective_api_key(&state, &base, saved_for_check, api_key_override)?;
 
-    let client = build_http_client(25)?;
+    let client = crate::http::shared_http_client();
     let endpoint = format!("{base}/chat/completions");
     let mut body = serde_json::json!({
         "model": model_name,
@@ -617,7 +702,11 @@ pub async fn test_ai_connection(
     }
 
     let started = Instant::now();
-    let mut req = client.post(&endpoint).json(&body);
+    let mut req = client
+        .post(&endpoint)
+        .timeout(Duration::from_secs(25))
+        .header(reqwest::header::USER_AGENT, "Doraemon/0.1")
+        .json(&body);
     if !key.is_empty() {
         req = req.bearer_auth(&key);
     }
@@ -634,7 +723,9 @@ pub async fn test_ai_connection(
         }
     };
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let text = crate::http::read_response_text_capped(resp, MAX_AI_HTTP_RESPONSE_BYTES)
+        .await
+        .unwrap_or_default();
     let latency_ms = started.elapsed().as_millis() as u64;
     if !status.is_success() {
         return Ok(AiTestResult {
@@ -725,19 +816,7 @@ pub async fn start_ai_chat_stream(
             let _ = app_clone.emit_to(&target_label, "doraemon://ai-stream", ev);
         };
 
-        let client = match reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("Doraemon/0.1")
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                emit_event("error", None, Some(format!("初始化请求失败: {e}")));
-                remove_stream_entry(&app_clone, &req_id, &cancel_tx);
-                return;
-            }
-        };
+        let client = crate::http::shared_http_client();
 
         let mut body = serde_json::json!({
             "model": model,
@@ -751,6 +830,7 @@ pub async fn start_ai_chat_stream(
         }
         let mut req = client
             .post(&endpoint)
+            .header(reqwest::header::USER_AGENT, "Doraemon/0.1")
             .header("Accept", "text/event-stream, application/json")
             .json(&body);
         if !api_key.is_empty() {
@@ -795,7 +875,10 @@ pub async fn start_ai_chat_stream(
                     remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                     return;
                 }
-                t = tokio::time::timeout(Duration::from_secs(30), resp.text()) => {
+                t = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    crate::http::read_response_text_capped(resp, MAX_AI_HTTP_RESPONSE_BYTES),
+                ) => {
                     t.ok().and_then(Result::ok).unwrap_or_default()
                 }
             };
@@ -812,7 +895,10 @@ pub async fn start_ai_chat_stream(
                     remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                     return;
                 }
-                t = tokio::time::timeout(Duration::from_secs(30), resp.text()) => {
+                t = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    crate::http::read_response_text_capped(resp, MAX_AI_HTTP_RESPONSE_BYTES),
+                ) => {
                     match t {
                         Ok(Ok(s)) => s,
                         Ok(Err(e)) => {
@@ -850,20 +936,42 @@ pub async fn start_ai_chat_stream(
         }
 
         let mut line_buf = SseLineBuffer::default();
+        let mut batcher = StreamBatcher::new(&emit_event);
         let mut finished = false;
+        let mut last_chunk_at = Instant::now();
 
         loop {
+            let idle_remaining = Duration::from_secs(60).saturating_sub(last_chunk_at.elapsed());
+            if idle_remaining.is_zero() {
+                batcher.flush();
+                emit_event("error", None, Some("模型响应超时（超过 60 秒无输出）".to_string()));
+                remove_stream_entry(&app_clone, &req_id, &cancel_tx);
+                return;
+            }
+
+            let has_pending = batcher.has_pending();
+            let flush_delay = if has_pending {
+                batcher.time_until_flush()
+            } else {
+                Duration::from_secs(60)
+            };
+
             let next_chunk = tokio::select! {
                 _ = wait_stream_cancelled(&mut cancel_rx) => {
                     emit_event("aborted", None, None);
                     remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                     return;
                 }
-                c = tokio::time::timeout(Duration::from_secs(60), resp.chunk()) => c,
+                _ = tokio::time::sleep(flush_delay), if has_pending => {
+                    batcher.flush();
+                    continue;
+                }
+                c = tokio::time::timeout(idle_remaining, resp.chunk()) => c,
             };
 
             match next_chunk {
                 Ok(Ok(Some(bytes))) => {
+                    last_chunk_at = Instant::now();
                     for line in line_buf.push(&bytes) {
                         match parse_sse_line(&line) {
                             ParsedSseLine::Ignore => {}
@@ -873,13 +981,14 @@ pub async fn start_ai_chat_stream(
                             }
                             ParsedSseLine::Delta { content, reasoning } => {
                                 if let Some(r) = reasoning {
-                                    emit_event("reasoning", Some(r), None);
+                                    batcher.push("reasoning", &r);
                                 }
                                 if let Some(c) = content {
-                                    emit_event("delta", Some(c), None);
+                                    batcher.push("delta", &c);
                                 }
                             }
                             ParsedSseLine::Error(msg) => {
+                                batcher.flush();
                                 emit_event("error", None, Some(msg));
                                 remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                                 return;
@@ -895,13 +1004,14 @@ pub async fn start_ai_chat_stream(
                         match parse_sse_line(&tail) {
                             ParsedSseLine::Delta { content, reasoning } => {
                                 if let Some(r) = reasoning {
-                                    emit_event("reasoning", Some(r), None);
+                                    batcher.push("reasoning", &r);
                                 }
                                 if let Some(c) = content {
-                                    emit_event("delta", Some(c), None);
+                                    batcher.push("delta", &c);
                                 }
                             }
                             ParsedSseLine::Error(msg) => {
+                                batcher.flush();
                                 emit_event("error", None, Some(msg));
                                 remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                                 return;
@@ -912,11 +1022,13 @@ pub async fn start_ai_chat_stream(
                     break;
                 }
                 Ok(Err(e)) => {
+                    batcher.flush();
                     emit_event("error", None, Some(format!("读取流式响应中断: {e}")));
                     remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                     return;
                 }
                 Err(_) => {
+                    batcher.flush();
                     emit_event("error", None, Some("模型响应超时（超过 60 秒无输出）".to_string()));
                     remove_stream_entry(&app_clone, &req_id, &cancel_tx);
                     return;
@@ -924,6 +1036,7 @@ pub async fn start_ai_chat_stream(
             }
         }
 
+        batcher.flush();
         emit_event("done", None, None);
         remove_stream_entry(&app_clone, &req_id, &cancel_tx);
     });
@@ -1018,7 +1131,7 @@ fn resolve_work_area(app: &AppHandle, anchor: (f64, f64)) -> (f64, f64, f64, f64
     }
 }
 
-fn show_mac_window_inactive(win: &tauri::WebviewWindow) {
+fn show_popup_window_active(win: &tauri::WebviewWindow) {
     #[cfg(target_os = "macos")]
     {
         let win_main = win.clone();
@@ -1026,7 +1139,7 @@ fn show_mac_window_inactive(win: &tauri::WebviewWindow) {
             if let Ok(ns_win) = win_main.ns_window() {
                 if !ns_win.is_null() {
                     unsafe {
-                        doraemon_sel_order_front_inactive(ns_win);
+                        doraemon_sel_order_front_active(ns_win);
                     }
                 }
             }
@@ -1035,33 +1148,36 @@ fn show_mac_window_inactive(win: &tauri::WebviewWindow) {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = win.show();
+        let _ = win.set_focus();
     }
 }
 
-fn configure_mac_popup_active(win: &tauri::WebviewWindow) {
-    #[cfg(target_os = "macos")]
-    {
-        let win_main = win.clone();
-        let _ = win.run_on_main_thread(move || {
-            if let Ok(ns_win) = win_main.ns_window() {
-                if !ns_win.is_null() {
-                    unsafe {
-                        doraemon_sel_order_front_inactive(ns_win);
-                    }
-                }
-            }
-        });
+fn should_hide_popup_on_blur(
+    is_panel: bool,
+    pinned: bool,
+    now_ms: i64,
+    last_show_ms: i64,
+    suppress_until_ms: i64,
+) -> bool {
+    if now_ms - last_show_ms <= BLUR_DEBOUNCE_MS || now_ms < suppress_until_ms {
+        return false;
     }
-    let _ = win.show();
-    let _ = win.set_focus();
+    if is_panel && pinned {
+        return false;
+    }
+    true
 }
 
 pub fn hide_ai_popup_internal(app: &AppHandle, restore_focus: bool) {
+    if !POPUP_VISIBLE.swap(false, Ordering::SeqCst) {
+        return;
+    }
     POPUP_IS_PANEL.store(false, Ordering::SeqCst);
     set_native_popup_frame(0.0, 0.0, 0.0, 0.0, false);
     if let Some(win) = app.get_webview_window("ai-popup") {
         let _ = win.hide();
     }
+    crate::commands::system::schedule_auxiliary_window_idle_destroy(app, "ai-popup", 180);
     if restore_focus {
         let pid = POPUP_TARGET_PID.load(Ordering::SeqCst);
         if pid > 0 {
@@ -1094,13 +1210,14 @@ fn show_ai_popup_internal(
     anchor: Option<(f64, f64)>,
 ) -> Result<(), String> {
     let is_panel = mode == "panel";
+    crate::commands::system::cancel_auxiliary_window_idle_destroy("ai-popup");
     let (cleaned_text, truncated) = truncate_selection(&text);
     let now_ms = chrono::Utc::now().timestamp_millis();
     let seq = POPUP_OPEN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
 
     let state = app.state::<AppState>();
     let settings = state.db.load_settings();
-    let key = read_stored_api_key(&state);
+    let has_api_key = has_stored_api_key(&state.db);
     let is_local = is_localhost_url(&settings.ai.base_url);
 
     let pt = anchor
@@ -1123,7 +1240,7 @@ fn show_ai_popup_internal(
         truncated,
         source_app,
         action,
-        has_api_key: !key.is_empty(),
+        has_api_key,
         is_local_endpoint: is_local,
         model: settings.ai.model.clone(),
         base_url: settings.ai.base_url.clone(),
@@ -1146,11 +1263,8 @@ fn show_ai_popup_internal(
         let _ = win.set_position(LogicalPosition::new(x, y));
         let _ = win.set_visible_on_all_workspaces(true);
         let _ = app.emit_to("ai-popup", "doraemon://ai-popup-opened", payload);
-        if is_panel {
-            configure_mac_popup_active(&win);
-        } else {
-            show_mac_window_inactive(&win);
-        }
+        show_popup_window_active(&win);
+        POPUP_VISIBLE.store(true, Ordering::SeqCst);
         set_native_popup_frame(x, y, w, h, true);
         return Ok(());
     }
@@ -1169,7 +1283,7 @@ fn show_ai_popup_internal(
     .skip_taskbar(true)
     .resizable(false)
     .shadow(false)
-    .focused(is_panel)
+    .focused(true)
     .accept_first_mouse(true)
     .visible(false)
     .build()
@@ -1180,25 +1294,22 @@ fn show_ai_popup_internal(
     let app_for_blur = app.clone();
     win.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
-            if !POPUP_IS_PANEL.load(Ordering::SeqCst) {
-                return;
-            }
             let now = chrono::Utc::now().timestamp_millis();
-            if now - LAST_POPUP_SHOW_MS.load(Ordering::SeqCst) <= BLUR_DEBOUNCE_MS
-                || now < SUPPRESS_BLUR_UNTIL_MS.load(Ordering::SeqCst)
-                || POPUP_PINNED.load(Ordering::SeqCst)
-            {
+            if !should_hide_popup_on_blur(
+                POPUP_IS_PANEL.load(Ordering::SeqCst),
+                POPUP_PINNED.load(Ordering::SeqCst),
+                now,
+                LAST_POPUP_SHOW_MS.load(Ordering::SeqCst),
+                SUPPRESS_BLUR_UNTIL_MS.load(Ordering::SeqCst),
+            ) {
                 return;
             }
             hide_ai_popup_internal(&app_for_blur, false);
         }
     });
 
-    if is_panel {
-        configure_mac_popup_active(&win);
-    } else {
-        show_mac_window_inactive(&win);
-    }
+    show_popup_window_active(&win);
+    POPUP_VISIBLE.store(true, Ordering::SeqCst);
     set_native_popup_frame(x, y, w, h, true);
     let _ = app.emit_to("ai-popup", "doraemon://ai-popup-opened", payload);
     Ok(())
@@ -1281,11 +1392,8 @@ pub fn set_ai_popup_mode(app: AppHandle, mode: String) -> Result<bool, String> {
     POPUP_IS_PANEL.store(is_panel, Ordering::SeqCst);
     let _ = win.set_size(LogicalSize::new(w, h));
     let _ = win.set_position(LogicalPosition::new(x, y));
-    if is_panel {
-        configure_mac_popup_active(&win);
-    } else {
-        show_mac_window_inactive(&win);
-    }
+    show_popup_window_active(&win);
+    POPUP_VISIBLE.store(true, Ordering::SeqCst);
     set_native_popup_frame(x, y, w, h, true);
     Ok(is_panel)
 }
@@ -1425,6 +1533,7 @@ fn capture_selected_text_macos(
     pid: i32,
     allow_cmd_c_fallback: bool,
     timeout_ms: i32,
+    expected_seq: Option<u64>,
 ) -> Option<String> {
     let ax_raw = unsafe { take_c_string(doraemon_sel_inspect_ax_json(pid)) }.unwrap_or_default();
     let ax = serde_json::from_str::<Value>(&ax_raw).unwrap_or(Value::Null);
@@ -1452,6 +1561,11 @@ fn capture_selected_text_macos(
 
     let lock = CMD_C_CAPTURE_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().ok()?;
+    if let Some(seq) = expected_seq {
+        if MOUSE_TRIGGER_SEQ.load(Ordering::SeqCst) != seq {
+            return None;
+        }
+    }
     let state = app.state::<AppState>();
     state
         .clipboard_capture_suppressed
@@ -1489,7 +1603,7 @@ pub fn trigger_ai_selection_shortcut_internal(app: &AppHandle) -> Result<(), Str
         let text = if is_external {
             // Brief settle pause so global hotkey modifiers finish releasing before Cmd+C fallback.
             std::thread::sleep(Duration::from_millis(35));
-            capture_selected_text_macos(app, meta.pid, true, 220).unwrap_or_default()
+            capture_selected_text_macos(app, meta.pid, true, 220, None).unwrap_or_default()
         } else {
             String::new()
         };
@@ -1539,100 +1653,183 @@ pub fn cancel_pending_mouse_selection() {
 }
 
 #[cfg(target_os = "macos")]
-extern "C" fn on_native_mouse_selection(x: f64, y: f64, pid: i32, click_count: i32) {
-    let seq = MOUSE_TRIGGER_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+struct PendingMouseTrigger {
+    seq: u64,
+    x: f64,
+    y: f64,
+    pid: i32,
+    deadline: Instant,
+}
+
+#[cfg(target_os = "macos")]
+static MOUSE_SELECTION_WORKER: OnceLock<Arc<(Mutex<Option<PendingMouseTrigger>>, Condvar)>> =
+    OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn mouse_selection_worker() -> &'static Arc<(Mutex<Option<PendingMouseTrigger>>, Condvar)> {
+    MOUSE_SELECTION_WORKER.get_or_init(|| {
+        let pair = Arc::new((Mutex::new(None::<PendingMouseTrigger>), Condvar::new()));
+        let pair_bg = Arc::clone(&pair);
+        let _ = std::thread::Builder::new()
+            .name("doraemon-ai-selection".to_string())
+            .spawn(move || run_mouse_selection_worker(pair_bg));
+        pair
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn run_mouse_selection_worker(pair: Arc<(Mutex<Option<PendingMouseTrigger>>, Condvar)>) {
+    let (lock, cvar) = &*pair;
+    loop {
+        let trigger = {
+            let Ok(mut pending) = lock.lock() else {
+                return;
+            };
+            loop {
+                match pending.as_ref() {
+                    None => {
+                        pending = match cvar.wait(pending) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    Some(t) => {
+                        let now = Instant::now();
+                        if now >= t.deadline {
+                            break pending.take().unwrap();
+                        }
+                        let wait_for = t.deadline.saturating_duration_since(now);
+                        let (g, _) = match cvar.wait_timeout(pending, wait_for) {
+                            Ok(res) => res,
+                            Err(_) => return,
+                        };
+                        pending = g;
+                    }
+                }
+            }
+        };
+
+        handle_debounced_mouse_selection(trigger);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn handle_debounced_mouse_selection(trigger: PendingMouseTrigger) {
+    let PendingMouseTrigger {
+        seq,
+        x,
+        y,
+        pid,
+        deadline: _,
+    } = trigger;
+
+    if MOUSE_TRIGGER_SEQ.load(Ordering::SeqCst) != seq {
+        return;
+    }
+
+    // Do not clobber an open expanded analysis panel.
+    if POPUP_VISIBLE.load(Ordering::Acquire) && POPUP_IS_PANEL.load(Ordering::Acquire) {
+        return;
+    }
+
     let Some(app) = get_app_handle() else {
         return;
     };
 
-    std::thread::spawn(move || {
-        // Give triple-click a window to supersede double-click and let apps commit the selection range.
-        let wait_ms = if click_count == 2 { 160 } else { 90 };
-        std::thread::sleep(Duration::from_millis(wait_ms));
+    // Do not send synthetic Cmd+C into underlying apps while capture overlays are active.
+    if app.webview_windows().iter().any(|(label, win)| {
+        (label == "capture" || label.starts_with("capture-")) && win.is_visible().unwrap_or(false)
+    }) {
+        return;
+    }
+
+    let state = app.state::<AppState>();
+    let settings = state.db.load_settings();
+    if !settings.ai.selection_enabled {
+        return;
+    }
+
+    // Fetch frontmost app metadata once and reuse it directly when PID matches (avoiding duplicate ObjC queries).
+    let front = query_app_meta(0);
+    if front.pid > 0 && pid > 0 && front.pid != pid {
+        return;
+    }
+    let meta = if front.pid > 0 || pid <= 0 {
+        front
+    } else {
+        query_app_meta(pid)
+    };
+    let effective_pid = if pid > 0 { pid } else { meta.pid };
+    if !should_trigger_selection_for_app(&meta.name, &meta.bundle_id, &settings.ai) {
+        return;
+    }
+
+    let Some(selected) = capture_selected_text_macos(
+        &app,
+        effective_pid,
+        settings.ai.selection_use_cmd_c_fallback,
+        130,
+        Some(seq),
+    ) else {
+        return;
+    };
+
+    let min_chars = settings.ai.selection_min_chars.clamp(1, 50) as usize;
+    if selected.trim().chars().count() < min_chars {
+        return;
+    }
+
+    if MOUSE_TRIGGER_SEQ.load(Ordering::SeqCst) != seq {
+        return;
+    }
+
+    let app_main = app.clone();
+    let source_name = meta.name;
+    let _ = app.run_on_main_thread(move || {
         if MOUSE_TRIGGER_SEQ.load(Ordering::SeqCst) != seq {
             return;
         }
-
-        // Do not clobber an open expanded analysis panel.
-        if POPUP_IS_PANEL.load(Ordering::SeqCst) {
-            if let Some(win) = app.get_webview_window("ai-popup") {
-                if win.is_visible().unwrap_or(false) {
-                    return;
-                }
-            }
-        }
-
-        // Do not send synthetic Cmd+C into underlying apps while capture overlays are active.
-        if app.webview_windows().iter().any(|(label, win)| {
-            (label == "capture" || label.starts_with("capture-"))
-                && win.is_visible().unwrap_or(false)
-        }) {
-            return;
-        }
-
-        let state = app.state::<AppState>();
-        let settings = state.db.load_settings();
-        if !settings.ai.selection_enabled {
-            return;
-        }
-
-        let front = query_app_meta(0);
-        if front.pid > 0 && pid > 0 && front.pid != pid {
-            return;
-        }
-        let meta = query_app_meta(pid);
-        if !should_trigger_selection_for_app(&meta.name, &meta.bundle_id, &settings.ai) {
-            return;
-        }
-
-        let Some(selected) = capture_selected_text_macos(
-            &app,
-            pid,
-            settings.ai.selection_use_cmd_c_fallback,
-            130,
-        ) else {
-            return;
-        };
-
-        let min_chars = settings.ai.selection_min_chars.clamp(1, 50) as usize;
-        if selected.trim().chars().count() < min_chars {
-            return;
-        }
-
-        if MOUSE_TRIGGER_SEQ.load(Ordering::SeqCst) != seq {
-            return;
-        }
-
-        let app_main = app.clone();
-        let source_name = meta.name;
-        let _ = app.run_on_main_thread(move || {
-            if MOUSE_TRIGGER_SEQ.load(Ordering::SeqCst) != seq {
-                return;
-            }
-            let _ = show_ai_popup_internal(
-                &app_main,
-                selected,
-                source_name,
-                pid,
-                "bar",
-                None,
-                Some((x, y)),
-            );
-        });
+        let _ = show_ai_popup_internal(
+            &app_main,
+            selected,
+            source_name,
+            effective_pid,
+            "bar",
+            None,
+            Some((x, y)),
+        );
     });
 }
 
 #[cfg(target_os = "macos")]
-extern "C" fn on_native_mouse_dismiss() {
+extern "C" fn on_native_mouse_selection(x: f64, y: f64, pid: i32, click_count: i32) {
+    let seq = MOUSE_TRIGGER_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    // Give triple-click a window to supersede double-click and let apps commit the selection range.
+    let wait_ms = if click_count == 2 { 160 } else { 90 };
+    let pair = mouse_selection_worker();
+    if let Ok(mut pending) = pair.0.lock() {
+        *pending = Some(PendingMouseTrigger {
+            seq,
+            x,
+            y,
+            pid,
+            deadline: Instant::now() + Duration::from_millis(wait_ms),
+        });
+        pair.1.notify_one();
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn on_native_mouse_dismiss(restore_focus: bool) {
     MOUSE_TRIGGER_SEQ.fetch_add(1, Ordering::SeqCst);
-    if POPUP_IS_PANEL.load(Ordering::SeqCst) {
+    if !POPUP_VISIBLE.load(Ordering::Acquire) || POPUP_IS_PANEL.load(Ordering::Acquire) {
         return;
     }
     if let Some(app) = get_app_handle() {
         let app_main = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if !POPUP_IS_PANEL.load(Ordering::SeqCst) {
-                hide_ai_popup_internal(&app_main, false);
+            if POPUP_VISIBLE.load(Ordering::Acquire) && !POPUP_IS_PANEL.load(Ordering::Acquire) {
+                hide_ai_popup_internal(&app_main, restore_focus);
             }
         });
     }
@@ -1860,5 +2057,20 @@ mod tests {
         );
         assert!(buf.push(&huge).is_empty());
         assert!(buf.flush().is_none());
+    }
+
+    #[test]
+    fn popup_blur_policy_hides_focused_bar_and_respects_panel_pin_and_debounce() {
+        // Within blur debounce or suppression window: never auto-hide.
+        assert!(!should_hide_popup_on_blur(false, false, 1_100, 1_000, 1_360));
+        assert!(!should_hide_popup_on_blur(true, false, 1_300, 1_000, 1_360));
+
+        // After debounce: bar hides on blur even if panel was previously pinned.
+        assert!(should_hide_popup_on_blur(false, false, 1_500, 1_000, 1_360));
+        assert!(should_hide_popup_on_blur(false, true, 1_500, 1_000, 1_360));
+
+        // After debounce: unpinned panel hides, pinned panel stays open.
+        assert!(should_hide_popup_on_blur(true, false, 1_500, 1_000, 1_360));
+        assert!(!should_hide_popup_on_blur(true, true, 1_500, 1_000, 1_360));
     }
 }

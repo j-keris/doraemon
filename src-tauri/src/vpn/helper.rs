@@ -236,6 +236,9 @@ fn build_uninstall_command(uninstall_path: &std::path::Path, expected_sha: &str,
 }
 
 #[cfg(target_os = "macos")]
+const PRIVILEGED_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[cfg(target_os = "macos")]
 pub async fn run_privileged_command(command: &str) -> Result<(), String> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
@@ -248,6 +251,7 @@ pub async fn run_privileged_command(command: &str) -> Result<(), String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("无法启动管理员授权提示: {e}"))?;
 
@@ -256,9 +260,9 @@ pub async fn run_privileged_command(command: &str) -> Result<(), String> {
         let _ = stdin.shutdown().await;
     }
 
-    let output = child
-        .wait_with_output()
+    let output = tokio::time::timeout(PRIVILEGED_CMD_TIMEOUT, child.wait_with_output())
         .await
+        .map_err(|_| "等待管理员授权超时（120 秒）".to_string())?
         .map_err(|e| format!("等待管理员授权失败: {e}"))?;
 
     if output.status.success() {
@@ -302,20 +306,31 @@ extern "C" {
 pub async fn install_helper(openvpn_binary: &str) -> Result<VpnHelperStatus, String> {
     #[cfg(target_os = "macos")]
     {
-        let resolved_bin = resolve_allowed_source_binary(openvpn_binary)?;
-        let expected_bin_sha = sha256_file(&resolved_bin)?;
-        let scripts = materialize_helper_scripts()?;
-        let uid = unsafe { getuid() };
-        let cmd = build_install_command(
-            &scripts.dir.0,
-            &scripts.digests,
-            uid,
-            openvpn_binary,
-            &resolved_bin,
-            &expected_bin_sha,
-        );
-        run_privileged_command(&cmd).await?;
-        Ok(helper_status())
+        let bin_owned = openvpn_binary.to_string();
+        let (scripts, cmd) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let resolved_bin = resolve_allowed_source_binary(&bin_owned)?;
+            let expected_bin_sha = sha256_file(&resolved_bin)?;
+            let scripts = materialize_helper_scripts()?;
+            let uid = unsafe { getuid() };
+            let cmd = build_install_command(
+                &scripts.dir.0,
+                &scripts.digests,
+                uid,
+                &bin_owned,
+                &resolved_bin,
+                &expected_bin_sha,
+            );
+            Ok((scripts, cmd))
+        })
+        .await
+        .map_err(|e| format!("准备 VPN 服务安装脚本失败: {e}"))??;
+        let run_res = run_privileged_command(&cmd).await;
+        // Keep `scripts` TempScriptsDir alive across privileged command execution, then clean up off-thread.
+        let _ = tokio::task::spawn_blocking(move || drop(scripts)).await;
+        run_res?;
+        tokio::task::spawn_blocking(helper_status)
+            .await
+            .map_err(|e| format!("读取 VPN 服务状态失败: {e}"))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -327,18 +342,27 @@ pub async fn install_helper(openvpn_binary: &str) -> Result<VpnHelperStatus, Str
 pub async fn uninstall_helper() -> Result<VpnHelperStatus, String> {
     #[cfg(target_os = "macos")]
     {
-        let scripts = materialize_helper_scripts()?;
-        let uninstall_path = scripts.dir.0.join("uninstall.sh");
-        let expected_sha = scripts
-            .digests
-            .iter()
-            .find(|(name, _)| *name == "uninstall.sh")
-            .map(|(_, sha)| sha.as_str())
-            .ok_or_else(|| "缺少 uninstall.sh 摘要".to_string())?;
-        let uid = unsafe { getuid() };
-        let cmd = build_uninstall_command(&uninstall_path, expected_sha, uid);
-        run_privileged_command(&cmd).await?;
-        Ok(helper_status())
+        let (scripts, cmd) = tokio::task::spawn_blocking(|| -> Result<_, String> {
+            let scripts = materialize_helper_scripts()?;
+            let uninstall_path = scripts.dir.0.join("uninstall.sh");
+            let expected_sha = scripts
+                .digests
+                .iter()
+                .find(|(name, _)| *name == "uninstall.sh")
+                .map(|(_, sha)| sha.as_str())
+                .ok_or_else(|| "缺少 uninstall.sh 摘要".to_string())?;
+            let uid = unsafe { getuid() };
+            let cmd = build_uninstall_command(&uninstall_path, expected_sha, uid);
+            Ok((scripts, cmd))
+        })
+        .await
+        .map_err(|e| format!("准备 VPN 服务卸载脚本失败: {e}"))??;
+        let run_res = run_privileged_command(&cmd).await;
+        let _ = tokio::task::spawn_blocking(move || drop(scripts)).await;
+        run_res?;
+        tokio::task::spawn_blocking(helper_status)
+            .await
+            .map_err(|e| format!("读取 VPN 服务状态失败: {e}"))
     }
     #[cfg(not(target_os = "macos"))]
     {

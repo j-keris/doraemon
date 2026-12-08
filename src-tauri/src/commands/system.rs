@@ -1,5 +1,5 @@
 use crate::commands::capture::{
-    capture_all_displays_sync, current_cursor_global_dip, inspect_ui_element_chain,
+    capture_all_displays_sync, current_cursor_global_dip, inspect_ui_element_chain_cancellable,
     normalize_hex_color,
 };
 use crate::db::{command_exists, AppState};
@@ -9,10 +9,11 @@ use crate::models::{
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
@@ -50,10 +51,18 @@ const MENUBAR_BLUR_DEBOUNCE_MS: i64 = 240;
 const MENUBAR_REOPEN_GUARD_MS: i64 = 180;
 static CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CAPTURE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static CAPTURE_SUSPENDED: AtomicBool = AtomicBool::new(false);
 static CAPTURE_FOCUS_LABEL: std::sync::OnceLock<std::sync::Mutex<String>> =
     std::sync::OnceLock::new();
+static CAPTURE_REVEALED_LABELS: std::sync::OnceLock<std::sync::Mutex<(u64, HashSet<String>)>> =
+    std::sync::OnceLock::new();
 static CAPTURE_DESTROYING: AtomicBool = AtomicBool::new(false);
+static AUX_DESTROYING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static AUX_IDLE_GEN: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 static CAPTURE_POOL_GEN: AtomicU64 = AtomicU64::new(0);
+static INSPECT_GEN: AtomicU64 = AtomicU64::new(0);
+static INSPECT_SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
 #[cfg(target_os = "macos")]
 static CAPTURE_TARGET_PID: AtomicI32 = AtomicI32::new(0);
 #[cfg(target_os = "macos")]
@@ -63,7 +72,10 @@ const CAPTURE_LAUNCHER_HIDE_WINDOW_MS: i64 = 1500;
 #[cfg(target_os = "macos")]
 const CAPTURE_MAIN_REFOCUS_GUARD_MS: u64 = 150;
 const PALETTE_BLUR_DEBOUNCE_MS: i64 = 300;
-const OVERLAY_IDLE_TIMEOUT_SECS: u64 = 300;
+const OVERLAY_IDLE_TIMEOUT_SECS: u64 = 60;
+const PALETTE_IDLE_TIMEOUT_SECS: u64 = 120;
+const MENUBAR_IDLE_TIMEOUT_SECS: u64 = 120;
+const CLIPBOARD_IDLE_TIMEOUT_SECS: u64 = 180;
 const MAX_IMPORT_JSON_BYTES: usize = 10 * 1024 * 1024;
 const MAX_SAVE_TEXT_FILE_BYTES: usize = 64 * 1024 * 1024;
 const ALLOWED_TEXT_EXPORT_EXTENSIONS: &[&str] = &[
@@ -145,27 +157,136 @@ fn is_capture_label(label: &str) -> bool {
 /// Returns true while the overlay pool is intentionally destroying stale/idle `capture-*` windows.
 pub fn is_destroying_capture_pool() -> bool {
     CAPTURE_DESTROYING.load(Ordering::SeqCst)
+        || AUX_DESTROYING
+            .get()
+            .and_then(|m| m.lock().ok())
+            .is_some_and(|set| set.iter().any(|l| is_capture_label(l)))
+}
+
+/// Returns true while a given window label is being intentionally destroyed by the idle reclaimer.
+pub fn is_destroying_window(label: &str) -> bool {
+    AUX_DESTROYING
+        .get()
+        .and_then(|m| m.lock().ok())
+        .is_some_and(|set| set.contains(label))
+}
+
+/// Clears the destroying marker once `WindowEvent::Destroyed` has been delivered.
+pub fn mark_window_destroyed(label: &str) {
+    if let Some(m) = AUX_DESTROYING.get() {
+        if let Ok(mut set) = m.lock() {
+            set.remove(label);
+        }
+    }
+}
+
+pub fn cancel_auxiliary_window_idle_destroy(label: &str) {
+    let map = AUX_IDLE_GEN.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut g) = map.lock() {
+        let entry = g.entry(label.to_string()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+    mark_window_destroyed(label);
+}
+
+pub fn destroy_auxiliary_window_now(app: &AppHandle, label: &str) {
+    let Some(win) = app.get_webview_window(label) else {
+        return;
+    };
+    let set = AUX_DESTROYING.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut g) = set.lock() {
+        g.insert(label.to_string());
+    }
+    let label_owned = label.to_string();
+    let app_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = app_main.get_webview_window(&label_owned) {
+            if w.destroy().is_err() {
+                let _ = w.close();
+            }
+        } else {
+            mark_window_destroyed(&label_owned);
+        }
+    });
+    let _ = win;
+}
+
+pub fn schedule_auxiliary_window_idle_destroy(app: &AppHandle, label: &str, timeout_secs: u64) {
+    if timeout_secs == 0 {
+        return;
+    }
+    let gen = {
+        let map = AUX_IDLE_GEN.get_or_init(|| Mutex::new(HashMap::new()));
+        let Ok(mut g) = map.lock() else {
+            return;
+        };
+        let entry = g.entry(label.to_string()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    };
+    let app_clone = app.clone();
+    let label_owned = label.to_string();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
+        let still_current = AUX_IDLE_GEN
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|g| g.get(&label_owned).copied())
+            == Some(gen);
+        if !still_current {
+            return;
+        }
+        let app_main = app_clone.clone();
+        let label_main = label_owned.clone();
+        let _ = app_clone.run_on_main_thread(move || {
+            let still_current_main = AUX_IDLE_GEN
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|g| g.get(&label_main).copied())
+                == Some(gen);
+            if !still_current_main {
+                return;
+            }
+            let Some(win) = app_main.get_webview_window(&label_main) else {
+                return;
+            };
+            if win.is_visible().unwrap_or(false) {
+                return;
+            }
+            if let Ok(mut g) = AUX_DESTROYING.get_or_init(|| Mutex::new(HashSet::new())).lock() {
+                g.insert(label_main.clone());
+            }
+            if win.destroy().is_err() {
+                let _ = win.close();
+            }
+        });
+    });
 }
 
 fn destroy_capture_windows(app: &AppHandle, labels: &[String]) {
     if labels.is_empty() {
         return;
     }
-    struct ResetGuard;
-    impl Drop for ResetGuard {
-        fn drop(&mut self) {
-            CAPTURE_DESTROYING.store(false, Ordering::SeqCst);
+    let labels_owned: Vec<String> = labels.to_vec();
+    if let Ok(mut g) = AUX_DESTROYING.get_or_init(|| Mutex::new(HashSet::new())).lock() {
+        for label in &labels_owned {
+            g.insert(label.clone());
         }
     }
-    CAPTURE_DESTROYING.store(true, Ordering::SeqCst);
-    let _reset = ResetGuard;
-    for label in labels {
-        if let Some(win) = app.get_webview_window(label) {
-            if win.destroy().is_err() {
-                let _ = win.close();
+    let app_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        CAPTURE_DESTROYING.store(true, Ordering::SeqCst);
+        for label in &labels_owned {
+            if let Some(win) = app_main.get_webview_window(label) {
+                if win.destroy().is_err() {
+                    let _ = win.close();
+                }
+            } else {
+                mark_window_destroyed(label);
             }
         }
-    }
+        CAPTURE_DESTROYING.store(false, Ordering::SeqCst);
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -177,46 +298,198 @@ extern "C" {
     fn objc_autoreleasePoolPop(pool: *mut std::ffi::c_void);
 }
 
-/// Elevate a macOS capture overlay `NSWindow` to `NSScreenSaverWindowLevel` (1000) so it covers
-/// the menu bar (24), Dock (20), and fullscreen Spaces without casting a drop shadow.
 #[cfg(target_os = "macos")]
-fn elevate_mac_capture_window(win: &tauri::WebviewWindow) {
-    use std::ffi::c_void;
-    const NS_SCREEN_SAVER_WINDOW_LEVEL: isize = 1000;
-    // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | IgnoresCycle (1<<6) | FullScreenAuxiliary (1<<8)
-    const COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8);
-
-    let win_main = win.clone();
-    let _ = win.run_on_main_thread(move || {
-        let Ok(ns_win) = win_main.ns_window() else {
-            return;
-        };
-        if ns_win.is_null() {
-            return;
-        }
-        unsafe {
-            let pool = objc_autoreleasePoolPush();
-            let sel_level = sel_registerName(c"setLevel:".as_ptr());
-            let send_level: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) =
-                std::mem::transmute(objc_msgSend as *const ());
-            send_level(ns_win, sel_level, NS_SCREEN_SAVER_WINDOW_LEVEL);
-
-            let sel_behavior = sel_registerName(c"setCollectionBehavior:".as_ptr());
-            let send_behavior: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) =
-                std::mem::transmute(objc_msgSend as *const ());
-            send_behavior(ns_win, sel_behavior, COLLECTION_BEHAVIOR);
-
-            let sel_shadow = sel_registerName(c"setHasShadow:".as_ptr());
-            let send_shadow: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
-                std::mem::transmute(objc_msgSend as *const ());
-            send_shadow(ns_win, sel_shadow, 0);
-            objc_autoreleasePoolPop(pool);
-        }
-    });
+extern "C" {
+    fn doraemon_capture_configure_window(
+        ns_win_ptr: *mut std::ffi::c_void,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    );
+    fn doraemon_capture_show_window(
+        ns_win_ptr: *mut std::ffi::c_void,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        make_key: bool,
+    );
+    fn doraemon_capture_hide_window(ns_win_ptr: *mut std::ffi::c_void);
+    fn doraemon_capture_start_cursor_monitor(cb: extern "C" fn(f64, f64));
+    fn doraemon_capture_stop_cursor_monitor();
 }
 
-#[cfg(not(target_os = "macos"))]
-fn elevate_mac_capture_window(_win: &tauri::WebviewWindow) {}
+#[cfg(target_os = "macos")]
+static CAPTURE_MONITOR_APP: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static CAPTURE_LAST_CURSOR_LABEL: OnceLock<Mutex<String>> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Serialize)]
+struct CaptureCursorMovePayload {
+    x: f64,
+    y: f64,
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn on_mac_capture_global_cursor(global_x: f64, global_y: f64) {
+    if !CAPTURE_ACTIVE.load(Ordering::SeqCst) || CAPTURE_SUSPENDED.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(app) = CAPTURE_MONITOR_APP
+        .get()
+        .and_then(|m| m.try_lock().ok())
+        .and_then(|g| g.clone())
+    else {
+        return;
+    };
+    let state = app.state::<AppState>();
+    let target = state
+        .capture_snapshots
+        .try_lock()
+        .ok()
+        .and_then(|map| {
+            map.iter().find_map(|(label, snap)| {
+                let inside = snap.display_width > 0.0
+                    && snap.display_height > 0.0
+                    && global_x >= snap.display_x
+                    && global_x < snap.display_x + snap.display_width
+                    && global_y >= snap.display_y
+                    && global_y < snap.display_y + snap.display_height;
+                inside.then(|| {
+                    (
+                        label.clone(),
+                        (global_x - snap.display_x).clamp(0.0, snap.display_width),
+                        (global_y - snap.display_y).clamp(0.0, snap.display_height),
+                    )
+                })
+            })
+        });
+    let Some((label, local_x, local_y)) = target else {
+        return;
+    };
+    let prev_label = CAPTURE_LAST_CURSOR_LABEL
+        .get_or_init(|| Mutex::new(String::new()))
+        .try_lock()
+        .ok()
+        .and_then(|mut guard| {
+            if *guard != label {
+                let prev = std::mem::replace(&mut *guard, label.clone());
+                (!prev.is_empty()).then_some(prev)
+            } else {
+                None
+            }
+        });
+    if let Some(prev) = prev_label {
+        let _ = app.emit_to(&prev, "doraemon://capture-cursor-leave", ());
+    }
+    let _ = app.emit_to(
+        &label,
+        "doraemon://capture-cursor-move",
+        CaptureCursorMovePayload {
+            x: local_x,
+            y: local_y,
+        },
+    );
+}
+
+#[cfg(target_os = "macos")]
+type DisplayBounds = (f64, f64, f64, f64);
+
+#[cfg(target_os = "macos")]
+fn capture_snapshot_bounds(app: &AppHandle, label: &str) -> Option<DisplayBounds> {
+    let state = app.state::<AppState>();
+    let map = state.capture_snapshots.lock().ok()?;
+    let snap = map.get(label)?;
+    (snap.display_width > 0.0 && snap.display_height > 0.0).then_some((
+        snap.display_x,
+        snap.display_y,
+        snap.display_width,
+        snap.display_height,
+    ))
+}
+
+/// Configure a macOS capture overlay `NSWindow` with `NSWindowAnimationBehaviorNone`,
+/// `NSScreenSaverWindowLevel` (1000), full-space collection behavior, and exact display bounds.
+/// Must be called on the macOS main thread.
+#[cfg(target_os = "macos")]
+fn configure_mac_capture_window_on_main(
+    win: &tauri::WebviewWindow,
+    bounds: Option<DisplayBounds>,
+) {
+    let Ok(ns_win) = win.ns_window() else {
+        return;
+    };
+    if ns_win.is_null() {
+        return;
+    }
+    let (x, y, w, h) = bounds.unwrap_or((0.0, 0.0, 0.0, 0.0));
+    unsafe {
+        doraemon_capture_configure_window(ns_win, x, y, w, h);
+    }
+}
+
+/// Reveal a macOS capture overlay `NSWindow` with zero animation. Only the display under the
+/// cursor requests app activation, key-window status, and `WKWebView` firstResponder.
+/// Must be called on the macOS main thread.
+#[cfg(target_os = "macos")]
+fn show_mac_capture_window_on_main(
+    win: &tauri::WebviewWindow,
+    bounds: Option<DisplayBounds>,
+    make_key: bool,
+) {
+    let Ok(ns_win) = win.ns_window() else {
+        return;
+    };
+    if ns_win.is_null() {
+        return;
+    }
+    let (x, y, w, h) = bounds.unwrap_or((0.0, 0.0, 0.0, 0.0));
+    unsafe {
+        doraemon_capture_show_window(ns_win, x, y, w, h, make_key);
+    }
+}
+
+/// Hide a macOS capture overlay `NSWindow` immediately without AppKit orderOut animation.
+/// Must be called on the macOS main thread.
+#[cfg(target_os = "macos")]
+fn hide_mac_capture_window_on_main(win: &tauri::WebviewWindow) {
+    let Ok(ns_win) = win.ns_window() else {
+        return;
+    };
+    if ns_win.is_null() {
+        return;
+    }
+    unsafe {
+        doraemon_capture_hide_window(ns_win);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn start_mac_capture_cursor_monitor_on_main(app: &AppHandle) {
+    if let Ok(mut guard) = CAPTURE_MONITOR_APP
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *guard = Some(app.clone());
+    }
+    unsafe {
+        doraemon_capture_start_cursor_monitor(on_mac_capture_global_cursor);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn stop_mac_capture_cursor_monitor_on_main() {
+    unsafe {
+        doraemon_capture_stop_cursor_monitor();
+    }
+    if let Some(m) = CAPTURE_LAST_CURSOR_LABEL.get() {
+        if let Ok(mut guard) = m.lock() {
+            guard.clear();
+        }
+    }
+}
 
 /// Keep the macOS menu bar popover floating above normal and fullscreen Spaces without switching desktops.
 #[cfg(target_os = "macos")]
@@ -258,6 +531,14 @@ fn configure_mac_menubar_window(_win: &tauri::WebviewWindow) {}
 /// automatic pool destruction after 5 minutes of inactivity.
 pub fn hide_all_capture_windows_internal(app: &AppHandle, restore_focus: bool) {
     CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+    CAPTURE_SUSPENDED.store(false, Ordering::SeqCst);
+    INSPECT_GEN.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut guard) = CAPTURE_REVEALED_LABELS
+        .get_or_init(|| std::sync::Mutex::new((0, HashSet::new())))
+        .lock()
+    {
+        guard.1.clear();
+    }
     let pool_gen = CAPTURE_POOL_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
     #[cfg(target_os = "macos")]
@@ -267,10 +548,11 @@ pub fn hide_all_capture_windows_internal(app: &AppHandle, restore_focus: bool) {
             if CAPTURE_POOL_GEN.load(Ordering::SeqCst) != pool_gen {
                 return;
             }
+            stop_mac_capture_cursor_monitor_on_main();
             let target_pid = CAPTURE_TARGET_PID.swap(0, Ordering::SeqCst);
             for (label, win) in app_main.webview_windows() {
                 if is_capture_label(&label) {
-                    let _ = win.hide();
+                    hide_mac_capture_window_on_main(&win);
                 }
             }
             if restore_focus {
@@ -466,6 +748,32 @@ fn sync_autostart_best_effort(app: &AppHandle, enabled: bool) {
     }
 }
 
+pub fn get_or_create_main_window(app: &AppHandle, visible: bool) -> Result<WebviewWindow, String> {
+    if let Some(win) = app.get_webview_window("main") {
+        return Ok(win);
+    }
+    let theme = app.state::<AppState>().db.load_settings().theme;
+    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Doraemon")
+        .inner_size(1220.0, 780.0)
+        .min_inner_size(900.0, 600.0)
+        .center()
+        .visible(visible)
+        .resizable(true)
+        .disable_drag_drop_handler();
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
+    let win = builder
+        .build()
+        .map_err(|e| format!("创建主窗口失败: {e}"))?;
+    crate::apply_main_window_theme(&win, &theme);
+    Ok(win)
+}
+
 pub fn show_main_window_internal(app: &AppHandle, tool_id: Option<String>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -474,11 +782,12 @@ pub fn show_main_window_internal(app: &AppHandle, tool_id: Option<String>) -> Re
         PALETTE_TARGET_PID.store(0, Ordering::SeqCst);
         set_main_capture_focus_suppressed(app, false);
     }
-    let win = app
-        .get_webview_window("main")
-        .ok_or_else(|| "主窗口不存在".to_string())?;
+    let win = get_or_create_main_window(app, true)?;
     let _ = win.unminimize();
     win.show().map_err(|e| format!("显示主窗口失败: {e}"))?;
+    app.state::<AppState>()
+        .main_window_visible
+        .store(true, Ordering::Relaxed);
     let cfg = app.state::<AppState>().db.load_settings().menubar;
     crate::tray::sync_macos_activation_policy(app, &cfg);
     win.set_focus()
@@ -502,7 +811,9 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
             #[cfg(target_os = "macos")]
             LAST_PALETTE_HIDE_MS.store(now_ms, Ordering::SeqCst);
             win.hide().map_err(|e| format!("隐藏命令面板失败: {e}"))?;
+            schedule_auxiliary_window_idle_destroy(app, "palette", PALETTE_IDLE_TIMEOUT_SECS);
         } else {
+            cancel_auxiliary_window_idle_destroy("palette");
             #[cfg(target_os = "macos")]
             record_external_frontmost_pid(&PALETTE_TARGET_PID);
             LAST_PALETTE_SHOW_MS.store(now_ms, Ordering::SeqCst);
@@ -514,6 +825,7 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
+    cancel_auxiliary_window_idle_destroy("palette");
     #[cfg(target_os = "macos")]
     record_external_frontmost_pid(&PALETTE_TARGET_PID);
     LAST_PALETTE_SHOW_MS.store(now_ms, Ordering::SeqCst);
@@ -536,6 +848,7 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
     .map_err(|e| format!("创建命令面板窗口失败: {e}"))?;
 
     let win_for_blur = win.clone();
+    let app_for_blur = app.clone();
     win.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
             // Debounce transient macOS blur events fired immediately after creating/showing a frameless window.
@@ -544,6 +857,11 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
                 #[cfg(target_os = "macos")]
                 LAST_PALETTE_HIDE_MS.store(now, Ordering::SeqCst);
                 let _ = win_for_blur.hide();
+                schedule_auxiliary_window_idle_destroy(
+                    &app_for_blur,
+                    "palette",
+                    PALETTE_IDLE_TIMEOUT_SECS,
+                );
             }
         }
     });
@@ -681,6 +999,8 @@ pub fn hide_clipboard_window_internal(app: &AppHandle, restore_focus: bool) {
             let _ = win.hide();
         }
     }
+    let _ = app.emit_to("clipboard", "doraemon://clipboard-window-hidden", ());
+    schedule_auxiliary_window_idle_destroy(app, "clipboard", CLIPBOARD_IDLE_TIMEOUT_SECS);
     if restore_focus {
         let pid = CLIPBOARD_TARGET_PID.load(Ordering::SeqCst);
         if pid > 0 && pid as u32 != std::process::id() {
@@ -726,6 +1046,7 @@ fn show_clipboard_window_with_options(app: &AppHandle, preserve_target: bool) ->
         has_target_app: CLIPBOARD_TARGET_PID.load(Ordering::SeqCst) > 0,
     };
 
+    cancel_auxiliary_window_idle_destroy("clipboard");
     CLIPBOARD_EXPANDED.store(false, Ordering::SeqCst);
     LAST_CLIPBOARD_SHOW_MS.store(now_ms, Ordering::SeqCst);
     suppress_clipboard_blur(320);
@@ -877,6 +1198,8 @@ pub fn hide_menubar_window_internal(app: &AppHandle) {
             let _ = win.hide();
         }
     }
+    let _ = app.emit_to("menubar", "doraemon://menubar-closed", ());
+    schedule_auxiliary_window_idle_destroy(app, "menubar", MENUBAR_IDLE_TIMEOUT_SECS);
 }
 
 pub fn toggle_menubar_window_internal(
@@ -889,12 +1212,15 @@ pub fn toggle_menubar_window_internal(
         if win.is_visible().unwrap_or(false) {
             LAST_MENUBAR_HIDE_MS.store(now_ms, Ordering::SeqCst);
             win.hide().map_err(|e| format!("隐藏菜单栏面板失败: {e}"))?;
+            let _ = app.emit_to("menubar", "doraemon://menubar-closed", ());
+            schedule_auxiliary_window_idle_destroy(app, "menubar", MENUBAR_IDLE_TIMEOUT_SECS);
             return Ok(());
         }
         // Prevent reopen flicker when macOS blurs & hides the popover right before delivering the tray click.
         if now_ms - LAST_MENUBAR_HIDE_MS.load(Ordering::SeqCst) < MENUBAR_REOPEN_GUARD_MS {
             return Ok(());
         }
+        cancel_auxiliary_window_idle_destroy("menubar");
         #[cfg(target_os = "macos")]
         record_external_frontmost_pid(&MENUBAR_TARGET_PID);
         LAST_MENUBAR_SHOW_MS.store(now_ms, Ordering::SeqCst);
@@ -907,6 +1233,7 @@ pub fn toggle_menubar_window_internal(
         return Ok(());
     }
 
+    cancel_auxiliary_window_idle_destroy("menubar");
     #[cfg(target_os = "macos")]
     record_external_frontmost_pid(&MENUBAR_TARGET_PID);
     LAST_MENUBAR_SHOW_MS.store(now_ms, Ordering::SeqCst);
@@ -933,12 +1260,19 @@ pub fn toggle_menubar_window_internal(
     position_menubar_window(app, &win, anchor);
 
     let win_for_blur = win.clone();
+    let app_for_blur = app.clone();
     win.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
             let now = chrono::Utc::now().timestamp_millis();
             if now - LAST_MENUBAR_SHOW_MS.load(Ordering::SeqCst) > MENUBAR_BLUR_DEBOUNCE_MS {
                 LAST_MENUBAR_HIDE_MS.store(now, Ordering::SeqCst);
                 let _ = win_for_blur.hide();
+                let _ = app_for_blur.emit_to("menubar", "doraemon://menubar-closed", ());
+                schedule_auxiliary_window_idle_destroy(
+                    &app_for_blur,
+                    "menubar",
+                    MENUBAR_IDLE_TIMEOUT_SECS,
+                );
             }
         }
     });
@@ -1007,6 +1341,11 @@ pub fn compute_preset_frame(
 }
 
 #[cfg(target_os = "macos")]
+extern "C" {
+    fn doraemon_sel_apply_window_preset(preset: *const std::ffi::c_char) -> bool;
+}
+
+#[cfg(target_os = "macos")]
 pub fn apply_window_preset_internal(preset: &str) -> Result<String, String> {
     // Validate preset immediately before touching Accessibility / osascript.
     let _ = compute_preset_frame(preset, 0, 0, 1920, 1080)?;
@@ -1016,6 +1355,13 @@ pub fn apply_window_preset_internal(preset: &str) -> Result<String, String> {
             "需要 macOS「辅助功能」权限才能移动和调整窗口，请在「系统设置 → 隐私与安全性 → 辅助功能」中授权 Doraemon"
                 .to_string(),
         );
+    }
+
+    // Fast path (<10ms): native AXUIElement + NSScreen FFI avoids spawning two JXA osascript processes.
+    if let Ok(c_preset) = std::ffi::CString::new(preset) {
+        if unsafe { doraemon_sel_apply_window_preset(c_preset.as_ptr()) } {
+            return Ok(format!("已将前台窗口调整为 {preset}"));
+        }
     }
 
     let query_script = r#"
@@ -1213,10 +1559,19 @@ pub fn get_settings(state: State<'_, AppState>) -> AppSettings {
 }
 
 fn apply_post_settings_save(app: &AppHandle, prev: &AppSettings, next: &AppSettings) {
-    crate::commands::clipboard::update_cached_poll_ms(next.clipboard_poll_ms);
-    let warnings = crate::shortcuts::apply_shortcuts(app, &next.shortcuts);
-    sync_autostart_best_effort(app, next.launch_at_login);
-    crate::tray::apply_menubar_config(app, &next.menubar);
+    if prev.clipboard_poll_ms != next.clipboard_poll_ms {
+        crate::commands::clipboard::update_cached_poll_ms(next.clipboard_poll_ms);
+    }
+    if prev.shortcuts != next.shortcuts {
+        let warnings = crate::shortcuts::apply_shortcuts(app, &next.shortcuts);
+        let _ = app.emit("doraemon://shortcut-warnings", &warnings);
+    }
+    if prev.launch_at_login != next.launch_at_login {
+        sync_autostart_best_effort(app, next.launch_at_login);
+    }
+    if serde_json::to_string(&prev.menubar).ok() != serde_json::to_string(&next.menubar).ok() {
+        crate::tray::apply_menubar_config(app, &next.menubar);
+    }
     if prev.theme != next.theme {
         if let Some(win) = app.get_webview_window("main") {
             crate::apply_main_window_theme(&win, &next.theme);
@@ -1227,94 +1582,106 @@ fn apply_post_settings_save(app: &AppHandle, prev: &AppSettings, next: &AppSetti
     }
     if prev.ai.selection_enabled != next.ai.selection_enabled {
         crate::commands::ai::sync_selection_monitor(app, next.ai.selection_enabled);
+        if !next.ai.selection_enabled {
+            destroy_auxiliary_window_now(app, "ai-popup");
+        }
     }
     let _ = app.emit("doraemon://settings-changed", next);
-    let _ = app.emit("doraemon://shortcut-warnings", &warnings);
 }
 
 #[tauri::command]
-pub fn save_settings(
+pub async fn save_settings(
     window: WebviewWindow,
     app: AppHandle,
-    state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let mut prev = state.db.load_settings();
-    crate::db::migrate_legacy_translator_api_key(&state.db, &mut prev);
+    let label = window.label().to_string();
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut prev = state.db.load_settings();
+        crate::db::migrate_legacy_translator_api_key(&state.db, &mut prev);
 
-    // Restrict auxiliary windows to only the single toggle they own, preventing both
-    // stale cross-window settings clobbering (e.g. losing translator/AI config) and origin bypass.
-    let effective_input = match window.label() {
-        "main" => settings,
-        "palette" => {
-            let mut merged = prev.clone();
-            merged.theme = settings.theme;
-            merged
-        }
-        "menubar" => {
-            let mut merged = prev.clone();
-            merged.ai.selection_enabled = settings.ai.selection_enabled;
-            merged
-        }
-        _ => return Err("仅允许在主窗口中修改应用配置".to_string()),
-    };
-
-    let mut cleaned = sanitize_settings(effective_input);
-    // Keep immutable/auto-generated device identity if omitted by frontend.
-    if cleaned.sync.device_id.trim().is_empty() {
-        cleaned.sync.device_id = if prev.sync.device_id.trim().is_empty() {
-            uuid::Uuid::new_v4().to_string()
-        } else {
-            prev.sync.device_id.clone()
+        // Restrict auxiliary windows to only the single toggle they own, preventing both
+        // stale cross-window settings clobbering (e.g. losing translator/AI config) and origin bypass.
+        let effective_input = match label.as_str() {
+            "main" => settings,
+            "palette" => {
+                let mut merged = prev.clone();
+                merged.theme = settings.theme;
+                merged
+            }
+            "menubar" => {
+                let mut merged = prev.clone();
+                merged.ai.selection_enabled = settings.ai.selection_enabled;
+                merged
+            }
+            _ => return Err("仅允许在主窗口中修改应用配置".to_string()),
         };
-    }
-    if cleaned.sync.device_name.trim().is_empty() {
-        cleaned.sync.device_name = crate::db::default_device_name();
-    }
-    state.db.save_settings(&cleaned)?;
-    apply_post_settings_save(&app, &prev, &cleaned);
-    Ok(cleaned)
+
+        let mut cleaned = sanitize_settings(effective_input);
+        // Keep immutable/auto-generated device identity if omitted by frontend.
+        if cleaned.sync.device_id.trim().is_empty() {
+            cleaned.sync.device_id = if prev.sync.device_id.trim().is_empty() {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                prev.sync.device_id.clone()
+            };
+        }
+        if cleaned.sync.device_name.trim().is_empty() {
+            cleaned.sync.device_name = crate::db::default_device_name();
+        }
+        state.db.save_settings(&cleaned)?;
+        apply_post_settings_save(&app, &prev, &cleaned);
+        Ok(cleaned)
+    })
+    .await
+    .map_err(|e| format!("保存设置任务异常: {e}"))?
 }
 
 #[tauri::command]
-pub fn get_platform_info(state: State<'_, AppState>) -> PlatformInfo {
-    #[cfg(target_os = "macos")]
-    let permissions = PermissionStatus {
-        screen_recording: if probe_macos_screen_recording() {
-            "granted".to_string()
-        } else {
-            "denied".to_string()
-        },
-        accessibility: if probe_macos_accessibility() {
-            "granted".to_string()
-        } else {
-            "denied".to_string()
-        },
-        input_monitoring: if probe_macos_input_monitoring() {
-            "granted".to_string()
-        } else {
-            "denied".to_string()
-        },
-    };
+pub async fn get_platform_info(state: State<'_, AppState>) -> Result<PlatformInfo, String> {
+    let data_dir = state.db.data_dir.to_string_lossy().to_string();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        let permissions = PermissionStatus {
+            screen_recording: if probe_macos_screen_recording() {
+                "granted".to_string()
+            } else {
+                "denied".to_string()
+            },
+            accessibility: if probe_macos_accessibility() {
+                "granted".to_string()
+            } else {
+                "denied".to_string()
+            },
+            input_monitoring: if probe_macos_input_monitoring() {
+                "granted".to_string()
+            } else {
+                "denied".to_string()
+            },
+        };
 
-    #[cfg(not(target_os = "macos"))]
-    let permissions = PermissionStatus {
-        screen_recording: "not_required".to_string(),
-        accessibility: "not_required".to_string(),
-        input_monitoring: "not_required".to_string(),
-    };
+        #[cfg(not(target_os = "macos"))]
+        let permissions = PermissionStatus {
+            screen_recording: "not_required".to_string(),
+            accessibility: "not_required".to_string(),
+            input_monitoring: "not_required".to_string(),
+        };
 
-    let has_swift = crate::commands::ocr::has_real_swift_toolchain();
+        let has_swift = crate::commands::ocr::has_real_swift_toolchain();
 
-    PlatformInfo {
-        os: std::env::consts::OS.to_string(),
-        arch: std::env::consts::ARCH.to_string(),
-        permissions,
-        has_ffmpeg: command_exists("ffmpeg"),
-        has_tesseract: command_exists("tesseract"),
-        has_swift,
-        data_dir: state.db.data_dir.to_string_lossy().to_string(),
-    }
+        PlatformInfo {
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            permissions,
+            has_ffmpeg: command_exists("ffmpeg"),
+            has_tesseract: command_exists("tesseract"),
+            has_swift,
+            data_dir,
+        }
+    })
+    .await
+    .map_err(|e| format!("读取平台信息失败: {e}"))
 }
 
 #[tauri::command]
@@ -1335,14 +1702,10 @@ pub fn open_permission_settings(kind: String) -> Result<(), String> {
             "notifications" => "x-apple.systempreferences:com.apple.preference.notifications",
             other => return Err(format!("不支持的权限设置类型: {other}")),
         };
-        let out = Command::new("/usr/bin/open")
+        Command::new("/usr/bin/open")
             .arg(url)
-            .output()
+            .spawn()
             .map_err(|e| format!("打开系统设置失败: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!("无法跳转到系统设置: {stderr}"));
-        }
         Ok(())
     }
 
@@ -1367,12 +1730,16 @@ pub fn show_main_window(app: AppHandle, tool_id: Option<String>) -> Result<(), S
 
 #[tauri::command]
 pub async fn toggle_palette_window(app: AppHandle) -> Result<(), String> {
-    toggle_palette_window_internal(&app)
+    tokio::task::spawn_blocking(move || toggle_palette_window_internal(&app))
+        .await
+        .map_err(|e| format!("切换命令面板任务失败: {e}"))?
 }
 
 #[tauri::command]
 pub async fn toggle_clipboard_window(app: AppHandle) -> Result<(), String> {
-    toggle_clipboard_window_internal(&app)
+    tokio::task::spawn_blocking(move || toggle_clipboard_window_internal(&app))
+        .await
+        .map_err(|e| format!("切换剪贴板浮窗任务失败: {e}"))?
 }
 
 #[tauri::command]
@@ -1414,7 +1781,9 @@ pub fn set_clipboard_paste_stack_active(active: bool) -> bool {
 
 #[tauri::command]
 pub async fn toggle_menubar_window(app: AppHandle) -> Result<(), String> {
-    toggle_menubar_window_internal(&app, None)
+    tokio::task::spawn_blocking(move || toggle_menubar_window_internal(&app, None))
+        .await
+        .map_err(|e| format!("切换菜单栏面板任务失败: {e}"))?
 }
 
 #[tauri::command]
@@ -1505,28 +1874,31 @@ pub fn open_permissions_page(app: AppHandle, kind: Option<String>) -> Result<(),
 }
 
 #[tauri::command]
-pub fn get_menubar_status(app: AppHandle, state: State<'_, AppState>) -> MenubarStatusSnapshot {
-    let keep_awake = crate::commands::daily::get_keep_awake_status(state.clone());
-    let recorder = crate::commands::media::get_recorder_status(app.clone(), state.clone());
-    let pomodoro_title = state
-        .tray_status
-        .lock()
-        .ok()
-        .and_then(|s| s.pomodoro.clone());
-    let sync = crate::sync::build_overview_status(&state);
-    MenubarStatusSnapshot {
-        keep_awake,
-        recorder,
-        pomodoro_title,
-        sync,
-    }
+pub async fn get_menubar_status(app: AppHandle) -> Result<MenubarStatusSnapshot, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let keep_awake = crate::commands::daily::get_keep_awake_status_sync(&state);
+        let recorder = crate::commands::media::get_recorder_status_sync(&app, &state);
+        let pomodoro_title = state
+            .tray_status
+            .lock()
+            .ok()
+            .and_then(|s| s.pomodoro.clone());
+        let sync = crate::sync::build_overview_status(&state);
+        MenubarStatusSnapshot {
+            keep_awake,
+            recorder,
+            pomodoro_title,
+            sync,
+        }
+    })
+    .await
+    .map_err(|e| format!("读取菜单栏状态失败: {e}"))
 }
 
-#[tauri::command]
-pub async fn open_capture_window(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    mode: String,
+pub async fn open_capture_window_internal(
+    app: &AppHandle,
+    mode: &str,
 ) -> Result<CaptureSnapshot, String> {
     let valid_mode = match mode.trim() {
         "screenshot" => "screenshot",
@@ -1536,7 +1908,31 @@ pub async fn open_capture_window(
         other => return Err(format!("不支持的遮罩采集模式: {other}")),
     };
 
+    if CAPTURE_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("正在截图中，请稍候".to_string());
+    }
+    struct InFlightGuard;
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            CAPTURE_IN_FLIGHT.store(false, Ordering::SeqCst);
+        }
+    }
+    let _in_flight = InFlightGuard;
+
+    let state = app.state::<AppState>();
     let gen = CAPTURE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    CAPTURE_SUSPENDED.store(false, Ordering::SeqCst);
+    INSPECT_GEN.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut guard) = CAPTURE_REVEALED_LABELS
+        .get_or_init(|| std::sync::Mutex::new((0, HashSet::new())))
+        .lock()
+    {
+        guard.0 = gen;
+        guard.1.clear();
+    }
     // Cancel any pending 5-minute idle pool destruction.
     CAPTURE_POOL_GEN.fetch_add(1, Ordering::SeqCst);
 
@@ -1591,9 +1987,29 @@ pub async fn open_capture_window(
         );
         CAPTURE_TARGET_PID.store(target_pid, Ordering::SeqCst);
         // Prevent AppKit from auto-promoting `main` when transient popovers or capture overlays hide.
-        set_main_capture_focus_suppressed(&app, target_pid > 0 || !main_was_focused);
+        set_main_capture_focus_suppressed(app, target_pid > 0 || !main_was_focused);
     }
 
+    #[cfg(target_os = "macos")]
+    if !capture_windows.is_empty() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let app_main = app.clone();
+        if app
+            .run_on_main_thread(move || {
+                stop_mac_capture_cursor_monitor_on_main();
+                for (label, win) in app_main.webview_windows() {
+                    if is_capture_label(&label) {
+                        hide_mac_capture_window_on_main(&win);
+                    }
+                }
+                let _ = tx.send(());
+            })
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
     for (_, win) in capture_windows {
         let _ = win.hide();
     }
@@ -1616,13 +2032,13 @@ pub async fn open_capture_window(
     }
 
     if ai_popup_was_visible {
-        crate::commands::ai::hide_ai_popup_internal(&app, false);
+        crate::commands::ai::hide_ai_popup_internal(app, false);
     }
     crate::commands::ai::cancel_pending_mouse_selection();
 
     // Wait briefly only when dismissing stale overlays/popovers so macOS compositor settles.
     if capture_was_visible || palette_was_visible || menubar_was_visible || ai_popup_was_visible {
-        tokio::time::sleep(Duration::from_millis(180)).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
     let data_dir = state.db.data_dir.clone();
@@ -1638,13 +2054,13 @@ pub async fn open_capture_window(
         Ok(list) if !list.is_empty() => list,
         Ok(_) => {
             if CAPTURE_GEN.load(Ordering::SeqCst) == gen {
-                hide_all_capture_windows_internal(&app, true);
+                hide_all_capture_windows_internal(app, true);
             }
             return Err("未采集到有效的显示器截图".to_string());
         }
         Err(e) => {
             if CAPTURE_GEN.load(Ordering::SeqCst) == gen {
-                hide_all_capture_windows_internal(&app, true);
+                hide_all_capture_windows_internal(app, true);
             }
             return Err(e);
         }
@@ -1666,6 +2082,39 @@ pub async fn open_capture_window(
         snap.display_height = size.height as f64 / scale;
         snap.scale_factor = scale;
     }
+
+    let cursor_dip = current_cursor_global_dip();
+    let mut focus_label: Option<String> = None;
+    for (idx, snap) in snapshots.iter_mut().enumerate() {
+        let label = snap
+            .display_label
+            .clone()
+            .unwrap_or_else(|| format!("capture-{idx}"));
+        if let Some((cx, cy)) = cursor_dip {
+            let inside = snap.display_width > 0.0
+                && snap.display_height > 0.0
+                && cx >= snap.display_x
+                && cx < snap.display_x + snap.display_width
+                && cy >= snap.display_y
+                && cy < snap.display_y + snap.display_height;
+            if inside {
+                snap.initial_cursor_x = Some((cx - snap.display_x).clamp(0.0, snap.display_width));
+                snap.initial_cursor_y = Some((cy - snap.display_y).clamp(0.0, snap.display_height));
+                if focus_label.is_none() {
+                    focus_label = Some(label);
+                }
+            } else {
+                snap.initial_cursor_x = None;
+                snap.initial_cursor_y = None;
+            }
+        }
+    }
+    let focus_label = focus_label.unwrap_or_else(|| {
+        snapshots[0]
+            .display_label
+            .clone()
+            .unwrap_or_else(|| "capture-0".to_string())
+    });
 
     let mut active_labels = HashSet::with_capacity(snapshots.len());
     {
@@ -1690,35 +2139,18 @@ pub async fn open_capture_window(
         .into_keys()
         .filter(|label| is_capture_label(label) && !active_labels.contains(label))
         .collect();
-    destroy_capture_windows(&app, &stale_labels);
-
-    let cursor_dip = current_cursor_global_dip();
-    let focus_label = cursor_dip
-        .and_then(|(cx, cy)| {
-            snapshots.iter().enumerate().find_map(|(idx, s)| {
-                let inside = s.display_width > 0.0
-                    && s.display_height > 0.0
-                    && cx >= s.display_x
-                    && cx < s.display_x + s.display_width
-                    && cy >= s.display_y
-                    && cy < s.display_y + s.display_height;
-                inside.then(|| {
-                    s.display_label
-                        .clone()
-                        .unwrap_or_else(|| format!("capture-{idx}"))
-                })
-            })
-        })
-        .unwrap_or_else(|| {
-            snapshots[0]
-                .display_label
-                .clone()
-                .unwrap_or_else(|| "capture-0".to_string())
-        });
+    destroy_capture_windows(app, &stale_labels);
 
     CAPTURE_ACTIVE.store(true, Ordering::SeqCst);
     if let Ok(mut guard) = CAPTURE_FOCUS_LABEL
         .get_or_init(|| std::sync::Mutex::new(String::new()))
+        .lock()
+    {
+        *guard = focus_label.clone();
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(mut guard) = CAPTURE_LAST_CURSOR_LABEL
+        .get_or_init(|| Mutex::new(String::new()))
         .lock()
     {
         *guard = focus_label.clone();
@@ -1733,6 +2165,27 @@ pub async fn open_capture_window(
         pending_labels.push(label.clone());
 
         if let Some(win) = app.get_webview_window(&label) {
+            #[cfg(target_os = "macos")]
+            {
+                let bounds = (snap.display_width > 0.0 && snap.display_height > 0.0).then_some((
+                    snap.display_x,
+                    snap.display_y,
+                    snap.display_width,
+                    snap.display_height,
+                ));
+                let win_main = win.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                if app
+                    .run_on_main_thread(move || {
+                        configure_mac_capture_window_on_main(&win_main, bounds);
+                        let _ = tx.send(());
+                    })
+                    .is_ok()
+                {
+                    let _ = rx.await;
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             if snap.display_width > 0.0 && snap.display_height > 0.0 {
                 let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(
                     snap.display_x,
@@ -1751,7 +2204,7 @@ pub async fn open_capture_window(
         let url = WebviewUrl::App(
             format!("index.html?window=capture&mode={valid_mode}&label={label}").into(),
         );
-        let mut builder = WebviewWindowBuilder::new(&app, &label, url)
+        let mut builder = WebviewWindowBuilder::new(app, &label, url)
             .title("Doraemon Capture")
             .decorations(false)
             .transparent(true)
@@ -1761,7 +2214,11 @@ pub async fn open_capture_window(
             .always_on_top(true)
             .skip_taskbar(true)
             .resizable(false)
+            .minimizable(false)
+            .maximizable(false)
+            .closable(false)
             .shadow(false)
+            .accept_first_mouse(true)
             .visible(false)
             .focused(false);
 
@@ -1776,81 +2233,237 @@ pub async fn open_capture_window(
         let win = match builder.build() {
             Ok(w) => w,
             Err(e) => {
-                hide_all_capture_windows_internal(&app, true);
+                hide_all_capture_windows_internal(app, true);
                 return Err(format!("创建全屏选区窗口 ({label}) 失败: {e}"));
             }
         };
 
-        let _ = win.set_visible_on_all_workspaces(true);
-        let _ = app.emit_to(&label, "doraemon://capture-ready", snap);
+        #[cfg(target_os = "macos")]
+        {
+            let bounds = (snap.display_width > 0.0 && snap.display_height > 0.0).then_some((
+                snap.display_x,
+                snap.display_y,
+                snap.display_width,
+                snap.display_height,
+            ));
+            let win_main = win.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            if app
+                .run_on_main_thread(move || {
+                    configure_mac_capture_window_on_main(&win_main, bounds);
+                    let _ = tx.send(());
+                })
+                .is_ok()
+            {
+                let _ = rx.await;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = win.set_visible_on_all_workspaces(true);
+        }
+        // Freshly built webviews fetch their snapshot via `get_capture_snapshot` on mount;
+        // skipping a premature `emit_to` avoids duplicate snapshot races and main-thread JS eval.
     }
 
-    // Safety fallback: ensure capture overlay is never stuck hidden if WebKit delays rAF.
+    // Safety fallback: ensure capture overlay is never stuck hidden if WebKit delays rAF/timers.
+    // Tracks already-revealed labels so a normal reveal is never interrupted or re-focused at 1.2s.
     let app_fallback = app.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(1200)).await;
-        if CAPTURE_GEN.load(Ordering::SeqCst) != gen || !CAPTURE_ACTIVE.load(Ordering::SeqCst) {
+        if CAPTURE_GEN.load(Ordering::SeqCst) != gen
+            || !CAPTURE_ACTIVE.load(Ordering::SeqCst)
+            || CAPTURE_SUSPENDED.load(Ordering::SeqCst)
+        {
             return;
         }
         for label in pending_labels {
-            reveal_capture_window_internal(&app_fallback, &label);
+            if reveal_capture_window_internal(&app_fallback, &label, Some(gen)) {
+                let _ = app_fallback.emit_to(&label, "doraemon://capture-force-reveal", ());
+            }
         }
     });
 
     Ok(snapshots[0].clone())
 }
 
-fn reveal_capture_window_internal(app: &AppHandle, label: &str) {
-    if !is_capture_label(label) || !CAPTURE_ACTIVE.load(Ordering::SeqCst) {
-        return;
+#[tauri::command]
+pub async fn open_capture_window(
+    app: AppHandle,
+    mode: String,
+) -> Result<CaptureSnapshot, String> {
+    open_capture_window_internal(&app, &mode).await
+}
+
+/// Returns `true` if the window was newly revealed, `false` if skipped or already revealed.
+fn reveal_capture_window_internal(app: &AppHandle, label: &str, expected_gen: Option<u64>) -> bool {
+    if !is_capture_label(label)
+        || !CAPTURE_ACTIVE.load(Ordering::SeqCst)
+        || CAPTURE_SUSPENDED.load(Ordering::SeqCst)
+    {
+        return false;
     }
-    let Some(win) = app.get_webview_window(label) else {
-        return;
-    };
+    let current_gen = CAPTURE_GEN.load(Ordering::SeqCst);
+    if let Some(exp) = expected_gen {
+        if current_gen != exp {
+            return false;
+        }
+    }
+    {
+        let Ok(mut guard) = CAPTURE_REVEALED_LABELS
+            .get_or_init(|| std::sync::Mutex::new((0, HashSet::new())))
+            .lock()
+        else {
+            return false;
+        };
+        if guard.0 != current_gen {
+            guard.0 = current_gen;
+            guard.1.clear();
+        }
+        if !guard.1.insert(label.to_string()) {
+            return false;
+        }
+    }
+    if app.get_webview_window(label).is_none() {
+        return false;
+    }
     let should_focus = CAPTURE_FOCUS_LABEL
         .get()
         .and_then(|m| m.lock().ok().map(|g| g.as_str() == label))
         .unwrap_or(false);
-    let _ = win.show();
-    let _ = win.set_visible_on_all_workspaces(true);
-    elevate_mac_capture_window(&win);
-    if should_focus {
-        let _ = win.set_focus();
+    #[cfg(target_os = "macos")]
+    let bounds = capture_snapshot_bounds(app, label);
+    let app_main = app.clone();
+    let label_owned = label.to_string();
+    let _ = app.run_on_main_thread(move || {
+        if !CAPTURE_ACTIVE.load(Ordering::SeqCst)
+            || CAPTURE_SUSPENDED.load(Ordering::SeqCst)
+            || CAPTURE_GEN.load(Ordering::SeqCst) != current_gen
+        {
+            return;
+        }
+        let Some(win) = app_main.get_webview_window(&label_owned) else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            show_mac_capture_window_on_main(&win, bounds, should_focus);
+            start_mac_capture_cursor_monitor_on_main(&app_main);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = win.set_visible_on_all_workspaces(true);
+            let _ = win.show();
+            if should_focus {
+                let _ = win.set_focus();
+            }
+        }
+    });
+    true
+}
+
+#[tauri::command]
+pub async fn reveal_capture_window(app: AppHandle, label: String) {
+    let _ = reveal_capture_window_internal(&app, label.trim(), None);
+}
+
+/// Temporarily hide or restore active capture overlays (e.g. while a native Save dialog is open)
+/// without clearing snapshots, annotations, or external app target PID.
+#[tauri::command]
+pub async fn set_capture_windows_suspended(app: AppHandle, suspended: bool) -> Result<(), String> {
+    if !CAPTURE_ACTIVE.load(Ordering::SeqCst) {
+        CAPTURE_SUSPENDED.store(false, Ordering::SeqCst);
+        return Ok(());
     }
+    CAPTURE_SUSPENDED.store(suspended, Ordering::SeqCst);
+    let focus_label = CAPTURE_FOCUS_LABEL
+        .get()
+        .and_then(|m| m.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let app_main = app.clone();
+    app.run_on_main_thread(move || {
+        if suspended {
+            #[cfg(target_os = "macos")]
+            stop_mac_capture_cursor_monitor_on_main();
+            for (label, win) in app_main.webview_windows() {
+                if is_capture_label(&label) {
+                    #[cfg(target_os = "macos")]
+                    hide_mac_capture_window_on_main(&win);
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = win.hide();
+                }
+            }
+        } else if CAPTURE_ACTIVE.load(Ordering::SeqCst) && !CAPTURE_SUSPENDED.load(Ordering::SeqCst)
+        {
+            #[cfg(target_os = "macos")]
+            {
+                let mut focused_win: Option<(WebviewWindow, Option<DisplayBounds>)> = None;
+                for (label, win) in app_main.webview_windows() {
+                    if !is_capture_label(&label) {
+                        continue;
+                    }
+                    let bounds = capture_snapshot_bounds(&app_main, &label);
+                    if label == focus_label {
+                        focused_win = Some((win, bounds));
+                    } else {
+                        show_mac_capture_window_on_main(&win, bounds, false);
+                    }
+                }
+                if let Some((win, bounds)) = focused_win {
+                    show_mac_capture_window_on_main(&win, bounds, true);
+                }
+                start_mac_capture_cursor_monitor_on_main(&app_main);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                for (label, win) in app_main.webview_windows() {
+                    if is_capture_label(&label) {
+                        let _ = win.set_visible_on_all_workspaces(true);
+                        let _ = win.show();
+                    }
+                }
+                if !focus_label.is_empty() {
+                    if let Some(win) = app_main.get_webview_window(&focus_label) {
+                        let _ = win.set_focus();
+                    }
+                }
+            }
+        }
+        let _ = tx.send(());
+    })
+    .map_err(|e| format!("切换截图遮罩状态失败: {e}"))?;
+    let _ = rx.await;
+    Ok(())
 }
 
 #[tauri::command]
-pub fn reveal_capture_window(app: AppHandle, label: String) {
-    reveal_capture_window_internal(&app, label.trim());
+pub async fn get_last_capture(state: State<'_, AppState>) -> Result<Option<CaptureSnapshot>, String> {
+    Ok(state.last_capture.lock().ok().and_then(|g| g.clone()))
 }
 
 #[tauri::command]
-pub fn get_last_capture(state: State<'_, AppState>) -> Option<CaptureSnapshot> {
-    state.last_capture.lock().ok().and_then(|g| g.clone())
-}
-
-#[tauri::command]
-pub fn get_capture_snapshot(
+pub async fn get_capture_snapshot(
     state: State<'_, AppState>,
     label: Option<String>,
-) -> Option<CaptureSnapshot> {
+) -> Result<Option<CaptureSnapshot>, String> {
     if let Some(key) = label
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return state
+        return Ok(state
             .capture_snapshots
             .lock()
             .ok()
-            .and_then(|map| map.get(key).cloned());
+            .and_then(|map| map.get(key).cloned()));
     }
-    state
+    Ok(state
         .capture_snapshots
         .lock()
         .ok()
         .and_then(|map| map.get("capture-0").cloned())
-        .or_else(|| state.last_capture.lock().ok().and_then(|g| g.clone()))
+        .or_else(|| state.last_capture.lock().ok().and_then(|g| g.clone())))
 }
 
 #[tauri::command]
@@ -1872,8 +2485,16 @@ pub async fn inspect_capture_element(
     display_width: f64,
     display_height: f64,
 ) -> Vec<CaptureRect> {
+    let my_gen = INSPECT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let sem = INSPECT_SEM.get_or_init(|| tokio::sync::Semaphore::new(1));
+    let Ok(_permit) = sem.acquire().await else {
+        return Vec::new();
+    };
+    if INSPECT_GEN.load(Ordering::Acquire) != my_gen {
+        return Vec::new();
+    }
     tokio::task::spawn_blocking(move || {
-        inspect_ui_element_chain(
+        inspect_ui_element_chain_cancellable(
             pid,
             global_x,
             global_y,
@@ -1881,6 +2502,8 @@ pub async fn inspect_capture_element(
             display_y,
             display_width,
             display_height,
+            &INSPECT_GEN,
+            my_gen,
         )
     })
     .await
@@ -2024,126 +2647,128 @@ pub async fn save_text_file(path: String, content: String) -> Result<String, Str
 }
 
 #[tauri::command]
-pub fn export_app_data(
-    window: WebviewWindow,
-    state: State<'_, AppState>,
-) -> Result<String, String> {
+pub async fn export_app_data(window: WebviewWindow, app: AppHandle) -> Result<String, String> {
     ensure_main_window(&window)?;
-    let mut settings = state.db.load_settings();
-    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
-    let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut settings = state.db.load_settings();
+        crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
+        let conn = state.db.read_conn()?;
 
-    let snippets = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, title, keyword, category, content, use_count, created_at, updated_at
-                 FROM snippets ORDER BY updated_at DESC",
-            )
-            .map_err(|e| e.to_string())?;
-        let items = stmt
-            .query_map([], |r| {
-                let use_count: i64 = r.get(5)?;
-                Ok(SnippetItem {
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    keyword: r.get(2)?,
-                    category: r.get(3)?,
-                    content: r.get(4)?,
-                    use_count: use_count.max(0) as u64,
-                    created_at: r.get(6)?,
-                    updated_at: r.get(7)?,
+        let snippets = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, keyword, category, content, use_count, created_at, updated_at
+                     FROM snippets ORDER BY updated_at DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let items = stmt
+                .query_map([], |r| {
+                    let use_count: i64 = r.get(5)?;
+                    Ok(SnippetItem {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        keyword: r.get(2)?,
+                        category: r.get(3)?,
+                        content: r.get(4)?,
+                        use_count: use_count.max(0) as u64,
+                        created_at: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
                 })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        items
-    };
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            items
+        };
 
-    let sticky_notes = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, title, content, color, pinned, opacity, created_at, updated_at
-                 FROM sticky_notes ORDER BY updated_at DESC",
-            )
-            .map_err(|e| e.to_string())?;
-        let items = stmt
-            .query_map([], |r| {
-                let pinned: i64 = r.get(4)?;
-                let opacity: f64 = r.get(5)?;
-                Ok(StickyNote {
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    content: r.get(2)?,
-                    color: r.get(3)?,
-                    pinned: pinned != 0,
-                    opacity: opacity as f32,
-                    created_at: r.get(6)?,
-                    updated_at: r.get(7)?,
+        let sticky_notes = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, content, color, pinned, opacity, created_at, updated_at
+                     FROM sticky_notes ORDER BY updated_at DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let items = stmt
+                .query_map([], |r| {
+                    let pinned: i64 = r.get(4)?;
+                    let opacity: f64 = r.get(5)?;
+                    Ok(StickyNote {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        content: r.get(2)?,
+                        color: r.get(3)?,
+                        pinned: pinned != 0,
+                        opacity: opacity as f32,
+                        created_at: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
                 })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        items
-    };
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            items
+        };
 
-    let color_history = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, hex, label, created_at FROM color_history ORDER BY created_at DESC",
-            )
-            .map_err(|e| e.to_string())?;
-        let items = stmt
-            .query_map([], |r| {
-                Ok(ColorHistoryItem {
-                    id: r.get(0)?,
-                    hex: r.get(1)?,
-                    label: r.get(2)?,
-                    created_at: r.get(3)?,
+        let color_history = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, hex, label, created_at FROM color_history ORDER BY created_at DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let items = stmt
+                .query_map([], |r| {
+                    Ok(ColorHistoryItem {
+                        id: r.get(0)?,
+                        hex: r.get(1)?,
+                        label: r.get(2)?,
+                        created_at: r.get(3)?,
+                    })
                 })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        items
-    };
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            items
+        };
 
-    let hosts_profiles = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, name, content, enabled, updated_at
-                 FROM hosts_profiles ORDER BY updated_at DESC",
-            )
-            .map_err(|e| e.to_string())?;
-        let items = stmt
-            .query_map([], |r| {
-                let enabled: i64 = r.get(3)?;
-                Ok(HostsProfile {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    content: r.get(2)?,
-                    enabled: enabled != 0,
-                    updated_at: r.get(4)?,
+        let hosts_profiles = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, name, content, enabled, updated_at
+                     FROM hosts_profiles ORDER BY updated_at DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let items = stmt
+                .query_map([], |r| {
+                    let enabled: i64 = r.get(3)?;
+                    Ok(HostsProfile {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        content: r.get(2)?,
+                        enabled: enabled != 0,
+                        updated_at: r.get(4)?,
+                    })
                 })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        items
-    };
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            items
+        };
 
-    let backup = AppDataBackup {
-        version: Some(1),
-        exported_at: Some(chrono::Utc::now().timestamp_millis()),
-        settings: Some(settings),
-        snippets: Some(snippets),
-        sticky_notes: Some(sticky_notes),
-        color_history: Some(color_history),
-        hosts_profiles: Some(hosts_profiles),
-    };
+        let backup = AppDataBackup {
+            version: Some(1),
+            exported_at: Some(chrono::Utc::now().timestamp_millis()),
+            settings: Some(settings),
+            snippets: Some(snippets),
+            sticky_notes: Some(sticky_notes),
+            color_history: Some(color_history),
+            hosts_profiles: Some(hosts_profiles),
+        };
 
-    serde_json::to_string_pretty(&backup).map_err(|e| format!("序列化导出数据失败: {e}"))
+        serde_json::to_string_pretty(&backup).map_err(|e| format!("序列化导出数据失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("导出数据任务异常: {e}"))?
 }
 
 fn parse_and_validate_backup(json: &str) -> Result<AppDataBackup, String> {
@@ -2281,84 +2906,92 @@ fn check_translator_api_url_change(
 }
 
 #[tauri::command]
-pub fn import_app_data(
+pub async fn import_app_data(
     window: WebviewWindow,
     app: AppHandle,
-    state: State<'_, AppState>,
     json: String,
     allow_ai_base_url_change: Option<bool>,
 ) -> Result<(), String> {
     ensure_main_window(&window)?;
-    let mut backup = parse_and_validate_backup(&json)?;
-    let mut prev = state.db.load_settings();
-    crate::db::migrate_legacy_translator_api_key(&state.db, &mut prev);
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut backup = parse_and_validate_backup(&json)?;
+        let mut prev = state.db.load_settings();
+        crate::db::migrate_legacy_translator_api_key(&state.db, &mut prev);
 
-    if let Some(ref mut incoming) = backup.settings {
-        let allow_change = allow_ai_base_url_change.unwrap_or(false);
-        let has_translator_key =
-            !crate::commands::daily::list_configured_translator_providers(&state).is_empty();
-        let mut url_warnings: Vec<String> = Vec::new();
-        if let Err(e) = check_ai_base_url_change(&prev.ai.base_url, &incoming.ai.base_url, allow_change) {
-            url_warnings.push(
-                e.strip_prefix("AI_BASE_URL_CHANGED: ")
-                    .unwrap_or(&e)
-                    .to_string(),
-            );
-        }
-        if let Err(e) = check_translator_api_url_change(
-            &prev.translator.api_url,
-            &incoming.translator.api_url,
-            has_translator_key,
-            allow_change,
-        ) {
-            url_warnings.push(
-                e.strip_prefix("AI_BASE_URL_CHANGED: ")
-                    .unwrap_or(&e)
-                    .to_string(),
-            );
-        }
-        if !url_warnings.is_empty() {
-            return Err(format!("AI_BASE_URL_CHANGED: {}", url_warnings.join("\n")));
-        }
-        if !prev.sync.device_id.trim().is_empty() {
-            incoming.sync.device_id = prev.sync.device_id.clone();
-        } else if incoming.sync.device_id.trim().is_empty() {
-            incoming.sync.device_id = uuid::Uuid::new_v4().to_string();
-        }
-        if incoming.sync.device_name.trim().is_empty() && !prev.sync.device_name.trim().is_empty() {
-            incoming.sync.device_name = prev.sync.device_name.clone();
-        }
-    }
-
-    {
-        let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| format!("开启导入事务失败: {e}"))?;
-
-        if let Some(ref settings) = backup.settings {
-            let serialized = serde_json::to_string(settings).map_err(|e| e.to_string())?;
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![serialized],
-            )
-            .map_err(|e| format!("导入 settings 失败: {e}"))?;
+        if let Some(ref mut incoming) = backup.settings {
+            let allow_change = allow_ai_base_url_change.unwrap_or(false);
+            let has_translator_key =
+                !crate::commands::daily::list_configured_translator_providers(&state).is_empty();
+            let mut url_warnings: Vec<String> = Vec::new();
+            if let Err(e) =
+                check_ai_base_url_change(&prev.ai.base_url, &incoming.ai.base_url, allow_change)
+            {
+                url_warnings.push(
+                    e.strip_prefix("AI_BASE_URL_CHANGED: ")
+                        .unwrap_or(&e)
+                        .to_string(),
+                );
+            }
+            if let Err(e) = check_translator_api_url_change(
+                &prev.translator.api_url,
+                &incoming.translator.api_url,
+                has_translator_key,
+                allow_change,
+            ) {
+                url_warnings.push(
+                    e.strip_prefix("AI_BASE_URL_CHANGED: ")
+                        .unwrap_or(&e)
+                        .to_string(),
+                );
+            }
+            if !url_warnings.is_empty() {
+                return Err(format!("AI_BASE_URL_CHANGED: {}", url_warnings.join("\n")));
+            }
+            if !prev.sync.device_id.trim().is_empty() {
+                incoming.sync.device_id = prev.sync.device_id.clone();
+            } else if incoming.sync.device_id.trim().is_empty() {
+                incoming.sync.device_id = uuid::Uuid::new_v4().to_string();
+            }
+            if incoming.sync.device_name.trim().is_empty()
+                && !prev.sync.device_name.trim().is_empty()
+            {
+                incoming.sync.device_name = prev.sync.device_name.clone();
+            }
         }
 
-        if let Some(ref snippets) = backup.snippets {
-            for s in snippets {
+        {
+            let conn = state.db.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| format!("开启导入事务失败: {e}"))?;
+
+            if let Some(ref settings) = backup.settings {
+                let serialized = serde_json::to_string(settings).map_err(|e| e.to_string())?;
                 tx.execute(
-                    "INSERT INTO snippets (id, title, keyword, category, content, use_count, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(id) DO UPDATE SET
-                        title = excluded.title,
-                        keyword = excluded.keyword,
-                        category = excluded.category,
-                        content = excluded.content,
-                        use_count = excluded.use_count,
-                        updated_at = excluded.updated_at",
-                    params![
+                    "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![serialized],
+                )
+                .map_err(|e| format!("导入 settings 失败: {e}"))?;
+            }
+
+            if let Some(ref snippets) = backup.snippets {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO snippets (id, title, keyword, category, content, use_count, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                         ON CONFLICT(id) DO UPDATE SET
+                            title = excluded.title,
+                            keyword = excluded.keyword,
+                            category = excluded.category,
+                            content = excluded.content,
+                            use_count = excluded.use_count,
+                            updated_at = excluded.updated_at",
+                    )
+                    .map_err(|e| format!("准备导入 snippets 失败: {e}"))?;
+                for s in snippets {
+                    stmt.execute(params![
                         s.id.trim(),
                         s.title.trim(),
                         s.keyword.trim(),
@@ -2367,25 +3000,27 @@ pub fn import_app_data(
                         s.use_count as i64,
                         s.created_at,
                         s.updated_at
-                    ],
-                )
-                .map_err(|e| format!("导入 snippets 失败: {e}"))?;
+                    ])
+                    .map_err(|e| format!("导入 snippets 失败: {e}"))?;
+                }
             }
-        }
 
-        if let Some(ref notes) = backup.sticky_notes {
-            for n in notes {
-                tx.execute(
-                    "INSERT INTO sticky_notes (id, title, content, color, pinned, opacity, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(id) DO UPDATE SET
-                        title = excluded.title,
-                        content = excluded.content,
-                        color = excluded.color,
-                        pinned = excluded.pinned,
-                        opacity = excluded.opacity,
-                        updated_at = excluded.updated_at",
-                    params![
+            if let Some(ref notes) = backup.sticky_notes {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO sticky_notes (id, title, content, color, pinned, opacity, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                         ON CONFLICT(id) DO UPDATE SET
+                            title = excluded.title,
+                            content = excluded.content,
+                            color = excluded.color,
+                            pinned = excluded.pinned,
+                            opacity = excluded.opacity,
+                            updated_at = excluded.updated_at",
+                    )
+                    .map_err(|e| format!("准备导入 stickyNotes 失败: {e}"))?;
+                for n in notes {
+                    stmt.execute(params![
                         n.id.trim(),
                         n.title,
                         n.content,
@@ -2394,60 +3029,66 @@ pub fn import_app_data(
                         n.opacity as f64,
                         n.created_at,
                         n.updated_at
-                    ],
-                )
-                .map_err(|e| format!("导入 stickyNotes 失败: {e}"))?;
+                    ])
+                    .map_err(|e| format!("导入 stickyNotes 失败: {e}"))?;
+                }
             }
-        }
 
-        if let Some(ref colors) = backup.color_history {
-            for c in colors {
-                tx.execute(
-                    "INSERT INTO color_history (id, hex, label, created_at)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(id) DO UPDATE SET
-                        hex = excluded.hex,
-                        label = excluded.label,
-                        created_at = excluded.created_at",
-                    params![c.id.trim(), c.hex, c.label, c.created_at],
-                )
-                .map_err(|e| format!("导入 colorHistory 失败: {e}"))?;
+            if let Some(ref colors) = backup.color_history {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO color_history (id, hex, label, created_at)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(id) DO UPDATE SET
+                            hex = excluded.hex,
+                            label = excluded.label,
+                            created_at = excluded.created_at",
+                    )
+                    .map_err(|e| format!("准备导入 colorHistory 失败: {e}"))?;
+                for c in colors {
+                    stmt.execute(params![c.id.trim(), c.hex, c.label, c.created_at])
+                        .map_err(|e| format!("导入 colorHistory 失败: {e}"))?;
+                }
             }
-        }
 
-        if let Some(ref profiles) = backup.hosts_profiles {
-            for p in profiles {
-                tx.execute(
-                    "INSERT INTO hosts_profiles (id, name, content, enabled, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(id) DO UPDATE SET
-                        name = excluded.name,
-                        content = excluded.content,
-                        enabled = excluded.enabled,
-                        updated_at = excluded.updated_at",
-                    params![
+            if let Some(ref profiles) = backup.hosts_profiles {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO hosts_profiles (id, name, content, enabled, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(id) DO UPDATE SET
+                            name = excluded.name,
+                            content = excluded.content,
+                            enabled = excluded.enabled,
+                            updated_at = excluded.updated_at",
+                    )
+                    .map_err(|e| format!("准备导入 hostsProfiles 失败: {e}"))?;
+                for p in profiles {
+                    stmt.execute(params![
                         p.id.trim(),
                         p.name.trim(),
                         p.content,
                         if p.enabled { 1i64 } else { 0i64 },
                         p.updated_at
-                    ],
-                )
-                .map_err(|e| format!("导入 hostsProfiles 失败: {e}"))?;
+                    ])
+                    .map_err(|e| format!("导入 hostsProfiles 失败: {e}"))?;
+                }
+            }
+
+            tx.commit().map_err(|e| format!("提交导入事务失败: {e}"))?;
+            if backup.settings.is_some() {
+                state.db.invalidate_settings_cache();
             }
         }
 
-        tx.commit().map_err(|e| format!("提交导入事务失败: {e}"))?;
-        if backup.settings.is_some() {
-            state.db.invalidate_settings_cache();
+        if let Some(settings) = backup.settings {
+            apply_post_settings_save(&app, &prev, &settings);
         }
-    }
 
-    if let Some(settings) = backup.settings {
-        apply_post_settings_save(&app, &prev, &settings);
-    }
-
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("导入数据任务异常: {e}"))?
 }
 
 #[cfg(test)]
