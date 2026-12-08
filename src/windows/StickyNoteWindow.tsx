@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Eye, EyeOff, Pencil, X } from "lucide-react";
 import { api, isTauri, openExternalUrl } from "@/lib/tauri";
 import { registerTauriListeners } from "@/lib/useTauriEvents";
+import { useWindowReveal } from "@/lib/useWindowReveal";
 import type { StickyNote } from "@/types/tools";
 
 type RenderSafeMarkdownFn = typeof import("@/lib/safeMarkdown")["renderSafeMarkdown"];
@@ -273,6 +274,16 @@ export default function StickyNoteWindow({ noteId }: { noteId: string }) {
       void openExternalUrl(href).catch(() => {});
     }
   };
+
+  useWindowReveal({
+    ready: loaded,
+    triggerKey: noteId,
+  });
+
+  // Avoid flashing the default yellow theme before the persisted sticky note loads.
+  if (isTauri() && !loaded) {
+    return null;
+  }
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-transparent px-2.5 pt-2 pb-3">

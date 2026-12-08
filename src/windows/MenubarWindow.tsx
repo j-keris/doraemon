@@ -23,6 +23,7 @@ import {
 import { Badge, ToastHost, formatBytes, formatRelativeTime } from "@/components/ui";
 import { api, isTauri } from "@/lib/tauri";
 import { registerTauriListeners } from "@/lib/useTauriEvents";
+import { useWindowReveal } from "@/lib/useWindowReveal";
 import { useAppStore } from "@/store/useAppStore";
 import type {
   KeepAwakeStatus,
@@ -105,6 +106,8 @@ export default function MenubarWindow() {
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  useWindowReveal({ ready: true });
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

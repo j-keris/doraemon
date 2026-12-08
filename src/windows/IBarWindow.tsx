@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeftRight, Pin, Settings } from "lucide-react";
 import { api, isTauri } from "@/lib/tauri";
 import { registerTauriListeners } from "@/lib/useTauriEvents";
+import { useWindowReveal } from "@/lib/useWindowReveal";
 import type { IBarStatusItem, IBarWindowPayload } from "@/types/tools";
 
 const PREVIEW_PAYLOAD: IBarWindowPayload = {
@@ -191,11 +192,21 @@ export default function IBarWindow() {
     await api.openMenubarSettings().catch(() => {});
   };
 
+  useWindowReveal({
+    ready: Boolean(payload),
+    seq: payload?.seq,
+  });
+
   const data = payload;
   const isPill = (data?.shape ?? "pill") !== "card";
   const compact = Boolean(data?.compact);
   const autoCollapseSecs = data?.autoCollapseSecs ?? 0;
   const showCountdown = Boolean(data && autoCollapseSecs > 0 && !pinned);
+
+  // Avoid flashing the empty-state fallback before the initial backend payload arrives.
+  if (native && !data) {
+    return null;
+  }
 
   return (
     <div className="clip-dock-shell flex h-dvh w-full items-start justify-center overflow-hidden bg-transparent p-2 select-none">

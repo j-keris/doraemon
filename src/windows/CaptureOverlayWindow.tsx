@@ -34,6 +34,7 @@ import {
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { api, copyImageDataUrl, copyText, isTauri, pickSavePath } from "@/lib/tauri";
 import { registerTauriListeners } from "@/lib/useTauriEvents";
+import { useWindowReveal } from "@/lib/useWindowReveal";
 import type { CaptureRect, CaptureSnapshot, DetectedWindow, ToolId } from "@/types/tools";
 import {
   DEVOO_ANNOTATION_COLORS,
@@ -2296,30 +2297,10 @@ export default function CaptureOverlayWindow({
   const frameReady = Boolean(snapshot && (!snapshotSrc || frameReadyId === snapshot.id));
 
   // Reveal the native NSWindow only after the frozen frame canvas has been committed by WebKit.
-  // Race double-rAF with a 32ms timer because hidden macOS WKWebViews can pause rAF while occluded.
-  useEffect(() => {
-    if (!isTauri() || !frameReady) return;
-    let done = false;
-    let raf2 = 0;
-    const reveal = () => {
-      if (done) return;
-      done = true;
-      window.clearTimeout(timer);
-      cancelAnimationFrame(raf1);
-      if (raf2) cancelAnimationFrame(raf2);
-      void api.revealCaptureWindow(resolvedLabel).catch(() => {});
-    };
-    const timer = window.setTimeout(reveal, 32);
-    const raf1 = requestAnimationFrame(() => {
-      raf2 = requestAnimationFrame(reveal);
-    });
-    return () => {
-      done = true;
-      window.clearTimeout(timer);
-      cancelAnimationFrame(raf1);
-      if (raf2) cancelAnimationFrame(raf2);
-    };
-  }, [frameReady, frameReadyId, resolvedLabel]);
+  useWindowReveal({
+    ready: frameReady,
+    triggerKey: snapshot?.id ?? null,
+  });
 
   const activeSelectedAnn = movingAnn ?? selectedAnnotation;
 

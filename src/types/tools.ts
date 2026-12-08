@@ -291,6 +291,7 @@ export interface ClipboardPasteResult {
 }
 
 export interface ClipboardWindowOpenedPayload {
+  seq: number;
   openedAt: number;
   accessibilityTrusted: boolean;
   pinned: boolean;

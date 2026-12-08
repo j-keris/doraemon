@@ -6,6 +6,7 @@
 #import <stdint.h>
 #import <stdlib.h>
 #import <string.h>
+#import <math.h>
 
 static char *dup_nsstring_utf8(NSString *str) {
     if (!str) return NULL;
@@ -415,6 +416,117 @@ bool doraemon_cb_display_work_area(
         *out_h = rh;
     }
     return ok;
+}
+
+static NSView *cb_find_wkwebview(NSView *root) {
+    if (!root) return nil;
+    Class wkClass = NSClassFromString(@"WKWebView");
+    if (wkClass && [root isKindOfClass:wkClass]) {
+        return root;
+    }
+    for (NSView *sub in root.subviews) {
+        NSView *found = cb_find_wkwebview(sub);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static NSRect cb_cg_rect_to_cocoa(double x, double y, double w, double h) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    double primaryH = (screens && screens.count > 0)
+        ? (double)screens[0].frame.size.height
+        : (double)CGDisplayBounds(CGMainDisplayID()).size.height;
+    double cocoaY = primaryH - (y + h);
+    return NSMakeRect((CGFloat)x, (CGFloat)cocoaY, (CGFloat)w, (CGFloat)h);
+}
+
+static bool cb_rect_differs(NSRect a, NSRect b) {
+    return fabs(a.origin.x - b.origin.x) > 0.5 ||
+           fabs(a.origin.y - b.origin.y) > 0.5 ||
+           fabs(a.size.width - b.size.width) > 0.5 ||
+           fabs(a.size.height - b.size.height) > 0.5;
+}
+
+static void win_apply_transparent_attrs(
+    NSWindow *win,
+    intptr_t level,
+    uintptr_t collection_behavior,
+    double x,
+    double y,
+    double w,
+    double h
+) {
+    if (!win) return;
+    [win setAnimationBehavior:NSWindowAnimationBehaviorNone];
+    [win setOpaque:NO];
+    [win setBackgroundColor:[NSColor clearColor]];
+    if (level > 0) {
+        [win setLevel:(NSWindowLevel)level];
+    }
+    if (collection_behavior != 0) {
+        [win setCollectionBehavior:(NSWindowCollectionBehavior)collection_behavior];
+    }
+    [win setHasShadow:NO];
+    [win setAcceptsMouseMovedEvents:YES];
+    [win setAllowsToolTipsWhenApplicationIsInactive:YES];
+
+    if (isfinite(x) && isfinite(y) && isfinite(w) && isfinite(h) && w > 0.0 && h > 0.0) {
+        NSRect targetFrame = cb_cg_rect_to_cocoa(x, y, w, h);
+        if (cb_rect_differs(win.frame, targetFrame)) {
+            [win setFrame:targetFrame display:NO animate:NO];
+        }
+    }
+}
+
+void doraemon_win_configure_transparent(
+    void *ns_win_ptr,
+    intptr_t level,
+    uintptr_t collection_behavior,
+    double x,
+    double y,
+    double w,
+    double h
+) {
+    if (!ns_win_ptr) return;
+    @autoreleasepool {
+        NSWindow *win = (__bridge NSWindow *)ns_win_ptr;
+        win_apply_transparent_attrs(win, level, collection_behavior, x, y, w, h);
+    }
+}
+
+void doraemon_win_show_transparent(
+    void *ns_win_ptr,
+    intptr_t level,
+    uintptr_t collection_behavior,
+    double x,
+    double y,
+    double w,
+    double h,
+    bool activate
+) {
+    if (!ns_win_ptr) return;
+    @autoreleasepool {
+        NSWindow *win = (__bridge NSWindow *)ns_win_ptr;
+        win_apply_transparent_attrs(win, level, collection_behavior, x, y, w, h);
+        if (!activate) {
+            [win orderFrontRegardless];
+            return;
+        }
+        [win makeKeyAndOrderFront:nil];
+        [win orderFrontRegardless];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+        if (@available(macOS 14.0, *)) {
+            [NSApp activate];
+        }
+        [win makeKeyAndOrderFront:nil];
+        NSView *webView = cb_find_wkwebview(win.contentView);
+        if (webView) {
+            [win makeFirstResponder:webView];
+        }
+    }
 }
 
 void doraemon_cb_free(void *ptr) {

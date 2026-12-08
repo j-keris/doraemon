@@ -10,6 +10,7 @@ import type {
   CaptureSnapshot,
   ClipboardItem,
   ClipboardPasteResult,
+  ClipboardWindowOpenedPayload,
   ColorHistoryItem,
   FileEntryInfo,
   FileHashResult,
@@ -195,8 +196,12 @@ export const api = {
     invoke<string>("open_signing_cert_in_keychain", { openCert }),
   applyWindowPreset: (preset: string) => invoke<string>("apply_window_preset", { preset }),
   showMainWindow: (toolId?: string | null) => invoke<void>("show_main_window", { toolId: toolId ?? null }),
+  revealTransparentWindow: (seq?: number | null) =>
+    invoke<boolean>("reveal_transparent_window", { seq: seq ?? null }),
   togglePaletteWindow: () => invoke<void>("toggle_palette_window"),
   toggleClipboardWindow: () => invoke<void>("toggle_clipboard_window"),
+  getClipboardWindowState: () =>
+    invoke<ClipboardWindowOpenedPayload | null>("get_clipboard_window_state"),
   hideClipboardWindow: (restoreFocus = true) =>
     invoke<void>("hide_clipboard_window", { restoreFocus }),
   setClipboardWindowExpanded: (expanded: boolean) =>
@@ -210,7 +215,6 @@ export const api = {
   getMenubarStatus: () => invoke<MenubarStatusSnapshot>("get_menubar_status"),
   openCaptureWindow: (mode: "screenshot" | "color" | "ocr" | "qr") =>
     invoke<CaptureSnapshot>("open_capture_window", { mode }),
-  revealCaptureWindow: (label: string) => invoke<void>("reveal_capture_window", { label }),
   setCaptureWindowsSuspended: (suspended: boolean) =>
     invoke<void>("set_capture_windows_suspended", { suspended }),
   getLastCapture: () => invoke<CaptureSnapshot | null>("get_last_capture"),
@@ -499,7 +503,6 @@ export const api = {
     }),
   cancelAiStream: (requestId: string) => invoke<boolean>("cancel_ai_stream", { requestId }),
   getAiPopupState: () => invoke<AiPopupOpenedPayload | null>("get_ai_popup_state"),
-  revealAiPopup: (seq: number) => invoke<boolean>("reveal_ai_popup", { seq }),
   openAiPopupWithText: (params: {
     text: string;
     action?: string | null;

@@ -387,6 +387,7 @@ void doraemon_sel_order_front_inactive(void *ns_win_ptr) {
     if (!ns_win_ptr) return;
     @autoreleasepool {
         NSWindow *win = (__bridge NSWindow *)ns_win_ptr;
+        [win setAnimationBehavior:NSWindowAnimationBehaviorNone];
         [win setOpaque:NO];
         [win setBackgroundColor:[NSColor clearColor]];
         [win setLevel:101]; // NSPopUpMenuWindowLevel
@@ -405,6 +406,7 @@ void doraemon_sel_order_front_active(void *ns_win_ptr) {
     if (!ns_win_ptr) return;
     @autoreleasepool {
         NSWindow *win = (__bridge NSWindow *)ns_win_ptr;
+        [win setAnimationBehavior:NSWindowAnimationBehaviorNone];
         [win setOpaque:NO];
         [win setBackgroundColor:[NSColor clearColor]];
         [win setLevel:101]; // NSPopUpMenuWindowLevel

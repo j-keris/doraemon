@@ -45,6 +45,7 @@ import {
 } from "@/lib/clipboardUtils";
 import { api, copyImageDataUrl, copyText, isTauri, toAssetUrl } from "@/lib/tauri";
 import { registerTauriListeners } from "@/lib/useTauriEvents";
+import { useWindowReveal } from "@/lib/useWindowReveal";
 import { useAppStore } from "@/store/useAppStore";
 import type {
   ClipboardItem,
@@ -192,7 +193,7 @@ const DEMO_ITEMS: ClipboardItem[] = [
   },
 ];
 
-function useClipboardVirtualList(items: ClipboardItem[], drawerOpen: boolean) {
+function useClipboardVirtualList(items: ClipboardItem[], drawerOpen: boolean, isReady: boolean) {
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(DEFAULT_VIEWPORT_HEIGHT);
   const stripRef = useRef<HTMLDivElement>(null);
@@ -230,7 +231,7 @@ function useClipboardVirtualList(items: ClipboardItem[], drawerOpen: boolean) {
     const observer = new ResizeObserver(updateHeight);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [drawerOpen]);
+  }, [drawerOpen, isReady]);
 
   useEffect(() => {
     return () => {
@@ -891,18 +892,18 @@ export default function ClipboardWindow() {
   const [plainTextOnly, setPlainTextOnly] = useState(false);
   const [isPinned, setIsPinned] = useState(false);
   const [accessibilityTrusted, setAccessibilityTrusted] = useState(true);
-  const [openAnimKey, setOpenAnimKey] = useState(0);
+  const [renderedSeq, setRenderedSeq] = useState<number>(native ? 0 : 1);
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
   const [fullContentCache, setFullContentCache] = useState<Record<string, string>>({});
   const [loadingFullId, setLoadingFullId] = useState<string | null>(null);
   const [icons, setIcons] = useState<Record<string, string>>({});
   const [toast, setToast] = useState<ClipboardToast | null>(null);
 
-  const panelRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(true);
   const windowVisibleRef = useRef(true);
   const dirtyRef = useRef(false);
+  const lastSeqRef = useRef<number>(0);
   const thumbsRef = useRef(thumbs);
   thumbsRef.current = thumbs;
   const fullContentCacheRef = useRef(fullContentCache);
@@ -946,15 +947,6 @@ export default function ClipboardWindow() {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
   }, []);
-
-  useEffect(() => {
-    if (openAnimKey === 0) return;
-    const el = panelRef.current;
-    if (!el) return;
-    el.classList.remove("clip-dock-animate");
-    void el.offsetWidth;
-    el.classList.add("clip-dock-animate");
-  }, [openAnimKey]);
 
   const clearVolatileCaches = useCallback(() => {
     setThumbs((prev) => (Object.keys(prev).length === 0 ? prev : {}));
@@ -1007,8 +999,12 @@ export default function ClipboardWindow() {
   fetchRef.current = fetchItems;
 
   useEffect(() => {
-    if (!native) return;
-    const timer = window.setTimeout(() => void fetchItems(), keyword ? 65 : 0);
+    if (!native || !windowVisibleRef.current) return;
+    if (!keyword) {
+      void fetchItems();
+      return;
+    }
+    const timer = window.setTimeout(() => void fetchItems(), 65);
     return () => window.clearTimeout(timer);
   }, [native, keyword, filterKind, fetchItems]);
 
@@ -1044,8 +1040,10 @@ export default function ClipboardWindow() {
     });
   }, [filterKind, items, keyword, native]);
 
+  const isReady = !native || renderedSeq !== 0;
+
   const { stripRef, visibleRange, visibleItems, resetScroll, ensureIndexVisible, handleListScroll } =
-    useClipboardVirtualList(filteredItems, drawerOpen);
+    useClipboardVirtualList(filteredItems, drawerOpen, isReady);
 
   const selectedIndex = useMemo(
     () => (selectedItemId ? filteredItems.findIndex((i) => i.id === selectedItemId) : -1),
@@ -1223,6 +1221,48 @@ export default function ClipboardWindow() {
     [],
   );
 
+  const applyOpenedPayload = useCallback(
+    (payload: ClipboardWindowOpenedPayload | number, opts?: { refresh?: boolean }) => {
+      const seq =
+        payload && typeof payload === "object" && typeof payload.seq === "number"
+          ? payload.seq
+          : 0;
+      if (seq > 0 && seq <= lastSeqRef.current) return;
+      const isWarmReopen = lastSeqRef.current > 0;
+      if (seq > 0) {
+        lastSeqRef.current = seq;
+      }
+      windowVisibleRef.current = true;
+      dirtyRef.current = false;
+      if (payload && typeof payload === "object") {
+        if (typeof payload.accessibilityTrusted === "boolean") {
+          setAccessibilityTrusted(payload.accessibilityTrusted);
+        }
+        if (typeof payload.pinned === "boolean") {
+          setIsPinned(payload.pinned);
+        }
+      }
+      setKeyword("");
+      setSelectedItemId(null);
+      setDrawerOpen(false);
+      dismissToast();
+      resetScroll();
+      if (seq > 0) {
+        setRenderedSeq(seq);
+      }
+      if (opts?.refresh ?? isWarmReopen) {
+        void fetchRef.current({ keyword: "" });
+      }
+      window.requestAnimationFrame(() => {
+        searchInputRef.current?.focus();
+      });
+    },
+    [dismissToast, resetScroll],
+  );
+
+  const applyOpenedPayloadRef = useRef(applyOpenedPayload);
+  applyOpenedPayloadRef.current = applyOpenedPayload;
+
   // Tauri window lifecycle & clipboard watcher events (blur auto-hide is owned by Rust system.rs)
   useEffect(() => {
     searchInputRef.current?.focus();
@@ -1236,6 +1276,8 @@ export default function ClipboardWindow() {
     };
     window.addEventListener("focus", onFocus);
 
+    let disposed = false;
+
     const stopListening = registerTauriListeners(async (bind) => {
       await bind("doraemon://clipboard-updated", () => {
         if (!windowVisibleRef.current) {
@@ -1247,42 +1289,58 @@ export default function ClipboardWindow() {
 
       await bind("doraemon://clipboard-window-hidden", () => {
         windowVisibleRef.current = false;
+        dirtyRef.current = true;
+        setKeyword("");
+        setSelectedItemId(null);
+        setDrawerOpen(false);
+        dismissToast();
+        resetScroll();
         clearVolatileCaches();
       });
 
       await bind<ClipboardWindowOpenedPayload | number>(
         "doraemon://clipboard-window-opened",
         (payload) => {
-          windowVisibleRef.current = true;
-          dirtyRef.current = false;
-          if (payload && typeof payload === "object") {
-            if (typeof payload.accessibilityTrusted === "boolean") {
-              setAccessibilityTrusted(payload.accessibilityTrusted);
-            }
-            if (typeof payload.pinned === "boolean") {
-              setIsPinned(payload.pinned);
-            }
-          }
-          setKeyword("");
-          setSelectedItemId(null);
-          setDrawerOpen(false);
-          dismissToast();
-          resetScroll();
-          setOpenAnimKey((k) => k + 1);
-          void api.setClipboardWindowExpanded(false).catch(() => {});
-          void fetchRef.current({ keyword: "" });
-          window.requestAnimationFrame(() => {
-            searchInputRef.current?.focus();
-          });
+          applyOpenedPayloadRef.current(payload);
         },
       );
     });
 
+    if (native) {
+      void api
+        .getClipboardWindowState()
+        .then((initial) => {
+          if (disposed) return;
+          if (initial) {
+            applyOpenedPayloadRef.current(initial, { refresh: false });
+          } else if (lastSeqRef.current === 0) {
+            setRenderedSeq((prev) => (prev === 0 ? -1 : prev));
+          }
+        })
+        .catch(() => {
+          if (!disposed && lastSeqRef.current === 0) {
+            setRenderedSeq((prev) => (prev === 0 ? -1 : prev));
+          }
+        });
+    }
+
     return () => {
+      disposed = true;
       window.removeEventListener("focus", onFocus);
       stopListening();
     };
-  }, [clearVolatileCaches, dismissToast, resetScroll]);
+  }, [clearVolatileCaches, dismissToast, native, resetScroll]);
+
+  // Reveal the cold-booted native window only after the first transparent frame has committed.
+  useWindowReveal({
+    ready: renderedSeq > 0,
+    seq: renderedSeq,
+    onRevealed: () => {
+      if (mountedRef.current && !drawerOpenRef.current) {
+        searchInputRef.current?.focus();
+      }
+    },
+  });
 
   const handlePasteResultFeedback = useCallback(
     (res: ClipboardPasteResult) => {
@@ -1693,10 +1751,14 @@ export default function ClipboardWindow() {
     return map;
   }, [pasteStackIds]);
 
+  // Avoid painting an uninitialized frame before the first backend payload settles.
+  if (native && renderedSeq === 0) {
+    return null;
+  }
+
   return (
     <div className="clip-dock-shell box-border w-full h-dvh min-h-0 select-none px-3 pt-2.5 pb-3.5 flex flex-col bg-transparent overflow-hidden">
       <div
-        ref={panelRef}
         className="clip-dock-animate relative flex-1 min-h-0 w-full flex flex-col rounded-[20px] overflow-hidden isolate border border-solid border-[var(--border-color)] bg-[rgba(242,242,237,0.96)] text-[var(--text-primary)] [box-shadow:var(--floating-panel-shadow)] backdrop-blur-xl dark:bg-[rgba(24,24,24,0.96)]"
       >
         {/* Top FilterBar */}

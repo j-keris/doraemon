@@ -37,6 +37,7 @@ import {
 import { renderSafeMarkdown } from "@/lib/safeMarkdown";
 import { api, copyText, isTauri, openExternalUrl } from "@/lib/tauri";
 import { registerTauriListeners } from "@/lib/useTauriEvents";
+import { useWindowReveal } from "@/lib/useWindowReveal";
 import { useAppStore } from "@/store/useAppStore";
 import type { AiChatMessage, AiPopupOpenedPayload, AiStreamEvent } from "@/types/tools";
 
@@ -181,7 +182,6 @@ export default function AiPopupWindow() {
   const [renderedSeq, setRenderedSeq] = useState<number>(0);
 
   const lastSeqRef = useRef<number>(0);
-  const revealedSeqRef = useRef<number>(0);
   const streamGenRef = useRef<number>(0);
   const modeRef = useRef<PopupMode>(mode);
   modeRef.current = mode;
@@ -799,31 +799,10 @@ export default function AiPopupWindow() {
   }, []);
 
   // Reveal the cold-booted native window only after the first transparent frame has committed.
-  // Race double-rAF with a 32ms timer because hidden macOS WKWebViews can pause rAF while occluded.
-  useEffect(() => {
-    if (!native || renderedSeq <= 0 || revealedSeqRef.current >= renderedSeq) return;
-    let done = false;
-    let raf2 = 0;
-    const reveal = () => {
-      if (done) return;
-      done = true;
-      window.clearTimeout(timer);
-      cancelAnimationFrame(raf1);
-      if (raf2) cancelAnimationFrame(raf2);
-      revealedSeqRef.current = renderedSeq;
-      void api.revealAiPopup(renderedSeq).catch(() => {});
-    };
-    const timer = window.setTimeout(reveal, 32);
-    const raf1 = requestAnimationFrame(() => {
-      raf2 = requestAnimationFrame(reveal);
-    });
-    return () => {
-      done = true;
-      window.clearTimeout(timer);
-      cancelAnimationFrame(raf1);
-      if (raf2) cancelAnimationFrame(raf2);
-    };
-  }, [native, renderedSeq]);
+  useWindowReveal({
+    ready: renderedSeq > 0,
+    seq: renderedSeq,
+  });
 
   const missingKey = !hasApiKey && !isLocalEndpoint;
   const charCount = sourceText.trim().length;

@@ -1652,6 +1652,21 @@ pub async fn create_pin_window(
     let image_path_for_event = image_path.clone();
 
     let build_on_main = move || -> Result<(), String> {
+        // Defer reveal until PinWindow loads & paints its image so macOS never flashes a blank dark box.
+        crate::window_reveal::arm_reveal(
+            &app_build,
+            &label_build,
+            None,
+            600,
+            Box::new(|_app, reveal_win, _fb| {
+                crate::window_reveal::show_transparent_window_on_main(
+                    reveal_win,
+                    crate::window_reveal::TransparentWindowStyle::FLOATING_ALL_SPACES,
+                    None,
+                );
+            }),
+        );
+
         let win = WebviewWindowBuilder::new(&app_build, &label_build, url)
             .title(&title_build)
             .inner_size(win_w as f64, win_h as f64)
@@ -1659,22 +1674,34 @@ pub async fn create_pin_window(
             .center()
             .decorations(false)
             .transparent(true)
+            .initialization_script(crate::window_reveal::TRANSPARENT_INIT_SCRIPT)
             .always_on_top(true)
             .skip_taskbar(true)
             .resizable(true)
             .shadow(false)
+            .accept_first_mouse(true)
+            .visible(false)
+            .focused(false)
             .build()
-            .map_err(|e| format!("创建贴图窗口失败: {e}"))?;
+            .map_err(|e| {
+                crate::window_reveal::cancel_reveal(&label_build);
+                format!("创建贴图窗口失败: {e}")
+            })?;
 
-        let _ = win.set_visible_on_all_workspaces(true);
-        let _ = win.set_focus();
+        crate::window_reveal::configure_transparent_window(
+            &win,
+            crate::window_reveal::TransparentWindowStyle::FLOATING_ALL_SPACES,
+            None,
+        );
 
         let app_for_event = app_build.clone();
+        let label_for_event = label_build.clone();
         win.on_window_event(move |event| {
             if matches!(
                 event,
                 WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
             ) {
+                crate::window_reveal::cancel_reveal(&label_for_event);
                 let removed = app_for_event
                     .state::<AppState>()
                     .pins

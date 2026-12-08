@@ -31,12 +31,18 @@ static LAST_PALETTE_SHOW_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_PALETTE_HIDE_MS: AtomicI64 = AtomicI64::new(0);
 #[cfg(target_os = "macos")]
 static PALETTE_TARGET_PID: AtomicI32 = AtomicI32::new(0);
+static PALETTE_VISIBLE: AtomicBool = AtomicBool::new(false);
+
 static LAST_CLIPBOARD_SHOW_MS: AtomicI64 = AtomicI64::new(0);
 static CLIPBOARD_SUPPRESS_BLUR_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
 static CLIPBOARD_TARGET_PID: AtomicI32 = AtomicI32::new(0);
+static CLIPBOARD_OPEN_SEQ: AtomicU64 = AtomicU64::new(0);
+static CLIPBOARD_VISIBLE: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_PINNED: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_EXPANDED: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_PASTE_STACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_CLIPBOARD_PAYLOAD: OnceLock<Mutex<Option<ClipboardWindowOpenedPayload>>> =
+    OnceLock::new();
 const CLIPBOARD_COMPACT_WIDTH: f64 = 460.0;
 const CLIPBOARD_COMPACT_HEIGHT: f64 = 800.0;
 const CLIPBOARD_EXPANDED_WIDTH: f64 = 680.0;
@@ -44,6 +50,7 @@ const CLIPBOARD_EXPANDED_HEIGHT: f64 = 800.0;
 const CLIPBOARD_EDGE_MARGIN: f64 = 12.0;
 static LAST_MENUBAR_SHOW_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_MENUBAR_HIDE_MS: AtomicI64 = AtomicI64::new(0);
+static MENUBAR_VISIBLE: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static MENUBAR_TARGET_PID: AtomicI32 = AtomicI32::new(0);
 const MENUBAR_WIDTH: f64 = 340.0;
@@ -55,8 +62,6 @@ static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CAPTURE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static CAPTURE_SUSPENDED: AtomicBool = AtomicBool::new(false);
 static CAPTURE_FOCUS_LABEL: std::sync::OnceLock<std::sync::Mutex<String>> =
-    std::sync::OnceLock::new();
-static CAPTURE_REVEALED_LABELS: std::sync::OnceLock<std::sync::Mutex<(u64, HashSet<String>)>> =
     std::sync::OnceLock::new();
 static CAPTURE_DESTROYING: AtomicBool = AtomicBool::new(false);
 static AUX_DESTROYING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -198,6 +203,7 @@ pub fn cancel_auxiliary_window_idle_destroy(label: &str) {
 }
 
 pub fn destroy_auxiliary_window_now(app: &AppHandle, label: &str) {
+    crate::window_reveal::cancel_reveal(label);
     let Some(win) = app.get_webview_window(label) else {
         return;
     };
@@ -275,6 +281,9 @@ fn destroy_capture_windows(app: &AppHandle, labels: &[String]) {
     if labels.is_empty() {
         return;
     }
+    for label in labels {
+        crate::window_reveal::cancel_reveal(label);
+    }
     let labels_owned: Vec<String> = labels.to_vec();
     if let Ok(mut g) = AUX_DESTROYING.get_or_init(|| Mutex::new(HashSet::new())).lock() {
         for label in &labels_owned {
@@ -295,15 +304,6 @@ fn destroy_capture_windows(app: &AppHandle, labels: &[String]) {
         }
         CAPTURE_DESTROYING.store(false, Ordering::SeqCst);
     });
-}
-
-#[cfg(target_os = "macos")]
-#[link(name = "objc", kind = "dylib")]
-extern "C" {
-    fn sel_registerName(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
-    fn objc_msgSend();
-    fn objc_autoreleasePoolPush() -> *mut std::ffi::c_void;
-    fn objc_autoreleasePoolPop(pool: *mut std::ffi::c_void);
 }
 
 #[cfg(target_os = "macos")]
@@ -499,46 +499,6 @@ fn stop_mac_capture_cursor_monitor_on_main() {
     }
 }
 
-/// Keep the macOS menu bar popover floating above normal and fullscreen Spaces without switching desktops.
-#[cfg(target_os = "macos")]
-fn configure_mac_menubar_window(win: &tauri::WebviewWindow) {
-    use std::ffi::c_void;
-    const NS_STATUS_WINDOW_LEVEL: isize = 25;
-    // CanJoinAllSpaces (1<<0) | Transient (1<<3) | Stationary (1<<4) | FullScreenAuxiliary (1<<8)
-    const COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 3) | (1 << 4) | (1 << 8);
-
-    let win_main = win.clone();
-    let _ = win.run_on_main_thread(move || {
-        let Ok(ns_win) = win_main.ns_window() else {
-            return;
-        };
-        if ns_win.is_null() {
-            return;
-        }
-        unsafe {
-            let pool = objc_autoreleasePoolPush();
-            let sel_level = sel_registerName(c"setLevel:".as_ptr());
-            let send_level: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) =
-                std::mem::transmute(objc_msgSend as *const ());
-            send_level(ns_win, sel_level, NS_STATUS_WINDOW_LEVEL);
-
-            let sel_behavior = sel_registerName(c"setCollectionBehavior:".as_ptr());
-            let send_behavior: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) =
-                std::mem::transmute(objc_msgSend as *const ());
-            send_behavior(ns_win, sel_behavior, COLLECTION_BEHAVIOR);
-
-            let sel_shadow = sel_registerName(c"setHasShadow:".as_ptr());
-            let send_shadow: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
-                std::mem::transmute(objc_msgSend as *const ());
-            send_shadow(ns_win, sel_shadow, 0);
-            objc_autoreleasePoolPop(pool);
-        }
-    });
-}
-
-#[cfg(not(target_os = "macos"))]
-fn configure_mac_menubar_window(_win: &tauri::WebviewWindow) {}
-
 /// Hide all pooled capture overlays, optionally return activation to the app focused prior to
 /// capture (without promoting `main` on macOS), drop cached base64 snapshots, and schedule
 /// automatic pool destruction after 5 minutes of inactivity.
@@ -546,11 +506,10 @@ pub fn hide_all_capture_windows_internal(app: &AppHandle, restore_focus: bool) {
     CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
     CAPTURE_SUSPENDED.store(false, Ordering::SeqCst);
     INSPECT_GEN.fetch_add(1, Ordering::SeqCst);
-    if let Ok(mut guard) = CAPTURE_REVEALED_LABELS
-        .get_or_init(|| std::sync::Mutex::new((0, HashSet::new())))
-        .lock()
-    {
-        guard.1.clear();
+    for (label, _) in app.webview_windows() {
+        if is_capture_label(&label) {
+            crate::window_reveal::cancel_reveal(&label);
+        }
     }
     let pool_gen = CAPTURE_POOL_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
@@ -816,24 +775,77 @@ pub fn show_main_window_internal(app: &AppHandle, tool_id: Option<String>) -> Re
     Ok(())
 }
 
-pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
-    let now_ms = chrono::Utc::now().timestamp_millis();
-
+pub fn hide_palette_window_internal(app: &AppHandle) {
+    let had_pending = crate::window_reveal::cancel_reveal("palette");
+    let was_visible = PALETTE_VISIBLE.swap(false, Ordering::SeqCst);
     if let Some(win) = app.get_webview_window("palette") {
         if win.is_visible().unwrap_or(false) {
             #[cfg(target_os = "macos")]
-            LAST_PALETTE_HIDE_MS.store(now_ms, Ordering::SeqCst);
-            win.hide().map_err(|e| format!("隐藏命令面板失败: {e}"))?;
-            schedule_auxiliary_window_idle_destroy(app, "palette", PALETTE_IDLE_TIMEOUT_SECS);
-        } else {
-            cancel_auxiliary_window_idle_destroy("palette");
+            LAST_PALETTE_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
+            let _ = win.hide();
+        } else if was_visible && !had_pending {
             #[cfg(target_os = "macos")]
-            record_external_frontmost_pid(&PALETTE_TARGET_PID);
+            LAST_PALETTE_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
+        }
+    }
+    schedule_auxiliary_window_idle_destroy(app, "palette", PALETTE_IDLE_TIMEOUT_SECS);
+}
+
+fn arm_palette_window_reveal(app: &AppHandle) {
+    crate::window_reveal::arm_reveal(
+        app,
+        "palette",
+        None,
+        crate::window_reveal::DEFAULT_REVEAL_FALLBACK_MS,
+        Box::new(|_app_main, win, _from_fallback| {
+            let now_ms = chrono::Utc::now().timestamp_millis();
             LAST_PALETTE_SHOW_MS.store(now_ms, Ordering::SeqCst);
             let _ = win.center();
-            win.show().map_err(|e| format!("显示命令面板失败: {e}"))?;
-            win.set_focus()
-                .map_err(|e| format!("聚焦命令面板失败: {e}"))?;
+            crate::window_reveal::show_transparent_window_on_main(
+                win,
+                crate::window_reveal::TransparentWindowStyle::POPUP_ACTIVE,
+                None,
+            );
+            PALETTE_VISIBLE.store(true, Ordering::SeqCst);
+        }),
+    );
+}
+
+pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let has_pending = crate::window_reveal::has_pending_reveal("palette");
+
+    if let Some(win) = app.get_webview_window("palette") {
+        if has_pending
+            || PALETTE_VISIBLE.load(Ordering::SeqCst)
+            || win.is_visible().unwrap_or(false)
+        {
+            hide_palette_window_internal(app);
+            return Ok(());
+        }
+        cancel_auxiliary_window_idle_destroy("palette");
+        #[cfg(target_os = "macos")]
+        record_external_frontmost_pid(&PALETTE_TARGET_PID);
+        LAST_PALETTE_SHOW_MS.store(now_ms, Ordering::SeqCst);
+        if crate::window_reveal::is_webview_ready("palette") {
+            crate::window_reveal::cancel_reveal("palette");
+            PALETTE_VISIBLE.store(true, Ordering::SeqCst);
+            let win_main = win.clone();
+            let _ = app.run_on_main_thread(move || {
+                if !PALETTE_VISIBLE.load(Ordering::SeqCst) {
+                    return;
+                }
+                LAST_PALETTE_SHOW_MS
+                    .store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
+                let _ = win_main.center();
+                crate::window_reveal::show_transparent_window_on_main(
+                    &win_main,
+                    crate::window_reveal::TransparentWindowStyle::POPUP_ACTIVE,
+                    None,
+                );
+            });
+        } else {
+            arm_palette_window_reveal(app);
         }
         return Ok(());
     }
@@ -842,6 +854,11 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     record_external_frontmost_pid(&PALETTE_TARGET_PID);
     LAST_PALETTE_SHOW_MS.store(now_ms, Ordering::SeqCst);
+    PALETTE_VISIBLE.store(false, Ordering::SeqCst);
+
+    // Defer reveal until PaletteWindow commits its first transparent frame to avoid a cold-start black box flash.
+    arm_palette_window_reveal(app);
+
     let win = WebviewWindowBuilder::new(
         app,
         "palette",
@@ -852,77 +869,65 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
     .center()
     .decorations(false)
     .transparent(true)
+    .initialization_script(crate::window_reveal::TRANSPARENT_INIT_SCRIPT)
     .always_on_top(true)
     .skip_taskbar(true)
     .resizable(false)
     .shadow(false)
-    .focused(true)
+    .accept_first_mouse(true)
+    .visible(false)
+    .focused(false)
     .build()
-    .map_err(|e| format!("创建命令面板窗口失败: {e}"))?;
+    .map_err(|e| {
+        crate::window_reveal::cancel_reveal("palette");
+        format!("创建命令面板窗口失败: {e}")
+    })?;
 
-    let win_for_blur = win.clone();
-    let app_for_blur = app.clone();
-    win.on_window_event(move |event| {
-        if let WindowEvent::Focused(false) = event {
+    crate::window_reveal::configure_transparent_window(
+        &win,
+        crate::window_reveal::TransparentWindowStyle::POPUP_ACTIVE,
+        None,
+    );
+
+    let app_for_events = app.clone();
+    win.on_window_event(move |event| match event {
+        WindowEvent::Destroyed => {
+            PALETTE_VISIBLE.store(false, Ordering::SeqCst);
+        }
+        WindowEvent::Focused(false) => {
+            if !PALETTE_VISIBLE.load(Ordering::SeqCst) {
+                return;
+            }
             // Debounce transient macOS blur events fired immediately after creating/showing a frameless window.
             let now = chrono::Utc::now().timestamp_millis();
             if now - LAST_PALETTE_SHOW_MS.load(Ordering::SeqCst) > PALETTE_BLUR_DEBOUNCE_MS {
-                #[cfg(target_os = "macos")]
-                LAST_PALETTE_HIDE_MS.store(now, Ordering::SeqCst);
-                let _ = win_for_blur.hide();
-                schedule_auxiliary_window_idle_destroy(
-                    &app_for_blur,
-                    "palette",
-                    PALETTE_IDLE_TIMEOUT_SECS,
-                );
+                hide_palette_window_internal(&app_for_events);
             }
         }
+        _ => {}
     });
 
-    let _ = win.set_focus();
     Ok(())
 }
 
-/// Elevate the floating clipboard panel to NSPopUpMenuWindowLevel (101) so it appears
-/// over normal and fullscreen Spaces without casting an OS frame shadow (matches devoo panel-window.js).
-#[cfg(target_os = "macos")]
-fn configure_mac_clipboard_window(win: &tauri::WebviewWindow) {
-    use std::ffi::c_void;
-    const NS_POP_UP_MENU_WINDOW_LEVEL: isize = 101;
-    // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | FullScreenAuxiliary (1<<8)
-    const COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 8);
-
-    let win_main = win.clone();
-    let _ = win.run_on_main_thread(move || {
-        let Ok(ns_win) = win_main.ns_window() else {
-            return;
-        };
-        if ns_win.is_null() {
-            return;
-        }
-        unsafe {
-            let pool = objc_autoreleasePoolPush();
-            let sel_level = sel_registerName(c"setLevel:".as_ptr());
-            let send_level: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) =
-                std::mem::transmute(objc_msgSend as *const ());
-            send_level(ns_win, sel_level, NS_POP_UP_MENU_WINDOW_LEVEL);
-
-            let sel_behavior = sel_registerName(c"setCollectionBehavior:".as_ptr());
-            let send_behavior: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) =
-                std::mem::transmute(objc_msgSend as *const ());
-            send_behavior(ns_win, sel_behavior, COLLECTION_BEHAVIOR);
-
-            let sel_shadow = sel_registerName(c"setHasShadow:".as_ptr());
-            let send_shadow: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
-                std::mem::transmute(objc_msgSend as *const ());
-            send_shadow(ns_win, sel_shadow, 0);
-            objc_autoreleasePoolPop(pool);
-        }
-    });
+/// Reveal and activate the clipboard window on the main thread with transparent attributes applied atomically.
+fn show_clipboard_window_now(
+    win: &tauri::WebviewWindow,
+    bounds: Option<crate::window_reveal::WindowBounds>,
+) {
+    if bounds.is_none() {
+        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+            CLIPBOARD_COMPACT_WIDTH,
+            CLIPBOARD_COMPACT_HEIGHT,
+        )));
+        let _ = win.center();
+    }
+    crate::window_reveal::show_transparent_window_on_main(
+        win,
+        crate::window_reveal::TransparentWindowStyle::POPUP_ACTIVE,
+        bounds,
+    );
 }
-
-#[cfg(not(target_os = "macos"))]
-fn configure_mac_clipboard_window(_win: &tauri::WebviewWindow) {}
 
 pub fn compute_clipboard_panel_bounds(
     wx: f64,
@@ -1005,16 +1010,21 @@ pub fn suppress_clipboard_blur(duration_ms: i64) {
 }
 
 pub fn hide_clipboard_window_internal(app: &AppHandle, restore_focus: bool) {
+    let had_pending = crate::window_reveal::cancel_reveal("clipboard");
+    let was_visible_flag = CLIPBOARD_VISIBLE.swap(false, Ordering::SeqCst);
+    CLIPBOARD_OPEN_SEQ.fetch_add(1, Ordering::SeqCst);
     CLIPBOARD_EXPANDED.store(false, Ordering::SeqCst);
     CLIPBOARD_PASTE_STACK_ACTIVE.store(false, Ordering::SeqCst);
+    let mut window_was_visible = false;
     if let Some(win) = app.get_webview_window("clipboard") {
         if win.is_visible().unwrap_or(false) {
+            window_was_visible = true;
             let _ = win.hide();
         }
     }
     let _ = app.emit_to("clipboard", "doraemon://clipboard-window-hidden", ());
     schedule_auxiliary_window_idle_destroy(app, "clipboard", CLIPBOARD_IDLE_TIMEOUT_SECS);
-    if restore_focus {
+    if restore_focus && (was_visible_flag || window_was_visible) && !had_pending {
         let pid = CLIPBOARD_TARGET_PID.load(Ordering::SeqCst);
         if pid > 0 && pid as u32 != std::process::id() {
             let _ = crate::commands::clipboard::macos_activate_pid(pid);
@@ -1029,11 +1039,42 @@ pub fn show_clipboard_window_preserve_target(app: &AppHandle) {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ClipboardWindowOpenedPayload {
+pub struct ClipboardWindowOpenedPayload {
+    seq: u64,
     opened_at: i64,
     accessibility_trusted: bool,
     pinned: bool,
     has_target_app: bool,
+}
+
+fn save_last_clipboard_payload(payload: ClipboardWindowOpenedPayload) {
+    let slot = LAST_CLIPBOARD_PAYLOAD.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(payload);
+    }
+}
+
+fn arm_clipboard_window_reveal(
+    app: &AppHandle,
+    seq: u64,
+    bounds: Option<crate::window_reveal::WindowBounds>,
+) {
+    crate::window_reveal::arm_reveal(
+        app,
+        "clipboard",
+        Some(seq),
+        crate::window_reveal::DEFAULT_REVEAL_FALLBACK_MS,
+        Box::new(move |_app_main, win, _from_fallback| {
+            if CLIPBOARD_OPEN_SEQ.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            LAST_CLIPBOARD_SHOW_MS.store(now_ms, Ordering::SeqCst);
+            suppress_clipboard_blur(360);
+            show_clipboard_window_now(win, bounds);
+            CLIPBOARD_VISIBLE.store(true, Ordering::SeqCst);
+        }),
+    );
 }
 
 fn show_clipboard_window_with_options(app: &AppHandle, preserve_target: bool) -> Result<(), String> {
@@ -1052,34 +1093,53 @@ fn show_clipboard_window_with_options(app: &AppHandle, preserve_target: bool) ->
         }
     }
 
+    let seq = CLIPBOARD_OPEN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let payload = ClipboardWindowOpenedPayload {
+        seq,
         opened_at: now_ms,
         accessibility_trusted: crate::commands::clipboard::macos_can_post_events(false),
         pinned: CLIPBOARD_PINNED.load(Ordering::SeqCst),
         has_target_app: CLIPBOARD_TARGET_PID.load(Ordering::SeqCst) > 0,
     };
+    save_last_clipboard_payload(payload.clone());
 
     cancel_auxiliary_window_idle_destroy("clipboard");
     CLIPBOARD_EXPANDED.store(false, Ordering::SeqCst);
     LAST_CLIPBOARD_SHOW_MS.store(now_ms, Ordering::SeqCst);
-    suppress_clipboard_blur(320);
+    suppress_clipboard_blur(360);
+
+    let work_area = resolve_clipboard_work_area(app, None);
+    let pending_bounds =
+        work_area.map(|(wx, wy, ww, wh)| compute_clipboard_panel_bounds(wx, wy, ww, wh, false));
 
     if let Some(win) = app.get_webview_window("clipboard") {
-        apply_clipboard_panel_bounds(app, &win, None, false);
-        let _ = win.set_visible_on_all_workspaces(true);
-        configure_mac_clipboard_window(&win);
-        win.show()
-            .map_err(|e| format!("显示剪贴板浮窗失败: {e}"))?;
-        win.set_focus()
-            .map_err(|e| format!("聚焦剪贴板浮窗失败: {e}"))?;
-        let _ = app.emit_to("clipboard", "doraemon://clipboard-window-opened", payload);
+        if crate::window_reveal::is_webview_ready("clipboard") {
+            crate::window_reveal::cancel_reveal("clipboard");
+            CLIPBOARD_VISIBLE.store(true, Ordering::SeqCst);
+            let _ = app.emit_to("clipboard", "doraemon://clipboard-window-opened", payload);
+            let win_main = win.clone();
+            let _ = app.run_on_main_thread(move || {
+                if CLIPBOARD_OPEN_SEQ.load(Ordering::SeqCst) != seq {
+                    return;
+                }
+                let reveal_now = chrono::Utc::now().timestamp_millis();
+                LAST_CLIPBOARD_SHOW_MS.store(reveal_now, Ordering::SeqCst);
+                suppress_clipboard_blur(360);
+                show_clipboard_window_now(&win_main, pending_bounds);
+            });
+        } else {
+            arm_clipboard_window_reveal(app, seq, pending_bounds);
+            let _ = app.emit_to("clipboard", "doraemon://clipboard-window-opened", payload);
+        }
         return Ok(());
     }
 
-    let work_area = resolve_clipboard_work_area(app, None);
-    let (init_x, init_y, init_w, init_h) = work_area
-        .map(|(wx, wy, ww, wh)| compute_clipboard_panel_bounds(wx, wy, ww, wh, false))
-        .unwrap_or((0.0, 0.0, CLIPBOARD_COMPACT_WIDTH, CLIPBOARD_COMPACT_HEIGHT));
+    CLIPBOARD_VISIBLE.store(false, Ordering::SeqCst);
+    // Defer ordering front until ClipboardWindow commits its first transparent frame.
+    arm_clipboard_window_reveal(app, seq, pending_bounds);
+
+    let (init_x, init_y, init_w, init_h) =
+        pending_bounds.unwrap_or((0.0, 0.0, CLIPBOARD_COMPACT_WIDTH, CLIPBOARD_COMPACT_HEIGHT));
 
     let mut builder = WebviewWindowBuilder::new(
         app,
@@ -1090,28 +1150,43 @@ fn show_clipboard_window_with_options(app: &AppHandle, preserve_target: bool) ->
     .inner_size(init_w, init_h)
     .decorations(false)
     .transparent(true)
+    .initialization_script(crate::window_reveal::TRANSPARENT_INIT_SCRIPT)
     .always_on_top(true)
     .skip_taskbar(true)
     .resizable(false)
     .shadow(false)
-    .focused(true);
+    .accept_first_mouse(true)
+    .visible(false)
+    .focused(false);
 
-    if work_area.is_some() {
+    if pending_bounds.is_some() {
         builder = builder.position(init_x, init_y);
     } else {
         builder = builder.center();
     }
 
-    let win = builder
-        .build()
-        .map_err(|e| format!("创建剪贴板浮窗失败: {e}"))?;
+    let win = builder.build().map_err(|e| {
+        crate::window_reveal::cancel_reveal("clipboard");
+        format!("创建剪贴板浮窗失败: {e}")
+    })?;
 
-    let _ = win.set_visible_on_all_workspaces(true);
-    configure_mac_clipboard_window(&win);
+    crate::window_reveal::configure_transparent_window(
+        &win,
+        crate::window_reveal::TransparentWindowStyle::POPUP_ACTIVE,
+        pending_bounds,
+    );
 
-    let app_for_blur = app.clone();
-    win.on_window_event(move |event| {
-        if let WindowEvent::Focused(false) = event {
+    let app_for_events = app.clone();
+    win.on_window_event(move |event| match event {
+        WindowEvent::Destroyed => {
+            CLIPBOARD_VISIBLE.store(false, Ordering::SeqCst);
+            CLIPBOARD_EXPANDED.store(false, Ordering::SeqCst);
+            CLIPBOARD_PASTE_STACK_ACTIVE.store(false, Ordering::SeqCst);
+        }
+        WindowEvent::Focused(false) => {
+            if !CLIPBOARD_VISIBLE.load(Ordering::SeqCst) {
+                return;
+            }
             let now = chrono::Utc::now().timestamp_millis();
             let elapsed = now - LAST_CLIPBOARD_SHOW_MS.load(Ordering::SeqCst);
             if elapsed <= PALETTE_BLUR_DEBOUNCE_MS
@@ -1121,26 +1196,32 @@ fn show_clipboard_window_with_options(app: &AppHandle, preserve_target: bool) ->
             {
                 return;
             }
-            hide_clipboard_window_internal(&app_for_blur, false);
+            hide_clipboard_window_internal(&app_for_events, false);
         }
+        _ => {}
     });
 
-    let _ = win.set_focus();
-    let _ = app.emit_to("clipboard", "doraemon://clipboard-window-opened", payload);
     Ok(())
 }
 
 pub fn toggle_clipboard_window_internal(app: &AppHandle) -> Result<(), String> {
+    let has_pending = crate::window_reveal::has_pending_reveal("clipboard");
     if let Some(win) = app.get_webview_window("clipboard") {
-        if win.is_visible().unwrap_or(false) {
-            hide_clipboard_window_internal(app, true);
+        if has_pending
+            || CLIPBOARD_VISIBLE.load(Ordering::SeqCst)
+            || win.is_visible().unwrap_or(false)
+        {
+            hide_clipboard_window_internal(app, !has_pending);
             return Ok(());
         }
     }
     show_clipboard_window_with_options(app, false)
 }
 
-fn position_menubar_window(app: &AppHandle, win: &tauri::WebviewWindow, anchor: Option<tauri::Rect>) {
+fn resolve_menubar_window_bounds(
+    app: &AppHandle,
+    anchor: Option<tauri::Rect>,
+) -> Option<crate::window_reveal::WindowBounds> {
     let rect = anchor.or_else(|| {
         app.tray_by_id(crate::tray::TRAY_ID)
             .and_then(|t| t.rect().ok().flatten())
@@ -1184,8 +1265,7 @@ fn position_menubar_window(app: &AppHandle, win: &tauri::WebviewWindow, anchor: 
                 ms.width,
                 ms.height,
             );
-            let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
-            return;
+            return Some((x, y, MENUBAR_WIDTH, MENUBAR_HEIGHT));
         }
     }
 
@@ -1200,19 +1280,45 @@ fn position_menubar_window(app: &AppHandle, win: &tauri::WebviewWindow, anchor: 
         } else {
             mp.y + 32.0
         };
-        let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
+        return Some((x, y, MENUBAR_WIDTH, MENUBAR_HEIGHT));
     }
+
+    None
 }
 
 pub fn hide_menubar_window_internal(app: &AppHandle) {
+    let had_pending = crate::window_reveal::cancel_reveal("menubar");
+    let was_visible = MENUBAR_VISIBLE.swap(false, Ordering::SeqCst);
     if let Some(win) = app.get_webview_window("menubar") {
         if win.is_visible().unwrap_or(false) {
             LAST_MENUBAR_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
             let _ = win.hide();
+        } else if was_visible && !had_pending {
+            LAST_MENUBAR_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
         }
     }
     let _ = app.emit_to("menubar", "doraemon://menubar-closed", ());
     schedule_auxiliary_window_idle_destroy(app, "menubar", MENUBAR_IDLE_TIMEOUT_SECS);
+}
+
+fn arm_menubar_window_reveal(app: &AppHandle, bounds: Option<crate::window_reveal::WindowBounds>) {
+    crate::window_reveal::arm_reveal(
+        app,
+        "menubar",
+        None,
+        crate::window_reveal::DEFAULT_REVEAL_FALLBACK_MS,
+        Box::new(move |app_main, win, _from_fallback| {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            LAST_MENUBAR_SHOW_MS.store(now_ms, Ordering::SeqCst);
+            crate::window_reveal::show_transparent_window_on_main(
+                win,
+                crate::window_reveal::TransparentWindowStyle::MENUBAR_POPOVER,
+                bounds,
+            );
+            MENUBAR_VISIBLE.store(true, Ordering::SeqCst);
+            let _ = app_main.emit("doraemon://menubar-opened", now_ms);
+        }),
+    );
 }
 
 pub fn toggle_menubar_window_internal(
@@ -1220,13 +1326,14 @@ pub fn toggle_menubar_window_internal(
     anchor: Option<tauri::Rect>,
 ) -> Result<(), String> {
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let has_pending = crate::window_reveal::has_pending_reveal("menubar");
 
     if let Some(win) = app.get_webview_window("menubar") {
-        if win.is_visible().unwrap_or(false) {
-            LAST_MENUBAR_HIDE_MS.store(now_ms, Ordering::SeqCst);
-            win.hide().map_err(|e| format!("隐藏菜单栏面板失败: {e}"))?;
-            let _ = app.emit_to("menubar", "doraemon://menubar-closed", ());
-            schedule_auxiliary_window_idle_destroy(app, "menubar", MENUBAR_IDLE_TIMEOUT_SECS);
+        if has_pending
+            || MENUBAR_VISIBLE.load(Ordering::SeqCst)
+            || win.is_visible().unwrap_or(false)
+        {
+            hide_menubar_window_internal(app);
             return Ok(());
         }
         // Prevent reopen flicker when macOS blurs & hides the popover right before delivering the tray click.
@@ -1237,12 +1344,28 @@ pub fn toggle_menubar_window_internal(
         #[cfg(target_os = "macos")]
         record_external_frontmost_pid(&MENUBAR_TARGET_PID);
         LAST_MENUBAR_SHOW_MS.store(now_ms, Ordering::SeqCst);
-        position_menubar_window(app, &win, anchor);
-        let _ = win.set_visible_on_all_workspaces(true);
-        configure_mac_menubar_window(&win);
-        win.show().map_err(|e| format!("显示菜单栏面板失败: {e}"))?;
-        let _ = win.set_focus();
-        let _ = app.emit("doraemon://menubar-opened", now_ms);
+        let bounds = resolve_menubar_window_bounds(app, anchor);
+        if crate::window_reveal::is_webview_ready("menubar") {
+            crate::window_reveal::cancel_reveal("menubar");
+            MENUBAR_VISIBLE.store(true, Ordering::SeqCst);
+            let app_main = app.clone();
+            let win_main = win.clone();
+            let _ = app.run_on_main_thread(move || {
+                if !MENUBAR_VISIBLE.load(Ordering::SeqCst) {
+                    return;
+                }
+                let reveal_now = chrono::Utc::now().timestamp_millis();
+                LAST_MENUBAR_SHOW_MS.store(reveal_now, Ordering::SeqCst);
+                crate::window_reveal::show_transparent_window_on_main(
+                    &win_main,
+                    crate::window_reveal::TransparentWindowStyle::MENUBAR_POPOVER,
+                    bounds,
+                );
+                let _ = app_main.emit("doraemon://menubar-opened", reveal_now);
+            });
+        } else {
+            arm_menubar_window_reveal(app, bounds);
+        }
         return Ok(());
     }
 
@@ -1250,49 +1373,62 @@ pub fn toggle_menubar_window_internal(
     #[cfg(target_os = "macos")]
     record_external_frontmost_pid(&MENUBAR_TARGET_PID);
     LAST_MENUBAR_SHOW_MS.store(now_ms, Ordering::SeqCst);
-    let win = WebviewWindowBuilder::new(
+    MENUBAR_VISIBLE.store(false, Ordering::SeqCst);
+    let bounds = resolve_menubar_window_bounds(app, anchor);
+
+    // Defer reveal until MenubarWindow commits its first transparent frame.
+    arm_menubar_window_reveal(app, bounds);
+
+    let mut builder = WebviewWindowBuilder::new(
         app,
         "menubar",
         WebviewUrl::App("index.html?window=menubar".into()),
     )
     .title("Doraemon 菜单栏")
     .inner_size(MENUBAR_WIDTH, MENUBAR_HEIGHT)
-    .visible(false)
     .decorations(false)
     .transparent(true)
+    .initialization_script(crate::window_reveal::TRANSPARENT_INIT_SCRIPT)
     .always_on_top(true)
     .skip_taskbar(true)
     .resizable(false)
     .shadow(false)
-    .focused(true)
-    .build()
-    .map_err(|e| format!("创建菜单栏面板失败: {e}"))?;
+    .accept_first_mouse(true)
+    .visible(false)
+    .focused(false);
 
-    let _ = win.set_visible_on_all_workspaces(true);
-    configure_mac_menubar_window(&win);
-    position_menubar_window(app, &win, anchor);
+    if let Some((x, y, _, _)) = bounds {
+        builder = builder.position(x, y);
+    }
 
-    let win_for_blur = win.clone();
-    let app_for_blur = app.clone();
-    win.on_window_event(move |event| {
-        if let WindowEvent::Focused(false) = event {
+    let win = builder.build().map_err(|e| {
+        crate::window_reveal::cancel_reveal("menubar");
+        format!("创建菜单栏面板失败: {e}")
+    })?;
+
+    crate::window_reveal::configure_transparent_window(
+        &win,
+        crate::window_reveal::TransparentWindowStyle::MENUBAR_POPOVER,
+        bounds,
+    );
+
+    let app_for_events = app.clone();
+    win.on_window_event(move |event| match event {
+        WindowEvent::Destroyed => {
+            MENUBAR_VISIBLE.store(false, Ordering::SeqCst);
+        }
+        WindowEvent::Focused(false) => {
+            if !MENUBAR_VISIBLE.load(Ordering::SeqCst) {
+                return;
+            }
             let now = chrono::Utc::now().timestamp_millis();
             if now - LAST_MENUBAR_SHOW_MS.load(Ordering::SeqCst) > MENUBAR_BLUR_DEBOUNCE_MS {
-                LAST_MENUBAR_HIDE_MS.store(now, Ordering::SeqCst);
-                let _ = win_for_blur.hide();
-                let _ = app_for_blur.emit_to("menubar", "doraemon://menubar-closed", ());
-                schedule_auxiliary_window_idle_destroy(
-                    &app_for_blur,
-                    "menubar",
-                    MENUBAR_IDLE_TIMEOUT_SECS,
-                );
+                hide_menubar_window_internal(&app_for_events);
             }
         }
+        _ => {}
     });
 
-    win.show().map_err(|e| format!("显示菜单栏面板失败: {e}"))?;
-    let _ = win.set_focus();
-    let _ = app.emit("doraemon://menubar-opened", now_ms);
     Ok(())
 }
 
@@ -1958,6 +2094,13 @@ pub async fn toggle_clipboard_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn get_clipboard_window_state() -> Option<ClipboardWindowOpenedPayload> {
+    LAST_CLIPBOARD_PAYLOAD
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|g| g.clone()))
+}
+
+#[tauri::command]
 pub fn hide_clipboard_window(app: AppHandle, restore_focus: Option<bool>) -> Result<(), String> {
     hide_clipboard_window_internal(&app, restore_focus.unwrap_or(true));
     Ok(())
@@ -2141,13 +2284,6 @@ pub async fn open_capture_window_internal(
     let gen = CAPTURE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     CAPTURE_SUSPENDED.store(false, Ordering::SeqCst);
     INSPECT_GEN.fetch_add(1, Ordering::SeqCst);
-    if let Ok(mut guard) = CAPTURE_REVEALED_LABELS
-        .get_or_init(|| std::sync::Mutex::new((0, HashSet::new())))
-        .lock()
-    {
-        guard.0 = gen;
-        guard.1.clear();
-    }
     // Cancel any pending 5-minute idle pool destruction.
     CAPTURE_POOL_GEN.fetch_add(1, Ordering::SeqCst);
 
@@ -2156,19 +2292,24 @@ pub async fn open_capture_window_internal(
         .into_iter()
         .filter(|(label, _)| is_capture_label(label))
         .collect();
+    for (label, _) in &capture_windows {
+        crate::window_reveal::cancel_reveal(label);
+    }
     let capture_was_visible = capture_windows
         .iter()
         .any(|(_, win)| win.is_visible().unwrap_or(false));
-    let palette_win = app.get_webview_window("palette");
-    let palette_was_visible = palette_win
-        .as_ref()
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false);
-    let menubar_win = app.get_webview_window("menubar");
-    let menubar_was_visible = menubar_win
-        .as_ref()
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false);
+    let palette_was_visible = PALETTE_VISIBLE.load(Ordering::SeqCst)
+        || app
+            .get_webview_window("palette")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+    let palette_had_pending = crate::window_reveal::has_pending_reveal("palette");
+    let menubar_was_visible = MENUBAR_VISIBLE.load(Ordering::SeqCst)
+        || app
+            .get_webview_window("menubar")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+    let menubar_had_pending = crate::window_reveal::has_pending_reveal("menubar");
     let ai_popup_was_visible = app
         .get_webview_window("ai-popup")
         .and_then(|w| w.is_visible().ok())
@@ -2231,22 +2372,15 @@ pub async fn open_capture_window_internal(
 
     // Keep `main` and `clipboard` visible so Doraemon itself can be captured (matching devoo);
     // only dismiss transient launcher popovers (`palette` / `menubar`) before snapshotting.
-    if palette_was_visible {
-        if let Some(w) = palette_win {
-            #[cfg(target_os = "macos")]
-            LAST_PALETTE_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
-            let _ = w.hide();
-        }
+    if palette_was_visible || palette_had_pending {
+        hide_palette_window_internal(app);
     }
 
-    if menubar_was_visible {
-        if let Some(w) = menubar_win {
-            LAST_MENUBAR_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
-            let _ = w.hide();
-        }
+    if menubar_was_visible || menubar_had_pending {
+        hide_menubar_window_internal(app);
     }
 
-    if ai_popup_was_visible {
+    if ai_popup_was_visible || crate::window_reveal::has_pending_reveal("ai-popup") {
         crate::commands::ai::hide_ai_popup_internal(app, false);
     }
     crate::commands::ai::cancel_pending_mouse_selection();
@@ -2371,23 +2505,58 @@ pub async fn open_capture_window_internal(
         *guard = focus_label.clone();
     }
 
-    let mut pending_labels = Vec::with_capacity(snapshots.len());
+    let arm_capture_reveal = |label: &str, bounds: Option<crate::window_reveal::WindowBounds>| {
+        let should_focus = label == focus_label;
+        let label_for_cb = label.to_string();
+        // Safety fallback (1.2s): ensure capture overlay is never stuck hidden if WebKit delays rAF/timers.
+        crate::window_reveal::arm_reveal(
+            app,
+            label,
+            None,
+            1200,
+            Box::new(move |app_main, win, from_fallback| {
+                if !CAPTURE_ACTIVE.load(Ordering::SeqCst)
+                    || CAPTURE_SUSPENDED.load(Ordering::SeqCst)
+                    || CAPTURE_GEN.load(Ordering::SeqCst) != gen
+                {
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    show_mac_capture_window_on_main(win, bounds, should_focus);
+                    start_mac_capture_cursor_monitor_on_main(app_main);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = bounds;
+                    let _ = win.set_visible_on_all_workspaces(true);
+                    let _ = win.show();
+                    if should_focus {
+                        let _ = win.set_focus();
+                    }
+                }
+                if from_fallback {
+                    let _ = app_main.emit_to(&label_for_cb, "doraemon://capture-force-reveal", ());
+                }
+            }),
+        );
+    };
+
     for (idx, snap) in snapshots.iter().enumerate() {
         let label = snap
             .display_label
             .clone()
             .unwrap_or_else(|| format!("capture-{idx}"));
-        pending_labels.push(label.clone());
+        let bounds = (snap.display_width > 0.0 && snap.display_height > 0.0).then_some((
+            snap.display_x,
+            snap.display_y,
+            snap.display_width,
+            snap.display_height,
+        ));
 
         if let Some(win) = app.get_webview_window(&label) {
             #[cfg(target_os = "macos")]
             {
-                let bounds = (snap.display_width > 0.0 && snap.display_height > 0.0).then_some((
-                    snap.display_x,
-                    snap.display_y,
-                    snap.display_width,
-                    snap.display_height,
-                ));
                 let win_main = win.clone();
                 let (tx, rx) = tokio::sync::oneshot::channel::<()>();
                 if app
@@ -2401,20 +2570,17 @@ pub async fn open_capture_window_internal(
                 }
             }
             #[cfg(not(target_os = "macos"))]
-            if snap.display_width > 0.0 && snap.display_height > 0.0 {
-                let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(
-                    snap.display_x,
-                    snap.display_y,
-                )));
-                let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
-                    snap.display_width,
-                    snap.display_height,
-                )));
+            if let Some((x, y, w, h)) = bounds {
+                let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
+                let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
             }
-            // Keep hidden until CaptureOverlayWindow commits the new frame into its canvas.
+            // Arm reveal before dispatching the new snapshot so CaptureOverlayWindow commits the canvas first.
+            arm_capture_reveal(&label, bounds);
             let _ = app.emit_to(&label, "doraemon://capture-ready", snap);
             continue;
         }
+
+        arm_capture_reveal(&label, bounds);
 
         let url = WebviewUrl::App(
             format!("index.html?window=capture&mode={valid_mode}&label={label}").into(),
@@ -2423,9 +2589,7 @@ pub async fn open_capture_window_internal(
             .title("Doraemon Capture")
             .decorations(false)
             .transparent(true)
-            .initialization_script(
-                "if(document.documentElement)document.documentElement.classList.add('window-transparent');",
-            )
+            .initialization_script(crate::window_reveal::TRANSPARENT_INIT_SCRIPT)
             .always_on_top(true)
             .skip_taskbar(true)
             .resizable(false)
@@ -2437,10 +2601,8 @@ pub async fn open_capture_window_internal(
             .visible(false)
             .focused(false);
 
-        if snap.display_width > 0.0 && snap.display_height > 0.0 {
-            builder = builder
-                .position(snap.display_x, snap.display_y)
-                .inner_size(snap.display_width, snap.display_height);
+        if let Some((x, y, w, h)) = bounds {
+            builder = builder.position(x, y).inner_size(w, h);
         } else {
             builder = builder.fullscreen(true);
         }
@@ -2448,6 +2610,7 @@ pub async fn open_capture_window_internal(
         let win = match builder.build() {
             Ok(w) => w,
             Err(e) => {
+                crate::window_reveal::cancel_reveal(&label);
                 hide_all_capture_windows_internal(app, true);
                 return Err(format!("创建全屏选区窗口 ({label}) 失败: {e}"));
             }
@@ -2455,12 +2618,6 @@ pub async fn open_capture_window_internal(
 
         #[cfg(target_os = "macos")]
         {
-            let bounds = (snap.display_width > 0.0 && snap.display_height > 0.0).then_some((
-                snap.display_x,
-                snap.display_y,
-                snap.display_width,
-                snap.display_height,
-            ));
             let win_main = win.clone();
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
             if app
@@ -2481,24 +2638,6 @@ pub async fn open_capture_window_internal(
         // skipping a premature `emit_to` avoids duplicate snapshot races and main-thread JS eval.
     }
 
-    // Safety fallback: ensure capture overlay is never stuck hidden if WebKit delays rAF/timers.
-    // Tracks already-revealed labels so a normal reveal is never interrupted or re-focused at 1.2s.
-    let app_fallback = app.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        if CAPTURE_GEN.load(Ordering::SeqCst) != gen
-            || !CAPTURE_ACTIVE.load(Ordering::SeqCst)
-            || CAPTURE_SUSPENDED.load(Ordering::SeqCst)
-        {
-            return;
-        }
-        for label in pending_labels {
-            if reveal_capture_window_internal(&app_fallback, &label, Some(gen)) {
-                let _ = app_fallback.emit_to(&label, "doraemon://capture-force-reveal", ());
-            }
-        }
-    });
-
     Ok(snapshots[0].clone())
 }
 
@@ -2508,78 +2647,6 @@ pub async fn open_capture_window(
     mode: String,
 ) -> Result<CaptureSnapshot, String> {
     open_capture_window_internal(&app, &mode).await
-}
-
-/// Returns `true` if the window was newly revealed, `false` if skipped or already revealed.
-fn reveal_capture_window_internal(app: &AppHandle, label: &str, expected_gen: Option<u64>) -> bool {
-    if !is_capture_label(label)
-        || !CAPTURE_ACTIVE.load(Ordering::SeqCst)
-        || CAPTURE_SUSPENDED.load(Ordering::SeqCst)
-    {
-        return false;
-    }
-    let current_gen = CAPTURE_GEN.load(Ordering::SeqCst);
-    if let Some(exp) = expected_gen {
-        if current_gen != exp {
-            return false;
-        }
-    }
-    {
-        let Ok(mut guard) = CAPTURE_REVEALED_LABELS
-            .get_or_init(|| std::sync::Mutex::new((0, HashSet::new())))
-            .lock()
-        else {
-            return false;
-        };
-        if guard.0 != current_gen {
-            guard.0 = current_gen;
-            guard.1.clear();
-        }
-        if !guard.1.insert(label.to_string()) {
-            return false;
-        }
-    }
-    if app.get_webview_window(label).is_none() {
-        return false;
-    }
-    let should_focus = CAPTURE_FOCUS_LABEL
-        .get()
-        .and_then(|m| m.lock().ok().map(|g| g.as_str() == label))
-        .unwrap_or(false);
-    #[cfg(target_os = "macos")]
-    let bounds = capture_snapshot_bounds(app, label);
-    let app_main = app.clone();
-    let label_owned = label.to_string();
-    let _ = app.run_on_main_thread(move || {
-        if !CAPTURE_ACTIVE.load(Ordering::SeqCst)
-            || CAPTURE_SUSPENDED.load(Ordering::SeqCst)
-            || CAPTURE_GEN.load(Ordering::SeqCst) != current_gen
-        {
-            return;
-        }
-        let Some(win) = app_main.get_webview_window(&label_owned) else {
-            return;
-        };
-        #[cfg(target_os = "macos")]
-        {
-            show_mac_capture_window_on_main(&win, bounds, should_focus);
-            start_mac_capture_cursor_monitor_on_main(&app_main);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = win.set_visible_on_all_workspaces(true);
-            let _ = win.show();
-            if should_focus {
-                let _ = win.set_focus();
-            }
-        }
-    });
-    true
-}
-
-#[tauri::command]
-pub async fn reveal_capture_window(app: AppHandle, label: String) {
-    let _ = reveal_capture_window_internal(&app, label.trim(), None);
 }
 
 /// Temporarily hide or restore active capture overlays (e.g. while a native Save dialog is open)
@@ -2744,20 +2811,26 @@ pub fn close_window_by_label(app: AppHandle, label: String) -> Result<(), String
         hide_clipboard_window_internal(&app, false);
         return Ok(());
     }
+    if trimmed == "palette" {
+        hide_palette_window_internal(&app);
+        return Ok(());
+    }
+    if trimmed == "menubar" {
+        hide_menubar_window_internal(&app);
+        return Ok(());
+    }
+    if trimmed == "ibar" {
+        crate::tray::hide_ibar_window_internal(&app);
+        return Ok(());
+    }
+    if trimmed == "ai-popup" {
+        crate::commands::ai::hide_ai_popup_internal(&app, false);
+        return Ok(());
+    }
     let Some(win) = app.get_webview_window(trimmed) else {
         return Ok(());
     };
-    if trimmed == "palette" || trimmed == "menubar" {
-        if trimmed == "menubar" {
-            LAST_MENUBAR_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
-        } else if trimmed == "palette" {
-            #[cfg(target_os = "macos")]
-            LAST_PALETTE_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
-        }
-        win.hide().map_err(|e| format!("隐藏浮窗失败: {e}"))
-    } else {
-        win.close().map_err(|e| format!("关闭窗口失败: {e}"))
-    }
+    win.close().map_err(|e| format!("关闭窗口失败: {e}"))
 }
 
 fn save_text_file_sync_with_limit(
@@ -3774,7 +3847,7 @@ mod tests {
                 let end = src[call_idx..]
                     .find(".build()")
                     .map(|i| call_idx + i + ".build()".len())
-                    .unwrap_or_else(|| (call_idx + 800).min(src.len()));
+                    .unwrap_or_else(|| (call_idx + 1200).min(src.len()));
                 let chain = &src[call_idx..end];
                 if chain.contains(".transparent(true)") {
                     transparent_sites += 1;
@@ -3782,14 +3855,26 @@ mod tests {
                         chain.contains(".shadow(false)") && !chain.contains(".shadow(true)"),
                         "transparent window builder at {rel}:{line_no} must set `.shadow(false)` to prevent macOS 1px black contour artifacts"
                     );
+                    assert!(
+                        chain.contains(".visible(false)") && !chain.contains(".visible(true)"),
+                        "transparent window builder at {rel}:{line_no} must set `.visible(false)` so it stays hidden until first transparent paint"
+                    );
+                    assert!(
+                        chain.contains(".focused(false)") && !chain.contains(".focused(true)"),
+                        "transparent window builder at {rel}:{line_no} must set `.focused(false)` so macOS does not force-display an unpainted window"
+                    );
+                    assert!(
+                        chain.contains(".initialization_script("),
+                        "transparent window builder at {rel}:{line_no} must inject `TRANSPARENT_INIT_SCRIPT` at document start"
+                    );
                 }
                 offset = call_idx + needle.len();
             }
         }
 
         assert!(
-            transparent_sites >= 7,
-            "expected at least 7 transparent WebviewWindowBuilder call sites, found {transparent_sites}"
+            transparent_sites >= 8,
+            "expected at least 8 transparent WebviewWindowBuilder call sites, found {transparent_sites}"
         );
     }
 }

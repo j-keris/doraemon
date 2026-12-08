@@ -17,6 +17,7 @@ import {
   pinchZoomFactor,
 } from "@/lib/annotationEngine";
 import { api, copyImageDataUrl, isTauri, pickSavePath, toAssetUrl } from "@/lib/tauri";
+import { useWindowReveal } from "@/lib/useWindowReveal";
 import { useAppStore } from "@/store/useAppStore";
 import type { PinItem } from "@/types/tools";
 
@@ -35,6 +36,8 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
 
   const [pin, setPin] = useState<PinItem | null>(null);
+  const [pinSettled, setPinSettled] = useState(() => !isTauri());
+  const [imgReady, setImgReady] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [opacity, setOpacity] = useState(1);
   const [showBorder, setShowBorder] = useState(true);
@@ -45,6 +48,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
 
   const rootRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
+  const imgDecodeGenRef = useRef(0);
   const baseSizeRef = useRef<{ width: number; height: number }>({ width: 400, height: 300 });
   const zoomRef = useRef(1);
   zoomRef.current = zoom;
@@ -63,11 +67,17 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   }, []);
 
   useEffect(() => {
-    if (!pinId) return;
+    if (!pinId) {
+      setPinSettled(true);
+      return;
+    }
+    let disposed = false;
     if (isTauri()) {
+      setPinSettled(false);
       void api
         .getPinItem(pinId)
         .then((item) => {
+          if (disposed) return;
           if (item) {
             setPin(item);
             setClickThrough(item.clickThrough);
@@ -77,9 +87,13 @@ export default function PinWindow({ pinId }: { pinId: string }) {
             };
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          if (!disposed) setPinSettled(true);
+        });
     }
     return () => {
+      disposed = true;
       if (zoomTimerRef.current) clearTimeout(zoomTimerRef.current);
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
@@ -91,6 +105,33 @@ export default function PinWindow({ pinId }: { pinId: string }) {
     if (!pin) return "";
     return toAssetUrl(pin.imagePath) || pin.dataUrl || "";
   }, [pin]);
+
+  useEffect(() => {
+    imgDecodeGenRef.current += 1;
+    const gen = imgDecodeGenRef.current;
+    if (!pinImageSrc) {
+      setImgReady(false);
+      return;
+    }
+    const el = imgRef.current;
+    if (el && el.complete && el.naturalWidth > 0) {
+      if (typeof el.decode === "function") {
+        void el
+          .decode()
+          .catch(() => {})
+          .finally(() => {
+            if (imgDecodeGenRef.current === gen) setImgReady(true);
+          });
+      } else {
+        setImgReady(true);
+      }
+    } else {
+      setImgReady(false);
+    }
+    return () => {
+      imgDecodeGenRef.current += 1;
+    };
+  }, [pinImageSrc]);
 
   const resolvePinDataUrl = useCallback(async (): Promise<string | null> => {
     if (!pin) return null;
@@ -305,7 +346,15 @@ export default function PinWindow({ pinId }: { pinId: string }) {
 
   const iconBtnClass = "text-white/60 hover:bg-white/[0.1] hover:text-white/95";
 
+  useWindowReveal({
+    ready: pinSettled && (!pin || !pinImageSrc || imgReady),
+    triggerKey: pin?.id ?? (pinSettled ? "__empty__" : null),
+  });
+
   if (!pin) {
+    if (isTauri() && !pinSettled) {
+      return null;
+    }
     return (
       <div
         onMouseDown={handleStartDrag}
@@ -338,6 +387,20 @@ export default function PinWindow({ pinId }: { pinId: string }) {
           if (!pin.width && img.naturalWidth) {
             baseSizeRef.current = { width: img.naturalWidth, height: img.naturalHeight };
           }
+          const gen = imgDecodeGenRef.current;
+          if (typeof img.decode === "function") {
+            void img
+              .decode()
+              .catch(() => {})
+              .finally(() => {
+                if (imgDecodeGenRef.current === gen) setImgReady(true);
+              });
+          } else {
+            setImgReady(true);
+          }
+        }}
+        onError={() => {
+          setImgReady(true);
         }}
       />
 

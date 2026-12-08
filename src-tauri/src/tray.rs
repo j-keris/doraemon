@@ -327,6 +327,7 @@ pub fn get_ibar_state_internal() -> Option<IBarWindowPayload> {
 }
 
 pub fn hide_ibar_window_internal(app: &AppHandle) {
+    crate::window_reveal::cancel_reveal("ibar");
     IBAR_GEN.fetch_add(1, Ordering::SeqCst);
     IBAR_VISIBLE.store(false, Ordering::SeqCst);
     #[cfg(target_os = "macos")]
@@ -527,14 +528,73 @@ pub fn show_ibar_window_internal(
                 let _ = win.set_size(LogicalSize::new(w, h));
                 let _ = win.set_position(LogicalPosition::new(x, y));
                 let _ = win.set_visible_on_all_workspaces(true);
-                let _ = app_main.emit_to("ibar", "doraemon://ibar-opened", payload);
-                if hidden_bar::order_front_inactive_on_main(&win) {
-                    IBAR_VISIBLE.store(true, Ordering::SeqCst);
-                    hidden_bar::set_subbar_state(x, y, w, h, true, IBAR_PINNED.load(Ordering::SeqCst));
+                if crate::window_reveal::is_webview_ready("ibar") {
+                    crate::window_reveal::cancel_reveal("ibar");
+                    let _ = app_main.emit_to("ibar", "doraemon://ibar-opened", payload);
+                    if hidden_bar::order_front_inactive_on_main(&win) {
+                        IBAR_VISIBLE.store(true, Ordering::SeqCst);
+                        hidden_bar::set_subbar_state(
+                            x,
+                            y,
+                            w,
+                            h,
+                            true,
+                            IBAR_PINNED.load(Ordering::SeqCst),
+                        );
+                    }
+                } else {
+                    crate::window_reveal::arm_reveal(
+                        &app_main,
+                        "ibar",
+                        Some(seq),
+                        crate::window_reveal::DEFAULT_REVEAL_FALLBACK_MS,
+                        Box::new(move |_app, reveal_win, _fb| {
+                            if IBAR_GEN.load(Ordering::SeqCst) != show_gen {
+                                return;
+                            }
+                            if hidden_bar::order_front_inactive_on_main(reveal_win) {
+                                IBAR_VISIBLE.store(true, Ordering::SeqCst);
+                                hidden_bar::set_subbar_state(
+                                    x,
+                                    y,
+                                    w,
+                                    h,
+                                    true,
+                                    IBAR_PINNED.load(Ordering::SeqCst),
+                                );
+                            }
+                        }),
+                    );
+                    let _ = app_main.emit_to("ibar", "doraemon://ibar-opened", payload);
                 }
                 return;
             }
-            if let Ok(win) = WebviewWindowBuilder::new(
+
+            // Arm reveal before building so IBarWindow commits its first transparent frame before ordering front.
+            crate::window_reveal::arm_reveal(
+                &app_main,
+                "ibar",
+                Some(seq),
+                crate::window_reveal::DEFAULT_REVEAL_FALLBACK_MS,
+                Box::new(move |_app, reveal_win, _fb| {
+                    if IBAR_GEN.load(Ordering::SeqCst) != show_gen {
+                        return;
+                    }
+                    if hidden_bar::order_front_inactive_on_main(reveal_win) {
+                        IBAR_VISIBLE.store(true, Ordering::SeqCst);
+                        hidden_bar::set_subbar_state(
+                            x,
+                            y,
+                            w,
+                            h,
+                            true,
+                            IBAR_PINNED.load(Ordering::SeqCst),
+                        );
+                    }
+                }),
+            );
+
+            match WebviewWindowBuilder::new(
                 &app_main,
                 "ibar",
                 WebviewUrl::App("index.html?window=ibar".into()),
@@ -544,6 +604,7 @@ pub fn show_ibar_window_internal(
             .position(x, y)
             .decorations(false)
             .transparent(true)
+            .initialization_script(crate::window_reveal::TRANSPARENT_INIT_SCRIPT)
             .always_on_top(true)
             .skip_taskbar(true)
             .resizable(false)
@@ -553,16 +614,21 @@ pub fn show_ibar_window_internal(
             .visible(false)
             .build()
             {
-                if IBAR_GEN.load(Ordering::SeqCst) != show_gen {
-                    let _ = win.hide();
-                    return;
+                Ok(win) => {
+                    if IBAR_GEN.load(Ordering::SeqCst) != show_gen {
+                        crate::window_reveal::cancel_reveal("ibar");
+                        let _ = win.hide();
+                        return;
+                    }
+                    crate::window_reveal::configure_transparent_window(
+                        &win,
+                        crate::window_reveal::TransparentWindowStyle::POPUP_INACTIVE,
+                        Some((x, y, w, h)),
+                    );
                 }
-                let _ = win.set_visible_on_all_workspaces(true);
-                if hidden_bar::order_front_inactive_on_main(&win) {
-                    IBAR_VISIBLE.store(true, Ordering::SeqCst);
-                    hidden_bar::set_subbar_state(x, y, w, h, true, IBAR_PINNED.load(Ordering::SeqCst));
+                Err(_) => {
+                    crate::window_reveal::cancel_reveal("ibar");
                 }
-                let _ = app_main.emit_to("ibar", "doraemon://ibar-opened", payload);
             }
         });
         Ok(())
@@ -598,7 +664,9 @@ pub fn toggle_hidden_bar(app: &AppHandle) -> Result<bool, String> {
                 hidden_bar::apply(&settings.menubar);
                 let _ = app.emit("doraemon://settings-changed", &settings);
             }
-            if IBAR_VISIBLE.load(Ordering::SeqCst) {
+            if IBAR_VISIBLE.load(Ordering::SeqCst)
+                || crate::window_reveal::has_pending_reveal("ibar")
+            {
                 hide_ibar_window_internal(app);
                 return Ok(true);
             }

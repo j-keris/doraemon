@@ -364,23 +364,56 @@ pub async fn open_sticky_note_window(
     let app_clone = app.clone();
     let create_or_focus = move || -> Result<(), String> {
         if let Some(win) = app_clone.get_webview_window(&label) {
-            let _ = win.show();
-            let _ = win.unminimize();
-            let _ = win.set_focus();
+            if crate::window_reveal::is_webview_ready(&label)
+                || !crate::window_reveal::has_pending_reveal(&label)
+            {
+                let _ = win.unminimize();
+                crate::window_reveal::show_transparent_window_on_main(
+                    &win,
+                    crate::window_reveal::TransparentWindowStyle::FLOATING_CURRENT_SPACE,
+                    None,
+                );
+            }
             return Ok(());
         }
-        WebviewWindowBuilder::new(&app_clone, &label, WebviewUrl::App(url.into()))
+        // Defer reveal until StickyNoteWindow hydrates its pastel color & content.
+        crate::window_reveal::arm_reveal(
+            &app_clone,
+            &label,
+            None,
+            600,
+            Box::new(|_app, reveal_win, _fb| {
+                crate::window_reveal::show_transparent_window_on_main(
+                    reveal_win,
+                    crate::window_reveal::TransparentWindowStyle::FLOATING_CURRENT_SPACE,
+                    None,
+                );
+            }),
+        );
+        let win = WebviewWindowBuilder::new(&app_clone, &label, WebviewUrl::App(url.into()))
             .title(title)
             .inner_size(320.0, 340.0)
             .min_inner_size(220.0, 200.0)
             .resizable(true)
             .decorations(false)
             .transparent(true)
+            .initialization_script(crate::window_reveal::TRANSPARENT_INIT_SCRIPT)
             .always_on_top(true)
             .shadow(false)
+            .accept_first_mouse(true)
+            .visible(false)
+            .focused(false)
             .build()
-            .map(|_| ())
-            .map_err(|e| format!("创建便签窗口失败: {e}"))
+            .map_err(|e| {
+                crate::window_reveal::cancel_reveal(&label);
+                format!("创建便签窗口失败: {e}")
+            })?;
+        crate::window_reveal::configure_transparent_window(
+            &win,
+            crate::window_reveal::TransparentWindowStyle::FLOATING_CURRENT_SPACE,
+            None,
+        );
+        Ok(())
     };
 
     #[cfg(target_os = "macos")]

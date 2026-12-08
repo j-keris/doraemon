@@ -2,19 +2,25 @@ import { useCallback, useEffect, useRef } from "react";
 import { CommandPaletteContent } from "@/components/CommandPaletteModal";
 import { ToastHost } from "@/components/ui";
 import { api, isTauri } from "@/lib/tauri";
+import { useWindowReveal } from "@/lib/useWindowReveal";
 
 export default function PaletteWindow() {
   const readyAtRef = useRef<number>(Date.now());
 
   const hideWindow = useCallback(async () => {
     if (!isTauri()) return;
-    try {
+    await api.closeWindowByLabel("palette").catch(async () => {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await getCurrentWindow().hide();
-    } catch {
-      await api.closeWindowByLabel("palette").catch(() => {});
-    }
+      await getCurrentWindow().hide().catch(() => {});
+    });
   }, []);
+
+  useWindowReveal({
+    ready: true,
+    onRevealed: () => {
+      readyAtRef.current = Date.now();
+    },
+  });
 
   useEffect(() => {
     readyAtRef.current = Date.now();
@@ -22,8 +28,8 @@ export default function PaletteWindow() {
       readyAtRef.current = Date.now();
     };
     const onBlur = () => {
-      // Avoid hiding on transient focus handoff right after window reveal
-      if (Date.now() - readyAtRef.current < 160) return;
+      // Match Rust PALETTE_BLUR_DEBOUNCE_MS (280ms) to ignore transient focus handoff on reveal
+      if (Date.now() - readyAtRef.current < 280) return;
       void hideWindow();
     };
     window.addEventListener("focus", onFocus);

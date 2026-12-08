@@ -7,6 +7,7 @@ pub mod sync;
 pub mod translate_bridge;
 pub mod tray;
 pub mod vpn;
+pub mod window_reveal;
 
 use db::{AppState, Database};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -134,6 +135,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::Destroyed = event {
                 commands::system::mark_window_destroyed(window.label());
+                window_reveal::on_window_destroyed(window.label());
                 if window.label() == "main" {
                     window
                         .app_handle()
@@ -182,12 +184,7 @@ pub fn run() {
                     tray::hide_ibar_window_internal(window.app_handle());
                 } else if window.label() == "palette" {
                     api.prevent_close();
-                    let _ = window.hide();
-                    commands::system::schedule_auxiliary_window_idle_destroy(
-                        window.app_handle(),
-                        "palette",
-                        120,
-                    );
+                    commands::system::hide_palette_window_internal(window.app_handle());
                 } else if window.label() == "menubar" {
                     api.prevent_close();
                     commands::system::hide_menubar_window_internal(window.app_handle());
@@ -211,8 +208,10 @@ pub fn run() {
             commands::system::open_signing_cert_in_keychain,
             commands::system::apply_window_preset,
             commands::system::show_main_window,
+            window_reveal::reveal_transparent_window,
             commands::system::toggle_palette_window,
             commands::system::toggle_clipboard_window,
+            commands::system::get_clipboard_window_state,
             commands::system::hide_clipboard_window,
             commands::system::set_clipboard_window_expanded,
             commands::system::set_clipboard_window_pinned,
@@ -229,7 +228,6 @@ pub fn run() {
             commands::system::open_menubar_settings,
             commands::system::get_menubar_status,
             commands::system::open_capture_window,
-            commands::system::reveal_capture_window,
             commands::system::set_capture_windows_suspended,
             commands::system::get_last_capture,
             commands::system::get_capture_snapshot,
@@ -347,7 +345,6 @@ pub fn run() {
             commands::ai::start_ai_chat_stream,
             commands::ai::cancel_ai_stream,
             commands::ai::get_ai_popup_state,
-            commands::ai::reveal_ai_popup,
             commands::ai::open_ai_popup_with_text,
             commands::ai::hide_ai_popup,
             commands::ai::set_ai_popup_mode,

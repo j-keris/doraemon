@@ -35,14 +35,11 @@ static GLOBAL_APP_HANDLE: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
 static LAST_POPUP_PAYLOAD: OnceLock<Mutex<Option<AiPopupOpenedPayload>>> = OnceLock::new();
 static CMD_C_CAPTURE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static LAST_ANCHOR: OnceLock<Mutex<(f64, f64)>> = OnceLock::new();
-static POPUP_PENDING_BOUNDS: OnceLock<Mutex<(f64, f64, f64, f64)>> = OnceLock::new();
 
 static MOUSE_TRIGGER_SEQ: AtomicU64 = AtomicU64::new(0);
 static POPUP_OPEN_SEQ: AtomicU64 = AtomicU64::new(0);
-static POPUP_PENDING_REVEAL_SEQ: AtomicU64 = AtomicU64::new(0);
 static POPUP_TARGET_PID: AtomicI32 = AtomicI32::new(0);
 static POPUP_VISIBLE: AtomicBool = AtomicBool::new(false);
-static POPUP_WEBVIEW_READY: AtomicBool = AtomicBool::new(false);
 static POPUP_PINNED: AtomicBool = AtomicBool::new(false);
 static POPUP_IS_PANEL: AtomicBool = AtomicBool::new(false);
 static LAST_POPUP_SHOW_MS: AtomicI64 = AtomicI64::new(0);
@@ -1143,23 +1140,20 @@ fn resolve_work_area(app: &AppHandle, anchor: (f64, f64)) -> (f64, f64, f64, f64
     }
 }
 
-fn show_popup_window(win: &tauri::WebviewWindow, activate: bool) {
+fn show_popup_window_on_main(win: &tauri::WebviewWindow, activate: bool) {
     #[cfg(target_os = "macos")]
     {
-        let win_main = win.clone();
-        let _ = win.run_on_main_thread(move || {
-            if let Ok(ns_win) = win_main.ns_window() {
-                if !ns_win.is_null() {
-                    unsafe {
-                        if activate {
-                            doraemon_sel_order_front_active(ns_win);
-                        } else {
-                            doraemon_sel_order_front_inactive(ns_win);
-                        }
+        if let Ok(ns_win) = win.ns_window() {
+            if !ns_win.is_null() {
+                unsafe {
+                    if activate {
+                        doraemon_sel_order_front_active(ns_win);
+                    } else {
+                        doraemon_sel_order_front_inactive(ns_win);
                     }
                 }
             }
-        });
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1167,6 +1161,20 @@ fn show_popup_window(win: &tauri::WebviewWindow, activate: bool) {
         if activate {
             let _ = win.set_focus();
         }
+    }
+}
+
+fn show_popup_window(win: &tauri::WebviewWindow, activate: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let win_main = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            show_popup_window_on_main(&win_main, activate);
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        show_popup_window_on_main(win, activate);
     }
 }
 
@@ -1186,68 +1194,28 @@ fn should_hide_popup_on_blur(
     true
 }
 
-fn save_pending_bounds(x: f64, y: f64, w: f64, h: f64) {
-    let slot = POPUP_PENDING_BOUNDS.get_or_init(|| Mutex::new((0.0, 0.0, BAR_WIDTH, BAR_HEIGHT)));
-    if let Ok(mut guard) = slot.lock() {
-        *guard = (x, y, w, h);
-    }
-}
-
-fn load_pending_bounds() -> (f64, f64, f64, f64) {
-    POPUP_PENDING_BOUNDS
-        .get()
-        .and_then(|m| m.lock().ok().map(|g| *g))
-        .unwrap_or((0.0, 0.0, BAR_WIDTH, BAR_HEIGHT))
-}
-
-fn claim_pending_popup_reveal(
-    pending_seq: &AtomicU64,
-    open_seq: &AtomicU64,
-    expected_seq: u64,
-) -> bool {
-    if expected_seq == 0 || open_seq.load(Ordering::SeqCst) != expected_seq {
-        return false;
-    }
-    pending_seq
-        .compare_exchange(expected_seq, 0, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-}
-
-fn reveal_ai_popup_internal(app: &AppHandle, expected_seq: u64) -> bool {
-    if !claim_pending_popup_reveal(&POPUP_PENDING_REVEAL_SEQ, &POPUP_OPEN_SEQ, expected_seq) {
-        return false;
-    }
-    POPUP_WEBVIEW_READY.store(true, Ordering::SeqCst);
-    let app_main = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if POPUP_OPEN_SEQ.load(Ordering::SeqCst) != expected_seq {
-            return;
-        }
-        let Some(win) = app_main.get_webview_window("ai-popup") else {
-            POPUP_WEBVIEW_READY.store(false, Ordering::SeqCst);
-            return;
-        };
-        let (x, y, w, h) = load_pending_bounds();
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        LAST_POPUP_SHOW_MS.store(now_ms, Ordering::SeqCst);
-        suppress_blur(360);
-        show_popup_window(&win, POPUP_IS_PANEL.load(Ordering::Acquire));
-        POPUP_VISIBLE.store(true, Ordering::SeqCst);
-        set_native_popup_frame(x, y, w, h, true);
-    });
-    true
-}
-
-fn schedule_pending_popup_reveal_fallback(app: &AppHandle, seq: u64) {
-    let app_fallback = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let _ = reveal_ai_popup_internal(&app_fallback, seq);
-    });
+fn arm_ai_popup_reveal(app: &AppHandle, seq: u64, x: f64, y: f64, w: f64, h: f64) {
+    crate::window_reveal::arm_reveal(
+        app,
+        "ai-popup",
+        Some(seq),
+        crate::window_reveal::DEFAULT_REVEAL_FALLBACK_MS,
+        Box::new(move |_app_main, win, _from_fallback| {
+            if POPUP_OPEN_SEQ.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            LAST_POPUP_SHOW_MS.store(now_ms, Ordering::SeqCst);
+            suppress_blur(360);
+            show_popup_window_on_main(win, POPUP_IS_PANEL.load(Ordering::Acquire));
+            POPUP_VISIBLE.store(true, Ordering::SeqCst);
+            set_native_popup_frame(x, y, w, h, true);
+        }),
+    );
 }
 
 pub fn hide_ai_popup_internal(app: &AppHandle, restore_focus: bool) {
-    let had_pending = POPUP_PENDING_REVEAL_SEQ.swap(0, Ordering::SeqCst) != 0;
+    let had_pending = crate::window_reveal::cancel_reveal("ai-popup");
     let was_visible = POPUP_VISIBLE.swap(false, Ordering::SeqCst);
     if !was_visible && !had_pending {
         return;
@@ -1343,23 +1311,30 @@ fn show_ai_popup_internal(
         let _ = win.set_size(LogicalSize::new(w, h));
         let _ = win.set_position(LogicalPosition::new(x, y));
         let _ = win.set_visible_on_all_workspaces(true);
-        let _ = app.emit_to("ai-popup", "doraemon://ai-popup-opened", payload);
-        if POPUP_WEBVIEW_READY.load(Ordering::Acquire) {
-            POPUP_PENDING_REVEAL_SEQ.store(0, Ordering::SeqCst);
-            show_popup_window(&win, is_panel);
+        if crate::window_reveal::is_webview_ready("ai-popup") {
+            crate::window_reveal::cancel_reveal("ai-popup");
             POPUP_VISIBLE.store(true, Ordering::SeqCst);
-            set_native_popup_frame(x, y, w, h, true);
+            let _ = app.emit_to("ai-popup", "doraemon://ai-popup-opened", payload);
+            let win_main = win.clone();
+            let _ = app.run_on_main_thread(move || {
+                if POPUP_OPEN_SEQ.load(Ordering::SeqCst) != seq
+                    || !POPUP_VISIBLE.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                show_popup_window_on_main(&win_main, is_panel);
+                set_native_popup_frame(x, y, w, h, true);
+            });
         } else {
-            save_pending_bounds(x, y, w, h);
-            POPUP_PENDING_REVEAL_SEQ.store(seq, Ordering::SeqCst);
-            schedule_pending_popup_reveal_fallback(app, seq);
+            arm_ai_popup_reveal(app, seq, x, y, w, h);
+            let _ = app.emit_to("ai-popup", "doraemon://ai-popup-opened", payload);
         }
         return Ok(());
     }
 
-    POPUP_WEBVIEW_READY.store(false, Ordering::SeqCst);
-    save_pending_bounds(x, y, w, h);
-    POPUP_PENDING_REVEAL_SEQ.store(seq, Ordering::SeqCst);
+    POPUP_VISIBLE.store(false, Ordering::SeqCst);
+    // Arm reveal before building so a fast cold webview never races ahead of registration.
+    arm_ai_popup_reveal(app, seq, x, y, w, h);
 
     let win = WebviewWindowBuilder::new(
         app,
@@ -1371,6 +1346,7 @@ fn show_ai_popup_internal(
     .position(x, y)
     .decorations(false)
     .transparent(true)
+    .initialization_script(crate::window_reveal::TRANSPARENT_INIT_SCRIPT)
     .always_on_top(true)
     .skip_taskbar(true)
     .resizable(false)
@@ -1380,22 +1356,27 @@ fn show_ai_popup_internal(
     .visible(false)
     .build()
     .map_err(|e| {
-        POPUP_PENDING_REVEAL_SEQ.store(0, Ordering::SeqCst);
+        crate::window_reveal::cancel_reveal("ai-popup");
         format!("创建 AI 划词浮窗失败: {e}")
     })?;
 
-    let _ = win.set_visible_on_all_workspaces(true);
+    crate::window_reveal::configure_transparent_window(
+        &win,
+        crate::window_reveal::TransparentWindowStyle::POPUP_INACTIVE,
+        Some((x, y, w, h)),
+    );
 
     let app_for_events = app.clone();
     win.on_window_event(move |event| match event {
         WindowEvent::Destroyed => {
-            POPUP_WEBVIEW_READY.store(false, Ordering::SeqCst);
-            POPUP_PENDING_REVEAL_SEQ.store(0, Ordering::SeqCst);
             POPUP_VISIBLE.store(false, Ordering::SeqCst);
             POPUP_IS_PANEL.store(false, Ordering::SeqCst);
             set_native_popup_frame(0.0, 0.0, 0.0, 0.0, false);
         }
         WindowEvent::Focused(false) => {
+            if !POPUP_VISIBLE.load(Ordering::SeqCst) {
+                return;
+            }
             let now = chrono::Utc::now().timestamp_millis();
             if !should_hide_popup_on_blur(
                 POPUP_IS_PANEL.load(Ordering::SeqCst),
@@ -1411,14 +1392,7 @@ fn show_ai_popup_internal(
         _ => {}
     });
 
-    // Defer ordering front until AiPopupWindow paints its first transparent frame to avoid a cold-start black bar flash.
-    schedule_pending_popup_reveal_fallback(app, seq);
     Ok(())
-}
-
-#[tauri::command]
-pub fn reveal_ai_popup(app: AppHandle, seq: u64) -> bool {
-    reveal_ai_popup_internal(&app, seq)
 }
 
 #[tauri::command]
@@ -1495,8 +1469,7 @@ pub fn set_ai_popup_mode(app: AppHandle, mode: String) -> Result<bool, String> {
     let (x, y, w, h) = compute_ai_popup_bounds(wx, wy, ww, wh, anchor.0, anchor.1, is_panel);
 
     suppress_blur(380);
-    POPUP_WEBVIEW_READY.store(true, Ordering::SeqCst);
-    POPUP_PENDING_REVEAL_SEQ.store(0, Ordering::SeqCst);
+    crate::window_reveal::mark_webview_ready("ai-popup");
     POPUP_IS_PANEL.store(is_panel, Ordering::SeqCst);
     let _ = win.set_size(LogicalSize::new(w, h));
     let _ = win.set_position(LogicalPosition::new(x, y));
@@ -2567,22 +2540,5 @@ mod tests {
             evaluate_ax_selection(&password_field, true, false),
             AxSelectionDecision::Block
         );
-    }
-
-    #[test]
-    fn pending_popup_reveal_claims_once_and_rejects_stale_or_cancelled_seq() {
-        let pending = AtomicU64::new(4);
-        let open = AtomicU64::new(4);
-
-        assert!(!claim_pending_popup_reveal(&pending, &open, 0));
-        assert!(!claim_pending_popup_reveal(&pending, &open, 3));
-        assert!(claim_pending_popup_reveal(&pending, &open, 4));
-        // Second claim for the same seq (e.g. fallback timer after JS reveal) is a no-op.
-        assert!(!claim_pending_popup_reveal(&pending, &open, 4));
-
-        // Superseded open_seq rejects stale pending reveal.
-        pending.store(5, Ordering::SeqCst);
-        open.store(6, Ordering::SeqCst);
-        assert!(!claim_pending_popup_reveal(&pending, &open, 5));
     }
 }

@@ -63,7 +63,6 @@ export default function App() {
   useEffect(() => {
     if (windowKind && TRANSPARENT_WINDOW_KINDS.has(windowKind)) {
       document.documentElement.classList.add("window-transparent");
-      return () => document.documentElement.classList.remove("window-transparent");
     }
   }, [windowKind]);
 
