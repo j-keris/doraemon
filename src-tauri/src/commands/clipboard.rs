@@ -78,6 +78,14 @@ pub fn hash_image_rgba(width: usize, height: usize, rgba: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+#[cfg(target_os = "macos")]
+pub fn hash_image_png(png_bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"png:");
+    hasher.update(png_bytes);
+    hex::encode(hasher.finalize())
+}
+
 fn truncate_utf8_safe(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -938,7 +946,7 @@ async fn write_text_to_clipboard_async(state: &AppState, text: String) -> Result
 }
 
 #[cfg(target_os = "macos")]
-async fn write_png_bytes_to_clipboard_macos(png_bytes: Vec<u8>) -> Result<(), String> {
+async fn write_png_bytes_to_clipboard_macos(png_bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     if png_bytes.is_empty() {
         return Err("图片数据为空".to_string());
     }
@@ -951,7 +959,7 @@ async fn write_png_bytes_to_clipboard_macos(png_bytes: Vec<u8>) -> Result<(), St
     }
     let _guard = DepthGuard;
 
-    let change_count = tokio::task::spawn_blocking(move || {
+    let (change_count, png_bytes) = tokio::task::spawn_blocking(move || {
         let mut count: isize = -1;
         let ok = unsafe {
             doraemon_cb_write_png_image(png_bytes.as_ptr(), png_bytes.len(), &mut count)
@@ -959,7 +967,7 @@ async fn write_png_bytes_to_clipboard_macos(png_bytes: Vec<u8>) -> Result<(), St
         if !ok {
             return Err("写入剪贴板 PNG 图片失败".to_string());
         }
-        Ok::<isize, String>(count)
+        Ok::<(isize, Vec<u8>), String>((count, png_bytes))
     })
     .await
     .map_err(|e| format!("写入剪贴板图片任务异常中断: {e}"))??;
@@ -967,7 +975,7 @@ async fn write_png_bytes_to_clipboard_macos(png_bytes: Vec<u8>) -> Result<(), St
     if change_count >= 0 {
         SELF_IMAGE_SUPPRESSED_CHANGE_COUNT.store(change_count, Ordering::SeqCst);
     }
-    Ok(())
+    Ok(png_bytes)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -977,7 +985,7 @@ async fn write_rgba_to_clipboard_async(
     height: usize,
     rgba: Vec<u8>,
     new_hash: String,
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     let prev_hash = {
         let mut guard = state.last_clipboard_hash.lock().map_err(|e| e.to_string())?;
         std::mem::replace(&mut *guard, new_hash.clone())
@@ -989,10 +997,11 @@ async fn write_rgba_to_clipboard_async(
                 cb.set_image(arboard::ImageData {
                     width,
                     height,
-                    bytes: Cow::Owned(rgba),
+                    bytes: Cow::Borrowed(&rgba),
                 })
                 .map_err(|e| format!("写入剪贴板图片失败: {e}"))
             })
+            .map(|()| rgba)
     })
     .await
     .map_err(|e| format!("写入剪贴板图片任务异常中断: {e}"))
@@ -1125,6 +1134,94 @@ fn record_png_image_entry(
         prune_unpinned(state, max_items);
     }
     inserted
+}
+
+#[cfg(target_os = "macos")]
+fn record_copied_png_image_if_allowed(
+    state: &AppState,
+    width: u32,
+    height: u32,
+    png_bytes: &[u8],
+    source_app: &str,
+    source_bundle: Option<&str>,
+) -> bool {
+    let pixels = (width as u64).saturating_mul(height as u64);
+    if width == 0
+        || height == 0
+        || pixels > MAX_IMAGE_PIXELS
+        || png_bytes.is_empty()
+        || png_bytes.len() > MAX_IMAGE_RAW_BYTES
+    {
+        return false;
+    }
+    if state.clipboard_capture_suppressed.load(Ordering::SeqCst) {
+        return false;
+    }
+    let settings = state.db.load_settings();
+    if is_ignored_app(
+        source_app,
+        source_bundle.unwrap_or(""),
+        &settings.clipboard_ignored_apps,
+    ) {
+        return false;
+    }
+    let hash = hash_image_png(png_bytes);
+    if let Ok(mut last) = state.last_clipboard_hash.lock() {
+        *last = hash.clone();
+    }
+    record_png_image_entry(
+        state,
+        width,
+        height,
+        png_bytes,
+        &hash,
+        Some(source_app),
+        source_bundle,
+        settings.clipboard_max_items,
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+fn record_copied_rgba_image_if_allowed(
+    state: &AppState,
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+    hash: &str,
+    source_app: &str,
+    source_bundle: Option<&str>,
+) -> bool {
+    let pixels = (width as u64).saturating_mul(height as u64);
+    if width == 0
+        || height == 0
+        || pixels > MAX_IMAGE_PIXELS
+        || rgba.is_empty()
+        || rgba.len() > MAX_IMAGE_RAW_BYTES
+    {
+        return false;
+    }
+    if state.clipboard_capture_suppressed.load(Ordering::SeqCst) {
+        return false;
+    }
+    let settings = state.db.load_settings();
+    if is_ignored_app(
+        source_app,
+        source_bundle.unwrap_or(""),
+        &settings.clipboard_ignored_apps,
+    ) {
+        return false;
+    }
+    record_image_entry(
+        state,
+        width as u32,
+        height as u32,
+        rgba,
+        hash,
+        Some(source_app),
+        source_bundle,
+        settings.clipboard_max_items,
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -1292,10 +1389,7 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                             {
                                 let pixels = (w as u64).saturating_mul(h as u64);
                                 if w > 0 && h > 0 && pixels <= MAX_IMAGE_PIXELS {
-                                    let mut hasher = Sha256::new();
-                                    hasher.update(b"png:");
-                                    hasher.update(&png_bytes);
-                                    let hash = hex::encode(hasher.finalize());
+                                    let hash = hash_image_png(&png_bytes);
                                     let changed = {
                                         let Ok(mut last) = state.last_clipboard_hash.lock() else {
                                             continue;
@@ -1426,6 +1520,60 @@ fn fetch_clipboard_item(conn: &rusqlite::Connection, id: &str) -> Result<Clipboa
         .map_err(|_| "未找到对应的剪贴板记录".to_string())
 }
 
+fn query_clipboard_items(
+    conn: &rusqlite::Connection,
+    query: Option<&str>,
+    kind: Option<&str>,
+    limit: Option<u32>,
+    pinned_only: Option<bool>,
+    full_content: Option<bool>,
+) -> Result<Vec<ClipboardItem>, String> {
+    let cols = if full_content == Some(true) {
+        CLIPBOARD_SELECT_COLS
+    } else {
+        CLIPBOARD_LIST_SELECT_COLS
+    };
+    let mut sql = format!("SELECT {cols} FROM clipboard_items WHERE 1 = 1");
+    let mut values: Vec<Value> = Vec::new();
+
+    if pinned_only == Some(true) {
+        sql.push_str(" AND pinned = 1");
+    }
+    if let Some(k) = kind.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+        if k == "text" {
+            // Align with devoo's "文本" pill tab, which groups plain text, link, color, and code.
+            sql.push_str(" AND kind IN ('text', 'code')");
+        } else {
+            sql.push_str(" AND kind = ?");
+            values.push(Value::Text(k.to_string()));
+        }
+    }
+    if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+        let pattern = format!("%{}%", escape_like(q));
+        sql.push_str(
+            " AND (content LIKE ? ESCAPE '\\' OR preview LIKE ? ESCAPE '\\' OR COALESCE(source_app, '') LIKE ? ESCAPE '\\')",
+        );
+        values.push(Value::Text(pattern.clone()));
+        values.push(Value::Text(pattern.clone()));
+        values.push(Value::Text(pattern));
+    }
+
+    let capped_limit = limit.unwrap_or(200).clamp(1, 2000) as i64;
+    sql.push_str(" ORDER BY updated_at DESC LIMIT ?");
+    values.push(Value::Integer(capped_limit));
+
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params_from_iter(values.iter()), row_to_clipboard_item)
+        .map_err(|e| e.to_string())?;
+
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(items)
+}
+
 #[tauri::command]
 pub async fn list_clipboard(
     state: State<'_, AppState>,
@@ -1437,55 +1585,15 @@ pub async fn list_clipboard(
 ) -> Result<Vec<ClipboardItem>, String> {
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || {
-        let cols = if full_content == Some(true) {
-            CLIPBOARD_SELECT_COLS
-        } else {
-            CLIPBOARD_LIST_SELECT_COLS
-        };
-        let mut sql = format!("SELECT {cols} FROM clipboard_items WHERE 1 = 1");
-        let mut values: Vec<Value> = Vec::new();
-
-        if pinned_only == Some(true) {
-            sql.push_str(" AND pinned = 1");
-        }
-        if let Some(k) = kind
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "all")
-        {
-            if k == "text" {
-                // Align with devoo's "文本" pill tab, which groups plain text, link, color, and code.
-                sql.push_str(" AND kind IN ('text', 'code')");
-            } else {
-                sql.push_str(" AND kind = ?");
-                values.push(Value::Text(k.to_string()));
-            }
-        }
-        if let Some(q) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let pattern = format!("%{}%", escape_like(q));
-            sql.push_str(
-                " AND (content LIKE ? ESCAPE '\\' OR preview LIKE ? ESCAPE '\\' OR COALESCE(source_app, '') LIKE ? ESCAPE '\\')",
-            );
-            values.push(Value::Text(pattern.clone()));
-            values.push(Value::Text(pattern.clone()));
-            values.push(Value::Text(pattern));
-        }
-
-        let capped_limit = limit.unwrap_or(200).clamp(1, 2000) as i64;
-        sql.push_str(" ORDER BY pinned DESC, updated_at DESC LIMIT ?");
-        values.push(Value::Integer(capped_limit));
-
         let conn = db.read_conn()?;
-        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params_from_iter(values.iter()), row_to_clipboard_item)
-            .map_err(|e| e.to_string())?;
-
-        let mut items = Vec::new();
-        for row in rows {
-            items.push(row.map_err(|e| e.to_string())?);
-        }
-        Ok(items)
+        query_clipboard_items(
+            &conn,
+            query.as_deref(),
+            kind.as_deref(),
+            limit,
+            pinned_only,
+            full_content,
+        )
     })
     .await
     .map_err(|e| format!("读取剪贴板列表失败: {e}"))?
@@ -1527,7 +1635,7 @@ pub async fn toggle_clipboard_pin(
         fetch_clipboard_item(&conn, &id)
     })
     .await
-    .map_err(|e| format!("更新置顶状态失败: {e}"))?
+    .map_err(|e| format!("更新收藏状态失败: {e}"))?
 }
 
 #[tauri::command]
@@ -1671,34 +1779,70 @@ pub async fn copy_sensitive_text(app: AppHandle, text: String) -> Result<(), Str
 
 #[tauri::command]
 pub async fn copy_image_base64_to_clipboard(
+    app: AppHandle,
     state: State<'_, AppState>,
     data_url: String,
 ) -> Result<(), String> {
+    let source_app = app
+        .config()
+        .product_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Doraemon")
+        .to_string();
+    let source_bundle = (!app.config().identifier.trim().is_empty())
+        .then(|| app.config().identifier.clone());
+
     #[cfg(target_os = "macos")]
     {
         let _ = state;
         const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-        let png_bytes = tokio::task::spawn_blocking(move || {
+        let (width, height, png_bytes) = tokio::task::spawn_blocking(move || {
             let bytes = decode_data_url(&data_url)?;
-            if bytes.starts_with(PNG_MAGIC)
-                && image::ImageReader::with_format(
+            if bytes.starts_with(PNG_MAGIC) {
+                if let Ok((w, h)) = image::ImageReader::with_format(
                     std::io::Cursor::new(&bytes),
                     image::ImageFormat::Png,
                 )
                 .into_dimensions()
-                .is_ok()
-            {
-                return Ok::<Vec<u8>, String>(bytes);
+                {
+                    if w > 0 && h > 0 {
+                        return Ok::<(u32, u32, Vec<u8>), String>((w, h, bytes));
+                    }
+                }
             }
             let rgba = image::load_from_memory(&bytes)
                 .map_err(|e| format!("解析图片失败: {e}"))?
                 .to_rgba8();
-            encode_rgba_to_png(rgba.width(), rgba.height(), rgba.as_raw())
+            let (w, h) = (rgba.width(), rgba.height());
+            let encoded = encode_rgba_to_png(w, h, rgba.as_raw())?;
+            Ok((w, h, encoded))
         })
         .await
         .map_err(|e| format!("解码剪贴板图片任务异常中断: {e}"))??;
 
-        return write_png_bytes_to_clipboard_macos(png_bytes).await;
+        let png_bytes = write_png_bytes_to_clipboard_macos(png_bytes).await?;
+
+        let app_for_record = app.clone();
+        let recorded = tokio::task::spawn_blocking(move || {
+            let state = app_for_record.state::<AppState>();
+            record_copied_png_image_if_allowed(
+                &state,
+                width,
+                height,
+                &png_bytes,
+                &source_app,
+                source_bundle.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or(false);
+
+        if recorded {
+            let _ = app.emit("doraemon://clipboard-updated", ());
+        }
+        return Ok(());
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1717,7 +1861,29 @@ pub async fn copy_image_base64_to_clipboard(
         .await
         .map_err(|e| format!("解码剪贴板图片任务异常中断: {e}"))??;
 
-        write_rgba_to_clipboard_async(&state, width, height, raw, new_hash).await
+        let raw =
+            write_rgba_to_clipboard_async(&state, width, height, raw, new_hash.clone()).await?;
+
+        let app_for_record = app.clone();
+        let recorded = tokio::task::spawn_blocking(move || {
+            let state = app_for_record.state::<AppState>();
+            record_copied_rgba_image_if_allowed(
+                &state,
+                width,
+                height,
+                &raw,
+                &new_hash,
+                &source_app,
+                source_bundle.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or(false);
+
+        if recorded {
+            let _ = app.emit("doraemon://clipboard-updated", ());
+        }
+        Ok(())
     }
 }
 
@@ -1760,7 +1926,9 @@ async fn write_clipboard_item_payload(
             })
             .await
             .map_err(|e| format!("读取剪贴板图片任务异常中断: {e}"))??;
-            return write_png_bytes_to_clipboard_macos(png_bytes).await;
+            return write_png_bytes_to_clipboard_macos(png_bytes)
+                .await
+                .map(|_| ());
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1779,7 +1947,9 @@ async fn write_clipboard_item_payload(
             .await
             .map_err(|e| format!("读取剪贴板图片任务异常中断: {e}"))??;
 
-            return write_rgba_to_clipboard_async(state, width, height, raw, new_hash).await;
+            return write_rgba_to_clipboard_async(state, width, height, raw, new_hash)
+                .await
+                .map(|_| ());
         }
     }
 
@@ -2234,5 +2404,168 @@ mod tests {
         });
         assert!(err2.is_err());
         assert_eq!(*last_hash.lock().unwrap(), newer);
+    }
+
+    #[test]
+    fn list_clipboard_orders_strictly_by_updated_at_without_pinning_favorites_to_top() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE clipboard_items (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                content TEXT NOT NULL,
+                preview TEXT NOT NULL,
+                image_path TEXT,
+                image_width INTEGER,
+                image_height INTEGER,
+                source_app TEXT,
+                source_bundle TEXT,
+                hash TEXT NOT NULL UNIQUE,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                char_count INTEGER NOT NULL DEFAULT 0,
+                byte_size INTEGER NOT NULL DEFAULT 0,
+                use_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+
+        let insert = |id: &str, pinned: i64, updated_at: i64| {
+            conn.execute(
+                "INSERT INTO clipboard_items
+                 (id, kind, content, preview, hash, pinned, char_count, byte_size, use_count, created_at, updated_at)
+                 VALUES (?1, 'text', ?1, ?1, ?1, ?2, 4, 4, 0, ?3, ?3)",
+                params![id, pinned, updated_at],
+            )
+            .unwrap();
+        };
+
+        insert("older-fav", 1, 1000);
+        insert("middle-normal", 0, 2000);
+        insert("newest-normal", 0, 3000);
+        insert("newer-fav", 1, 2500);
+
+        let all = query_clipboard_items(&conn, None, None, Some(20), Some(false), Some(false))
+            .unwrap();
+        let all_ids: Vec<&str> = all.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            all_ids,
+            vec!["newest-normal", "newer-fav", "middle-normal", "older-fav"]
+        );
+
+        let favs = query_clipboard_items(&conn, None, None, Some(20), Some(true), Some(false))
+            .unwrap();
+        let fav_ids: Vec<&str> = favs.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(fav_ids, vec!["newer-fav", "older-fav"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn copied_png_image_records_to_history_dedups_and_respects_guards() {
+        let dir = std::env::temp_dir().join(format!("doraemon-cb-png-{}", Uuid::new_v4()));
+        let db = crate::db::Database::open(dir.clone()).unwrap();
+        let state = AppState::new(db);
+
+        let png = encode_rgba_to_png(2, 2, &[255; 16]).unwrap();
+        let expected_hash = hash_image_png(&png);
+
+        assert!(!record_copied_png_image_if_allowed(
+            &state,
+            0,
+            2,
+            &png,
+            "Doraemon",
+            Some("com.doraemon.toolbox"),
+        ));
+        assert!(!record_copied_png_image_if_allowed(
+            &state,
+            2,
+            2,
+            &[],
+            "Doraemon",
+            Some("com.doraemon.toolbox"),
+        ));
+
+        assert!(record_copied_png_image_if_allowed(
+            &state,
+            2,
+            2,
+            &png,
+            "Doraemon",
+            Some("com.doraemon.toolbox"),
+        ));
+        assert_eq!(*state.last_clipboard_hash.lock().unwrap(), expected_hash);
+
+        let items = {
+            let conn = state.db.read_conn().unwrap();
+            query_clipboard_items(&conn, None, Some("image"), Some(10), Some(false), Some(false))
+                .unwrap()
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, "image");
+        assert_eq!(items[0].image_width, Some(2));
+        assert_eq!(items[0].image_height, Some(2));
+        assert_eq!(items[0].source_app.as_deref(), Some("Doraemon"));
+        assert_eq!(items[0].source_bundle.as_deref(), Some("com.doraemon.toolbox"));
+        assert_eq!(items[0].hash, expected_hash);
+        let stored_path = items[0].image_path.as_deref().unwrap();
+        assert_eq!(std::fs::read(stored_path).unwrap(), png);
+
+        // Re-copying the exact same screenshot deduplicates by hash without duplicating rows.
+        assert!(record_copied_png_image_if_allowed(
+            &state,
+            2,
+            2,
+            &png,
+            "Doraemon",
+            Some("com.doraemon.toolbox"),
+        ));
+        let after_dedup = {
+            let conn = state.db.read_conn().unwrap();
+            query_clipboard_items(&conn, None, Some("image"), Some(10), Some(false), Some(false))
+                .unwrap()
+        };
+        assert_eq!(after_dedup.len(), 1);
+        assert_eq!(after_dedup[0].id, items[0].id);
+
+        // Suppressed capture skips history recording.
+        state
+            .clipboard_capture_suppressed
+            .store(true, Ordering::SeqCst);
+        let png2 = encode_rgba_to_png(1, 1, &[0, 0, 0, 255]).unwrap();
+        assert!(!record_copied_png_image_if_allowed(
+            &state,
+            1,
+            1,
+            &png2,
+            "Doraemon",
+            Some("com.doraemon.toolbox"),
+        ));
+        state
+            .clipboard_capture_suppressed
+            .store(false, Ordering::SeqCst);
+
+        // Ignored app setting skips history recording.
+        let mut settings = state.db.load_settings();
+        settings.clipboard_ignored_apps.push("Doraemon".to_string());
+        state.db.save_settings(&settings).unwrap();
+        assert!(!record_copied_png_image_if_allowed(
+            &state,
+            1,
+            1,
+            &png2,
+            "Doraemon",
+            Some("com.doraemon.toolbox"),
+        ));
+
+        let final_items = {
+            let conn = state.db.read_conn().unwrap();
+            query_clipboard_items(&conn, None, Some("image"), Some(10), Some(false), Some(false))
+                .unwrap()
+        };
+        assert_eq!(final_items.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

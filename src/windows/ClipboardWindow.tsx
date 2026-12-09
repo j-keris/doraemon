@@ -1543,7 +1543,7 @@ export default function ClipboardWindow() {
         setItems((prev) =>
           prev
             .map((r) => (r.id === item.id ? { ...r, pinned: !r.pinned } : r))
-            .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt),
+            .sort((a, b) => b.updatedAt - a.updatedAt),
         );
         return;
       }

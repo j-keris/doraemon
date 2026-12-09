@@ -16,7 +16,7 @@ export const TOOL_REGISTRY: ToolMeta[] = [
     number: 1,
     name: "剪贴板历史",
     enName: "Clipboard History",
-    description: "自动记录文本、代码与图片，支持搜索、置顶、纯文本粘贴与密码应用忽略",
+    description: "自动记录文本、代码与图片，支持搜索、收藏、纯文本粘贴与密码应用忽略",
     category: "system",
     icon: "ClipboardList",
     keywords: ["paste", "copy", "history", "粘贴板", "剪贴板", "复制", "历史"],

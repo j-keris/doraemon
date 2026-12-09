@@ -1805,7 +1805,7 @@ export default function SettingsTool() {
                     className="h-8 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] px-3 font-mono text-[12.5px] text-[var(--text-primary)] tabular-nums"
                   />
                   <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
-                    范围 50–5000，失焦或按回车保存；超出上限时自动淘汰最旧的未置顶记录。
+                    范围 50–5000，失焦或按回车保存；超出上限时自动淘汰最旧的未收藏记录。
                   </p>
                 </div>
 
@@ -2377,7 +2377,7 @@ export default function SettingsTool() {
                       onChange={(e) => setKeepPinnedOnClear(e.target.checked)}
                       className="rounded-[4px] accent-[var(--accent)]"
                     />
-                    <span>保留已置顶的重要记录</span>
+                    <span>保留已收藏的重要记录</span>
                   </label>
                 </div>
                 {confirmClear ? (

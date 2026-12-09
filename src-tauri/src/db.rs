@@ -139,6 +139,8 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_clip_updated ON clipboard_items(pinned DESC, updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_clip_kind_updated ON clipboard_items(kind, pinned DESC, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_clip_time_updated ON clipboard_items(updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_clip_kind_time_updated ON clipboard_items(kind, updated_at DESC);
 
             CREATE TABLE IF NOT EXISTS color_history (
                 id TEXT PRIMARY KEY,

@@ -792,7 +792,7 @@ export default function ClipboardTool() {
         setItems((prev) =>
           prev
             .map((x) => (x.id === item.id ? { ...x, pinned: !x.pinned } : x))
-            .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt),
+            .sort((a, b) => b.updatedAt - a.updatedAt),
         );
         return;
       }
@@ -801,13 +801,14 @@ export default function ClipboardTool() {
         setItems((prev) =>
           prev
             .map((x) => (x.id === updated.id ? updated : x))
-            .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt),
+            .filter((x) => filter !== "pinned" || x.pinned)
+            .sort((a, b) => b.updatedAt - a.updatedAt),
         );
       } catch (e) {
         toast(`收藏操作失败: ${String(e)}`, "error");
       }
     },
-    [demoMode, toast],
+    [demoMode, filter, toast],
   );
 
   const handleDelete = useCallback(
