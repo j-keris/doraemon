@@ -310,6 +310,7 @@ mod hidden_bar {
     }
 
     pub fn order_front_inactive_on_main(win: &tauri::WebviewWindow) -> bool {
+        crate::window_reveal::mark_window_shown(win.label());
         if let Ok(ns_win) = win.ns_window() {
             if !ns_win.is_null() {
                 unsafe { doraemon_sel_order_front_inactive(ns_win) };
@@ -318,6 +319,10 @@ mod hidden_bar {
         }
         false
     }
+}
+
+pub fn is_ibar_visible() -> bool {
+    IBAR_VISIBLE.load(Ordering::SeqCst)
 }
 
 pub fn get_ibar_state_internal() -> Option<IBarWindowPayload> {
@@ -338,9 +343,11 @@ pub fn hide_ibar_window_internal(app: &AppHandle) {
         }
     }
     if let Some(win) = app.get_webview_window("ibar") {
-        let _ = win.hide();
+        crate::window_reveal::hide_transparent_window(&win);
     }
     commands::system::schedule_auxiliary_window_idle_destroy(app, "ibar", 90);
+    commands::system::schedule_restore_main_focus_if_idle(app, 160);
+    schedule_macos_fullscreen_overlay_release_check(app, 450);
 }
 
 pub fn set_ibar_pinned_internal(pinned: bool) -> bool {
@@ -518,6 +525,13 @@ pub fn show_ibar_window_internal(
         if let Ok(mut fg) = frame_slot.lock() {
             *fg = (x, y, w, h);
         }
+
+        // Check fullscreen off the main thread before showing/creating the iBar subbar window.
+        let _ = prepare_macos_fullscreen_overlay(
+            app,
+            Some((x + w * 0.5, y + h * 0.5)),
+            false,
+        );
 
         let app_main = app.clone();
         let _ = app.run_on_main_thread(move || {
@@ -713,8 +727,90 @@ struct AppliedTrayVisual {
 }
 
 static LAST_TRAY_VISUAL: OnceLock<Mutex<Option<AppliedTrayVisual>>> = OnceLock::new();
+#[cfg(any(target_os = "macos", test))]
+const ACTIVATION_POLICY_REGULAR: u8 = 1;
+#[cfg(any(target_os = "macos", test))]
+const ACTIVATION_POLICY_ACCESSORY: u8 = 2;
 #[cfg(target_os = "macos")]
 static LAST_ACTIVATION_POLICY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(target_os = "macos")]
+static ACTIVATION_POLICY_GEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static FULLSCREEN_ACCESSORY_OVERRIDE: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static FULLSCREEN_RELEASE_GEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static FULLSCREEN_OVERLAY_APP: OnceLock<AppHandle> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+mod macos_fullscreen_policy {
+    use super::*;
+
+    extern "C" {
+        fn doraemon_win_set_fullscreen_policy_callback(cb: extern "C" fn(bool));
+        fn doraemon_win_install_workspace_observers(cb: extern "C" fn());
+        fn doraemon_win_is_frontmost_fullscreen() -> bool;
+        fn doraemon_win_ensure_accessory_for_fullscreen(
+            has_point: bool,
+            x: f64,
+            y: f64,
+            check_all_displays: bool,
+            out_policy_changed: *mut bool,
+        ) -> bool;
+    }
+
+    extern "C" fn on_native_fullscreen_policy(entered_accessory: bool) {
+        if entered_accessory {
+            FULLSCREEN_ACCESSORY_OVERRIDE.store(true, Ordering::SeqCst);
+            LAST_ACTIVATION_POLICY.store(ACTIVATION_POLICY_ACCESSORY, Ordering::SeqCst);
+            ACTIVATION_POLICY_GEN.fetch_add(1, Ordering::SeqCst);
+            if let Some(app) = FULLSCREEN_OVERLAY_APP.get() {
+                schedule_macos_fullscreen_overlay_release_check(app, 2000);
+            } else {
+                FULLSCREEN_RELEASE_GEN.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    extern "C" fn on_native_workspace_change() {
+        let Some(app) = FULLSCREEN_OVERLAY_APP.get().cloned() else {
+            return;
+        };
+        commands::system::maybe_restore_main_focus_on_space_change(&app);
+        if FULLSCREEN_ACCESSORY_OVERRIDE.load(Ordering::SeqCst) {
+            schedule_macos_fullscreen_overlay_release_check(&app, 420);
+        }
+    }
+
+    pub fn install(app: &AppHandle) {
+        let _ = FULLSCREEN_OVERLAY_APP.set(app.clone());
+        unsafe {
+            doraemon_win_set_fullscreen_policy_callback(on_native_fullscreen_policy);
+            doraemon_win_install_workspace_observers(on_native_workspace_change);
+        }
+    }
+
+    pub fn ensure_accessory(anchor: Option<(f64, f64)>, check_all_displays: bool) -> bool {
+        let (has_point, x, y) = match anchor {
+            Some((px, py)) if px.is_finite() && py.is_finite() => (true, px, py),
+            _ => (false, 0.0, 0.0),
+        };
+        let mut changed = false;
+        unsafe {
+            doraemon_win_ensure_accessory_for_fullscreen(
+                has_point,
+                x,
+                y,
+                check_all_displays,
+                &mut changed,
+            )
+        }
+    }
+
+    pub fn is_frontmost_fullscreen() -> bool {
+        unsafe { doraemon_win_is_frontmost_fullscreen() }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct TrayStatusState {
@@ -1275,7 +1371,10 @@ pub fn setup_tray(app: &AppHandle, cfg: &MenubarConfig) -> Result<(), String> {
     }
     let _ = tray.set_visible(cfg.enabled);
     #[cfg(target_os = "macos")]
-    hidden_bar::init(app, cfg);
+    {
+        macos_fullscreen_policy::install(app);
+        hidden_bar::init(app, cfg);
+    }
     sync_macos_activation_policy(app, cfg);
     Ok(())
 }
@@ -1304,34 +1403,171 @@ pub fn apply_menubar_config(app: &AppHandle, cfg: &MenubarConfig) {
         commands::system::destroy_auxiliary_window_now(app, "ibar");
     }
     #[cfg(target_os = "macos")]
-    hidden_bar::apply(cfg);
+    {
+        hidden_bar::apply(cfg);
+        if !crate::window_reveal::has_any_active_transient_popup(app) {
+            FULLSCREEN_ACCESSORY_OVERRIDE.store(false, Ordering::SeqCst);
+            FULLSCREEN_RELEASE_GEN.fetch_add(1, Ordering::SeqCst);
+        }
+    }
     sync_macos_activation_policy(app, cfg);
 }
 
-pub fn sync_macos_activation_policy(app: &AppHandle, cfg: &MenubarConfig) {
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_activation_policy_code(
+    cfg: &MenubarConfig,
+    main_visible: bool,
+    fullscreen_override: bool,
+) -> u8 {
+    if fullscreen_override {
+        return ACTIVATION_POLICY_ACCESSORY;
+    }
+    // Never hide both the menu bar icon and the Dock icon at the same time.
+    if !cfg.enabled || !cfg.hide_dock_icon || (main_visible && cfg.show_dock_when_main_open) {
+        ACTIVATION_POLICY_REGULAR
+    } else {
+        ACTIVATION_POLICY_ACCESSORY
+    }
+}
+
+/// Before creating or showing a floating popup on macOS, temporarily switch `NSApp` to
+/// `Accessory` if the target display or frontmost app is in fullscreen, so WindowServer allows
+/// the popup `NSWindow` to appear directly over the fullscreen Space without switching Spaces.
+pub fn prepare_macos_fullscreen_overlay(
+    app: &AppHandle,
+    anchor: Option<(f64, f64)>,
+    check_all_displays: bool,
+) -> bool {
     #[cfg(target_os = "macos")]
     {
-        let main_visible = app
-            .get_webview_window("main")
-            .and_then(|w| w.is_visible().ok())
-            .unwrap_or(false);
-        // Never hide both the menu bar icon and the Dock icon at the same time.
-        let (policy, code) = if !cfg.enabled || !cfg.hide_dock_icon || (main_visible && cfg.show_dock_when_main_open) {
-            (tauri::ActivationPolicy::Regular, 1u8)
-        } else {
-            (tauri::ActivationPolicy::Accessory, 2u8)
-        };
-        if LAST_ACTIVATION_POLICY.swap(code, Ordering::SeqCst) == code {
+        if FULLSCREEN_ACCESSORY_OVERRIDE.load(Ordering::SeqCst) {
+            FULLSCREEN_RELEASE_GEN.fetch_add(1, Ordering::SeqCst);
+        }
+        let is_fs = macos_fullscreen_policy::ensure_accessory(anchor, check_all_displays);
+        if !is_fs && FULLSCREEN_ACCESSORY_OVERRIDE.load(Ordering::SeqCst) {
+            schedule_macos_fullscreen_overlay_release_check(app, 450);
+        }
+        is_fs
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, anchor, check_all_displays);
+        false
+    }
+}
+
+/// Immediately release any temporary fullscreen `Accessory` override and restore the user's
+/// configured Dock activation policy (used when explicitly bringing `main` window to front).
+pub fn clear_macos_fullscreen_overlay_now(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        FULLSCREEN_RELEASE_GEN.fetch_add(1, Ordering::SeqCst);
+        FULLSCREEN_ACCESSORY_OVERRIDE.store(false, Ordering::SeqCst);
+        let cfg = app.state::<AppState>().db.load_settings().menubar;
+        sync_macos_activation_policy(app, &cfg);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+    }
+}
+
+/// After a floating popup hides or the active Space/app changes, check once the transition settles
+/// whether it is safe to release the temporary fullscreen `Accessory` override back to `Regular`.
+/// Keeps checking periodically (only while the override is active) so exiting borderless fullscreen
+/// — which emits no macOS Space or app-activation notification — still restores the Dock icon.
+pub fn schedule_macos_fullscreen_overlay_release_check(app: &AppHandle, delay_ms: u64) {
+    #[cfg(target_os = "macos")]
+    {
+        if !FULLSCREEN_ACCESSORY_OVERRIDE.load(Ordering::SeqCst) {
             return;
         }
+        let gen = FULLSCREEN_RELEASE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
         let app_clone = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            let _ = app_clone.set_activation_policy(policy);
+        tauri::async_runtime::spawn(async move {
+            let mut wait_ms = delay_ms;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                if FULLSCREEN_RELEASE_GEN.load(Ordering::SeqCst) != gen
+                    || !FULLSCREEN_ACCESSORY_OVERRIDE.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                if crate::window_reveal::has_any_active_transient_popup(&app_clone) {
+                    wait_ms = 2000;
+                    continue;
+                }
+                let still_fullscreen = tokio::task::spawn_blocking(
+                    macos_fullscreen_policy::is_frontmost_fullscreen,
+                )
+                .await
+                .unwrap_or(false);
+                if still_fullscreen {
+                    wait_ms = 2000;
+                    continue;
+                }
+                if FULLSCREEN_RELEASE_GEN.load(Ordering::SeqCst) != gen
+                    || !FULLSCREEN_ACCESSORY_OVERRIDE.load(Ordering::SeqCst)
+                    || crate::window_reveal::has_any_active_transient_popup(&app_clone)
+                {
+                    return;
+                }
+                FULLSCREEN_ACCESSORY_OVERRIDE.store(false, Ordering::SeqCst);
+                let cfg = app_clone.state::<AppState>().db.load_settings().menubar;
+                sync_macos_activation_policy(&app_clone, &cfg);
+                return;
+            }
         });
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (app, cfg);
+        let _ = (app, delay_ms);
+    }
+}
+
+pub fn sync_macos_activation_policy(app: &AppHandle, _cfg: &MenubarConfig) {
+    #[cfg(target_os = "macos")]
+    {
+        let gen = ACTIVATION_POLICY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let app_clone = app.clone();
+        // Resolve live settings, main visibility, and fullscreen override strictly on the AppKit
+        // main thread so `LAST_ACTIVATION_POLICY` and actual `NSApp.activationPolicy` never diverge
+        // under concurrent settings saves, focus events, or release checks.
+        let apply_on_main = move || {
+            if ACTIVATION_POLICY_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let latest_cfg = app_clone.state::<AppState>().db.load_settings().menubar;
+            let main_visible = app_clone
+                .get_webview_window("main")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            let code = resolve_macos_activation_policy_code(
+                &latest_cfg,
+                main_visible,
+                FULLSCREEN_ACCESSORY_OVERRIDE.load(Ordering::SeqCst),
+            );
+            if LAST_ACTIVATION_POLICY.load(Ordering::SeqCst) == code {
+                return;
+            }
+            let policy = if code == ACTIVATION_POLICY_REGULAR {
+                tauri::ActivationPolicy::Regular
+            } else {
+                tauri::ActivationPolicy::Accessory
+            };
+            if app_clone.set_activation_policy(policy).is_ok() {
+                LAST_ACTIVATION_POLICY.store(code, Ordering::SeqCst);
+            }
+        };
+        if crate::window_reveal::is_main_thread() {
+            apply_on_main();
+        } else {
+            let _ = app.run_on_main_thread(apply_on_main);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, _cfg);
     }
 }
 
@@ -1629,5 +1865,44 @@ mod tests {
             compute_ibar_subbar_bounds(20.0, 0.0, 22.0, 26.0, 5, false, 0.0, 0.0, 1440.0, 900.0);
         assert_eq!(x_left, 12.0);
         assert!(x_left + w_left <= 1440.0 - 12.0);
+    }
+
+    #[test]
+    fn activation_policy_code_respects_fullscreen_override_and_dock_settings() {
+        let mut cfg = MenubarConfig::default();
+        // Default: dock icon shown -> Regular when not in fullscreen override
+        assert_eq!(
+            resolve_macos_activation_policy_code(&cfg, false, false),
+            ACTIVATION_POLICY_REGULAR
+        );
+        assert_eq!(
+            resolve_macos_activation_policy_code(&cfg, true, false),
+            ACTIVATION_POLICY_REGULAR
+        );
+        // Fullscreen overlay override always enforces Accessory regardless of dock/main state
+        assert_eq!(
+            resolve_macos_activation_policy_code(&cfg, false, true),
+            ACTIVATION_POLICY_ACCESSORY
+        );
+        assert_eq!(
+            resolve_macos_activation_policy_code(&cfg, true, true),
+            ACTIVATION_POLICY_ACCESSORY
+        );
+
+        // Pure menubar mode with temporary Dock icon when main opens
+        cfg.hide_dock_icon = true;
+        cfg.show_dock_when_main_open = true;
+        assert_eq!(
+            resolve_macos_activation_policy_code(&cfg, false, false),
+            ACTIVATION_POLICY_ACCESSORY
+        );
+        assert_eq!(
+            resolve_macos_activation_policy_code(&cfg, true, false),
+            ACTIVATION_POLICY_REGULAR
+        );
+        assert_eq!(
+            resolve_macos_activation_policy_code(&cfg, true, true),
+            ACTIVATION_POLICY_ACCESSORY
+        );
     }
 }

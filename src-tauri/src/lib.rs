@@ -151,6 +151,13 @@ pub fn run() {
                     if *focused {
                         state.main_window_visible.store(true, Ordering::Relaxed);
                         state.vpn_runtime.flush_if_visible(window.app_handle(), &state.db);
+                        #[cfg(target_os = "macos")]
+                        if !window_reveal::has_any_active_transient_popup(window.app_handle()) {
+                            commands::system::maybe_restore_main_focus_on_space_change(
+                                window.app_handle(),
+                            );
+                            tray::clear_macos_fullscreen_overlay_now(window.app_handle());
+                        }
                     }
                 }
             }

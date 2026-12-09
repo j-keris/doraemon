@@ -1651,6 +1651,9 @@ pub async fn create_pin_window(
     let pin_id_for_event = id.clone();
     let image_path_for_event = image_path.clone();
 
+    // Check fullscreen off the main thread before creating the pin window.
+    let _ = crate::tray::prepare_macos_fullscreen_overlay(&app, None, false);
+
     let build_on_main = move || -> Result<(), String> {
         // Defer reveal until PinWindow loads & paints its image so macOS never flashes a blank dark box.
         crate::window_reveal::arm_reveal(
@@ -1713,6 +1716,7 @@ pub async fn create_pin_window(
                 } else {
                     let _ = std::fs::remove_file(&image_path_for_event);
                 }
+                crate::tray::schedule_macos_fullscreen_overlay_release_check(&app_for_event, 450);
             }
         });
         Ok(())

@@ -26,6 +26,9 @@ pub(crate) fn ensure_main_window(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
+const PALETTE_WIDTH: f64 = 680.0;
+const PALETTE_HEIGHT: f64 = 460.0;
+const PALETTE_EDGE_MARGIN: f64 = 12.0;
 static LAST_PALETTE_SHOW_MS: AtomicI64 = AtomicI64::new(0);
 #[cfg(target_os = "macos")]
 static LAST_PALETTE_HIDE_MS: AtomicI64 = AtomicI64::new(0);
@@ -73,6 +76,10 @@ static INSPECT_SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::Onc
 static CAPTURE_TARGET_PID: AtomicI32 = AtomicI32::new(0);
 #[cfg(target_os = "macos")]
 static CAPTURE_SUPPRESSED_MAIN: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static POPUP_SUPPRESSED_MAIN: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static POPUP_MAIN_RESTORE_GEN: AtomicU64 = AtomicU64::new(0);
 #[cfg(any(target_os = "macos", test))]
 const CAPTURE_LAUNCHER_HIDE_WINDOW_MS: i64 = 1500;
 #[cfg(target_os = "macos")]
@@ -109,12 +116,125 @@ fn record_external_frontmost_pid(slot: &AtomicI32) {
 }
 
 #[cfg(target_os = "macos")]
+fn sync_main_window_focusable(app: &AppHandle) {
+    let suppressed = CAPTURE_SUPPRESSED_MAIN.load(Ordering::SeqCst)
+        || POPUP_SUPPRESSED_MAIN.load(Ordering::SeqCst);
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.set_focusable(!suppressed);
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn set_main_capture_focus_suppressed(app: &AppHandle, suppressed: bool) {
     let prev = CAPTURE_SUPPRESSED_MAIN.swap(suppressed, Ordering::SeqCst);
     if prev != suppressed {
-        if let Some(main) = app.get_webview_window("main") {
-            let _ = main.set_focusable(!suppressed);
+        sync_main_window_focusable(app);
+    }
+}
+
+/// Returns `true` when any transient popup or capture overlay is logically open or pending reveal.
+pub fn has_any_active_popup_state() -> bool {
+    CLIPBOARD_VISIBLE.load(Ordering::SeqCst)
+        || PALETTE_VISIBLE.load(Ordering::SeqCst)
+        || MENUBAR_VISIBLE.load(Ordering::SeqCst)
+        || CAPTURE_ACTIVE.load(Ordering::SeqCst)
+        || crate::commands::ai::is_ai_popup_visible()
+        || crate::tray::is_ibar_visible()
+}
+
+/// Suppress `main` window focusability when a floating popup opens on another macOS Space
+/// (especially a fullscreen Space), so AppKit cannot auto-promote `main` and swoosh Spaces.
+pub fn suppress_main_focus_if_off_space(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(main) = app.get_webview_window("main") else {
+            return;
+        };
+        if !main.is_visible().unwrap_or(false) {
+            return;
         }
+        if crate::window_reveal::is_window_on_active_space(&main) {
+            return;
+        }
+        POPUP_MAIN_RESTORE_GEN.fetch_add(1, Ordering::SeqCst);
+        if !POPUP_SUPPRESSED_MAIN.swap(true, Ordering::SeqCst) {
+            sync_main_window_focusable(app);
+        }
+        // Arm a self-healing watcher so focusability can never remain stuck even if a build fails,
+        // another transient popup outlives the first, or a window is destroyed without hiding.
+        schedule_restore_main_focus_if_idle(app, 1000);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+    }
+}
+
+/// Restore `main` window focusability once transient floating popups have finished hiding.
+/// Keeps re-checking while other transient popups (e.g. iBar or capture overlays) remain active
+/// so focusability is always restored after the last popup closes.
+pub fn schedule_restore_main_focus_if_idle(app: &AppHandle, delay_ms: u64) {
+    #[cfg(target_os = "macos")]
+    {
+        if !POPUP_SUPPRESSED_MAIN.load(Ordering::SeqCst) {
+            return;
+        }
+        let gen = POPUP_MAIN_RESTORE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut wait_ms = delay_ms;
+            loop {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                if POPUP_MAIN_RESTORE_GEN.load(Ordering::SeqCst) != gen
+                    || !POPUP_SUPPRESSED_MAIN.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                if has_any_active_popup_state()
+                    || crate::window_reveal::has_any_active_transient_popup(&app_clone)
+                {
+                    wait_ms = 500;
+                    continue;
+                }
+                if POPUP_MAIN_RESTORE_GEN.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                if POPUP_SUPPRESSED_MAIN.swap(false, Ordering::SeqCst) {
+                    sync_main_window_focusable(&app_clone);
+                }
+                return;
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, delay_ms);
+    }
+}
+
+/// Immediately restore `main` focusability when the user switches back to the Space containing `main`.
+pub fn maybe_restore_main_focus_on_space_change(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        if !POPUP_SUPPRESSED_MAIN.load(Ordering::SeqCst) {
+            return;
+        }
+        let should_restore = match app.get_webview_window("main") {
+            Some(main) => {
+                !main.is_visible().unwrap_or(false)
+                    || crate::window_reveal::is_window_on_active_space(&main)
+                    || (!has_any_active_popup_state()
+                        && !crate::window_reveal::has_any_active_transient_popup(app))
+            }
+            None => true,
+        };
+        if should_restore && POPUP_SUPPRESSED_MAIN.swap(false, Ordering::SeqCst) {
+            sync_main_window_focusable(app);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
     }
 }
 
@@ -555,6 +675,8 @@ pub fn hide_all_capture_windows_internal(app: &AppHandle, restore_focus: bool) {
         *last = None;
     }
     let _ = app.emit("doraemon://capture-cleared", ());
+    schedule_restore_main_focus_if_idle(app, 160);
+    crate::tray::schedule_macos_fullscreen_overlay_release_check(app, 450);
 
     let app_for_timer = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -752,7 +874,11 @@ pub fn show_main_window_internal(app: &AppHandle, tool_id: Option<String>) -> Re
         CAPTURE_TARGET_PID.store(0, Ordering::SeqCst);
         MENUBAR_TARGET_PID.store(0, Ordering::SeqCst);
         PALETTE_TARGET_PID.store(0, Ordering::SeqCst);
-        set_main_capture_focus_suppressed(app, false);
+        POPUP_MAIN_RESTORE_GEN.fetch_add(1, Ordering::SeqCst);
+        CAPTURE_SUPPRESSED_MAIN.store(false, Ordering::SeqCst);
+        POPUP_SUPPRESSED_MAIN.store(false, Ordering::SeqCst);
+        sync_main_window_focusable(app);
+        crate::tray::clear_macos_fullscreen_overlay_now(app);
     }
     let win = get_or_create_main_window(app, true)?;
     let _ = win.unminimize();
@@ -775,36 +901,73 @@ pub fn show_main_window_internal(app: &AppHandle, tool_id: Option<String>) -> Re
     Ok(())
 }
 
-pub fn hide_palette_window_internal(app: &AppHandle) {
+pub fn compute_palette_panel_bounds(
+    wx: f64,
+    wy: f64,
+    ww: f64,
+    wh: f64,
+) -> (f64, f64, f64, f64) {
+    let width = PALETTE_WIDTH.min((ww - PALETTE_EDGE_MARGIN * 2.0).max(1.0));
+    let height = PALETTE_HEIGHT.min((wh - PALETTE_EDGE_MARGIN * 2.0).max(1.0));
+    let x = (wx + (ww - width) / 2.0).round();
+    let y = (wy + (wh - height) / 2.0).round();
+    (x, y, width, height)
+}
+
+fn resolve_palette_window_bounds(app: &AppHandle) -> Option<crate::window_reveal::WindowBounds> {
+    resolve_clipboard_work_area(app, None)
+        .map(|(wx, wy, ww, wh)| compute_palette_panel_bounds(wx, wy, ww, wh))
+}
+
+pub fn hide_palette_window_with_focus(app: &AppHandle, restore_focus: bool) {
     let had_pending = crate::window_reveal::cancel_reveal("palette");
     let was_visible = PALETTE_VISIBLE.swap(false, Ordering::SeqCst);
+    let mut window_was_visible = false;
     if let Some(win) = app.get_webview_window("palette") {
         if win.is_visible().unwrap_or(false) {
+            window_was_visible = true;
             #[cfg(target_os = "macos")]
             LAST_PALETTE_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
-            let _ = win.hide();
+            crate::window_reveal::hide_transparent_window(&win);
         } else if was_visible && !had_pending {
             #[cfg(target_os = "macos")]
             LAST_PALETTE_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
         }
     }
     schedule_auxiliary_window_idle_destroy(app, "palette", PALETTE_IDLE_TIMEOUT_SECS);
+    #[cfg(target_os = "macos")]
+    if restore_focus && (was_visible || window_was_visible) && !had_pending {
+        let pid = PALETTE_TARGET_PID.load(Ordering::SeqCst);
+        if pid > 0 && pid as u32 != std::process::id() {
+            let _ = crate::commands::clipboard::macos_activate_pid(pid);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (restore_focus, window_was_visible);
+    schedule_restore_main_focus_if_idle(app, 160);
+    crate::tray::schedule_macos_fullscreen_overlay_release_check(app, 450);
 }
 
-fn arm_palette_window_reveal(app: &AppHandle) {
+pub fn hide_palette_window_internal(app: &AppHandle) {
+    hide_palette_window_with_focus(app, false);
+}
+
+fn arm_palette_window_reveal(app: &AppHandle, bounds: Option<crate::window_reveal::WindowBounds>) {
     crate::window_reveal::arm_reveal(
         app,
         "palette",
         None,
         crate::window_reveal::DEFAULT_REVEAL_FALLBACK_MS,
-        Box::new(|_app_main, win, _from_fallback| {
+        Box::new(move |_app_main, win, _from_fallback| {
             let now_ms = chrono::Utc::now().timestamp_millis();
             LAST_PALETTE_SHOW_MS.store(now_ms, Ordering::SeqCst);
-            let _ = win.center();
+            if bounds.is_none() {
+                let _ = win.center();
+            }
             crate::window_reveal::show_transparent_window_on_main(
                 win,
                 crate::window_reveal::TransparentWindowStyle::POPUP_ACTIVE,
-                None,
+                bounds,
             );
             PALETTE_VISIBLE.store(true, Ordering::SeqCst);
         }),
@@ -820,13 +983,17 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
             || PALETTE_VISIBLE.load(Ordering::SeqCst)
             || win.is_visible().unwrap_or(false)
         {
-            hide_palette_window_internal(app);
+            hide_palette_window_with_focus(app, !has_pending);
             return Ok(());
         }
         cancel_auxiliary_window_idle_destroy("palette");
         #[cfg(target_os = "macos")]
         record_external_frontmost_pid(&PALETTE_TARGET_PID);
         LAST_PALETTE_SHOW_MS.store(now_ms, Ordering::SeqCst);
+        let bounds = resolve_palette_window_bounds(app);
+        let anchor = bounds.map(|(x, y, w, h)| (x + w * 0.5, y + h * 0.5));
+        let _ = crate::tray::prepare_macos_fullscreen_overlay(app, anchor, false);
+        suppress_main_focus_if_off_space(app);
         if crate::window_reveal::is_webview_ready("palette") {
             crate::window_reveal::cancel_reveal("palette");
             PALETTE_VISIBLE.store(true, Ordering::SeqCst);
@@ -837,15 +1004,17 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
                 }
                 LAST_PALETTE_SHOW_MS
                     .store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
-                let _ = win_main.center();
+                if bounds.is_none() {
+                    let _ = win_main.center();
+                }
                 crate::window_reveal::show_transparent_window_on_main(
                     &win_main,
                     crate::window_reveal::TransparentWindowStyle::POPUP_ACTIVE,
-                    None,
+                    bounds,
                 );
             });
         } else {
-            arm_palette_window_reveal(app);
+            arm_palette_window_reveal(app, bounds);
         }
         return Ok(());
     }
@@ -856,17 +1025,22 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
     LAST_PALETTE_SHOW_MS.store(now_ms, Ordering::SeqCst);
     PALETTE_VISIBLE.store(false, Ordering::SeqCst);
 
-    // Defer reveal until PaletteWindow commits its first transparent frame to avoid a cold-start black box flash.
-    arm_palette_window_reveal(app);
+    let bounds = resolve_palette_window_bounds(app);
+    let anchor = bounds.map(|(x, y, w, h)| (x + w * 0.5, y + h * 0.5));
+    let _ = crate::tray::prepare_macos_fullscreen_overlay(app, anchor, false);
+    suppress_main_focus_if_off_space(app);
 
-    let win = WebviewWindowBuilder::new(
+    // Defer reveal until PaletteWindow commits its first transparent frame to avoid a cold-start black box flash.
+    arm_palette_window_reveal(app, bounds);
+
+    let (init_x, init_y, init_w, init_h) = bounds.unwrap_or((0.0, 0.0, PALETTE_WIDTH, PALETTE_HEIGHT));
+    let mut builder = WebviewWindowBuilder::new(
         app,
         "palette",
         WebviewUrl::App("index.html?window=palette".into()),
     )
     .title("Doraemon 命令面板")
-    .inner_size(680.0, 460.0)
-    .center()
+    .inner_size(init_w, init_h)
     .decorations(false)
     .transparent(true)
     .initialization_script(crate::window_reveal::TRANSPARENT_INIT_SCRIPT)
@@ -876,23 +1050,33 @@ pub fn toggle_palette_window_internal(app: &AppHandle) -> Result<(), String> {
     .shadow(false)
     .accept_first_mouse(true)
     .visible(false)
-    .focused(false)
-    .build()
-    .map_err(|e| {
+    .focused(false);
+
+    if bounds.is_some() {
+        builder = builder.position(init_x, init_y);
+    } else {
+        builder = builder.center();
+    }
+
+    let win = builder.build().map_err(|e| {
         crate::window_reveal::cancel_reveal("palette");
+        schedule_restore_main_focus_if_idle(app, 160);
+        crate::tray::schedule_macos_fullscreen_overlay_release_check(app, 450);
         format!("创建命令面板窗口失败: {e}")
     })?;
 
     crate::window_reveal::configure_transparent_window(
         &win,
         crate::window_reveal::TransparentWindowStyle::POPUP_ACTIVE,
-        None,
+        bounds,
     );
 
     let app_for_events = app.clone();
     win.on_window_event(move |event| match event {
         WindowEvent::Destroyed => {
             PALETTE_VISIBLE.store(false, Ordering::SeqCst);
+            schedule_restore_main_focus_if_idle(&app_for_events, 160);
+            crate::tray::schedule_macos_fullscreen_overlay_release_check(&app_for_events, 450);
         }
         WindowEvent::Focused(false) => {
             if !PALETTE_VISIBLE.load(Ordering::SeqCst) {
@@ -1016,20 +1200,23 @@ pub fn hide_clipboard_window_internal(app: &AppHandle, restore_focus: bool) {
     CLIPBOARD_EXPANDED.store(false, Ordering::SeqCst);
     CLIPBOARD_PASTE_STACK_ACTIVE.store(false, Ordering::SeqCst);
     let mut window_was_visible = false;
+    let mut hide_completed = true;
     if let Some(win) = app.get_webview_window("clipboard") {
         if win.is_visible().unwrap_or(false) {
             window_was_visible = true;
-            let _ = win.hide();
+            hide_completed = crate::window_reveal::hide_transparent_window(&win);
         }
     }
     let _ = app.emit_to("clipboard", "doraemon://clipboard-window-hidden", ());
     schedule_auxiliary_window_idle_destroy(app, "clipboard", CLIPBOARD_IDLE_TIMEOUT_SECS);
-    if restore_focus && (was_visible_flag || window_was_visible) && !had_pending {
+    if hide_completed && restore_focus && (was_visible_flag || window_was_visible) && !had_pending {
         let pid = CLIPBOARD_TARGET_PID.load(Ordering::SeqCst);
         if pid > 0 && pid as u32 != std::process::id() {
             let _ = crate::commands::clipboard::macos_activate_pid(pid);
         }
     }
+    schedule_restore_main_focus_if_idle(app, 160);
+    crate::tray::schedule_macos_fullscreen_overlay_release_check(app, 450);
 }
 
 #[cfg(target_os = "macos")]
@@ -1111,6 +1298,9 @@ fn show_clipboard_window_with_options(app: &AppHandle, preserve_target: bool) ->
     let work_area = resolve_clipboard_work_area(app, None);
     let pending_bounds =
         work_area.map(|(wx, wy, ww, wh)| compute_clipboard_panel_bounds(wx, wy, ww, wh, false));
+    let overlay_anchor = pending_bounds.map(|(x, y, w, h)| (x + w * 0.5, y + h * 0.5));
+    let _ = crate::tray::prepare_macos_fullscreen_overlay(app, overlay_anchor, false);
+    suppress_main_focus_if_off_space(app);
 
     if let Some(win) = app.get_webview_window("clipboard") {
         if crate::window_reveal::is_webview_ready("clipboard") {
@@ -1167,6 +1357,8 @@ fn show_clipboard_window_with_options(app: &AppHandle, preserve_target: bool) ->
 
     let win = builder.build().map_err(|e| {
         crate::window_reveal::cancel_reveal("clipboard");
+        schedule_restore_main_focus_if_idle(app, 160);
+        crate::tray::schedule_macos_fullscreen_overlay_release_check(app, 450);
         format!("创建剪贴板浮窗失败: {e}")
     })?;
 
@@ -1182,6 +1374,8 @@ fn show_clipboard_window_with_options(app: &AppHandle, preserve_target: bool) ->
             CLIPBOARD_VISIBLE.store(false, Ordering::SeqCst);
             CLIPBOARD_EXPANDED.store(false, Ordering::SeqCst);
             CLIPBOARD_PASTE_STACK_ACTIVE.store(false, Ordering::SeqCst);
+            schedule_restore_main_focus_if_idle(&app_for_events, 160);
+            crate::tray::schedule_macos_fullscreen_overlay_release_check(&app_for_events, 450);
         }
         WindowEvent::Focused(false) => {
             if !CLIPBOARD_VISIBLE.load(Ordering::SeqCst) {
@@ -1292,13 +1486,15 @@ pub fn hide_menubar_window_internal(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("menubar") {
         if win.is_visible().unwrap_or(false) {
             LAST_MENUBAR_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
-            let _ = win.hide();
+            crate::window_reveal::hide_transparent_window(&win);
         } else if was_visible && !had_pending {
             LAST_MENUBAR_HIDE_MS.store(chrono::Utc::now().timestamp_millis(), Ordering::SeqCst);
         }
     }
     let _ = app.emit_to("menubar", "doraemon://menubar-closed", ());
     schedule_auxiliary_window_idle_destroy(app, "menubar", MENUBAR_IDLE_TIMEOUT_SECS);
+    schedule_restore_main_focus_if_idle(app, 160);
+    crate::tray::schedule_macos_fullscreen_overlay_release_check(app, 450);
 }
 
 fn arm_menubar_window_reveal(app: &AppHandle, bounds: Option<crate::window_reveal::WindowBounds>) {
@@ -1345,6 +1541,9 @@ pub fn toggle_menubar_window_internal(
         record_external_frontmost_pid(&MENUBAR_TARGET_PID);
         LAST_MENUBAR_SHOW_MS.store(now_ms, Ordering::SeqCst);
         let bounds = resolve_menubar_window_bounds(app, anchor);
+        let overlay_anchor = bounds.map(|(x, y, w, h)| (x + w * 0.5, y + h * 0.5));
+        let _ = crate::tray::prepare_macos_fullscreen_overlay(app, overlay_anchor, false);
+        suppress_main_focus_if_off_space(app);
         if crate::window_reveal::is_webview_ready("menubar") {
             crate::window_reveal::cancel_reveal("menubar");
             MENUBAR_VISIBLE.store(true, Ordering::SeqCst);
@@ -1375,6 +1574,9 @@ pub fn toggle_menubar_window_internal(
     LAST_MENUBAR_SHOW_MS.store(now_ms, Ordering::SeqCst);
     MENUBAR_VISIBLE.store(false, Ordering::SeqCst);
     let bounds = resolve_menubar_window_bounds(app, anchor);
+    let overlay_anchor = bounds.map(|(x, y, w, h)| (x + w * 0.5, y + h * 0.5));
+    let _ = crate::tray::prepare_macos_fullscreen_overlay(app, overlay_anchor, false);
+    suppress_main_focus_if_off_space(app);
 
     // Defer reveal until MenubarWindow commits its first transparent frame.
     arm_menubar_window_reveal(app, bounds);
@@ -1403,6 +1605,8 @@ pub fn toggle_menubar_window_internal(
 
     let win = builder.build().map_err(|e| {
         crate::window_reveal::cancel_reveal("menubar");
+        schedule_restore_main_focus_if_idle(app, 160);
+        crate::tray::schedule_macos_fullscreen_overlay_release_check(app, 450);
         format!("创建菜单栏面板失败: {e}")
     })?;
 
@@ -1416,6 +1620,8 @@ pub fn toggle_menubar_window_internal(
     win.on_window_event(move |event| match event {
         WindowEvent::Destroyed => {
             MENUBAR_VISIBLE.store(false, Ordering::SeqCst);
+            schedule_restore_main_focus_if_idle(&app_for_events, 160);
+            crate::tray::schedule_macos_fullscreen_overlay_release_check(&app_for_events, 450);
         }
         WindowEvent::Focused(false) => {
             if !MENUBAR_VISIBLE.load(Ordering::SeqCst) {
@@ -2542,6 +2748,9 @@ pub async fn open_capture_window_internal(
         );
     };
 
+    // Prepare macOS fullscreen overlay Accessory policy across all displays before building capture overlays.
+    let _ = crate::tray::prepare_macos_fullscreen_overlay(app, None, true);
+
     for (idx, snap) in snapshots.iter().enumerate() {
         let label = snap
             .display_label
@@ -2658,6 +2867,14 @@ pub async fn set_capture_windows_suspended(app: AppHandle, suspended: bool) -> R
         return Ok(());
     }
     CAPTURE_SUSPENDED.store(suspended, Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    if !suspended && CAPTURE_ACTIVE.load(Ordering::SeqCst) {
+        let app_prep = app.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::tray::prepare_macos_fullscreen_overlay(&app_prep, None, true);
+        })
+        .await;
+    }
     let focus_label = CAPTURE_FOCUS_LABEL
         .get()
         .and_then(|m| m.lock().ok().map(|g| g.clone()))
@@ -3876,5 +4093,26 @@ mod tests {
             transparent_sites >= 8,
             "expected at least 8 transparent WebviewWindowBuilder call sites, found {transparent_sites}"
         );
+    }
+
+    #[test]
+    fn test_compute_palette_panel_bounds_centers_on_active_display_and_clamps() {
+        // Primary display (0, 0, 1512, 982)
+        let (x, y, w, h) = compute_palette_panel_bounds(0.0, 0.0, 1512.0, 982.0);
+        assert_eq!((w, h), (PALETTE_WIDTH, PALETTE_HEIGHT));
+        assert_eq!(x, ((1512.0 - PALETTE_WIDTH) / 2.0).round());
+        assert_eq!(y, ((982.0 - PALETTE_HEIGHT) / 2.0).round());
+
+        // Secondary display to the right (1512, 0, 1920, 1080)
+        let (x2, y2, w2, h2) = compute_palette_panel_bounds(1512.0, 0.0, 1920.0, 1080.0);
+        assert_eq!((w2, h2), (PALETTE_WIDTH, PALETTE_HEIGHT));
+        assert_eq!(x2, (1512.0 + (1920.0 - PALETTE_WIDTH) / 2.0).round());
+        assert_eq!(y2, ((1080.0 - PALETTE_HEIGHT) / 2.0).round());
+
+        // Tiny display clamps cleanly within edge margin
+        let (x3, y3, w3, h3) = compute_palette_panel_bounds(100.0, 50.0, 500.0, 400.0);
+        assert_eq!((w3, h3), (500.0 - PALETTE_EDGE_MARGIN * 2.0, 400.0 - PALETTE_EDGE_MARGIN * 2.0));
+        assert_eq!(x3, 100.0 + PALETTE_EDGE_MARGIN);
+        assert_eq!(y3, 50.0 + PALETTE_EDGE_MARGIN);
     }
 }

@@ -370,67 +370,49 @@ char *doraemon_sel_list_apps_json(void) {
     }
 }
 
-static NSView *sel_find_wkwebview(NSView *root) {
-    if (!root) return nil;
-    Class wkClass = NSClassFromString(@"WKWebView");
-    if (wkClass && [root isKindOfClass:wkClass]) {
-        return root;
-    }
-    for (NSView *sub in root.subviews) {
-        NSView *found = sel_find_wkwebview(sub);
-        if (found) return found;
-    }
-    return nil;
-}
+extern void doraemon_win_show_transparent(
+    void *ns_win_ptr,
+    intptr_t level,
+    uintptr_t collection_behavior,
+    double x,
+    double y,
+    double w,
+    double h,
+    bool activate
+);
 
 void doraemon_sel_order_front_inactive(void *ns_win_ptr) {
     if (!ns_win_ptr) return;
-    @autoreleasepool {
-        NSWindow *win = (__bridge NSWindow *)ns_win_ptr;
-        [win setAnimationBehavior:NSWindowAnimationBehaviorNone];
-        [win setOpaque:NO];
-        [win setBackgroundColor:[NSColor clearColor]];
-        [win setLevel:101]; // NSPopUpMenuWindowLevel
-        [win setCollectionBehavior:
-            (NSWindowCollectionBehaviorCanJoinAllSpaces |
-             NSWindowCollectionBehaviorStationary |
-             NSWindowCollectionBehaviorFullScreenAuxiliary)];
-        [win setHasShadow:NO];
-        [win setAcceptsMouseMovedEvents:YES];
-        [win setAllowsToolTipsWhenApplicationIsInactive:YES];
-        [win orderFrontRegardless];
-    }
+    doraemon_win_show_transparent(
+        ns_win_ptr,
+        101, // NSPopUpMenuWindowLevel
+        (uintptr_t)(NSWindowCollectionBehaviorCanJoinAllSpaces |
+                    NSWindowCollectionBehaviorStationary |
+                    NSWindowCollectionBehaviorIgnoresCycle |
+                    NSWindowCollectionBehaviorFullScreenAuxiliary),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        false
+    );
 }
 
 void doraemon_sel_order_front_active(void *ns_win_ptr) {
     if (!ns_win_ptr) return;
-    @autoreleasepool {
-        NSWindow *win = (__bridge NSWindow *)ns_win_ptr;
-        [win setAnimationBehavior:NSWindowAnimationBehaviorNone];
-        [win setOpaque:NO];
-        [win setBackgroundColor:[NSColor clearColor]];
-        [win setLevel:101]; // NSPopUpMenuWindowLevel
-        [win setCollectionBehavior:
-            (NSWindowCollectionBehaviorCanJoinAllSpaces |
-             NSWindowCollectionBehaviorStationary |
-             NSWindowCollectionBehaviorFullScreenAuxiliary)];
-        [win setHasShadow:NO];
-        [win setAcceptsMouseMovedEvents:YES];
-        [win setAllowsToolTipsWhenApplicationIsInactive:YES];
-        // Make this popup key/main before activating so AppKit brings it to front cleanly,
-        // then reinforce key status and WKWebView firstResponder so hover, tooltips and shortcuts work.
-        [win makeKeyAndOrderFront:nil];
-        [win orderFrontRegardless];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        [NSApp activateIgnoringOtherApps:YES];
-#pragma clang diagnostic pop
-        [win makeKeyAndOrderFront:nil];
-        NSView *webView = sel_find_wkwebview(win.contentView);
-        if (webView) {
-            [win makeFirstResponder:webView];
-        }
-    }
+    doraemon_win_show_transparent(
+        ns_win_ptr,
+        101, // NSPopUpMenuWindowLevel
+        (uintptr_t)(NSWindowCollectionBehaviorCanJoinAllSpaces |
+                    NSWindowCollectionBehaviorStationary |
+                    NSWindowCollectionBehaviorIgnoresCycle |
+                    NSWindowCollectionBehaviorFullScreenAuxiliary),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        true
+    );
 }
 
 // ---------------------------------------------------------------------------

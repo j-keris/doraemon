@@ -26,8 +26,8 @@ impl TransparentWindowStyle {
     /// NSPopUpMenuWindowLevel (101) — floats over normal & fullscreen apps (clipboard, palette).
     pub const POPUP_ACTIVE: Self = Self {
         mac_level: 101,
-        // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | FullScreenAuxiliary (1<<8)
-        mac_collection_behavior: (1 << 0) | (1 << 4) | (1 << 8),
+        // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | IgnoresCycle (1<<6) | FullScreenAuxiliary (1<<8)
+        mac_collection_behavior: (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8),
         all_workspaces: true,
         activate: true,
     };
@@ -35,26 +35,27 @@ impl TransparentWindowStyle {
     /// NSPopUpMenuWindowLevel (101) without stealing app activation (ai-popup bar, ibar).
     pub const POPUP_INACTIVE: Self = Self {
         mac_level: 101,
-        // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | FullScreenAuxiliary (1<<8)
-        mac_collection_behavior: (1 << 0) | (1 << 4) | (1 << 8),
+        // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | IgnoresCycle (1<<6) | FullScreenAuxiliary (1<<8)
+        mac_collection_behavior: (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8),
         all_workspaces: true,
         activate: false,
     };
 
-    /// NSStatusWindowLevel (25) — tray popover that joins all Spaces transiently (menubar).
+    /// NSStatusWindowLevel (25) — tray popover that joins all Spaces including fullscreen (menubar).
     pub const MENUBAR_POPOVER: Self = Self {
         mac_level: 25,
-        // CanJoinAllSpaces (1<<0) | Transient (1<<3) | Stationary (1<<4) | FullScreenAuxiliary (1<<8)
-        mac_collection_behavior: (1 << 0) | (1 << 3) | (1 << 4) | (1 << 8),
+        // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | IgnoresCycle (1<<6) | FullScreenAuxiliary (1<<8)
+        // (Avoids mutually exclusive Transient | Stationary bits in AppKit.)
+        mac_collection_behavior: (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8),
         all_workspaces: true,
         activate: true,
     };
 
-    /// NSFloatingWindowLevel (3) across Spaces (pin-*).
+    /// NSFloatingWindowLevel (3) across Spaces including fullscreen (pin-*).
     pub const FLOATING_ALL_SPACES: Self = Self {
         mac_level: 3,
-        // CanJoinAllSpaces (1<<0) | FullScreenAuxiliary (1<<8)
-        mac_collection_behavior: (1 << 0) | (1 << 8),
+        // CanJoinAllSpaces (1<<0) | IgnoresCycle (1<<6) | FullScreenAuxiliary (1<<8)
+        mac_collection_behavior: (1 << 0) | (1 << 6) | (1 << 8),
         all_workspaces: true,
         activate: true,
     };
@@ -95,6 +96,154 @@ extern "C" {
         h: f64,
         activate: bool,
     );
+    fn doraemon_win_hide_transparent(ns_win_ptr: *mut std::ffi::c_void);
+    fn doraemon_win_is_on_active_space(ns_win_ptr: *mut std::ffi::c_void) -> bool;
+    fn doraemon_is_main_thread() -> bool;
+}
+
+/// Returns `true` for transient popup / capture windows that actively guard fullscreen `Accessory`
+/// policy and `main` focus suppression while open. Excludes long-lived `pin-*` windows so leaving a
+/// pinned image on screen never permanently locks the Dock icon or `main` focusability.
+pub fn is_transient_fullscreen_popup_label(label: &str) -> bool {
+    matches!(label, "clipboard" | "palette" | "ai-popup" | "menubar" | "ibar" | "capture")
+        || label.starts_with("capture-")
+}
+
+/// Returns `true` for all auxiliary floating windows that can overlay fullscreen Spaces.
+#[allow(dead_code)]
+pub fn is_fullscreen_overlay_label(label: &str) -> bool {
+    is_transient_fullscreen_popup_label(label) || label.starts_with("pin-")
+}
+
+/// Returns `true` if any transient fullscreen-capable popup is currently visible or awaiting reveal.
+pub fn has_any_active_transient_popup(app: &AppHandle) -> bool {
+    if crate::commands::system::has_any_active_popup_state() {
+        return true;
+    }
+    let any_pending = registry()
+        .lock()
+        .map(|reg| {
+            reg.pending
+                .keys()
+                .any(|l| is_transient_fullscreen_popup_label(l))
+        })
+        .unwrap_or(false);
+    if any_pending {
+        return true;
+    }
+    app.webview_windows().iter().any(|(label, win)| {
+        is_transient_fullscreen_popup_label(label) && win.is_visible().unwrap_or(false)
+    })
+}
+
+/// Returns whether a window currently belongs to the active macOS Space (always `true` on non-macOS).
+pub fn is_window_on_active_space(win: &WebviewWindow) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let query_on_main = |w: &WebviewWindow| -> bool {
+            if let Ok(ns_win) = w.ns_window() {
+                if !ns_win.is_null() {
+                    return unsafe { doraemon_win_is_on_active_space(ns_win) };
+                }
+            }
+            true
+        };
+        if unsafe { doraemon_is_main_thread() } {
+            return query_on_main(win);
+        }
+        let win_main = win.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        if win
+            .run_on_main_thread(move || {
+                let _ = tx.send(query_on_main(&win_main));
+            })
+            .is_ok()
+        {
+            rx.recv_timeout(Duration::from_millis(200)).unwrap_or(true)
+        } else {
+            true
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win;
+        true
+    }
+}
+
+/// Returns `true` when executing on the AppKit main thread on macOS (always `false` on non-macOS).
+pub fn is_main_thread() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { doraemon_is_main_thread() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Advance the per-window visibility epoch when a window is explicitly ordered front outside
+/// `show_transparent_window_on_main`, invalidating any stale queued hide closure.
+pub fn mark_window_shown(label: &str) {
+    if let Ok(mut reg) = registry().lock() {
+        reg.bump_visibility_epoch(label);
+    }
+}
+
+/// Hide a transparent floating window synchronously without AppKit animation and cancel any queued
+/// show reinforce. Binds the queued hide to a visibility epoch so a delayed hide can never clobber
+/// a newer show/reveal of the same window. Returns `true` if the hide completed synchronously.
+pub fn hide_transparent_window(win: &WebviewWindow) -> bool {
+    let label = win.label().to_string();
+    let hide_epoch = registry()
+        .lock()
+        .map(|mut reg| reg.bump_visibility_epoch(&label))
+        .unwrap_or(0);
+
+    #[cfg(target_os = "macos")]
+    {
+        let hide_on_main = |w: &WebviewWindow, lbl: &str, expected_epoch: u64| {
+            let still_current = registry()
+                .lock()
+                .map(|reg| reg.current_visibility_epoch(lbl) == expected_epoch)
+                .unwrap_or(true);
+            if !still_current {
+                return;
+            }
+            if let Ok(ns_win) = w.ns_window() {
+                if !ns_win.is_null() {
+                    unsafe { doraemon_win_hide_transparent(ns_win) };
+                    return;
+                }
+            }
+            let _ = w.hide();
+        };
+        if is_main_thread() {
+            hide_on_main(win, &label, hide_epoch);
+            return true;
+        }
+        let win_main = win.clone();
+        let label_main = label.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        if win
+            .run_on_main_thread(move || {
+                hide_on_main(&win_main, &label_main, hide_epoch);
+                let _ = tx.send(());
+            })
+            .is_ok()
+        {
+            rx.recv_timeout(Duration::from_millis(1500)).is_ok()
+        } else {
+            let _ = win.hide();
+            false
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = hide_epoch;
+        win.hide().is_ok()
+    }
 }
 
 /// Configure transparent native attributes on a hidden window (no-op on non-macOS).
@@ -144,6 +293,7 @@ pub fn show_transparent_window_on_main(
     style: TransparentWindowStyle,
     bounds: Option<WindowBounds>,
 ) {
+    mark_window_shown(win.label());
     if style.all_workspaces {
         let _ = win.set_visible_on_all_workspaces(true);
     }
@@ -197,6 +347,7 @@ struct RevealRegistry {
     next_token: u64,
     ready_labels: HashSet<String>,
     generations: HashMap<String, u64>,
+    visibility_epochs: HashMap<String, u64>,
     pending: HashMap<String, PendingReveal>,
 }
 
@@ -211,6 +362,16 @@ impl RevealRegistry {
         self.generations.get(label).copied().unwrap_or(0)
     }
 
+    fn bump_visibility_epoch(&mut self, label: &str) -> u64 {
+        let entry = self.visibility_epochs.entry(label.to_string()).or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+        *entry
+    }
+
+    fn current_visibility_epoch(&self, label: &str) -> u64 {
+        self.visibility_epochs.get(label).copied().unwrap_or(0)
+    }
+
     fn arm(
         &mut self,
         label: &str,
@@ -220,6 +381,7 @@ impl RevealRegistry {
         self.next_token = self.next_token.wrapping_add(1).max(1);
         let token = self.next_token;
         let generation = self.bump_generation(label);
+        self.bump_visibility_epoch(label);
         self.pending.insert(
             label.to_string(),
             PendingReveal {
@@ -245,6 +407,7 @@ impl RevealRegistry {
 
     fn on_destroyed(&mut self, label: &str) {
         self.bump_generation(label);
+        self.bump_visibility_epoch(label);
         self.pending.remove(label);
         self.ready_labels.remove(label);
     }
@@ -483,5 +646,106 @@ mod tests {
     fn transparent_init_script_handles_early_document_start() {
         assert!(TRANSPARENT_INIT_SCRIPT.contains("window-transparent"));
         assert!(TRANSPARENT_INIT_SCRIPT.contains("MutationObserver"));
+    }
+
+    #[test]
+    fn transparent_window_styles_have_valid_macos_collection_behaviors() {
+        const CAN_JOIN_ALL_SPACES: usize = 1 << 0;
+        const MOVE_TO_ACTIVE_SPACE: usize = 1 << 1;
+        const MANAGED: usize = 1 << 2;
+        const TRANSIENT: usize = 1 << 3;
+        const STATIONARY: usize = 1 << 4;
+        const PARTICIPATES_IN_CYCLE: usize = 1 << 5;
+        const IGNORES_CYCLE: usize = 1 << 6;
+        const FULLSCREEN_PRIMARY: usize = 1 << 7;
+        const FULLSCREEN_AUXILIARY: usize = 1 << 8;
+        const FULLSCREEN_NONE: usize = 1 << 9;
+
+        let styles = [
+            TransparentWindowStyle::POPUP_ACTIVE,
+            TransparentWindowStyle::POPUP_INACTIVE,
+            TransparentWindowStyle::MENUBAR_POPOVER,
+            TransparentWindowStyle::FLOATING_ALL_SPACES,
+            TransparentWindowStyle::FLOATING_CURRENT_SPACE,
+        ];
+        for style in styles {
+            let cb = style.mac_collection_behavior;
+            assert!(
+                !((cb & CAN_JOIN_ALL_SPACES) != 0 && (cb & MOVE_TO_ACTIVE_SPACE) != 0),
+                "CanJoinAllSpaces and MoveToActiveSpace are mutually exclusive: 0x{cb:x}"
+            );
+            let expose_bits = (cb & (MANAGED | TRANSIENT | STATIONARY)).count_ones();
+            assert!(
+                expose_bits <= 1,
+                "at most one of Managed/Transient/Stationary may be set: 0x{cb:x}"
+            );
+            assert!(
+                !((cb & PARTICIPATES_IN_CYCLE) != 0 && (cb & IGNORES_CYCLE) != 0),
+                "ParticipatesInCycle and IgnoresCycle are mutually exclusive: 0x{cb:x}"
+            );
+            let fs_bits =
+                (cb & (FULLSCREEN_PRIMARY | FULLSCREEN_AUXILIARY | FULLSCREEN_NONE)).count_ones();
+            assert!(
+                fs_bits <= 1,
+                "at most one fullscreen collection behavior may be set: 0x{cb:x}"
+            );
+            if style.all_workspaces {
+                assert_ne!(cb & CAN_JOIN_ALL_SPACES, 0);
+                assert_ne!(cb & FULLSCREEN_AUXILIARY, 0);
+                assert_ne!(cb & IGNORES_CYCLE, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn fullscreen_overlay_label_classification_separates_transient_popups_from_pins() {
+        for label in [
+            "clipboard",
+            "palette",
+            "ai-popup",
+            "menubar",
+            "ibar",
+            "capture",
+            "capture-0",
+            "capture-1",
+        ] {
+            assert!(
+                is_transient_fullscreen_popup_label(label),
+                "expected {label} to be transient fullscreen popup"
+            );
+            assert!(
+                is_fullscreen_overlay_label(label),
+                "expected {label} to be fullscreen overlay"
+            );
+        }
+        // Long-lived pins can float over fullscreen, but must not hold transient overlay locks.
+        assert!(is_fullscreen_overlay_label("pin-abc"));
+        assert!(!is_transient_fullscreen_popup_label("pin-abc"));
+
+        for label in ["main", "note-123", "other"] {
+            assert!(
+                !is_fullscreen_overlay_label(label),
+                "expected {label} not to be fullscreen overlay"
+            );
+            assert!(
+                !is_transient_fullscreen_popup_label(label),
+                "expected {label} not to be transient popup"
+            );
+        }
+    }
+
+    #[test]
+    fn visibility_epoch_invalidates_stale_hide_after_newer_arm_or_show() {
+        let mut reg = RevealRegistry::default();
+        let hide_ep = reg.bump_visibility_epoch("clipboard");
+        assert_eq!(reg.current_visibility_epoch("clipboard"), hide_ep);
+
+        // Arming a newer reveal or marking shown advances the epoch so any stale queued hide skips.
+        let _ = reg.arm("clipboard", Some(1), noop_cb());
+        assert_ne!(reg.current_visibility_epoch("clipboard"), hide_ep);
+
+        let hide_ep2 = reg.bump_visibility_epoch("clipboard");
+        reg.on_destroyed("clipboard");
+        assert_ne!(reg.current_visibility_epoch("clipboard"), hide_ep2);
     }
 }

@@ -1141,6 +1141,7 @@ fn resolve_work_area(app: &AppHandle, anchor: (f64, f64)) -> (f64, f64, f64, f64
 }
 
 fn show_popup_window_on_main(win: &tauri::WebviewWindow, activate: bool) {
+    crate::window_reveal::mark_window_shown(win.label());
     #[cfg(target_os = "macos")]
     {
         if let Ok(ns_win) = win.ns_window() {
@@ -1214,6 +1215,10 @@ fn arm_ai_popup_reveal(app: &AppHandle, seq: u64, x: f64, y: f64, w: f64, h: f64
     );
 }
 
+pub fn is_ai_popup_visible() -> bool {
+    POPUP_VISIBLE.load(Ordering::SeqCst)
+}
+
 pub fn hide_ai_popup_internal(app: &AppHandle, restore_focus: bool) {
     let had_pending = crate::window_reveal::cancel_reveal("ai-popup");
     let was_visible = POPUP_VISIBLE.swap(false, Ordering::SeqCst);
@@ -1223,16 +1228,20 @@ pub fn hide_ai_popup_internal(app: &AppHandle, restore_focus: bool) {
     POPUP_OPEN_SEQ.fetch_add(1, Ordering::SeqCst);
     POPUP_IS_PANEL.store(false, Ordering::SeqCst);
     set_native_popup_frame(0.0, 0.0, 0.0, 0.0, false);
-    if let Some(win) = app.get_webview_window("ai-popup") {
-        let _ = win.hide();
-    }
+    let hide_completed = if let Some(win) = app.get_webview_window("ai-popup") {
+        crate::window_reveal::hide_transparent_window(&win)
+    } else {
+        true
+    };
     crate::commands::system::schedule_auxiliary_window_idle_destroy(app, "ai-popup", 180);
-    if restore_focus && was_visible {
+    if hide_completed && restore_focus && was_visible {
         let pid = POPUP_TARGET_PID.load(Ordering::SeqCst);
         if pid > 0 {
             let _ = crate::commands::clipboard::macos_activate_pid(pid);
         }
     }
+    crate::commands::system::schedule_restore_main_focus_if_idle(app, 160);
+    crate::tray::schedule_macos_fullscreen_overlay_release_check(app, 450);
 }
 
 fn suppress_blur(ms: i64) {
@@ -1307,6 +1316,17 @@ fn show_ai_popup_internal(
     LAST_POPUP_SHOW_MS.store(now_ms, Ordering::SeqCst);
     suppress_blur(360);
 
+    if !crate::window_reveal::is_main_thread() {
+        let _ = crate::tray::prepare_macos_fullscreen_overlay(
+            app,
+            Some((x + w * 0.5, y + h * 0.5)),
+            false,
+        );
+    }
+    if is_panel {
+        crate::commands::system::suppress_main_focus_if_off_space(app);
+    }
+
     if let Some(win) = app.get_webview_window("ai-popup") {
         let _ = win.set_size(LogicalSize::new(w, h));
         let _ = win.set_position(LogicalPosition::new(x, y));
@@ -1357,6 +1377,8 @@ fn show_ai_popup_internal(
     .build()
     .map_err(|e| {
         crate::window_reveal::cancel_reveal("ai-popup");
+        crate::commands::system::schedule_restore_main_focus_if_idle(app, 160);
+        crate::tray::schedule_macos_fullscreen_overlay_release_check(app, 450);
         format!("创建 AI 划词浮窗失败: {e}")
     })?;
 
@@ -1372,6 +1394,8 @@ fn show_ai_popup_internal(
             POPUP_VISIBLE.store(false, Ordering::SeqCst);
             POPUP_IS_PANEL.store(false, Ordering::SeqCst);
             set_native_popup_frame(0.0, 0.0, 0.0, 0.0, false);
+            crate::commands::system::schedule_restore_main_focus_if_idle(&app_for_events, 160);
+            crate::tray::schedule_macos_fullscreen_overlay_release_check(&app_for_events, 450);
         }
         WindowEvent::Focused(false) => {
             if !POPUP_VISIBLE.load(Ordering::SeqCst) {
@@ -1419,6 +1443,12 @@ pub async fn open_ai_popup_with_text(
 
     #[cfg(target_os = "macos")]
     {
+        // Detect fullscreen off the main thread before dispatching window creation/show to main.
+        let app_prep = app.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::tray::prepare_macos_fullscreen_overlay(&app_prep, None, false);
+        })
+        .await;
         // Dispatch AppKit work-area & window construction onto the main thread asynchronously
         // so the IPC command never blocks main/Tokio threads and NSScreen stays main-thread safe.
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1469,6 +1499,16 @@ pub fn set_ai_popup_mode(app: AppHandle, mode: String) -> Result<bool, String> {
     let (x, y, w, h) = compute_ai_popup_bounds(wx, wy, ww, wh, anchor.0, anchor.1, is_panel);
 
     suppress_blur(380);
+    if !crate::window_reveal::is_main_thread() {
+        let _ = crate::tray::prepare_macos_fullscreen_overlay(
+            &app,
+            Some((x + w * 0.5, y + h * 0.5)),
+            false,
+        );
+    }
+    if is_panel {
+        crate::commands::system::suppress_main_focus_if_off_space(&app);
+    }
     crate::window_reveal::mark_webview_ready("ai-popup");
     POPUP_IS_PANEL.store(is_panel, Ordering::SeqCst);
     let _ = win.set_size(LogicalSize::new(w, h));
@@ -1845,6 +1885,7 @@ pub fn trigger_ai_selection_shortcut_internal(app: &AppHandle) -> Result<(), Str
         };
         let target_pid = if is_external { meta.pid } else { 0 };
         let anchor = crate::commands::capture::current_cursor_global_dip();
+        let _ = crate::tray::prepare_macos_fullscreen_overlay(app, anchor, false);
         let _ = app.run_on_main_thread(move || {
             let _ = show_ai_popup_internal(
                 &app_clone,
@@ -2022,6 +2063,7 @@ fn handle_debounced_mouse_selection(trigger: PendingMouseTrigger) {
 
     let app_main = app.clone();
     let source_name = meta.name;
+    let _ = crate::tray::prepare_macos_fullscreen_overlay(&app, Some((x, y)), false);
     let _ = app.run_on_main_thread(move || {
         if MOUSE_TRIGGER_SEQ.load(Ordering::SeqCst) != seq {
             return;
