@@ -13,7 +13,7 @@
     "macOSPrivateApi": true,
     "windows": [],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost https://asset.localhost data: blob: https:; media-src 'self' asset: http://asset.localhost https://asset.localhost blob: data:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' https://api.mymemory.translated.net http://127.0.0.1:* ws://127.0.0.1:*; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost https://asset.localhost capture-frame: http://capture-frame.localhost https://capture-frame.localhost data: blob: https:; media-src 'self' asset: http://asset.localhost https://asset.localhost blob: data:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' https://api.mymemory.translated.net http://127.0.0.1:* ws://127.0.0.1:*; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
       "assetProtocol": {
         "enable": true,
         "scope": {

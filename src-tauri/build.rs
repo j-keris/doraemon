@@ -73,4 +73,6 @@ fn compile_macos_native() {
     println!("cargo:rustc-link-lib=framework=ImageIO");
     println!("cargo:rustc-link-lib=framework=Vision");
     println!("cargo:rustc-link-lib=framework=Security");
+    println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+    println!("cargo:rustc-link-arg=-Wl,-weak_framework,UniformTypeIdentifiers");
 }

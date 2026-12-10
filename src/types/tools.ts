@@ -330,6 +330,8 @@ export interface CaptureSnapshot {
   height: number;
   path: string;
   mode: string;
+  frameKey?: string | null;
+  captureGen?: number;
   displayLabel?: string | null;
   displayX?: number;
   displayY?: number;
@@ -339,6 +341,12 @@ export interface CaptureSnapshot {
   initialCursorX?: number | null;
   initialCursorY?: number | null;
   windows?: DetectedWindow[];
+}
+
+export interface CaptureOverlayState {
+  captureGen: number;
+  phase: "opening" | "ready" | "closed";
+  snapshot: CaptureSnapshot | null;
 }
 
 export interface PinItem {

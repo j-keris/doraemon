@@ -51,6 +51,7 @@ interface AppStore {
   consumeAction: (action: string) => boolean;
   toast: (message: string, tone?: ToastItem["tone"]) => void;
   dismissToast: (id: string) => void;
+  refreshSettings: () => Promise<void>;
   refreshPlatformInfo: () => Promise<void>;
 }
 
@@ -135,6 +136,9 @@ export function applyThemeClass(theme: AppSettings["theme"]): "light" | "dark" {
 
 const initialSettings = loadLocalSettings();
 let settingsRevision = 0;
+let settingsReadSeq = 0;
+let pendingSaveCount = 0;
+let refreshQueuedAfterSave = false;
 
 export const useAppStore = create<AppStore>((set, get) => ({
   activeTool: "clipboard",
@@ -174,6 +178,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   syncSettingsFromEvent: (rawSettings) => {
     settingsRevision += 1;
+    settingsReadSeq += 1;
     const settings = stripSensitiveSettings(normalizeSettings(rawSettings));
     const resolvedTheme = applyThemeClass(settings.theme);
     set({ settings, resolvedTheme });
@@ -181,17 +186,32 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   loadBootstrap: async (options) => {
-    const startRev = settingsRevision;
     const perf = loadPerformanceMode();
     applyPerformanceClass(perf);
 
     let settings = loadLocalSettings();
     let platformInfo: PlatformInfo | null = get().platformInfo;
     if (isTauri()) {
-      try {
-        settings = stripSensitiveSettings(normalizeSettings(await api.getSettings()));
-      } catch (e) {
-        console.warn("Failed to load settings from backend:", e);
+      if (pendingSaveCount > 0) {
+        refreshQueuedAfterSave = true;
+        set({ performanceMode: perf });
+      } else {
+        const readSeq = ++settingsReadSeq;
+        const startRev = settingsRevision;
+        const canApplyRead = () =>
+          readSeq === settingsReadSeq && settingsRevision === startRev && pendingSaveCount === 0;
+        try {
+          settings = stripSensitiveSettings(normalizeSettings(await api.getSettings()));
+        } catch (e) {
+          console.warn("Failed to load settings from backend:", e);
+        }
+        if (canApplyRead()) {
+          persistLocalSettings(settings);
+          const resolvedTheme = applyThemeClass(settings.theme);
+          set({ settings, resolvedTheme, performanceMode: perf });
+        } else {
+          set({ performanceMode: perf });
+        }
       }
       if (!options?.skipPlatformInfo) {
         try {
@@ -200,6 +220,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
           console.warn("Failed to load platform info:", e);
         }
       }
+      set({ platformInfo, performanceMode: perf });
+      return;
     } else if (!options?.skipPlatformInfo) {
       platformInfo = {
         os: navigator.platform.toLowerCase().includes("mac") ? "macos" : "web",
@@ -215,12 +237,38 @@ export const useAppStore = create<AppStore>((set, get) => ({
         dataDir: "browser://localStorage",
       };
     }
-    if (settingsRevision === startRev) {
+    const readSeq = ++settingsReadSeq;
+    const startRev = settingsRevision;
+    if (readSeq === settingsReadSeq && settingsRevision === startRev && pendingSaveCount === 0) {
       persistLocalSettings(settings);
       const resolvedTheme = applyThemeClass(settings.theme);
       set({ settings, platformInfo, resolvedTheme, performanceMode: perf });
     } else {
       set({ platformInfo, performanceMode: perf });
+    }
+  },
+
+  refreshSettings: async () => {
+    if (!isTauri()) return;
+    if (pendingSaveCount > 0) {
+      refreshQueuedAfterSave = true;
+      return;
+    }
+    const readSeq = ++settingsReadSeq;
+    const startRev = settingsRevision;
+    try {
+      const settings = stripSensitiveSettings(normalizeSettings(await api.getSettings()));
+      if (
+        readSeq === settingsReadSeq &&
+        settingsRevision === startRev &&
+        pendingSaveCount === 0
+      ) {
+        persistLocalSettings(settings);
+        const resolvedTheme = applyThemeClass(settings.theme);
+        set({ settings, resolvedTheme });
+      }
+    } catch {
+      // ignore transient error
     }
   },
 
@@ -236,6 +284,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   updateSettings: async (partial) => {
     settingsRevision += 1;
+    settingsReadSeq += 1;
+    const myRev = settingsRevision;
     const prev = get().settings;
     const next: AppSettings = stripSensitiveSettings({
       ...prev,
@@ -258,23 +308,34 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set({ settings: next, resolvedTheme });
     persistLocalSettings(next);
     if (isTauri()) {
+      const applyAutostart = "launchAtLogin" in partial;
+      pendingSaveCount += 1;
       try {
-        const saved = stripSensitiveSettings(normalizeSettings(await api.saveSettings(next)));
+        const saved = stripSensitiveSettings(
+          normalizeSettings(await api.saveSettings(next, applyAutostart)),
+        );
         // Guard against out-of-order/stale responses overwriting newer rapid toggles.
-        if (get().settings === next) {
+        if (settingsRevision === myRev && get().settings === next) {
           const syncedTheme = applyThemeClass(saved.theme);
           set({ settings: saved, resolvedTheme: syncedTheme });
           persistLocalSettings(saved);
         }
         return true;
       } catch (e) {
-        if (get().settings === next) {
+        if (settingsRevision === myRev && get().settings === next) {
           const rollbackTheme = applyThemeClass(prev.theme);
           set({ settings: prev, resolvedTheme: rollbackTheme });
           persistLocalSettings(prev);
         }
         get().toast(`保存设置失败: ${String(e)}`, "error");
         return false;
+      } finally {
+        settingsReadSeq += 1;
+        pendingSaveCount = Math.max(0, pendingSaveCount - 1);
+        if (pendingSaveCount === 0 && refreshQueuedAfterSave) {
+          refreshQueuedAfterSave = false;
+          void get().refreshSettings();
+        }
       }
     }
     return true;

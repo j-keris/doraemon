@@ -746,9 +746,12 @@ export default function CaptureOverlayWindow({
   const wheelAccumRef = useRef(0);
   const wheelGestureRef = useRef({ lastTs: 0, stepped: false });
   const snapshotIdRef = useRef<string>("");
+  const latestGenRef = useRef<number>(0);
+  const closedGenRef = useRef<number>(0);
 
   const [snapshot, setSnapshot] = useState<CaptureSnapshot | null>(null);
   const [frameReadyId, setFrameReadyId] = useState("");
+  const [frameError, setFrameError] = useState(false);
   const [forceVisible, setForceVisible] = useState(false);
   const [frameVersion, setFrameVersion] = useState(0);
   const [activeMode, setActiveMode] = useState(mode);
@@ -933,16 +936,50 @@ export default function CaptureOverlayWindow({
   useEffect(() => {
     let disposed = false;
 
+    const clearDisplayedOverlay = () => {
+      snapshotIdRef.current = "";
+      clearSelectionAndAnnotations(true);
+      pointerRef.current = null;
+      magnifierRef.current?.updatePoint(null);
+      setStatusText(null);
+      setForceVisible(false);
+      setFrameReadyId("");
+      setFrameError(false);
+      setSnapshot(null);
+      releaseCanvases();
+    };
+
+    const applyClearedState = (clearedGen?: number) => {
+      if (disposed) return;
+      const gen = typeof clearedGen === "number" && clearedGen > 0 ? clearedGen : 0;
+      if (gen > 0 && gen < latestGenRef.current) return;
+      if (gen > 0) {
+        latestGenRef.current = Math.max(latestGenRef.current, gen);
+        closedGenRef.current = Math.max(closedGenRef.current, gen);
+      }
+      clearDisplayedOverlay();
+    };
+
     const applyIncomingSnapshot = (snap: CaptureSnapshot) => {
       if (disposed) return;
       if (snap.displayLabel && resolvedLabel && snap.displayLabel !== resolvedLabel) return;
-      if (snap.id && snapshotIdRef.current === snap.id) return;
+      const snapGen =
+        typeof snap.captureGen === "number" && snap.captureGen > 0 ? snap.captureGen : 0;
+      if (snapGen > 0) {
+        // Reject snapshots explicitly closed at this/newer gen, older gens, or already applied same-gen id.
+        if (snapGen <= closedGenRef.current || snapGen < latestGenRef.current) return;
+        if (snapGen === latestGenRef.current && snapshotIdRef.current === snap.id) return;
+        latestGenRef.current = snapGen;
+      } else if (snap.id && snapshotIdRef.current === snap.id) {
+        return;
+      }
       snapshotIdRef.current = snap.id;
       clearSelectionAndAnnotations(true);
       setAltPressed(false);
       setStatusText(null);
       setForceVisible(false);
       setFrameReadyId("");
+      setFrameError(false);
 
       const nextMode =
         snap.mode === "screenshot" ||
@@ -989,38 +1026,62 @@ export default function CaptureOverlayWindow({
       setLastRegion(loadLastRegion(resolvedLabel, vw, vh));
     };
 
+    const applyOverlayState = (state: {
+      captureGen?: number;
+      phase?: "opening" | "ready" | "closed";
+      snapshot?: CaptureSnapshot | null;
+    }) => {
+      if (disposed || !state) return;
+      const stateGen =
+        typeof state.captureGen === "number" && state.captureGen > 0 ? state.captureGen : 0;
+      if (stateGen > 0 && stateGen < latestGenRef.current) return;
+      if (state.phase === "ready" && state.snapshot) {
+        const snap =
+          stateGen > 0 && !state.snapshot.captureGen
+            ? { ...state.snapshot, captureGen: stateGen }
+            : state.snapshot;
+        applyIncomingSnapshot(snap);
+      } else if (state.phase === "opening") {
+        // Session is mid-capture: drop any older displayed snapshot and advance latestGen,
+        // without marking closedGen so the same generation's upcoming `ready` is accepted.
+        if (stateGen > latestGenRef.current) {
+          latestGenRef.current = stateGen;
+          clearDisplayedOverlay();
+        }
+      } else if (state.phase === "closed" || (!state.snapshot && stateGen > 0)) {
+        applyClearedState(stateGen);
+      }
+    };
+
     let stopListening: (() => void) | null = null;
     if (isTauri()) {
+      // Immediate fetch on mount for minimum cold-start latency.
       void api
-        .getCaptureSnapshot(resolvedLabel)
-        .then((snap) => {
-          if (snap) applyIncomingSnapshot(snap);
-        })
+        .getCaptureOverlayState(resolvedLabel)
+        .then(applyOverlayState)
         .catch(() => {});
 
       stopListening = registerTauriListeners(async (bind) => {
         await bind<CaptureSnapshot>("doraemon://capture-ready", (p) => {
           if (p) applyIncomingSnapshot(p);
         });
-        await bind("doraemon://capture-cleared", () => {
-          snapshotIdRef.current = "";
-          clearSelectionAndAnnotations(true);
-          pointerRef.current = null;
-          magnifierRef.current?.updatePoint(null);
-          setStatusText(null);
-          setForceVisible(false);
-          setFrameReadyId("");
-          setSnapshot(null);
-          releaseCanvases();
+        await bind<{ captureGen?: number } | null>("doraemon://capture-cleared", (p) => {
+          applyClearedState(p?.captureGen);
         });
+        // Re-fetch authoritative session state after both ready & cleared listeners are active
+        // so neither a capture-ready nor a capture-cleared during setup can be missed.
+        if (!disposed) {
+          void api
+            .getCaptureOverlayState(resolvedLabel)
+            .then(applyOverlayState)
+            .catch(() => {});
+        }
         await bind("doraemon://capture-force-reveal", () => {
           setForceVisible(true);
           if (!snapshotIdRef.current) {
             void api
-              .getCaptureSnapshot(resolvedLabel)
-              .then((snap) => {
-                if (snap) applyIncomingSnapshot(snap);
-              })
+              .getCaptureOverlayState(resolvedLabel)
+              .then(applyOverlayState)
               .catch(() => {});
           }
         });
@@ -1082,6 +1143,7 @@ export default function CaptureOverlayWindow({
   const snapshotSrc = useMemo(() => {
     if (!snapshot) return "";
     if (snapshot.dataUrl) return snapshot.dataUrl;
+    if (snapshot.frameKey && isTauri()) return convertFileSrc(snapshot.frameKey, "capture-frame");
     if (snapshot.path && isTauri()) return convertFileSrc(snapshot.path);
     return "";
   }, [snapshot]);
@@ -1091,23 +1153,36 @@ export default function CaptureOverlayWindow({
     const snapId = snapshot?.id ?? "";
     if (!snapId || !snapshotSrc) {
       setFrameReadyId("");
+      setFrameError(false);
       clearCanvasSurface(frameCanvasRef.current);
       return;
     }
     let cancelled = false;
+    setFrameError(false);
     const img = new Image();
     if (!snapshotSrc.startsWith("data:")) {
       img.crossOrigin = "anonymous";
     }
     const commitLoadedImage = () => {
-      if (cancelled) return;
+      if (cancelled || snapshotIdRef.current !== snapId) return;
       const canvas = frameCanvasRef.current;
-      if (!canvas) return;
+      if (!canvas || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+        clearCanvasSurface(frameCanvasRef.current);
+        setFrameReadyId("");
+        setFrameError(true);
+        return;
+      }
       canvas.width = img.naturalWidth;
       canvas.height = img.naturalHeight;
       const ctx = canvas.getContext("2d");
-      if (!ctx) return;
+      if (!ctx) {
+        clearCanvasSurface(frameCanvasRef.current);
+        setFrameReadyId("");
+        setFrameError(true);
+        return;
+      }
       ctx.drawImage(img, 0, 0);
+      setFrameError(false);
       setFrameReadyId(snapId);
       setFrameVersion((v) => v + 1);
     };
@@ -1121,7 +1196,11 @@ export default function CaptureOverlayWindow({
     };
     img.onerror = () => {
       console.warn("[capture] failed to load snapshot image:", snapshotSrc);
-      if (!cancelled) setFrameReadyId(snapId);
+      if (!cancelled && snapshotIdRef.current === snapId) {
+        clearCanvasSurface(frameCanvasRef.current);
+        setFrameReadyId("");
+        setFrameError(true);
+      }
     };
     img.src = snapshotSrc;
     return () => {
@@ -1496,7 +1575,17 @@ export default function CaptureOverlayWindow({
   const runAction = useCallback(
     async (action: "copy" | "save" | "pin" | "ocr" | "qr", rectOverride?: Rect) => {
       const rect = rectOverride ?? selection;
-      if (!rect || rect.w < MIN_SELECTION || rect.h < MIN_SELECTION || busy) return;
+      if (
+        !rect ||
+        rect.w < MIN_SELECTION ||
+        rect.h < MIN_SELECTION ||
+        busy ||
+        !snapshot ||
+        frameReadyId !== snapshot.id ||
+        frameError
+      ) {
+        return;
+      }
       const list = commitEditing();
       saveLastRegion(resolvedLabel, rect);
       setLastRegion(rect);
@@ -1582,14 +1671,17 @@ export default function CaptureOverlayWindow({
       cropSelectionDataUrlAsync,
       emitHandoffAndOpen,
       flashStatus,
+      frameError,
+      frameReadyId,
       resolvedLabel,
       selection,
+      snapshot,
     ],
   );
 
   const copyPointerColor = useCallback(
     async (opts: { asRgb?: boolean; dismiss: boolean; point?: Point | null }) => {
-      if (busy) return;
+      if (busy || !snapshot || frameReadyId !== snapshot.id || frameError) return;
       const pt = opts.point ?? pointerRef.current ?? { x: viewport.w / 2, y: viewport.h / 2 };
       const sampled = sampleFramePixel(frameCanvasRef.current, viewport, pt);
       if (!sampled) return;
@@ -1619,7 +1711,7 @@ export default function CaptureOverlayWindow({
         if (opts.dismiss) setBusy(false);
       }
     },
-    [busy, closeOverlay, flashStatus, viewport],
+    [busy, closeOverlay, flashStatus, frameError, frameReadyId, snapshot, viewport],
   );
 
   const selectRegion = useCallback(
@@ -1714,8 +1806,11 @@ export default function CaptureOverlayWindow({
   const onKeyDownRef = useRef<(e: KeyboardEvent) => void>(() => {});
   onKeyDownRef.current = (e: KeyboardEvent) => {
     if (e.isComposing || e.keyCode === 229) return;
-    if (!snapshot) {
-      if (e.key === "Escape") void closeOverlay(true);
+    if (!snapshot || !frameReadyRef.current) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        void closeOverlay(true);
+      }
       return;
     }
     if (busy) return;
@@ -1892,7 +1987,7 @@ export default function CaptureOverlayWindow({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || busy || !snapshot) return;
+    if (e.button !== 0 || busy || !snapshot || !frameReadyRef.current) return;
     cancelDragRaf();
     const pt = { x: e.clientX, y: e.clientY };
     setActiveDisplay(true);
@@ -2294,12 +2389,20 @@ export default function CaptureOverlayWindow({
   const pillSurfaceClass =
     "border-white/10 bg-[#181818]/94 text-white/90 shadow-[0_8px_22px_-6px_rgba(0,0,0,0.56)]";
 
-  const frameReady = Boolean(snapshot && (!snapshotSrc || frameReadyId === snapshot.id));
+  const frameReady = Boolean(snapshot && !frameError && snapshotSrc && frameReadyId === snapshot.id);
+  const frameReadyRef = useRef(frameReady);
+  frameReadyRef.current = frameReady;
+  const captureSeq =
+    typeof snapshot?.captureGen === "number" && snapshot.captureGen > 0
+      ? snapshot.captureGen
+      : null;
 
   // Reveal the native NSWindow only after the frozen frame canvas has been committed by WebKit.
   useWindowReveal({
     ready: frameReady,
+    seq: captureSeq,
     triggerKey: snapshot?.id ?? null,
+    delayMs: 16,
   });
 
   const activeSelectedAnn = movingAnn ?? selectedAnnotation;
@@ -2310,7 +2413,7 @@ export default function CaptureOverlayWindow({
       className="fixed inset-0 overflow-hidden select-none"
       style={{
         cursor: "crosshair",
-        visibility: frameReady || forceVisible ? "visible" : "hidden",
+        visibility: frameReady || forceVisible || frameError ? "visible" : "hidden",
         background: "transparent",
       }}
       onPointerEnter={(e) => {
@@ -2357,20 +2460,23 @@ export default function CaptureOverlayWindow({
         className="pointer-events-none absolute inset-0 block h-full w-full"
       />
 
-      {/* Fallback loading indicator if forced visible before snapshot finishes decoding */}
-      {forceVisible && !frameReady && (
+      {/* Fallback loading / error indicator if forced visible before snapshot finishes decoding */}
+      {(forceVisible || frameError) && !frameReady && (
         <div
           className="pointer-events-none absolute inset-0 flex items-start justify-center pt-6"
           style={{ background: SCREENSHOT_OVERLAY.shade }}
         >
           <div className={`rounded-full border px-4 py-1.5 text-[12px] ${pillSurfaceClass}`}>
-            正在加载截图画面… 按 Esc 或右键退出
+            {frameError
+              ? "截图画面加载失败，请按 Esc 或右键退出后重试"
+              : "正在加载截图画面… 按 Esc 或右键退出"}
           </div>
         </div>
       )}
 
       {/* Lightweight evenodd SVG cutout shade + crisp white outline & 1px dark outer ring */}
-      {snapshot &&
+      {frameReady &&
+        snapshot &&
         activeMode !== "color" &&
         (highlight ? (
           <>
@@ -2458,7 +2564,7 @@ export default function CaptureOverlayWindow({
       )}
 
       {/* Minimal top instruction bar */}
-      {snapshot && activeDisplay && (!selection || activeMode === "color") && !drag && (
+      {frameReady && snapshot && activeDisplay && (!selection || activeMode === "color") && !drag && (
         <div
           style={{ left: viewport.w / 2, top: 24 }}
           className="pointer-events-none absolute -translate-x-1/2 rounded-full border border-white/10 bg-[#181818]/94 px-4 py-1.5 text-[12px] whitespace-nowrap text-white/65 shadow-[0_10px_26px_-6px_rgba(0,0,0,0.55)]"

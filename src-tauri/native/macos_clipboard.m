@@ -433,12 +433,15 @@ static NSView *cb_find_wkwebview(NSView *root) {
 }
 
 typedef void (*doraemon_fullscreen_policy_cb_t)(bool entered_accessory);
-typedef void (*doraemon_workspace_change_cb_t)(void);
+typedef void (*doraemon_workspace_change_cb_t)(bool is_wake_or_session);
 
 static doraemon_fullscreen_policy_cb_t gFullscreenPolicyCallback = NULL;
 static doraemon_workspace_change_cb_t gWorkspaceChangeCallback = NULL;
 static id gActiveSpaceObserver = nil;
 static id gActiveAppObserver = nil;
+static id gDidWakeObserver = nil;
+static id gScreensDidWakeObserver = nil;
+static id gSessionDidBecomeActiveObserver = nil;
 static NSMapTable<NSWindow *, NSNumber *> *gWinShowEpochs = nil;
 static uint64_t gWinShowEpochCounter = 0;
 
@@ -475,7 +478,7 @@ void doraemon_win_install_workspace_observers(doraemon_workspace_change_cb_t cb)
                             usingBlock:^(NSNotification * _Nonnull note) {
                     (void)note;
                     if (gWorkspaceChangeCallback) {
-                        gWorkspaceChangeCallback();
+                        gWorkspaceChangeCallback(false);
                     }
                 }];
             }
@@ -487,7 +490,43 @@ void doraemon_win_install_workspace_observers(doraemon_workspace_change_cb_t cb)
                             usingBlock:^(NSNotification * _Nonnull note) {
                     (void)note;
                     if (gWorkspaceChangeCallback) {
-                        gWorkspaceChangeCallback();
+                        gWorkspaceChangeCallback(false);
+                    }
+                }];
+            }
+            if (!gDidWakeObserver) {
+                gDidWakeObserver = [wsCenter
+                    addObserverForName:NSWorkspaceDidWakeNotification
+                                object:nil
+                                 queue:[NSOperationQueue mainQueue]
+                            usingBlock:^(NSNotification * _Nonnull note) {
+                    (void)note;
+                    if (gWorkspaceChangeCallback) {
+                        gWorkspaceChangeCallback(true);
+                    }
+                }];
+            }
+            if (!gScreensDidWakeObserver) {
+                gScreensDidWakeObserver = [wsCenter
+                    addObserverForName:NSWorkspaceScreensDidWakeNotification
+                                object:nil
+                                 queue:[NSOperationQueue mainQueue]
+                            usingBlock:^(NSNotification * _Nonnull note) {
+                    (void)note;
+                    if (gWorkspaceChangeCallback) {
+                        gWorkspaceChangeCallback(true);
+                    }
+                }];
+            }
+            if (!gSessionDidBecomeActiveObserver) {
+                gSessionDidBecomeActiveObserver = [wsCenter
+                    addObserverForName:NSWorkspaceSessionDidBecomeActiveNotification
+                                object:nil
+                                 queue:[NSOperationQueue mainQueue]
+                            usingBlock:^(NSNotification * _Nonnull note) {
+                    (void)note;
+                    if (gWorkspaceChangeCallback) {
+                        gWorkspaceChangeCallback(true);
                     }
                 }];
             }
@@ -921,6 +960,17 @@ static bool win_promote_accessory_on_main(bool *out_policy_changed) {
 bool doraemon_win_is_frontmost_fullscreen(void) {
     @autoreleasepool {
         return win_is_fullscreen_space(false, 0.0, 0.0, false, true);
+    }
+}
+
+bool doraemon_win_detect_fullscreen_space(
+    bool has_point,
+    double x,
+    double y,
+    bool check_all_displays
+) {
+    @autoreleasepool {
+        return win_is_fullscreen_space(has_point, x, y, check_all_displays, false);
     }
 }
 

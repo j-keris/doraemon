@@ -19,14 +19,19 @@ import { api, isTauri } from "@/lib/tauri";
 import {
   MAX_VPN_FILE_BYTES,
   MAX_VPN_FILES,
-  encodeBytesBase64,
+  type VpnEditorFile,
+  createVpnEditorFileFromBase64,
+  createVpnEditorFileFromBytes,
   getVpnErrorMessage,
+  getVpnTextByteLength,
+  materializeVpnFilesForSave,
   mergeIncomingVpnList,
+  mergeVpnEditorFiles,
   mergeVpnTraffic,
 } from "@/lib/vpnUtils";
 import { useAppStore } from "@/store/useAppStore";
 import { VpnCard } from "@/tools/system/vpn/VpnCard";
-import type { VpnConnection, VpnFile, VpnHelperStatus, VpnInput, VpnTrafficUpdate } from "@/types/tools";
+import type { VpnConnection, VpnHelperStatus, VpnInput, VpnTrafficUpdate } from "@/types/tools";
 
 const VpnEditorModal = lazy(() =>
   import("@/tools/system/vpn/VpnEditorModal").then((m) => ({ default: m.VpnEditorModal })),
@@ -50,7 +55,8 @@ export default function VpnTool() {
 
   const [items, setItems] = useState<VpnConnection[]>([]);
   const [editor, setEditor] = useState<VpnInput | null>(null);
-  const [files, setFiles] = useState<VpnFile[]>([]);
+  const [files, setFiles] = useState<VpnEditorFile[]>([]);
+  const [loadingFilesCount, setLoadingFilesCount] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [logId, setLogId] = useState<string>();
@@ -63,6 +69,9 @@ export default function VpnTool() {
   const mountedRef = useRef(true);
   const itemsRef = useRef(items);
   const snapshotRevision = useRef(0);
+  const editorSessionRef = useRef(0);
+  const uploadBatchSeqRef = useRef(0);
+  const loadingFilesCountRef = useRef(0);
   const editorRef = useRef(editor);
   editorRef.current = editor;
   const filesRef = useRef(files);
@@ -227,10 +236,19 @@ export default function VpnTool() {
     [run, toast],
   );
 
+  const resetEditorSession = useCallback(() => {
+    editorSessionRef.current += 1;
+    uploadBatchSeqRef.current = 0;
+    loadingFilesCountRef.current = 0;
+    setLoadingFilesCount(0);
+    return editorSessionRef.current;
+  }, []);
+
   const openEditor = useCallback(
     async (p?: VpnConnection) => {
+      const sessionId = resetEditorSession();
       const saved = p && native ? await api.vpnEdit(p.id) : null;
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || editorSessionRef.current !== sessionId) return;
       setError("");
       setEditor(
         p
@@ -252,9 +270,11 @@ export default function VpnTool() {
               password: "",
             },
       );
-      setFiles(saved?.files || []);
+      const nextFiles = (saved?.files || []).map(createVpnEditorFileFromBase64);
+      filesRef.current = nextFiles;
+      setFiles(nextFiles);
     },
-    [native],
+    [native, resetEditorSession],
   );
 
   const handleToggleAutoConnect = useCallback(
@@ -299,22 +319,69 @@ export default function VpnTool() {
   }, []);
 
   const handleCloseEditor = useCallback(() => {
+    resetEditorSession();
     setEditor(null);
+    filesRef.current = [];
     setFiles([]);
     setError("");
+  }, [resetEditorSession]);
+
+  const handleUpdateFileText = useCallback((name: string, nextText: string) => {
+    const next = filesRef.current.map((file) =>
+      file.name === name && file.editable
+        ? {
+            ...file,
+            draftText: nextText,
+            byteLength:
+              nextText === file.baseText
+                ? file.baseByteLength
+                : getVpnTextByteLength(nextText, file.format),
+          }
+        : file,
+    );
+    filesRef.current = next;
+    setFiles(next);
+  }, []);
+
+  const handleRevertFile = useCallback((name: string) => {
+    const next = filesRef.current.map((file) =>
+      file.name === name && file.editable
+        ? {
+            ...file,
+            draftText: file.baseText,
+            byteLength: file.baseByteLength,
+          }
+        : file,
+    );
+    filesRef.current = next;
+    setFiles(next);
+  }, []);
+
+  const handleRemoveFile = useCallback((name: string) => {
+    const next = filesRef.current.filter((file) => file.name !== name);
+    filesRef.current = next;
+    setFiles(next);
   }, []);
 
   const handleSaveEditor = useCallback(() => {
+    if (loadingFilesCountRef.current > 0) return;
     void run(async () => {
       const currentEditor = editorRef.current;
-      if (!currentEditor) return;
-      await api.vpnSave({ ...currentEditor, files: filesRef.current, routes: [] });
-      if (!mountedRef.current) return;
+      if (!currentEditor || loadingFilesCountRef.current > 0) return;
+      const sessionId = editorSessionRef.current;
+      const materialized = materializeVpnFilesForSave(filesRef.current);
+      if (!materialized.ok) {
+        throw new Error(materialized.error);
+      }
+      await api.vpnSave({ ...currentEditor, files: materialized.files, routes: [] });
+      if (!mountedRef.current || editorSessionRef.current !== sessionId) return;
+      resetEditorSession();
       setEditor(null);
+      filesRef.current = [];
       setFiles([]);
       toast("VPN 已安全保存", "success");
     });
-  }, [run, toast]);
+  }, [resetEditorSession, run, toast]);
 
   const handleEditCard = useCallback(
     (p: VpnConnection) => {
@@ -334,25 +401,30 @@ export default function VpnTool() {
   );
 
   const loadFiles = useCallback(async (selected: FileList | File[] | null) => {
-    if (!selected) return;
+    if (!selected || !editorRef.current) return;
+    const list = Array.from(selected);
+    if (!list.length) return;
+    const sessionId = editorSessionRef.current;
+    const batchSeq = ++uploadBatchSeqRef.current;
     setError("");
+    loadingFilesCountRef.current += 1;
+    setLoadingFilesCount(loadingFilesCountRef.current);
     try {
-      const list = Array.from(selected);
-      if (!list.length) return;
       if (list.length > MAX_VPN_FILES || list.some((f) => f.size > MAX_VPN_FILE_BYTES)) {
         throw new Error("最多 20 个文件，单文件不超过 1 MB");
       }
       const next = await Promise.all(
-        list.map(async (f) => ({
-          name: f.name,
-          content: encodeBytesBase64(new Uint8Array(await f.arrayBuffer())),
-        })),
+        list.map(async (f) =>
+          createVpnEditorFileFromBytes(f.name, new Uint8Array(await f.arrayBuffer()), batchSeq),
+        ),
       );
-      if (!mountedRef.current) return;
-      setFiles((previous) => [
-        ...previous.filter((p) => !next.some((n) => n.name === p.name)),
-        ...next,
-      ]);
+      if (!mountedRef.current || editorSessionRef.current !== sessionId) return;
+      const mergedResult = mergeVpnEditorFiles(filesRef.current, next);
+      if (!mergedResult.ok) {
+        throw new Error(mergedResult.error);
+      }
+      filesRef.current = mergedResult.files;
+      setFiles(mergedResult.files);
       setEditor((prev) => {
         if (!prev) return null;
         if (!prev.name) {
@@ -362,7 +434,14 @@ export default function VpnTool() {
         return prev;
       });
     } catch (e) {
-      if (mountedRef.current) setError(getVpnErrorMessage(e));
+      if (mountedRef.current && editorSessionRef.current === sessionId) {
+        setError(getVpnErrorMessage(e));
+      }
+    } finally {
+      if (mountedRef.current && editorSessionRef.current === sessionId) {
+        loadingFilesCountRef.current = Math.max(0, loadingFilesCountRef.current - 1);
+        setLoadingFilesCount(loadingFilesCountRef.current);
+      }
     }
   }, []);
 
@@ -600,12 +679,15 @@ export default function VpnTool() {
             editor={editor}
             files={files}
             busy={busy}
+            loadingFiles={loadingFilesCount > 0}
             error={error}
             open={Boolean(editor)}
             onClose={handleCloseEditor}
             onSave={handleSaveEditor}
             onLoadFiles={loadFiles}
-            setFiles={setFiles}
+            onUpdateFileText={handleUpdateFileText}
+            onRevertFile={handleRevertFile}
+            onRemoveFile={handleRemoveFile}
             setEditor={setEditor}
           />
         </Suspense>

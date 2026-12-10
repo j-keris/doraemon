@@ -352,6 +352,7 @@ export default function SettingsTool() {
   const setPerformanceMode = useAppStore((s) => s.setPerformanceMode);
   const shortcutWarnings = useAppStore((s) => s.shortcutWarnings);
   const platformInfo = useAppStore((s) => s.platformInfo);
+  const refreshSettings = useAppStore((s) => s.refreshSettings);
   const refreshPlatformInfo = useAppStore((s) => s.refreshPlatformInfo);
   const toast = useAppStore((s) => s.toast);
   const setActiveTool = useAppStore((s) => s.setActiveTool);
@@ -597,6 +598,16 @@ export default function SettingsTool() {
   useEffect(() => {
     void checkNotifPermission();
   }, [checkNotifPermission]);
+
+  useEffect(() => {
+    if (tab !== "general") return;
+    const syncQuietly = () => {
+      void refreshSettings();
+    };
+    syncQuietly();
+    window.addEventListener("focus", syncQuietly);
+    return () => window.removeEventListener("focus", syncQuietly);
+  }, [tab, refreshSettings]);
 
   useEffect(() => {
     if (tab !== "permissions") return;

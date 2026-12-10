@@ -7,10 +7,12 @@ use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
 use image::ImageEncoder;
 use rusqlite::params;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use uuid::Uuid;
 
@@ -309,6 +311,8 @@ fn capture_screen_sync_inner(
         height,
         path: out_path.to_string_lossy().to_string(),
         mode: mode.to_string(),
+        frame_key: None,
+        capture_gen: 0,
         display_label: None,
         display_x: 0.0,
         display_y: 0.0,
@@ -1019,6 +1023,222 @@ fn run_command_with_timeout(
     })
 }
 
+pub struct CapturedDisplayBatch {
+    pub snapshots: Vec<CaptureSnapshot>,
+    pub frames: HashMap<String, Arc<Vec<u8>>>,
+}
+
+#[cfg(target_os = "macos")]
+mod macos_sck {
+    use super::{clip_rect_to_display, macos_native, CapturedDisplayBatch};
+    use crate::models::{CaptureSnapshot, DetectedWindow};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    use uuid::Uuid;
+
+    const SCK_FAIL_THRESHOLD: u32 = 2;
+    const SCK_COOLDOWN: Duration = Duration::from_secs(30);
+
+    #[repr(C)]
+    struct DoraemonSckFrameOut {
+        display_id: u32,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        pixel_width: u32,
+        pixel_height: u32,
+        bmp_bytes: *mut u8,
+        bmp_len: usize,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+    }
+
+    extern "C" {
+        fn doraemon_capture_all_displays_sck(
+            out_frames: *mut *mut DoraemonSckFrameOut,
+            out_count: *mut usize,
+        ) -> bool;
+        fn doraemon_capture_sck_free(frames: *mut DoraemonSckFrameOut, count: usize);
+    }
+
+    #[derive(Default)]
+    struct CircuitState {
+        consecutive_failures: u32,
+        skip_until: Option<Instant>,
+    }
+
+    fn circuit() -> &'static Mutex<CircuitState> {
+        static CIRCUIT: OnceLock<Mutex<CircuitState>> = OnceLock::new();
+        CIRCUIT.get_or_init(|| Mutex::new(CircuitState::default()))
+    }
+
+    fn should_skip_sck() -> bool {
+        circuit()
+            .lock()
+            .ok()
+            .and_then(|g| g.skip_until)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn record_sck_success() {
+        if let Ok(mut g) = circuit().lock() {
+            g.consecutive_failures = 0;
+            g.skip_until = None;
+        }
+    }
+
+    fn record_sck_failure() {
+        if let Ok(mut g) = circuit().lock() {
+            g.consecutive_failures = g.consecutive_failures.saturating_add(1);
+            if g.consecutive_failures >= SCK_FAIL_THRESHOLD {
+                g.skip_until = Some(Instant::now() + SCK_COOLDOWN);
+                g.consecutive_failures = 0;
+            }
+        }
+    }
+
+    pub fn try_capture_all_displays(mode: &str) -> Option<CapturedDisplayBatch> {
+        // Missing Screen Recording permission should fall back to `screencapture` without tripping
+        // the SCK circuit breaker so granting permission immediately enables the fast path.
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            return None;
+        }
+        if should_skip_sck() {
+            return None;
+        }
+
+        // Enumerate on-screen windows concurrently while ScreenCaptureKit grabs display pixels.
+        let win_thread = std::thread::spawn(macos_native::list_on_screen_windows);
+
+        let mut raw_ptr: *mut DoraemonSckFrameOut = std::ptr::null_mut();
+        let mut raw_count: usize = 0;
+        let ok = unsafe { doraemon_capture_all_displays_sck(&mut raw_ptr, &mut raw_count) };
+        let global_windows = win_thread.join().unwrap_or_default();
+
+        if !ok || raw_ptr.is_null() || raw_count == 0 {
+            if !raw_ptr.is_null() {
+                unsafe { doraemon_capture_sck_free(raw_ptr, raw_count) };
+            }
+            record_sck_failure();
+            return None;
+        }
+
+        struct SckGuard {
+            ptr: *mut DoraemonSckFrameOut,
+            count: usize,
+        }
+        impl Drop for SckGuard {
+            fn drop(&mut self) {
+                if !self.ptr.is_null() {
+                    unsafe { doraemon_capture_sck_free(self.ptr, self.count) };
+                }
+            }
+        }
+        let _guard = SckGuard {
+            ptr: raw_ptr,
+            count: raw_count,
+        };
+
+        let slice = unsafe { std::slice::from_raw_parts(raw_ptr, raw_count) };
+        let mut snapshots = Vec::with_capacity(slice.len());
+        let mut frames = HashMap::with_capacity(slice.len());
+
+        for (idx, item) in slice.iter().enumerate() {
+            if item.bmp_bytes.is_null()
+                || item.bmp_len <= 54
+                || item.pixel_width == 0
+                || item.pixel_height == 0
+                || !item.x.is_finite()
+                || !item.y.is_finite()
+                || !item.width.is_finite()
+                || !item.height.is_finite()
+                || item.width <= 0.0
+                || item.height <= 0.0
+            {
+                record_sck_failure();
+                return None;
+            }
+
+            let bmp_slice = unsafe { std::slice::from_raw_parts(item.bmp_bytes, item.bmp_len) };
+            let id = Uuid::new_v4().to_string();
+            let frame_key = id.clone();
+            let dx = item.x;
+            let dy = item.y;
+            let dw = item.width;
+            let dh = item.height;
+            let pw = item.pixel_width;
+            let ph = item.pixel_height;
+            let scale_factor = (pw as f64 / dw).max(1.0);
+
+            let clipped_windows: Vec<DetectedWindow> = global_windows
+                .iter()
+                .filter_map(|w| {
+                    let local = clip_rect_to_display(w.x, w.y, w.width, w.height, dx, dy, dw, dh)?;
+                    Some(DetectedWindow {
+                        id: w.id,
+                        pid: w.pid,
+                        owner: w.owner.clone(),
+                        title: w.title.clone(),
+                        x: local.x,
+                        y: local.y,
+                        width: local.width,
+                        height: local.height,
+                    })
+                })
+                .collect();
+
+            let label = format!("capture-{idx}");
+            frames.insert(frame_key.clone(), Arc::new(bmp_slice.to_vec()));
+            snapshots.push(CaptureSnapshot {
+                id,
+                data_url: String::new(),
+                width: pw,
+                height: ph,
+                path: String::new(),
+                mode: mode.to_string(),
+                frame_key: Some(frame_key),
+                capture_gen: 0,
+                display_label: Some(label),
+                display_x: dx,
+                display_y: dy,
+                display_width: dw,
+                display_height: dh,
+                scale_factor,
+                initial_cursor_x: None,
+                initial_cursor_y: None,
+                windows: clipped_windows,
+            });
+        }
+
+        record_sck_success();
+        Some(CapturedDisplayBatch { snapshots, frames })
+    }
+}
+
+/// Fast multi-display capture returning snapshots plus optional in-memory BMP frames (macOS 14+
+/// ScreenCaptureKit fast path) and seamlessly falling back to `capture_all_displays_sync`.
+pub fn capture_all_displays_with_frames(
+    data_dir: &Path,
+    mode: &str,
+) -> Result<CapturedDisplayBatch, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(batch) = macos_sck::try_capture_all_displays(mode) {
+            return Ok(batch);
+        }
+    }
+    let snapshots = capture_all_displays_sync(data_dir, mode)?;
+    Ok(CapturedDisplayBatch {
+        snapshots,
+        frames: HashMap::new(),
+    })
+}
+
 /// Capture all active displays atomically in a single frame with per-display native resolution
 /// and front-to-back clipped window lists (macOS CoreGraphics + single `screencapture` call).
 /// Writes PNGs to `$APPDATA/captures` and leaves `data_url` empty so overlays stream directly via
@@ -1141,6 +1361,8 @@ pub fn capture_all_displays_sync(
                 height: ph,
                 path: out_path.to_string_lossy().to_string(),
                 mode: mode.to_string(),
+                frame_key: None,
+                capture_gen: 0,
                 display_label: Some(label),
                 display_x: dx,
                 display_y: dy,
@@ -1160,7 +1382,10 @@ pub fn capture_all_displays_sync(
             );
         }
 
-        prune_old_captures(&captures_dir, MAX_CACHED_CAPTURES.max(displays.len() * 6));
+        let keep_count = MAX_CACHED_CAPTURES.max(displays.len() * 6);
+        std::thread::spawn(move || {
+            prune_old_captures(&captures_dir, keep_count);
+        });
         Ok(snapshots)
     }
 
@@ -1427,10 +1652,10 @@ pub async fn capture_screen(
             .await
             .map_err(|e| format!("截图任务异常中断: {e}"))??;
 
-    if let Ok(mut guard) = state.last_capture.lock() {
+    if let Ok(mut session) = state.capture_session.lock() {
         let mut lightweight = snapshot.clone();
         lightweight.data_url.clear();
-        *guard = Some(lightweight);
+        session.last_capture = Some(lightweight);
     }
     Ok(snapshot)
 }

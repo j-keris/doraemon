@@ -861,6 +861,36 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_meta_value(&self, key: &str) -> Option<String> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_meta_value(&self, key: &str, value: Option<&str>) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        match value.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => {
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                    params![key, v],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            None => {
+                conn.execute("DELETE FROM settings WHERE key = ?1", params![key])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn update_settings<F>(&self, mutate: F) -> Result<AppSettings, String>
     where
         F: FnOnce(&mut AppSettings),
@@ -972,11 +1002,45 @@ impl Drop for RecorderHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptureSessionPhase {
+    #[default]
+    Closed,
+    Opening,
+    Ready,
+}
+
+impl CaptureSessionPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Opening => "opening",
+            Self::Ready => "ready",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct CaptureFrameEntry {
+    pub owner_label: String,
+    pub gen: u64,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+#[derive(Default)]
+pub struct CaptureSessionState {
+    pub gen: u64,
+    pub phase: CaptureSessionPhase,
+    pub active: bool,
+    pub snapshots: HashMap<String, CaptureSnapshot>,
+    pub frames: HashMap<String, CaptureFrameEntry>,
+    pub last_capture: Option<CaptureSnapshot>,
+}
+
 pub struct AppState {
     pub db: Arc<Database>,
     pub pins: Mutex<HashMap<String, PinItem>>,
-    pub last_capture: Mutex<Option<CaptureSnapshot>>,
-    pub capture_snapshots: Mutex<HashMap<String, CaptureSnapshot>>,
+    pub capture_session: Mutex<CaptureSessionState>,
     pub last_clipboard_hash: Mutex<String>,
     pub clipboard_capture_suppressed: AtomicBool,
     pub clipboard_suppressed_change_count: AtomicIsize,
@@ -997,8 +1061,7 @@ impl AppState {
         Self {
             db: Arc::new(db),
             pins: Mutex::new(HashMap::new()),
-            last_capture: Mutex::new(None),
-            capture_snapshots: Mutex::new(HashMap::new()),
+            capture_session: Mutex::new(CaptureSessionState::default()),
             last_clipboard_hash: Mutex::new(String::new()),
             clipboard_capture_suppressed: AtomicBool::new(false),
             clipboard_suppressed_change_count: AtomicIsize::new(-1),
@@ -1016,6 +1079,7 @@ impl AppState {
     }
 
     pub fn shutdown(&self) {
+        crate::commands::system::invalidate_capture_session_on_shutdown(self);
         crate::commands::clipboard::stop_clipboard_watcher();
         crate::shortcuts::stop_double_tap_listener();
         crate::commands::ai::stop_selection_monitor();
@@ -1596,7 +1660,14 @@ pub fn migrate_legacy_translator_api_key(db: &Database, settings: &mut AppSettin
             true
         };
     if should_persist_clear {
-        let _ = db.save_settings(settings);
+        let expected_provider = settings.translator.provider.clone();
+        let _ = db.update_settings(|current| {
+            if current.translator.provider == expected_provider
+                && current.translator.api_key.trim() == raw
+            {
+                current.translator.api_key.clear();
+            }
+        });
     }
 }
 
@@ -1991,6 +2062,42 @@ mod tests {
             |_| panic!("kc_set must not be called"),
         );
         assert_eq!(loaded.as_deref(), Some("sk-fresh-key"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_values_round_trip_and_update_settings_preserves_legacy_key_and_unrelated_fields() {
+        let dir = std::env::temp_dir().join(format!("doraemon-db-meta-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(dir.clone()).expect("open db");
+
+        assert_eq!(db.get_meta_value("autostart_macos_backend"), None);
+        db.set_meta_value("autostart_macos_backend", Some("applescript"))
+            .expect("set meta");
+        assert_eq!(
+            db.get_meta_value("autostart_macos_backend").as_deref(),
+            Some("applescript")
+        );
+        db.set_meta_value("autostart_macos_backend", None)
+            .expect("delete meta");
+        assert_eq!(db.get_meta_value("autostart_macos_backend"), None);
+
+        // Seed settings with a custom theme and an unmigrated legacy translator api_key.
+        let mut seeded = db.load_settings();
+        seeded.theme = "dark".to_string();
+        seeded.launch_at_login = false;
+        seeded.translator.api_key = "sk-legacy-unmigrated".to_string();
+        db.save_settings(&seeded).expect("seed settings");
+
+        // Partial launch_at_login sync via update_settings must preserve both theme and raw api_key.
+        db.update_settings(|s| {
+            s.launch_at_login = true;
+        })
+        .expect("update launch_at_login");
+        let after = db.load_settings();
+        assert!(after.launch_at_login);
+        assert_eq!(after.theme, "dark");
+        assert_eq!(after.translator.api_key, "sk-legacy-unmigrated");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

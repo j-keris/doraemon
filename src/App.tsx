@@ -9,9 +9,18 @@ const IBarWindow = lazy(() => import("@/windows/IBarWindow"));
 const PaletteWindow = lazy(() => import("@/windows/PaletteWindow"));
 const ClipboardWindow = lazy(() => import("@/windows/ClipboardWindow"));
 const AiPopupWindow = lazy(() => import("@/windows/AiPopupWindow"));
-const CaptureOverlayWindow = lazy(() => import("@/windows/CaptureOverlayWindow"));
+const loadCaptureOverlayWindow = () => import("@/windows/CaptureOverlayWindow");
+const CaptureOverlayWindow = lazy(loadCaptureOverlayWindow);
 const PinWindow = lazy(() => import("@/windows/PinWindow"));
 const StickyNoteWindow = lazy(() => import("@/windows/StickyNoteWindow"));
+
+// Kick off CaptureOverlayWindow chunk fetch immediately on cold capture window boot.
+if (
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("window") === "capture"
+) {
+  void loadCaptureOverlayWindow();
+}
 
 const TRANSPARENT_WINDOW_KINDS = new Set([
   "menubar",

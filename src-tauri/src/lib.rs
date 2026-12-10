@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod commands;
 pub mod db;
 pub mod http;
@@ -44,12 +45,76 @@ pub fn run() {
     let load_launch_state = main_launch_state;
 
     tauri::Builder::default()
+        .register_uri_scheme_protocol("capture-frame", |ctx, request| {
+            let reject = |status: u16| {
+                tauri::http::Response::builder()
+                    .status(status)
+                    .header("Cache-Control", "no-store")
+                    .body(Vec::new())
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+            };
+
+            if request.method() != tauri::http::Method::GET {
+                return reject(405);
+            }
+
+            let caller_label = ctx.webview_label();
+            if !commands::system::is_capture_label(caller_label) {
+                return reject(403);
+            }
+
+            let app = ctx.app_handle();
+            // Strictly require a validated Origin header (no missing-origin or wildcard fallback).
+            let allowed_origin = match request.headers().get("origin").and_then(|v| v.to_str().ok())
+            {
+                Some(origin) if commands::system::is_allowed_capture_origin(app, origin) => {
+                    origin.to_string()
+                }
+                _ => return reject(403),
+            };
+
+            let key = request.uri().path().trim_start_matches('/');
+            if key.is_empty()
+                || key.len() > 64
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return reject(400);
+            }
+
+            let frame_bytes = app
+                .try_state::<AppState>()
+                .and_then(|state| state.capture_session.lock().ok().and_then(|session| {
+                    if !session.active {
+                        return None;
+                    }
+                    let entry = session.frames.get(key)?;
+                    if entry.owner_label != caller_label || entry.gen != session.gen {
+                        return None;
+                    }
+                    Some(Arc::clone(&entry.bytes))
+                }));
+
+            let Some(bytes) = frame_bytes else {
+                return reject(404);
+            };
+
+            tauri::http::Response::builder()
+                .status(200)
+                .header("Content-Type", "image/bmp")
+                .header("Cache-Control", "no-store")
+                .header("Access-Control-Allow-Origin", allowed_origin)
+                .header("Vary", "Origin")
+                .body(bytes.as_ref().clone())
+                .unwrap_or_else(|_| reject(500))
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
-            MacosLauncher::LaunchAgent,
+            MacosLauncher::AppleScript,
             Some(vec!["--minimized"]),
         ))
         .setup(move |app| {
@@ -58,7 +123,8 @@ pub fn run() {
                 .app_data_dir()
                 .map_err(|e| format!("Could not resolve app data dir: {e}"))?;
             let database = Database::open(data_dir)?;
-            let settings = database.load_settings();
+            let mut settings = database.load_settings();
+            autostart::reconcile_on_startup(app.handle(), &database, &mut settings);
             let state = AppState::new(database);
             let db_for_hygiene = state.db.clone();
             app.manage(state);
@@ -82,8 +148,9 @@ pub fn run() {
             commands::vpn::init_vpn_auto_connect(app.handle().clone());
             translate_bridge::init_translate_bridge(app.handle().clone());
 
-            let start_minimized =
-                settings.start_minimized || std::env::args().any(|a| a == "--minimized");
+            let start_minimized = settings.start_minimized
+                || std::env::args().any(|a| a == "--minimized")
+                || autostart::was_launched_as_login_item();
             if start_minimized {
                 setup_launch_state.store(3, Ordering::SeqCst);
                 if let Some(win) = app.get_webview_window("main") {
@@ -238,6 +305,7 @@ pub fn run() {
             commands::system::set_capture_windows_suspended,
             commands::system::get_last_capture,
             commands::system::get_capture_snapshot,
+            commands::system::get_capture_overlay_state,
             commands::system::close_all_capture_windows,
             commands::system::inspect_capture_element,
             commands::system::close_window_by_label,

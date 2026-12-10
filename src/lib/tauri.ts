@@ -6,6 +6,7 @@ import type {
   AiTestResult,
   AppSettings,
   BatchRenameResult,
+  CaptureOverlayState,
   CaptureRect,
   CaptureSnapshot,
   ClipboardItem,
@@ -182,7 +183,8 @@ export async function openExternalUrl(url: string): Promise<void> {
 export const api = {
   // System & Settings
   getSettings: () => invoke<AppSettings>("get_settings"),
-  saveSettings: (settings: AppSettings) => invoke<AppSettings>("save_settings", { settings }),
+  saveSettings: (settings: AppSettings, applyAutostart = false) =>
+    invoke<AppSettings>("save_settings", { settings, applyAutostart }),
   getPlatformInfo: () => invoke<PlatformInfo>("get_platform_info"),
   openPermissionSettings: (
     kind: "screen_recording" | "accessibility" | "input_monitoring" | "notifications",
@@ -220,6 +222,8 @@ export const api = {
   getLastCapture: () => invoke<CaptureSnapshot | null>("get_last_capture"),
   getCaptureSnapshot: (label?: string | null) =>
     invoke<CaptureSnapshot | null>("get_capture_snapshot", { label: label ?? null }),
+  getCaptureOverlayState: (label?: string | null) =>
+    invoke<CaptureOverlayState>("get_capture_overlay_state", { label: label ?? null }),
   closeAllCaptureWindows: (restoreMain = true) =>
     invoke<void>("close_all_capture_windows", { restoreMain }),
   inspectCaptureElement: (params: {

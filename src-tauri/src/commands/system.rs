@@ -1,12 +1,12 @@
 use crate::commands::capture::{
-    capture_all_displays_sync, current_cursor_global_dip, inspect_ui_element_chain_cancellable,
-    normalize_hex_color,
+    capture_all_displays_with_frames, current_cursor_global_dip,
+    inspect_ui_element_chain_cancellable, normalize_hex_color,
 };
-use crate::db::{command_exists, AppState};
+use crate::db::{command_exists, AppState, CaptureFrameEntry, CaptureSessionPhase};
 use crate::models::{
-    AppSettings, CaptureRect, CaptureSnapshot, ColorHistoryItem, HostsProfile,
-    MenubarStatusSnapshot, PermissionStatus, PlatformInfo, SigningCertStatus, SnippetItem,
-    StickyNote,
+    AppSettings, CaptureOverlayState, CaptureRect, CaptureSnapshot, ColorHistoryItem,
+    HostsProfile, MenubarStatusSnapshot, PermissionStatus, PlatformInfo, SigningCertStatus,
+    SnippetItem, StickyNote,
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
-use tauri_plugin_autostart::ManagerExt;
 
 pub(crate) fn ensure_main_window(window: &WebviewWindow) -> Result<(), String> {
     if window.label() != "main" {
@@ -85,7 +84,7 @@ const CAPTURE_LAUNCHER_HIDE_WINDOW_MS: i64 = 1500;
 #[cfg(target_os = "macos")]
 const CAPTURE_MAIN_REFOCUS_GUARD_MS: u64 = 150;
 const PALETTE_BLUR_DEBOUNCE_MS: i64 = 300;
-const OVERLAY_IDLE_TIMEOUT_SECS: u64 = 60;
+const OVERLAY_IDLE_TIMEOUT_SECS: u64 = 300;
 const PALETTE_IDLE_TIMEOUT_SECS: u64 = 120;
 const MENUBAR_IDLE_TIMEOUT_SECS: u64 = 120;
 const CLIPBOARD_IDLE_TIMEOUT_SECS: u64 = 180;
@@ -283,8 +282,147 @@ fn resolve_capture_target_pid(
     0
 }
 
-fn is_capture_label(label: &str) -> bool {
+pub(crate) fn is_capture_label(label: &str) -> bool {
     label == "capture" || label.starts_with("capture-")
+}
+
+fn format_url_origin(url: &tauri::Url) -> Option<String> {
+    let scheme = url.scheme().to_ascii_lowercase();
+    let host = url.host_str()?.to_ascii_lowercase();
+    let default_port = matches!(
+        (scheme.as_str(), url.port()),
+        ("http", Some(80)) | ("https", Some(443)) | (_, None)
+    );
+    if default_port {
+        Some(format!("{scheme}://{host}"))
+    } else {
+        Some(format!("{scheme}://{host}:{}", url.port()?))
+    }
+}
+
+pub(crate) fn allowed_capture_origins(app: &AppHandle) -> Vec<String> {
+    let mut origins = vec![
+        "tauri://localhost".to_string(),
+        "https://tauri.localhost".to_string(),
+        "http://tauri.localhost".to_string(),
+    ];
+    if tauri::is_dev() {
+        if let Some(dev_origin) = app
+            .config()
+            .build
+            .dev_url
+            .as_ref()
+            .and_then(format_url_origin)
+        {
+            if !origins.contains(&dev_origin) {
+                origins.push(dev_origin);
+            }
+        }
+    }
+    origins
+}
+
+pub(crate) fn is_allowed_capture_origin(app: &AppHandle, raw_origin: &str) -> bool {
+    let normalized = raw_origin.trim().trim_end_matches('/').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    allowed_capture_origins(app)
+        .iter()
+        .any(|allowed| allowed == &normalized)
+}
+
+pub(crate) fn is_allowed_capture_navigation_url(app: &AppHandle, url: &tauri::Url) -> bool {
+    let Some(origin) = format_url_origin(url) else {
+        return false;
+    };
+    allowed_capture_origins(app)
+        .iter()
+        .any(|allowed| allowed == &origin)
+}
+
+/// Atomically allocates a new capture session generation in `Opening` phase under `capture_session` lock.
+fn begin_capture_session_open(state: &AppState) -> u64 {
+    let mut session = state
+        .capture_session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    session.gen = session.gen.saturating_add(1).max(1);
+    let gen = session.gen;
+    session.phase = CaptureSessionPhase::Opening;
+    session.active = false;
+    session.snapshots.clear();
+    session.frames.clear();
+    CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+    CAPTURE_GEN.store(gen, Ordering::SeqCst);
+    gen
+}
+
+/// Atomically commits snapshots + in-memory frame buffers only if `session.gen == expected_gen`
+/// and the session is still in `Opening` phase.
+fn commit_capture_session_open(
+    state: &AppState,
+    expected_gen: u64,
+    snapshots: &[CaptureSnapshot],
+    raw_frames: &HashMap<String, std::sync::Arc<Vec<u8>>>,
+) -> bool {
+    let mut session = state
+        .capture_session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if session.gen != expected_gen || session.phase != CaptureSessionPhase::Opening {
+        return false;
+    }
+    session.snapshots.clear();
+    session.frames.clear();
+    for (idx, snap) in snapshots.iter().enumerate() {
+        let label = snap
+            .display_label
+            .clone()
+            .unwrap_or_else(|| format!("capture-{idx}"));
+        if let Some(key) = snap.frame_key.as_ref() {
+            if let Some(bytes) = raw_frames.get(key) {
+                session.frames.insert(
+                    key.clone(),
+                    CaptureFrameEntry {
+                        owner_label: label.clone(),
+                        gen: expected_gen,
+                        bytes: std::sync::Arc::clone(bytes),
+                    },
+                );
+            }
+        }
+        session.snapshots.insert(label, snap.clone());
+    }
+    session.last_capture = snapshots.first().cloned();
+    session.phase = CaptureSessionPhase::Ready;
+    session.active = true;
+    CAPTURE_ACTIVE.store(true, Ordering::SeqCst);
+    true
+}
+
+/// Atomically invalidates the active capture session, marks `Closed`, advances `gen`, and frees frame buffers.
+fn close_capture_session_locked(state: &AppState) -> u64 {
+    let mut session = state
+        .capture_session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    session.gen = session.gen.saturating_add(1).max(1);
+    let closed_gen = session.gen;
+    session.phase = CaptureSessionPhase::Closed;
+    session.active = false;
+    session.snapshots.clear();
+    session.frames.clear();
+    session.last_capture = None;
+    CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+    CAPTURE_GEN.store(closed_gen, Ordering::SeqCst);
+    closed_gen
+}
+
+/// Called from `AppState::shutdown()` to invalidate any in-flight capture and free frame RAM.
+pub fn invalidate_capture_session_on_shutdown(state: &AppState) {
+    CAPTURE_SUSPENDED.store(false, Ordering::SeqCst);
+    let _ = close_capture_session_locked(state);
 }
 
 /// Returns true while the overlay pool is intentionally destroying stale/idle `capture-*` windows.
@@ -397,29 +535,72 @@ pub fn schedule_auxiliary_window_idle_destroy(app: &AppHandle, label: &str, time
     });
 }
 
-fn destroy_capture_windows(app: &AppHandle, labels: &[String]) {
+fn destroy_capture_windows(
+    app: &AppHandle,
+    labels: &[String],
+    expected_pool_gen: Option<u64>,
+) {
     if labels.is_empty() {
         return;
     }
-    for label in labels {
-        crate::window_reveal::cancel_reveal(label);
-    }
     let labels_owned: Vec<String> = labels.to_vec();
-    if let Ok(mut g) = AUX_DESTROYING.get_or_init(|| Mutex::new(HashSet::new())).lock() {
-        for label in &labels_owned {
-            g.insert(label.clone());
-        }
-    }
     let app_main = app.clone();
     let _ = app.run_on_main_thread(move || {
-        CAPTURE_DESTROYING.store(true, Ordering::SeqCst);
+        if let Some(pool_gen) = expected_pool_gen {
+            if CAPTURE_POOL_GEN.load(Ordering::SeqCst) != pool_gen
+                || CAPTURE_ACTIVE.load(Ordering::SeqCst)
+            {
+                return;
+            }
+        }
+
+        let active_snapshot_labels: HashSet<String> = if expected_pool_gen.is_none() {
+            app_main
+                .state::<AppState>()
+                .capture_session
+                .lock()
+                .map(|s| s.snapshots.keys().cloned().collect())
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+
+        let mut verified: Vec<(String, WebviewWindow)> = Vec::new();
         for label in &labels_owned {
-            if let Some(win) = app_main.get_webview_window(label) {
-                if win.destroy().is_err() {
-                    let _ = win.close();
-                }
-            } else {
+            if expected_pool_gen.is_none() && active_snapshot_labels.contains(label) {
+                continue;
+            }
+            let Some(win) = app_main.get_webview_window(label) else {
                 mark_window_destroyed(label);
+                continue;
+            };
+            if expected_pool_gen.is_some() && win.is_visible().unwrap_or(false) {
+                continue;
+            }
+            verified.push((label.clone(), win));
+        }
+        if verified.is_empty() {
+            return;
+        }
+
+        if let Some(pool_gen) = expected_pool_gen {
+            if CAPTURE_POOL_GEN.load(Ordering::SeqCst) != pool_gen
+                || CAPTURE_ACTIVE.load(Ordering::SeqCst)
+            {
+                return;
+            }
+        }
+
+        if let Ok(mut g) = AUX_DESTROYING.get_or_init(|| Mutex::new(HashSet::new())).lock() {
+            for (label, _) in &verified {
+                g.insert(label.clone());
+            }
+        }
+        CAPTURE_DESTROYING.store(true, Ordering::SeqCst);
+        for (label, win) in verified {
+            crate::window_reveal::cancel_reveal(&label);
+            if win.destroy().is_err() && win.close().is_err() {
+                mark_window_destroyed(&label);
             }
         }
         CAPTURE_DESTROYING.store(false, Ordering::SeqCst);
@@ -446,6 +627,30 @@ extern "C" {
     fn doraemon_capture_hide_window(ns_win_ptr: *mut std::ffi::c_void);
     fn doraemon_capture_start_cursor_monitor(cb: extern "C" fn(f64, f64));
     fn doraemon_capture_stop_cursor_monitor();
+    fn doraemon_capture_begin_activity() -> *mut std::ffi::c_void;
+    fn doraemon_capture_end_activity(token: *mut std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+struct CaptureActivityGuard(*mut std::ffi::c_void);
+#[cfg(target_os = "macos")]
+unsafe impl Send for CaptureActivityGuard {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for CaptureActivityGuard {}
+#[cfg(target_os = "macos")]
+impl CaptureActivityGuard {
+    fn begin() -> Self {
+        Self(unsafe { doraemon_capture_begin_activity() })
+    }
+}
+#[cfg(target_os = "macos")]
+impl Drop for CaptureActivityGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { doraemon_capture_end_activity(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -474,11 +679,14 @@ extern "C" fn on_mac_capture_global_cursor(global_x: f64, global_y: f64) {
     };
     let state = app.state::<AppState>();
     let target = state
-        .capture_snapshots
+        .capture_session
         .try_lock()
         .ok()
-        .and_then(|map| {
-            map.iter().find_map(|(label, snap)| {
+        .and_then(|session| {
+            if !session.active {
+                return None;
+            }
+            session.snapshots.iter().find_map(|(label, snap)| {
                 let inside = snap.display_width > 0.0
                     && snap.display_height > 0.0
                     && global_x >= snap.display_x
@@ -528,8 +736,8 @@ type DisplayBounds = (f64, f64, f64, f64);
 #[cfg(target_os = "macos")]
 fn capture_snapshot_bounds(app: &AppHandle, label: &str) -> Option<DisplayBounds> {
     let state = app.state::<AppState>();
-    let map = state.capture_snapshots.lock().ok()?;
-    let snap = map.get(label)?;
+    let session = state.capture_session.lock().ok()?;
+    let snap = session.snapshots.get(label)?;
     (snap.display_width > 0.0 && snap.display_height > 0.0).then_some((
         snap.display_x,
         snap.display_y,
@@ -619,31 +827,36 @@ fn stop_mac_capture_cursor_monitor_on_main() {
     }
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureClearedPayload {
+    capture_gen: u64,
+}
+
 /// Hide all pooled capture overlays, optionally return activation to the app focused prior to
-/// capture (without promoting `main` on macOS), drop cached base64 snapshots, and schedule
-/// automatic pool destruction after 5 minutes of inactivity.
+/// capture (without promoting `main` on macOS), drop cached snapshots & in-memory frames, and
+/// schedule automatic pool destruction after 5 minutes of inactivity.
 pub fn hide_all_capture_windows_internal(app: &AppHandle, restore_focus: bool) {
-    CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+    let state = app.state::<AppState>();
     CAPTURE_SUSPENDED.store(false, Ordering::SeqCst);
     INSPECT_GEN.fetch_add(1, Ordering::SeqCst);
-    for (label, _) in app.webview_windows() {
-        if is_capture_label(&label) {
-            crate::window_reveal::cancel_reveal(&label);
-        }
-    }
+    let closed_gen = close_capture_session_locked(&state);
     let pool_gen = CAPTURE_POOL_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
     #[cfg(target_os = "macos")]
     {
         let app_main = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if CAPTURE_POOL_GEN.load(Ordering::SeqCst) != pool_gen {
+            if CAPTURE_GEN.load(Ordering::SeqCst) != closed_gen
+                || CAPTURE_POOL_GEN.load(Ordering::SeqCst) != pool_gen
+            {
                 return;
             }
             stop_mac_capture_cursor_monitor_on_main();
             let target_pid = CAPTURE_TARGET_PID.swap(0, Ordering::SeqCst);
             for (label, win) in app_main.webview_windows() {
                 if is_capture_label(&label) {
+                    crate::window_reveal::cancel_reveal(&label);
                     hide_mac_capture_window_on_main(&win);
                 }
             }
@@ -661,20 +874,19 @@ pub fn hide_all_capture_windows_internal(app: &AppHandle, restore_focus: bool) {
     {
         let _ = restore_focus;
         for (label, win) in app.webview_windows() {
-            if is_capture_label(&label) {
+            if is_capture_label(&label) && CAPTURE_GEN.load(Ordering::SeqCst) == closed_gen {
+                crate::window_reveal::cancel_reveal(&label);
                 let _ = win.hide();
             }
         }
     }
 
-    let state = app.state::<AppState>();
-    if let Ok(mut map) = state.capture_snapshots.lock() {
-        map.clear();
-    }
-    if let Ok(mut last) = state.last_capture.lock() {
-        *last = None;
-    }
-    let _ = app.emit("doraemon://capture-cleared", ());
+    let _ = app.emit(
+        "doraemon://capture-cleared",
+        CaptureClearedPayload {
+            capture_gen: closed_gen,
+        },
+    );
     schedule_restore_main_focus_if_idle(app, 160);
     crate::tray::schedule_macos_fullscreen_overlay_release_check(app, 450);
 
@@ -688,16 +900,17 @@ pub fn hide_all_capture_windows_internal(app: &AppHandle, restore_focus: bool) {
             }
         }
         tokio::time::sleep(Duration::from_secs(OVERLAY_IDLE_TIMEOUT_SECS)).await;
-        if CAPTURE_POOL_GEN.load(Ordering::SeqCst) != pool_gen {
+        if CAPTURE_POOL_GEN.load(Ordering::SeqCst) != pool_gen
+            || CAPTURE_ACTIVE.load(Ordering::SeqCst)
+        {
             return;
         }
-        let hidden_labels: Vec<String> = app_for_timer
+        let candidate_labels: Vec<String> = app_for_timer
             .webview_windows()
-            .into_iter()
-            .filter(|(label, win)| is_capture_label(label) && !win.is_visible().unwrap_or(false))
-            .map(|(label, _)| label)
+            .into_keys()
+            .filter(|label| is_capture_label(label))
             .collect();
-        destroy_capture_windows(&app_for_timer, &hidden_labels);
+        destroy_capture_windows(&app_for_timer, &candidate_labels, Some(pool_gen));
     });
 }
 
@@ -831,15 +1044,6 @@ fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
     // never inside `app_settings` JSON, events, or backups.
     settings.translator.api_key.clear();
     settings
-}
-
-fn sync_autostart_best_effort(app: &AppHandle, enabled: bool) {
-    let manager = app.autolaunch();
-    if enabled {
-        let _ = manager.enable();
-    } else {
-        let _ = manager.disable();
-    }
 }
 
 pub fn get_or_create_main_window(app: &AppHandle, visible: bool) -> Result<WebviewWindow, String> {
@@ -1907,10 +2111,27 @@ fn query_linux_workarea() -> Option<(i32, i32, u32, u32)> {
 }
 
 #[tauri::command]
-pub fn get_settings(state: State<'_, AppState>) -> AppSettings {
-    let mut settings = state.db.load_settings();
-    crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
-    settings
+pub async fn get_settings(app: AppHandle) -> Result<AppSettings, String> {
+    tokio::task::spawn_blocking(move || {
+        let _guard = crate::autostart::lock_settings_sync();
+        let state = app.state::<AppState>();
+        let synced_autostart = crate::autostart::is_enabled(&app, &state.db);
+        if let Some(actual) = synced_autostart {
+            if state.db.load_settings().launch_at_login != actual {
+                let _ = state.db.update_settings(|s| {
+                    s.launch_at_login = actual;
+                });
+            }
+        }
+        let mut settings = state.db.load_settings();
+        if let Some(actual) = synced_autostart {
+            settings.launch_at_login = actual;
+        }
+        crate::db::migrate_legacy_translator_api_key(&state.db, &mut settings);
+        settings
+    })
+    .await
+    .map_err(|e| format!("读取设置任务异常: {e}"))
 }
 
 fn apply_post_settings_save(app: &AppHandle, prev: &AppSettings, next: &AppSettings) {
@@ -1920,9 +2141,6 @@ fn apply_post_settings_save(app: &AppHandle, prev: &AppSettings, next: &AppSetti
     if prev.shortcuts != next.shortcuts {
         let warnings = crate::shortcuts::apply_shortcuts(app, &next.shortcuts);
         let _ = app.emit("doraemon://shortcut-warnings", &warnings);
-    }
-    if prev.launch_at_login != next.launch_at_login {
-        sync_autostart_best_effort(app, next.launch_at_login);
     }
     if serde_json::to_string(&prev.menubar).ok() != serde_json::to_string(&next.menubar).ok() {
         crate::tray::apply_menubar_config(app, &next.menubar);
@@ -1949,9 +2167,11 @@ pub async fn save_settings(
     window: WebviewWindow,
     app: AppHandle,
     settings: AppSettings,
+    apply_autostart: Option<bool>,
 ) -> Result<AppSettings, String> {
     let label = window.label().to_string();
     tokio::task::spawn_blocking(move || {
+        let _guard = crate::autostart::lock_settings_sync();
         let state = app.state::<AppState>();
         let mut prev = state.db.load_settings();
         crate::db::migrate_legacy_translator_api_key(&state.db, &mut prev);
@@ -1974,6 +2194,13 @@ pub async fn save_settings(
         };
 
         let mut cleaned = sanitize_settings(effective_input);
+        // Only mutate macOS/OS login items when the caller explicitly changed launchAtLogin;
+        // unrelated saves (e.g. theme/shortcuts) preserve the latest lock-protected value so
+        // a stale UI snapshot cannot undo a change just made in System Settings.
+        let wants_autostart_change = label == "main" && apply_autostart.unwrap_or(false);
+        if !wants_autostart_change {
+            cleaned.launch_at_login = prev.launch_at_login;
+        }
         // Keep immutable/auto-generated device identity if omitted by frontend.
         if cleaned.sync.device_id.trim().is_empty() {
             cleaned.sync.device_id = if prev.sync.device_id.trim().is_empty() {
@@ -1985,7 +2212,29 @@ pub async fn save_settings(
         if cleaned.sync.device_name.trim().is_empty() {
             cleaned.sync.device_name = crate::db::default_device_name();
         }
-        state.db.save_settings(&cleaned)?;
+        let autostart_changed = wants_autostart_change && prev.launch_at_login != cleaned.launch_at_login;
+        let prev_os_autostart = if autostart_changed {
+            crate::autostart::is_enabled(&app, &state.db).unwrap_or(prev.launch_at_login)
+        } else {
+            prev.launch_at_login
+        };
+        if autostart_changed {
+            crate::autostart::set_enabled(&app, &state.db, cleaned.launch_at_login)?;
+        }
+        if let Err(err) = state.db.save_settings(&cleaned) {
+            if autostart_changed {
+                if let Err(rb_err) =
+                    crate::autostart::set_enabled(&app, &state.db, prev_os_autostart)
+                {
+                    eprintln!(
+                        "[doraemon] autostart rollback warning after DB error: {rb_err}"
+                    );
+                }
+            }
+            return Err(err);
+        }
+        // Hold SETTINGS_SYNC_LOCK across side-effect application and event emission so
+        // `doraemon://settings-changed` events always reach the frontend in commit order.
         apply_post_settings_save(&app, &prev, &cleaned);
         Ok(cleaned)
     })
@@ -2485,96 +2734,129 @@ pub async fn open_capture_window_internal(
         }
     }
     let _in_flight = InFlightGuard;
+    #[cfg(target_os = "macos")]
+    let activity_guard = std::sync::Arc::new(CaptureActivityGuard::begin());
 
     let state = app.state::<AppState>();
-    let gen = CAPTURE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let gen = begin_capture_session_open(&state);
     CAPTURE_SUSPENDED.store(false, Ordering::SeqCst);
     INSPECT_GEN.fetch_add(1, Ordering::SeqCst);
     // Cancel any pending 5-minute idle pool destruction.
     CAPTURE_POOL_GEN.fetch_add(1, Ordering::SeqCst);
 
-    let capture_windows: Vec<_> = app
-        .webview_windows()
-        .into_iter()
-        .filter(|(label, _)| is_capture_label(label))
-        .collect();
-    for (label, _) in &capture_windows {
-        crate::window_reveal::cancel_reveal(label);
-    }
-    let capture_was_visible = capture_windows
-        .iter()
-        .any(|(_, win)| win.is_visible().unwrap_or(false));
-    let palette_was_visible = PALETTE_VISIBLE.load(Ordering::SeqCst)
-        || app
-            .get_webview_window("palette")
-            .and_then(|w| w.is_visible().ok())
-            .unwrap_or(false);
     let palette_had_pending = crate::window_reveal::has_pending_reveal("palette");
-    let menubar_was_visible = MENUBAR_VISIBLE.load(Ordering::SeqCst)
-        || app
-            .get_webview_window("menubar")
-            .and_then(|w| w.is_visible().ok())
-            .unwrap_or(false);
     let menubar_had_pending = crate::window_reveal::has_pending_reveal("menubar");
-    let ai_popup_was_visible = app
-        .get_webview_window("ai-popup")
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false);
+    let ai_popup_had_pending = crate::window_reveal::has_pending_reveal("ai-popup");
 
     #[cfg(target_os = "macos")]
-    {
-        let clipboard_visible = app
-            .get_webview_window("clipboard")
-            .and_then(|w| w.is_visible().ok())
-            .unwrap_or(false);
-        let main_was_focused = app
-            .get_webview_window("main")
-            .and_then(|w| w.is_focused().ok())
-            .unwrap_or(false);
-        let target_pid = resolve_capture_target_pid(
-            capture_was_visible,
-            palette_was_visible,
-            menubar_was_visible,
-            clipboard_visible,
-            main_was_focused,
-            chrono::Utc::now().timestamp_millis(),
-            std::process::id() as i32,
-            crate::commands::clipboard::macos_frontmost_pid(),
-            CAPTURE_TARGET_PID.load(Ordering::SeqCst),
-            MENUBAR_TARGET_PID.load(Ordering::SeqCst),
-            LAST_MENUBAR_HIDE_MS.load(Ordering::SeqCst),
-            PALETTE_TARGET_PID.load(Ordering::SeqCst),
-            LAST_PALETTE_HIDE_MS.load(Ordering::SeqCst),
-            CLIPBOARD_TARGET_PID.load(Ordering::SeqCst),
-        );
-        CAPTURE_TARGET_PID.store(target_pid, Ordering::SeqCst);
-        // Prevent AppKit from auto-promoting `main` when transient popovers or capture overlays hide.
-        set_main_capture_focus_suppressed(app, target_pid > 0 || !main_was_focused);
-    }
-
-    #[cfg(target_os = "macos")]
-    if !capture_windows.is_empty() {
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let (capture_was_visible, palette_was_visible, menubar_was_visible, ai_popup_was_visible) = {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let app_main = app.clone();
-        if app
-            .run_on_main_thread(move || {
+        let (tx, rx) = tokio::sync::oneshot::channel::<(bool, bool, bool, bool)>();
+        let dispatched = app.run_on_main_thread(move || {
+            let mut cap_vis = false;
+            let mut has_cap = false;
+            for (label, win) in app_main.webview_windows() {
+                if is_capture_label(&label) {
+                    has_cap = true;
+                    crate::window_reveal::cancel_reveal(&label);
+                    if win.is_visible().unwrap_or(false) {
+                        cap_vis = true;
+                    }
+                }
+            }
+            let pal_vis = PALETTE_VISIBLE.load(Ordering::SeqCst)
+                || app_main
+                    .get_webview_window("palette")
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+            let menu_vis = MENUBAR_VISIBLE.load(Ordering::SeqCst)
+                || app_main
+                    .get_webview_window("menubar")
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+            let ai_vis = app_main
+                .get_webview_window("ai-popup")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            let clip_vis = app_main
+                .get_webview_window("clipboard")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            let main_focused = app_main
+                .get_webview_window("main")
+                .and_then(|w| w.is_focused().ok())
+                .unwrap_or(false);
+
+            let target_pid = resolve_capture_target_pid(
+                cap_vis,
+                pal_vis,
+                menu_vis,
+                clip_vis,
+                main_focused,
+                now_ms,
+                std::process::id() as i32,
+                crate::commands::clipboard::macos_frontmost_pid(),
+                CAPTURE_TARGET_PID.load(Ordering::SeqCst),
+                MENUBAR_TARGET_PID.load(Ordering::SeqCst),
+                LAST_MENUBAR_HIDE_MS.load(Ordering::SeqCst),
+                PALETTE_TARGET_PID.load(Ordering::SeqCst),
+                LAST_PALETTE_HIDE_MS.load(Ordering::SeqCst),
+                CLIPBOARD_TARGET_PID.load(Ordering::SeqCst),
+            );
+            CAPTURE_TARGET_PID.store(target_pid, Ordering::SeqCst);
+            // Prevent AppKit from auto-promoting `main` when transient popovers or capture overlays hide.
+            set_main_capture_focus_suppressed(&app_main, target_pid > 0 || !main_focused);
+
+            if has_cap {
                 stop_mac_capture_cursor_monitor_on_main();
                 for (label, win) in app_main.webview_windows() {
                     if is_capture_label(&label) {
                         hide_mac_capture_window_on_main(&win);
                     }
                 }
-                let _ = tx.send(());
-            })
-            .is_ok()
-        {
-            let _ = rx.await;
+            }
+            let _ = tx.send((cap_vis, pal_vis, menu_vis, ai_vis));
+        });
+        if dispatched.is_ok() {
+            rx.await.unwrap_or((false, false, false, false))
+        } else {
+            (false, false, false, false)
         }
-    }
+    };
+
     #[cfg(not(target_os = "macos"))]
-    for (_, win) in capture_windows {
-        let _ = win.hide();
-    }
+    let (capture_was_visible, palette_was_visible, menubar_was_visible, ai_popup_was_visible) = {
+        let capture_windows: Vec<_> = app
+            .webview_windows()
+            .into_iter()
+            .filter(|(label, _)| is_capture_label(label))
+            .collect();
+        for (label, _) in &capture_windows {
+            crate::window_reveal::cancel_reveal(label);
+        }
+        let cap_vis = capture_windows
+            .iter()
+            .any(|(_, win)| win.is_visible().unwrap_or(false));
+        let pal_vis = PALETTE_VISIBLE.load(Ordering::SeqCst)
+            || app
+                .get_webview_window("palette")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+        let menu_vis = MENUBAR_VISIBLE.load(Ordering::SeqCst)
+            || app
+                .get_webview_window("menubar")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+        let ai_vis = app
+            .get_webview_window("ai-popup")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+        for (_, win) in capture_windows {
+            let _ = win.hide();
+        }
+        (cap_vis, pal_vis, menu_vis, ai_vis)
+    };
 
     // Keep `main` and `clipboard` visible so Doraemon itself can be captured (matching devoo);
     // only dismiss transient launcher popovers (`palette` / `menubar`) before snapshotting.
@@ -2586,7 +2868,7 @@ pub async fn open_capture_window_internal(
         hide_menubar_window_internal(app);
     }
 
-    if ai_popup_was_visible || crate::window_reveal::has_pending_reveal("ai-popup") {
+    if ai_popup_was_visible || ai_popup_had_pending {
         crate::commands::ai::hide_ai_popup_internal(app, false);
     }
     crate::commands::ai::cancel_pending_mouse_selection();
@@ -2596,17 +2878,39 @@ pub async fn open_capture_window_internal(
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
+    if CAPTURE_GEN.load(Ordering::SeqCst) != gen {
+        return Err("截图已取消".to_string());
+    }
+
     let data_dir = state.db.data_dir.clone();
     let mode_owned = valid_mode.to_string();
-    let snapshots_res =
-        tokio::task::spawn_blocking(move || capture_all_displays_sync(&data_dir, &mode_owned))
+
+    // Run screen capture and read-only fullscreen Space probe in parallel; never mutate
+    // NSApp activation policy until capture completes and `gen` is verified.
+    let capture_task =
+        tokio::task::spawn_blocking(move || capture_all_displays_with_frames(&data_dir, &mode_owned));
+    #[cfg(target_os = "macos")]
+    let (batch_res, is_fullscreen) = {
+        let fs_task = tokio::task::spawn_blocking(|| {
+            crate::tray::detect_macos_fullscreen_overlay(None, true)
+        });
+        let (cap_join, fs_join) = tokio::join!(capture_task, fs_task);
+        let cap_res = cap_join
+            .map_err(|e| format!("全屏采样任务异常: {e}"))
+            .and_then(|r| r);
+        (cap_res, fs_join.unwrap_or(false))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (batch_res, is_fullscreen) = {
+        let cap_res = capture_task
             .await
             .map_err(|e| format!("全屏采样任务异常: {e}"))
             .and_then(|r| r);
+        (cap_res, false)
+    };
 
-    #[allow(unused_mut)]
-    let mut snapshots = match snapshots_res {
-        Ok(list) if !list.is_empty() => list,
+    let (mut snapshots, raw_frames) = match batch_res {
+        Ok(batch) if !batch.snapshots.is_empty() => (batch.snapshots, batch.frames),
         Ok(_) => {
             if CAPTURE_GEN.load(Ordering::SeqCst) == gen {
                 hide_all_capture_windows_internal(app, true);
@@ -2641,6 +2945,7 @@ pub async fn open_capture_window_internal(
     let cursor_dip = current_cursor_global_dip();
     let mut focus_label: Option<String> = None;
     for (idx, snap) in snapshots.iter_mut().enumerate() {
+        snap.capture_gen = gen;
         let label = snap
             .display_label
             .clone()
@@ -2671,56 +2976,30 @@ pub async fn open_capture_window_internal(
             .unwrap_or_else(|| "capture-0".to_string())
     });
 
-    let mut active_labels = HashSet::with_capacity(snapshots.len());
-    {
-        if let Ok(mut map) = state.capture_snapshots.lock() {
-            map.clear();
-            for (idx, snap) in snapshots.iter().enumerate() {
-                let label = snap
-                    .display_label
-                    .clone()
-                    .unwrap_or_else(|| format!("capture-{idx}"));
-                active_labels.insert(label.clone());
-                map.insert(label, snap.clone());
-            }
-        }
-    }
-    if let Ok(mut guard) = state.last_capture.lock() {
-        *guard = Some(snapshots[0].clone());
-    }
-
-    let stale_labels: Vec<String> = app
-        .webview_windows()
-        .into_keys()
-        .filter(|label| is_capture_label(label) && !active_labels.contains(label))
+    let active_labels: HashSet<String> = snapshots
+        .iter()
+        .enumerate()
+        .map(|(idx, snap)| {
+            snap.display_label
+                .clone()
+                .unwrap_or_else(|| format!("capture-{idx}"))
+        })
         .collect();
-    destroy_capture_windows(app, &stale_labels);
-
-    CAPTURE_ACTIVE.store(true, Ordering::SeqCst);
-    if let Ok(mut guard) = CAPTURE_FOCUS_LABEL
-        .get_or_init(|| std::sync::Mutex::new(String::new()))
-        .lock()
-    {
-        *guard = focus_label.clone();
-    }
-    #[cfg(target_os = "macos")]
-    if let Ok(mut guard) = CAPTURE_LAST_CURSOR_LABEL
-        .get_or_init(|| Mutex::new(String::new()))
-        .lock()
-    {
-        *guard = focus_label.clone();
-    }
 
     let arm_capture_reveal = |label: &str, bounds: Option<crate::window_reveal::WindowBounds>| {
         let should_focus = label == focus_label;
         let label_for_cb = label.to_string();
+        #[cfg(target_os = "macos")]
+        let activity_hold = should_focus.then(|| std::sync::Arc::clone(&activity_guard));
         // Safety fallback (1.2s): ensure capture overlay is never stuck hidden if WebKit delays rAF/timers.
         crate::window_reveal::arm_reveal(
             app,
             label,
-            None,
+            Some(gen),
             1200,
             Box::new(move |app_main, win, from_fallback| {
+                #[cfg(target_os = "macos")]
+                let _hold = activity_hold;
                 if !CAPTURE_ACTIVE.load(Ordering::SeqCst)
                     || CAPTURE_SUSPENDED.load(Ordering::SeqCst)
                     || CAPTURE_GEN.load(Ordering::SeqCst) != gen
@@ -2748,9 +3027,8 @@ pub async fn open_capture_window_internal(
         );
     };
 
-    // Prepare macOS fullscreen overlay Accessory policy across all displays before building capture overlays.
-    let _ = crate::tray::prepare_macos_fullscreen_overlay(app, None, true);
-
+    // Arm reveal for every active display BEFORE publishing snapshots to `capture_session` so a
+    // mounting/reused webview can never fetch the new snapshot and send reveal IPC prematurely.
     for (idx, snap) in snapshots.iter().enumerate() {
         let label = snap
             .display_label
@@ -2762,43 +3040,153 @@ pub async fn open_capture_window_internal(
             snap.display_width,
             snap.display_height,
         ));
+        arm_capture_reveal(&label, bounds);
+    }
 
-        if let Some(win) = app.get_webview_window(&label) {
-            #[cfg(target_os = "macos")]
+    if !commit_capture_session_open(&state, gen, &snapshots, &raw_frames) {
+        for label in &active_labels {
+            crate::window_reveal::cancel_reveal(label);
+        }
+        return Ok(snapshots[0].clone());
+    }
+
+    if let Ok(mut guard) = CAPTURE_FOCUS_LABEL
+        .get_or_init(|| std::sync::Mutex::new(String::new()))
+        .lock()
+    {
+        *guard = focus_label.clone();
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(mut guard) = CAPTURE_LAST_CURSOR_LABEL
+        .get_or_init(|| Mutex::new(String::new()))
+        .lock()
+    {
+        *guard = focus_label.clone();
+    }
+
+    // Apply macOS fullscreen overlay Accessory policy only AFTER capture finished & `gen` committed.
+    if CAPTURE_GEN.load(Ordering::SeqCst) != gen {
+        return Ok(snapshots[0].clone());
+    }
+    crate::tray::apply_macos_fullscreen_overlay_result(app, is_fullscreen);
+
+    let stale_labels: Vec<String> = app
+        .webview_windows()
+        .into_keys()
+        .filter(|label| is_capture_label(label) && !active_labels.contains(label))
+        .collect();
+    destroy_capture_windows(app, &stale_labels, None);
+
+    // Prioritize the cursor's display (`focus_label`) first without changing `capture-0` / return semantics.
+    let mut ordered_indices: Vec<usize> = (0..snapshots.len()).collect();
+    ordered_indices.sort_by_key(|&idx| {
+        let lbl = snapshots[idx]
+            .display_label
+            .as_deref()
+            .unwrap_or("");
+        usize::from(lbl != focus_label)
+    });
+
+    // Separate reusable pooled windows from cold windows; wait briefly if a label is mid-destroy.
+    let mut reusable: Vec<(usize, String, Option<crate::window_reveal::WindowBounds>, WebviewWindow)> =
+        Vec::new();
+    let mut to_create: Vec<(usize, Option<crate::window_reveal::WindowBounds>)> = Vec::new();
+
+    for idx in ordered_indices {
+        if CAPTURE_GEN.load(Ordering::SeqCst) != gen {
+            return Ok(snapshots[0].clone());
+        }
+        let snap = &snapshots[idx];
+        let label = snap
+            .display_label
+            .clone()
+            .unwrap_or_else(|| format!("capture-{idx}"));
+        let bounds = (snap.display_width > 0.0 && snap.display_height > 0.0).then_some((
+            snap.display_x,
+            snap.display_y,
+            snap.display_width,
+            snap.display_height,
+        ));
+
+        if is_destroying_window(&label) {
+            let deadline = std::time::Instant::now() + Duration::from_millis(200);
+            while (is_destroying_window(&label) || app.get_webview_window(&label).is_some())
+                && std::time::Instant::now() < deadline
             {
-                let win_main = win.clone();
-                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-                if app
-                    .run_on_main_thread(move || {
-                        configure_mac_capture_window_on_main(&win_main, bounds);
-                        let _ = tx.send(());
-                    })
-                    .is_ok()
-                {
-                    let _ = rx.await;
+                if CAPTURE_GEN.load(Ordering::SeqCst) != gen {
+                    return Ok(snapshots[0].clone());
                 }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            #[cfg(not(target_os = "macos"))]
-            if let Some((x, y, w, h)) = bounds {
-                let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
-                let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)));
-            }
-            // Arm reveal before dispatching the new snapshot so CaptureOverlayWindow commits the canvas first.
-            arm_capture_reveal(&label, bounds);
-            let _ = app.emit_to(&label, "doraemon://capture-ready", snap);
-            continue;
         }
 
-        arm_capture_reveal(&label, bounds);
+        if !is_destroying_window(&label) {
+            if let Some(win) = app.get_webview_window(&label) {
+                reusable.push((idx, label, bounds, win));
+                continue;
+            }
+        }
+        to_create.push((idx, bounds));
+    }
+
+    // Batch-configure all reusable capture windows in a single main-thread hop, then dispatch ready.
+    if !reusable.is_empty() && CAPTURE_GEN.load(Ordering::SeqCst) == gen {
+        #[cfg(target_os = "macos")]
+        {
+            let batch_cfg: Vec<(WebviewWindow, Option<DisplayBounds>)> = reusable
+                .iter()
+                .map(|(_, _, b, w)| (w.clone(), *b))
+                .collect();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            if app
+                .run_on_main_thread(move || {
+                    if CAPTURE_GEN.load(Ordering::SeqCst) == gen {
+                        for (w, b) in batch_cfg {
+                            configure_mac_capture_window_on_main(&w, b);
+                        }
+                    }
+                    let _ = tx.send(());
+                })
+                .is_ok()
+            {
+                let _ = rx.await;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        for (_, _, bounds, win) in &reusable {
+            if let Some((x, y, w, h)) = bounds {
+                let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(*x, *y)));
+                let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(*w, *h)));
+            }
+        }
+
+        if CAPTURE_GEN.load(Ordering::SeqCst) == gen {
+            for (idx, label, _, _) in &reusable {
+                let _ = app.emit_to(label, "doraemon://capture-ready", &snapshots[*idx]);
+            }
+        }
+    }
+
+    // Build any cold capture windows (cursor display first).
+    for (idx, bounds) in to_create {
+        if CAPTURE_GEN.load(Ordering::SeqCst) != gen {
+            return Ok(snapshots[0].clone());
+        }
+        let label = snapshots[idx]
+            .display_label
+            .clone()
+            .unwrap_or_else(|| format!("capture-{idx}"));
 
         let url = WebviewUrl::App(
             format!("index.html?window=capture&mode={valid_mode}&label={label}").into(),
         );
+        let nav_app = app.clone();
         let mut builder = WebviewWindowBuilder::new(app, &label, url)
             .title("Doraemon Capture")
             .decorations(false)
             .transparent(true)
             .initialization_script(crate::window_reveal::TRANSPARENT_INIT_SCRIPT)
+            .on_navigation(move |nav_url| is_allowed_capture_navigation_url(&nav_app, nav_url))
             .always_on_top(true)
             .skip_taskbar(true)
             .resizable(false)
@@ -2820,7 +3208,9 @@ pub async fn open_capture_window_internal(
             Ok(w) => w,
             Err(e) => {
                 crate::window_reveal::cancel_reveal(&label);
-                hide_all_capture_windows_internal(app, true);
+                if CAPTURE_GEN.load(Ordering::SeqCst) == gen {
+                    hide_all_capture_windows_internal(app, true);
+                }
                 return Err(format!("创建全屏选区窗口 ({label}) 失败: {e}"));
             }
         };
@@ -2831,7 +3221,9 @@ pub async fn open_capture_window_internal(
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
             if app
                 .run_on_main_thread(move || {
-                    configure_mac_capture_window_on_main(&win_main, bounds);
+                    if CAPTURE_GEN.load(Ordering::SeqCst) == gen {
+                        configure_mac_capture_window_on_main(&win_main, bounds);
+                    }
                     let _ = tx.send(());
                 })
                 .is_ok()
@@ -2843,8 +3235,8 @@ pub async fn open_capture_window_internal(
         {
             let _ = win.set_visible_on_all_workspaces(true);
         }
-        // Freshly built webviews fetch their snapshot via `get_capture_snapshot` on mount;
-        // skipping a premature `emit_to` avoids duplicate snapshot races and main-thread JS eval.
+        // Freshly built webviews fetch `{ captureGen, snapshot }` via `get_capture_overlay_state`
+        // on mount and re-check after binding `capture-ready`/`capture-cleared`.
     }
 
     Ok(snapshots[0].clone())
@@ -2938,7 +3330,11 @@ pub async fn set_capture_windows_suspended(app: AppHandle, suspended: bool) -> R
 
 #[tauri::command]
 pub async fn get_last_capture(state: State<'_, AppState>) -> Result<Option<CaptureSnapshot>, String> {
-    Ok(state.last_capture.lock().ok().and_then(|g| g.clone()))
+    Ok(state
+        .capture_session
+        .lock()
+        .ok()
+        .and_then(|s| s.last_capture.clone()))
 }
 
 #[tauri::command]
@@ -2946,23 +3342,47 @@ pub async fn get_capture_snapshot(
     state: State<'_, AppState>,
     label: Option<String>,
 ) -> Result<Option<CaptureSnapshot>, String> {
+    let Ok(session) = state.capture_session.lock() else {
+        return Ok(None);
+    };
     if let Some(key) = label
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Ok(state
-            .capture_snapshots
-            .lock()
-            .ok()
-            .and_then(|map| map.get(key).cloned()));
+        return Ok(session.snapshots.get(key).cloned());
     }
-    Ok(state
-        .capture_snapshots
+    Ok(session
+        .snapshots
+        .get("capture-0")
+        .cloned()
+        .or_else(|| session.last_capture.clone()))
+}
+
+#[tauri::command]
+pub async fn get_capture_overlay_state(
+    state: State<'_, AppState>,
+    label: Option<String>,
+) -> Result<CaptureOverlayState, String> {
+    let session = state
+        .capture_session
         .lock()
-        .ok()
-        .and_then(|map| map.get("capture-0").cloned())
-        .or_else(|| state.last_capture.lock().ok().and_then(|g| g.clone())))
+        .map_err(|_| "采集会话状态锁异常".to_string())?;
+    let key = label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("capture-0");
+    let snapshot = if session.phase == CaptureSessionPhase::Ready && session.active {
+        session.snapshots.get(key).cloned()
+    } else {
+        None
+    };
+    Ok(CaptureOverlayState {
+        capture_gen: session.gen,
+        phase: session.phase.as_str().to_string(),
+        snapshot,
+    })
 }
 
 #[tauri::command]
@@ -3419,8 +3839,9 @@ pub async fn import_app_data(
 ) -> Result<(), String> {
     ensure_main_window(&window)?;
     tokio::task::spawn_blocking(move || {
-        let state = app.state::<AppState>();
         let mut backup = parse_and_validate_backup(&json)?;
+        let _guard = crate::autostart::lock_settings_sync();
+        let state = app.state::<AppState>();
         let mut prev = state.db.load_settings();
         crate::db::migrate_legacy_translator_api_key(&state.db, &mut prev);
 
@@ -3586,8 +4007,39 @@ pub async fn import_app_data(
             }
         }
 
-        if let Some(settings) = backup.settings {
+        if let Some(mut settings) = backup.settings {
+            let current_os = crate::autostart::is_enabled(&app, &state.db);
+            let needs_sync = prev.launch_at_login != settings.launch_at_login
+                || current_os.is_some_and(|os| os != settings.launch_at_login);
+            let mut import_warning: Option<String> = None;
+            if needs_sync {
+                if let Err(e) =
+                    crate::autostart::set_enabled(&app, &state.db, settings.launch_at_login)
+                {
+                    eprintln!("[doraemon] import autostart sync warning: {e}");
+                    let actual = crate::autostart::is_enabled(&app, &state.db)
+                        .unwrap_or(prev.launch_at_login);
+                    if settings.launch_at_login != actual {
+                        match state.db.update_settings(|s| {
+                            s.launch_at_login = actual;
+                        }) {
+                            Ok(persisted) => {
+                                settings = persisted;
+                            }
+                            Err(db_err) => {
+                                settings = state.db.load_settings();
+                                import_warning = Some(format!(
+                                    "配置已导入，但开机自启动同步失败且未能回正本地记录（{e}；{db_err}）"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             apply_post_settings_save(&app, &prev, &settings);
+            if let Some(warn) = import_warning {
+                return Err(warn);
+            }
         }
 
         Ok(())
@@ -4114,5 +4566,118 @@ mod tests {
         assert_eq!((w3, h3), (500.0 - PALETTE_EDGE_MARGIN * 2.0, 400.0 - PALETTE_EDGE_MARGIN * 2.0));
         assert_eq!(x3, 100.0 + PALETTE_EDGE_MARGIN);
         assert_eq!(y3, 50.0 + PALETTE_EDGE_MARGIN);
+    }
+
+    #[test]
+    fn test_capture_session_generation_prevents_stale_commit_and_close_clobber() {
+        let dir = std::env::temp_dir().join(format!(
+            "doraemon-cap-session-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = crate::db::Database::open(dir.clone()).expect("open temp db");
+        let state = AppState::new(db);
+
+        let g1 = begin_capture_session_open(&state);
+        {
+            let s = state.capture_session.lock().unwrap();
+            assert_eq!(s.phase, CaptureSessionPhase::Opening);
+            assert!(!s.active);
+            assert!(s.snapshots.is_empty());
+        }
+        let g2_closed = close_capture_session_locked(&state);
+        assert!(g2_closed > g1);
+        {
+            let s = state.capture_session.lock().unwrap();
+            assert_eq!(s.phase, CaptureSessionPhase::Closed);
+        }
+
+        let make_snap = |id: &str, gen: u64| CaptureSnapshot {
+            id: id.to_string(),
+            data_url: String::new(),
+            width: 100,
+            height: 80,
+            path: String::new(),
+            mode: "screenshot".to_string(),
+            frame_key: Some(id.to_string()),
+            capture_gen: gen,
+            display_label: Some("capture-0".to_string()),
+            display_x: 0.0,
+            display_y: 0.0,
+            display_width: 100.0,
+            display_height: 80.0,
+            scale_factor: 1.0,
+            initial_cursor_x: None,
+            initial_cursor_y: None,
+            windows: Vec::new(),
+        };
+
+        let mut frames = HashMap::new();
+        frames.insert("f1".to_string(), std::sync::Arc::new(vec![1u8; 64]));
+        // Stale open g1 returning after close g2_closed must NOT publish frames or activate session.
+        assert!(!commit_capture_session_open(
+            &state,
+            g1,
+            &[make_snap("f1", g1)],
+            &frames
+        ));
+        {
+            let s = state.capture_session.lock().unwrap();
+            assert!(!s.active);
+            assert!(s.snapshots.is_empty());
+            assert!(s.frames.is_empty());
+        }
+
+        // Fresh open g3 commits atomically with owner_label and gen bound on frames.
+        let g3 = begin_capture_session_open(&state);
+        assert!(g3 > g2_closed);
+        let mut frames3 = HashMap::new();
+        frames3.insert("f3".to_string(), std::sync::Arc::new(vec![3u8; 64]));
+        assert!(commit_capture_session_open(
+            &state,
+            g3,
+            &[make_snap("f3", g3)],
+            &frames3
+        ));
+        {
+            let s = state.capture_session.lock().unwrap();
+            assert!(s.active);
+            assert_eq!(s.phase, CaptureSessionPhase::Ready);
+            assert_eq!(s.gen, g3);
+            let entry = s.frames.get("f3").expect("frame stored");
+            assert_eq!(entry.owner_label, "capture-0");
+            assert_eq!(entry.gen, g3);
+        }
+
+        // Shutdown invalidates session and clears all frames & snapshots.
+        invalidate_capture_session_on_shutdown(&state);
+        {
+            let s = state.capture_session.lock().unwrap();
+            assert!(!s.active);
+            assert_eq!(s.phase, CaptureSessionPhase::Closed);
+            assert!(s.gen > g3);
+            assert!(s.snapshots.is_empty());
+            assert!(s.frames.is_empty());
+            assert!(s.last_capture.is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_format_url_origin_handles_custom_default_and_explicit_ports() {
+        let u1 = tauri::Url::parse("tauri://localhost/index.html?window=capture").unwrap();
+        assert_eq!(format_url_origin(&u1).as_deref(), Some("tauri://localhost"));
+
+        let u2 = tauri::Url::parse("http://127.0.0.1:1420/index.html").unwrap();
+        assert_eq!(
+            format_url_origin(&u2).as_deref(),
+            Some("http://127.0.0.1:1420")
+        );
+
+        let u3 = tauri::Url::parse("https://tauri.localhost:443/index.html").unwrap();
+        assert_eq!(
+            format_url_origin(&u3).as_deref(),
+            Some("https://tauri.localhost")
+        );
     }
 }

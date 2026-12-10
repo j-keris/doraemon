@@ -256,7 +256,7 @@ export const VpnCard = React.memo(function VpnCard({
               <Button
                 size="xs"
                 variant="secondary"
-                title="编辑 VPN 配置参数与凭据"
+                title="编辑 VPN 配置文件与凭据"
                 disabled={busy || active}
                 onClick={() => onEdit(p)}
               >

@@ -748,8 +748,14 @@ mod macos_fullscreen_policy {
 
     extern "C" {
         fn doraemon_win_set_fullscreen_policy_callback(cb: extern "C" fn(bool));
-        fn doraemon_win_install_workspace_observers(cb: extern "C" fn());
+        fn doraemon_win_install_workspace_observers(cb: extern "C" fn(bool));
         fn doraemon_win_is_frontmost_fullscreen() -> bool;
+        fn doraemon_win_detect_fullscreen_space(
+            has_point: bool,
+            x: f64,
+            y: f64,
+            check_all_displays: bool,
+        ) -> bool;
         fn doraemon_win_ensure_accessory_for_fullscreen(
             has_point: bool,
             x: f64,
@@ -757,6 +763,7 @@ mod macos_fullscreen_policy {
             check_all_displays: bool,
             out_policy_changed: *mut bool,
         ) -> bool;
+        fn doraemon_win_force_accessory_override(out_policy_changed: *mut bool);
     }
 
     extern "C" fn on_native_fullscreen_policy(entered_accessory: bool) {
@@ -772,10 +779,11 @@ mod macos_fullscreen_policy {
         }
     }
 
-    extern "C" fn on_native_workspace_change() {
+    extern "C" fn on_native_workspace_change(is_wake_or_session: bool) {
         let Some(app) = FULLSCREEN_OVERLAY_APP.get().cloned() else {
             return;
         };
+        crate::shortcuts::ensure_double_tap_listener_healthy(&app, is_wake_or_session);
         commands::system::maybe_restore_main_focus_on_space_change(&app);
         if FULLSCREEN_ACCESSORY_OVERRIDE.load(Ordering::SeqCst) {
             schedule_macos_fullscreen_overlay_release_check(&app, 420);
@@ -787,6 +795,21 @@ mod macos_fullscreen_policy {
         unsafe {
             doraemon_win_set_fullscreen_policy_callback(on_native_fullscreen_policy);
             doraemon_win_install_workspace_observers(on_native_workspace_change);
+        }
+    }
+
+    pub fn detect_fullscreen(anchor: Option<(f64, f64)>, check_all_displays: bool) -> bool {
+        let (has_point, x, y) = match anchor {
+            Some((px, py)) if px.is_finite() && py.is_finite() => (true, px, py),
+            _ => (false, 0.0, 0.0),
+        };
+        unsafe { doraemon_win_detect_fullscreen_space(has_point, x, y, check_all_displays) }
+    }
+
+    pub fn force_accessory_override() {
+        let mut changed = false;
+        unsafe {
+            doraemon_win_force_accessory_override(&mut changed);
         }
     }
 
@@ -1427,6 +1450,43 @@ fn resolve_macos_activation_policy_code(
         ACTIVATION_POLICY_REGULAR
     } else {
         ACTIVATION_POLICY_ACCESSORY
+    }
+}
+
+/// Read-only fullscreen Space probe (never mutates `NSApp` activation policy).
+/// Safe to execute concurrently with screen capture on a worker thread.
+pub fn detect_macos_fullscreen_overlay(
+    anchor: Option<(f64, f64)>,
+    check_all_displays: bool,
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_fullscreen_policy::detect_fullscreen(anchor, check_all_displays)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (anchor, check_all_displays);
+        false
+    }
+}
+
+/// Apply the result of `detect_macos_fullscreen_overlay` after capture completes and generation is
+/// verified. Must be called only when the capture session is still current.
+pub fn apply_macos_fullscreen_overlay_result(app: &AppHandle, is_fullscreen: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        if is_fullscreen {
+            if FULLSCREEN_ACCESSORY_OVERRIDE.load(Ordering::SeqCst) {
+                FULLSCREEN_RELEASE_GEN.fetch_add(1, Ordering::SeqCst);
+            }
+            macos_fullscreen_policy::force_accessory_override();
+        } else if FULLSCREEN_ACCESSORY_OVERRIDE.load(Ordering::SeqCst) {
+            schedule_macos_fullscreen_overlay_release_check(app, 450);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, is_fullscreen);
     }
 }
 

@@ -427,6 +427,10 @@ pub struct CaptureSnapshot {
     pub height: u32,
     pub path: String,
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_key: Option<String>,
+    #[serde(default)]
+    pub capture_gen: u64,
     #[serde(default)]
     pub display_label: Option<String>,
     #[serde(default)]
@@ -445,6 +449,16 @@ pub struct CaptureSnapshot {
     pub initial_cursor_y: Option<f64>,
     #[serde(default)]
     pub windows: Vec<DetectedWindow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureOverlayState {
+    pub capture_gen: u64,
+    /// Explicit session phase (`"opening"` | `"ready"` | `"closed"`) so an in-flight capture
+    /// query returning `snapshot: None` never poisons the same generation's subsequent `ready`.
+    pub phase: String,
+    pub snapshot: Option<CaptureSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
