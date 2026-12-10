@@ -9,6 +9,7 @@ import React, {
 } from "react";
 import {
   AlertTriangle,
+  ArrowLeftRight,
   ArrowUp,
   Check,
   ChevronDown,
@@ -29,10 +30,12 @@ import {
   AI_ACTION_PRESETS,
   buildFollowUpMessages,
   buildPresetMessages,
+  detectTranslateTarget,
   getAiActionPreset,
   isAiActionId,
   isLocalEndpointUrl,
   type AiActionId,
+  type TranslateTargetLang,
 } from "@/lib/aiPresets";
 import { renderSafeMarkdown } from "@/lib/safeMarkdown";
 import { api, copyText, isTauri, openExternalUrl } from "@/lib/tauri";
@@ -47,6 +50,7 @@ interface ChatTurn {
   id: string;
   role: "user" | "assistant";
   displayLabel?: string;
+  translateTarget?: TranslateTargetLang;
   content: string;
   reasoning?: string;
   status?: "streaming" | "done" | "error" | "aborted";
@@ -198,6 +202,7 @@ export default function AiPopupWindow() {
     messages: AiChatMessage[];
     action: AiActionId | null;
     label: string;
+    translateTarget?: TranslateTargetLang;
   } | null>(null);
   const turnsRef = useRef<ChatTurn[]>(turns);
   turnsRef.current = turns;
@@ -323,6 +328,7 @@ export default function AiPopupWindow() {
         userDisplayText?: string;
         userDisplayLabel?: string;
         userApiContent: string;
+        translateTarget?: TranslateTargetLang;
       },
     ) => {
       const gen = ++streamGenRef.current;
@@ -339,6 +345,7 @@ export default function AiPopupWindow() {
         messages,
         action: opts.action,
         label: opts.userDisplayLabel ?? "",
+        translateTarget: opts.translateTarget,
       };
 
       const userTurn: ChatTurn | null = opts.userDisplayText
@@ -355,6 +362,7 @@ export default function AiPopupWindow() {
         id: assistantId,
         role: "assistant",
         displayLabel: opts.userDisplayLabel,
+        translateTarget: opts.translateTarget,
         content: "",
         reasoning: "",
         status: "streaming",
@@ -384,7 +392,8 @@ export default function AiPopupWindow() {
       }
 
       try {
-        await api.startAiChatStream(reqId, messages, 0.3);
+        const temperature = opts.action === "translate" ? 0.2 : 0.3;
+        await api.startAiChatStream(reqId, messages, temperature);
         if (streamGenRef.current !== gen) {
           void api.cancelAiStream(reqId).catch(() => false);
           return;
@@ -412,7 +421,11 @@ export default function AiPopupWindow() {
   );
 
   const runPresetAction = useCallback(
-    async (actionId: AiActionId, overrideText?: string) => {
+    async (
+      actionId: AiActionId,
+      overrideText?: string,
+      translateTargetOverride?: TranslateTargetLang,
+    ) => {
       const gen = ++streamGenRef.current;
       const text = (overrideText ?? sourceTextRef.current).trim();
       setActiveAction(actionId);
@@ -434,12 +447,27 @@ export default function AiPopupWindow() {
       }
 
       const preset = getAiActionPreset(actionId);
-      const messages = buildPresetMessages(actionId, text);
+      const translateTarget =
+        actionId === "translate"
+          ? (translateTargetOverride ?? detectTranslateTarget(text))
+          : undefined;
+      const messages = buildPresetMessages(
+        actionId,
+        text,
+        translateTarget ? { translateTarget } : undefined,
+      );
+      const displayLabel =
+        translateTarget === "zh-CN"
+          ? `${preset.label} · 译为中文`
+          : translateTarget === "en"
+            ? `${preset.label} · 译为英文`
+            : preset.label;
       await startStream(messages, {
         action: actionId,
         resetHistory: true,
-        userDisplayLabel: preset.label,
+        userDisplayLabel: displayLabel,
         userApiContent: messages[messages.length - 1].content,
+        translateTarget,
       });
     },
     [flashToast, native, startStream],
@@ -505,6 +533,7 @@ export default function AiPopupWindow() {
       resetHistory: trimmed.length === 0,
       userDisplayLabel: last.label || undefined,
       userApiContent: lastUser?.content ?? "",
+      translateTarget: last.translateTarget,
     });
   }, [startStream, streamingReqId]);
 
@@ -1225,6 +1254,27 @@ export default function AiPopupWindow() {
                           >
                             <Send className="h-2.5 w-2.5" />
                             粘贴替换
+                          </button>
+                        )}
+                        {isLast && turn.translateTarget && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void runPresetAction(
+                                "translate",
+                                undefined,
+                                turn.translateTarget === "zh-CN" ? "en" : "zh-CN",
+                              )
+                            }
+                            title={
+                              turn.translateTarget === "zh-CN"
+                                ? "切换为译成英文"
+                                : "切换为译成中文"
+                            }
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border border-[var(--border-color)] bg-[var(--btn-secondary-bg)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--btn-secondary-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            <ArrowLeftRight className="h-2.5 w-2.5" />
+                            {turn.translateTarget === "zh-CN" ? "译为英文" : "译为中文"}
                           </button>
                         )}
                         {isLast && (

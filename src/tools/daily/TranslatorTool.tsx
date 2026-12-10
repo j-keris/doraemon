@@ -30,7 +30,7 @@ import {
   ToolShell,
   formatRelativeTime,
 } from "@/components/ui";
-import { isLocalEndpointUrl } from "@/lib/aiPresets";
+import { detectTranslateTarget, isLocalEndpointUrl } from "@/lib/aiPresets";
 import { api, isTauri, pickFiles, revealInFileManager } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type {
@@ -513,8 +513,7 @@ export default function TranslatorTool() {
     const item = consumeHandoff("translator");
     if (!item?.text) return;
     const incoming = item.text;
-    const looksChinese = /[\u4e00-\u9fff]/.test(incoming);
-    const nextTarget = looksChinese ? "en" : "zh-CN";
+    const nextTarget = detectTranslateTarget(incoming);
     setSourceLang("auto");
     setTargetLang(nextTarget);
     setSourceText(incoming);
